@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import { ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import { beforeEach, afterEach, expect, test, vi } from 'vitest'
@@ -11,6 +12,8 @@ const wrappers:Array<ReturnType<typeof mount>>=[]
 function render(state='active',enabled=true,control=true){const w=mount(TeamTaskPlanControls,{props:{taskId:'task',currentUserId:1,available:true,execution:snapshot(state,enabled,control)}});wrappers.push(w);return w}
 beforeEach(()=>{vi.clearAllMocks();saved.value=null});afterEach(()=>wrappers.splice(0).forEach(w=>w.unmount()))
 const click=async(w:ReturnType<typeof mount>,label:string)=>{await w.findAll('button').find(b=>b.text()===label)!.trigger('click');await flushPromises()}
+useLocale().setLocale('zh')
+
 test('pause requires confirmation and sends the displayed immutable revision even with execution disabled',async()=>{
  const w=render('active',false);await click(w,'暂停后续调度');expect(operations.submit).not.toHaveBeenCalled();expect(w.text()).toContain('已发出的调用继续运行')
  await click(w,'确认暂停');expect(operations.submit).toHaveBeenCalledWith({kind:'plan_control',input:{request_id:expect.any(String),expected_revision:7,plan_revision:2,action:'pause'}})

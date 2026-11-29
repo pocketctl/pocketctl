@@ -106,7 +106,7 @@ jobs:
           - os: linux
             arch: arm64
             ext: ""
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os == 'darwin' && 'macos-15' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -116,6 +116,7 @@ jobs:
 
       - name: Build
         env:
+          CGO_ENABLED: ${{ matrix.os == 'darwin' && '1' || '' }}
           GOOS: ${{ matrix.os }}
           GOARCH: ${{ matrix.arch }}
         run: |

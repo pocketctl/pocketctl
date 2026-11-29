@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ActionSelect from '../ActionSelect.vue'
 import {ref,computed,watch} from 'vue'
 import {governanceEvidenceNeeds} from '../../utils/memoryGovernance'
 import type {MemoryBulkDecisionItem,MemoryBulkDecisionResult} from '../../types/memory'
@@ -41,7 +42,9 @@ function bulk(decision:'approve'|'request_changes'|'reject'){
     </p>
     <p class="memory-governance-muted">{{ t('memory.governance.automation.adviceOnly') }}</p>
     <label class="memory-policy-field">{{ t('memory.governance.automation.filter') }}
-      <select v-model="filter"><option value="all">{{ t('memory.all_types') }}</option><option value="evidence">{{ t('memory.governance.automation.needsEvidence') }}</option></select>
+      <ActionSelect>
+        <select :aria-label="t('memory.governance.automation.filter')" v-model="filter"><option value="all">{{ t('memory.all_types') }}</option><option value="evidence">{{ t('memory.governance.automation.needsEvidence') }}</option></select>
+      </ActionSelect>
     </label>
     <div v-if="selected.length" class="memory-governance-actions"><span>{{ selected.length }}/20</span><button class="memory-button" type="button" :disabled="loading" @click="bulk('approve')">{{ t('memory.governance.automation.bulkApprove') }}</button><button class="memory-button" type="button" :disabled="loading" @click="bulk('reject')">{{ t('memory.governance.automation.bulkReject') }}</button></div>
     <ul v-if="bulkResults?.length" class="memory-governance-muted" aria-live="polite"><li v-for="(r,i) in bulkResults" :key="i">{{ r.candidate_id }} · {{ t(`memory.governance.automation.result.${r.status}`) }}</li></ul>
@@ -79,7 +82,7 @@ function bulk(decision:'approve'|'request_changes'|'reject'){
       </footer>
       <details v-if="entry.current_revision?.bundle_hash"><summary>{{ t('memory.governance.delegation.title') }}</summary>
         <p class="memory-governance-muted">{{ t('memory.governance.delegation.copy') }} · {{ entry.delegated_publish_mode??'off' }}</p>
-        <label class="memory-policy-field">{{ t('memory.governance.delegation.executor') }}<select v-model="executorSelected[entry.candidate.candidate_id]" :disabled="entry.delegated_publish_mode!=='enabled'"><option value="">—</option><option v-for="p in executors??[]" :key="p.principal_id" :value="p.principal_id">{{ p.provider_client_id }}</option></select></label>
+        <label class="memory-policy-field">{{ t('memory.governance.delegation.executor') }}<ActionSelect><select :aria-label="t('memory.governance.delegation.executor')" v-model="executorSelected[entry.candidate.candidate_id]" :disabled="entry.delegated_publish_mode!=='enabled'"><option value="">—</option><option v-for="p in executors??[]" :key="p.principal_id" :value="p.principal_id">{{ p.provider_client_id }}</option></select></ActionSelect></label>
         <button type="button" class="memory-button" :disabled="loading||entry.delegated_publish_mode!=='enabled'||!executorSelected[entry.candidate.candidate_id]" @click="emit('delegate',{candidateId:entry.candidate.candidate_id,principalId:executorSelected[entry.candidate.candidate_id]})">{{ t('memory.governance.delegation.create') }}</button>
       </details>
       <details v-if="entry.current_revision?.bundle_hash"><summary>{{ t('memory.edit') }}</summary>

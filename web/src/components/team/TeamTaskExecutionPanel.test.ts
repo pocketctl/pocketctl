@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import { webcrypto } from 'node:crypto'
 import { IDBFactory } from 'fake-indexeddb'
 import { ref } from 'vue'
@@ -24,6 +25,8 @@ async function render(){const w=mount(TeamTaskExecutionPanel,{props:{delivery:st
 async function prepare(w:ReturnType<typeof mount>,kind='revise'){await button(w,kind==='revise'?'修订验收要求':'重新执行').trigger('click');await w.get('form').trigger('submit')}
 beforeEach(()=>{vi.resetAllMocks();testUser.value={id:1};vi.stubGlobal('indexedDB',new IDBFactory());vi.stubGlobal('crypto',webcrypto);sessionStorage.clear();api.getDeliveryManagement.mockResolvedValue(options());api.reviseDeliverySpec.mockResolvedValue({revision:6,spec_revision:3});api.executeDeliveryTask.mockImplementation(async(_task,_session,input)=>({revision:input.expected_revision+1,spec_revision:input.spec_revision,call_ids:input.target_offer_ids.map((id:string)=>'call-'+id)}))})
 afterEach(()=>{wrappers.splice(0).forEach(w=>w.unmount());vi.unstubAllGlobals()})
+useLocale().setLocale('zh')
+
 test('parent polling preserves the management draft', async()=>{
  const w=await render();await button(w,'修订验收要求').trigger('click');await w.get('[aria-label="修订验收标准"]').setValue('保留正在编辑的内容')
  await w.setProps({delivery:structuredClone(delivery)});await flushPromises()
@@ -112,4 +115,18 @@ test('unknown execution persists the confirmed task revision',async()=>{
  await w.get('form').trigger('submit');await idle(w)
  const [record]=await saved();expect(record.operation.kind).toBe('execute_task')
  expect(record.operation.input).toMatchObject({expected_task_revision:12})
+})
+
+test('switching the interface language preserves the revision draft and the selected reviewer', async () => {
+ const w=await render()
+ await button(w,'修订验收要求').trigger('click')
+ await w.get('textarea').setValue('Keep 我的任务')
+ const reviewer=w.get('select').element.value
+ try {
+  useLocale().setLocale('en')
+  await flushPromises()
+  expect(w.text()).toContain('Current specification v2')
+  expect(w.get('textarea').element.value).toBe('Keep 我的任务')
+  expect(w.get('select').element.value).toBe(reviewer)
+ } finally { useLocale().setLocale('zh') }
 })

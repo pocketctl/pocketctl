@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ActionSelect from '../components/ActionSelect.vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useLocale } from '../composables/useLocale'
 import { memorySkills } from '../services/memorySkills'
@@ -224,9 +225,9 @@ async function savePolicy() {
     <template v-else>
       <form class="memory-skill-toolbar" @submit.prevent="filter">
         <label>{{ t('memory.phase4.repository_id') }}<input v-model="repositoryDraft" :placeholder="t('memory.skills.all_repositories')" data-testid="skill-repository-filter" /></label>
-        <label>{{ t('memory.skills.state') }}<select v-model="stateDraft"><option value="">{{ t('memory.skills.all_states') }}</option>
+        <label>{{ t('memory.skills.state') }}<ActionSelect><select :aria-label="t('memory.skills.state')" v-model="stateDraft"><option value="">{{ t('memory.skills.all_states') }}</option>
           <option v-for="state in ['draft', 'reviewed', 'rejected', 'revoked']" :key="state" :value="state">{{ t(`memory.ui.skill_state_${state}`) }}</option>
-        </select></label>
+        </select></ActionSelect></label>
         <button class="memory-button" type="submit" :disabled="busy || loading" data-testid="skill-refresh">{{ t('memory.skills.refresh') }}</button>
       </form>
       <div v-if="modes" class="memory-skill-modes" data-testid="skill-modes">
@@ -284,7 +285,7 @@ async function savePolicy() {
             <MemorySkillEditor v-if="editing && permissions?.can_edit" :document="detail.document" :busy="busy" @save="saveDocument" @dirty="editorDirty = $event" @cancel="editing = false; editorDirty = false" />
             <MemorySkillDocumentView v-else :document="detail.document" />
             <section v-if="permissions?.can_review" class="memory-skill-section" data-testid="skill-review-section"><h3>{{ t('memory.ui.skill_review_version') }} v{{ detail.version_number }}</h3><p class="memory-skill-muted">{{ t('memory.ui.skill_review_separate') }}</p><div class="memory-skill-actions">
-              <template v-if="permissions?.can_review"><label>{{ t('memory.skills.review_outcome') }}<select v-model="reviewOutcome" :disabled="busy || editing" data-testid="skill-review-outcome"><option value="">{{ t('memory.skills.choose_review_outcome') }}</option><option v-for="outcome in reviewOutcomes" :key="outcome" :value="outcome">{{ t(`memory.skills.${outcome}`) }}</option></select></label><button v-for="action in reviewActions" :key="action" class="memory-button" :disabled="busy || editing || (action === 'approve' && !reviewOutcome)" :data-testid="`skill-${action}`" @click="review(action)">{{ t(`memory.skills.${action}`) }}</button></template>
+              <template v-if="permissions?.can_review"><label>{{ t('memory.skills.review_outcome') }}<ActionSelect><select :aria-label="t('memory.skills.review_outcome')" v-model="reviewOutcome" :disabled="busy || editing" data-testid="skill-review-outcome"><option value="">{{ t('memory.skills.choose_review_outcome') }}</option><option v-for="outcome in reviewOutcomes" :key="outcome" :value="outcome">{{ t(`memory.skills.${outcome}`) }}</option></select></ActionSelect></label><button v-for="action in reviewActions" :key="action" class="memory-button" :disabled="busy || editing || (action === 'approve' && !reviewOutcome)" :data-testid="`skill-${action}`" @click="review(action)">{{ t(`memory.skills.${action}`) }}</button></template>
             </div></section>
             </section>
             <section v-show="detailTab === 'evidence'" id="skill-section-evidence" role="tabpanel" :aria-label="t('memory.skills.evidence')" class="memory-skill-section"><h3>{{ t('memory.skills.evidence') }}</h3>
@@ -295,7 +296,7 @@ async function savePolicy() {
             </section>
             <section v-show="detailTab === 'versions'" id="skill-section-versions" role="tabpanel" :aria-label="t('memory.skills.versions')" class="memory-skill-section"><h3>{{ t('memory.skills.versions') }}</h3>
               <ol class="memory-skill-version-list"><li v-for="version in detail.versions" :key="version.version_id">v{{ version.version_number }} · {{ version.risk }} <span v-if="version.version_id === publishedVersionId" data-testid="skill-published-version">{{ t('memory.ui.skill_publication_record') }} · {{ version.version_id }}</span><code>{{ version.version_id }}</code></li></ol>
-              <div v-if="priorVersions.length" class="memory-skill-actions"><label>{{ t('memory.skills.compare_from') }}<select v-model="fromVersion" data-testid="skill-diff-from"><option v-for="version in priorVersions" :key="version.version_id" :value="version.version_id">v{{ version.version_number }}</option></select></label>
+              <div v-if="priorVersions.length" class="memory-skill-actions"><label>{{ t('memory.skills.compare_from') }}<ActionSelect><select :aria-label="t('memory.skills.compare_from')" v-model="fromVersion" data-testid="skill-diff-from"><option v-for="version in priorVersions" :key="version.version_id" :value="version.version_id">v{{ version.version_number }}</option></select></ActionSelect></label>
                 <button class="memory-button" :disabled="busy" data-testid="skill-diff" @click="compare">{{ t('memory.skills.compare') }}</button></div>
               <div v-if="diff" data-testid="skill-diff-result"><p class="memory-skill-muted"><code>{{ diff.from_version_id }}</code> → <code>{{ diff.to_version_id }}</code></p><p v-if="!diff.changes.length">{{ t('memory.skills.no_changes') }}</p><div v-for="change in diff.changes" :key="change.field" class="memory-skill-diff"><h4>{{ t(`memory.skills.${change.field}`) }}</h4><div><pre>{{ stringify(change.before) }}</pre><pre>{{ stringify(change.after) }}</pre></div></div></div>
             </section>
@@ -318,7 +319,7 @@ async function savePolicy() {
               <p v-if="!permissions?.can_publish" class="memory-skill-muted">{{ t('memory.skills.publish_unavailable') }}</p>
               <button v-if="permissions?.can_publish" class="memory-button is-primary" :disabled="busy || editing || !detail.eligibility?.manual_eligible" data-testid="skill-publish" @click="requestConfirmation('publish')">{{ t('memory.skills.publish_manual') }}</button>
               <pre v-if="detail.publication">{{ stringify(detail.publication) }}</pre>
-              <label>{{ t('memory.skills.rollback_target') }}<select v-model="rollbackTarget" :disabled="busy || editing || !permissions?.can_rollback" data-testid="skill-rollback-target"><option value="">{{ t('memory.skills.choose_version') }}</option><option v-for="version in priorVersions" :key="version.version_id" :value="version.version_id">v{{ version.version_number }} · {{ version.version_id }}</option></select></label>
+              <label>{{ t('memory.skills.rollback_target') }}<ActionSelect><select :aria-label="t('memory.skills.rollback_target')" v-model="rollbackTarget" :disabled="busy || editing || !permissions?.can_rollback" data-testid="skill-rollback-target"><option value="">{{ t('memory.skills.choose_version') }}</option><option v-for="version in priorVersions" :key="version.version_id" :value="version.version_id">v{{ version.version_number }} · {{ version.version_id }}</option></select></ActionSelect></label>
               <button v-if="permissions?.can_rollback" class="memory-button" :disabled="busy || editing || !rollbackTarget" data-testid="skill-rollback" @click="requestConfirmation('rollback')">{{ t('memory.skills.rollback_action') }}</button>
               <p v-else class="memory-skill-muted">{{ t('memory.skills.rollback_unavailable') }}</p>
             </section>
@@ -339,8 +340,8 @@ async function savePolicy() {
         <form v-if="policyState && policyDraft" @submit.prevent="savePolicy"><p>{{ t('memory.ui.skill_policy_scope') }} <code>{{ scopeId }}</code> · r{{ policyState.revision }} · <code>{{ policyState.hash }}</code></p>
           <fieldset :disabled="!policyState.can_manage_policy || busy || editing"><legend>{{ t('memory.skills.policy_limits') }}</legend>
             <label>{{ t('memory.skills.minimum_successes') }}<input v-model.number="policyDraft.minimum_independent_successes" type="number" min="2" max="100" required data-testid="skill-policy-minimum" /></label>
-            <label>{{ t('memory.skills.auto_publish') }}<select v-model="policyDraft.auto_mode"><option>off</option><option>shadow</option></select></label>
-            <label>Canary<select v-model="policyDraft.canary_mode"><option>off</option><option>shadow</option></select></label>
+            <label>{{ t('memory.skills.auto_publish') }}<ActionSelect><select :aria-label="t('memory.skills.auto_publish')" v-model="policyDraft.auto_mode"><option>off</option><option>shadow</option></select></ActionSelect></label>
+            <label>Canary<ActionSelect><select aria-label="Canary" v-model="policyDraft.canary_mode"><option>off</option><option>shadow</option></select></ActionSelect></label>
           </fieldset><button v-if="policyState.can_manage_policy" class="memory-button" :disabled="busy || editing" data-testid="skill-policy-save">{{ t('memory.skills.save_policy') }}</button>
           <p v-else class="memory-skill-muted">{{ t('memory.skills.read_only') }}</p>
         </form>
@@ -354,7 +355,7 @@ async function savePolicy() {
 .memory-skill-toolbar,.memory-skill-actions,.memory-skill-fields,.memory-skill-detail-head{display:flex;align-items:end;gap:12px;flex-wrap:wrap}
 .memory-skill-toolbar{padding-bottom:16px}.memory-skill-toolbar label:first-child{flex:1;min-width:180px}
 .memory-skills-workspace :deep(label){display:flex;flex-direction:column;gap:6px;color:var(--fg-secondary)}
-.memory-skills-workspace :deep(input:not([type=checkbox])),.memory-skills-workspace :deep(select),.memory-skills-workspace :deep(textarea){box-sizing:border-box;width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
+.memory-skills-workspace :deep(input:not([type=checkbox])),.memory-skills-workspace :deep(textarea){box-sizing:border-box;width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
 .memory-skills-workspace :deep(textarea){resize:vertical}.memory-skills-workspace :deep(button:disabled){opacity:.5;cursor:not-allowed}
 .memory-skill-modes{display:flex;gap:24px;padding:10px 0 20px;color:var(--fg-secondary);border-bottom:1px solid var(--border)}
 .memory-skill-modes strong{font-weight:500;color:var(--fg);margin-left:6px}
@@ -390,5 +391,5 @@ async function savePolicy() {
 .memory-skill-main{padding:22px 24px}.memory-skill-main [role=tabpanel]{margin-top:0;border-top:0;padding-top:0}.memory-skill-back{display:none}.memory-skill-replay{overflow-x:auto}.memory-skill-replay table{min-width:420px}
 .memory-skill-policy{margin-top:22px}.memory-skills-workspace :deep(.memory-skill-document){line-height:1.9}.memory-skills-workspace :deep(.memory-skill-document li){margin:8px 0;overflow-wrap:anywhere}.memory-skills-workspace :deep(.memory-skill-document small){font-size:11px;line-height:1.7}
 @container (max-width:700px){.memory-skill-layout{grid-template-columns:1fr}.memory-skill-index{border-right:0;border-bottom:0}.memory-skill-main{display:none;padding:20px 16px}.detail-open>.memory-skill-index{display:none}.detail-open>.memory-skill-main{display:block}.memory-skill-back{display:inline-flex;margin-bottom:16px}.memory-skill-diff>div{grid-template-columns:1fr}.memory-skill-policy fieldset{grid-template-columns:1fr}}
-@media(max-width:760px){.memory-skill-modes{gap:12px;flex-wrap:wrap}.memory-skill-toolbar{align-items:stretch}.memory-skill-toolbar>*{flex:1;min-width:140px}.memory-skills-workspace :deep(button),.memory-skills-workspace :deep(summary){min-height:44px}.memory-skills-workspace :deep(input:not([type=checkbox])),.memory-skills-workspace :deep(select),.memory-skills-workspace :deep(textarea){font-size:16px;min-height:44px}.memory-skills-workspace :deep(.memory-skill-document){font-size:14px}.memory-skill-provenance{grid-template-columns:80px minmax(0,1fr)}}
+@media(max-width:760px){.memory-skill-modes{gap:12px;flex-wrap:wrap}.memory-skill-toolbar{align-items:stretch}.memory-skill-toolbar>*{flex:1;min-width:140px}.memory-skills-workspace :deep(button),.memory-skills-workspace :deep(summary){min-height:44px}.memory-skills-workspace :deep(input:not([type=checkbox])),.memory-skills-workspace :deep(textarea){font-size:16px;min-height:44px}.memory-skills-workspace :deep(.memory-skill-document){font-size:14px}.memory-skill-provenance{grid-template-columns:80px minmax(0,1fr)}}
 </style>

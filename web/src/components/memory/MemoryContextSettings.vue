@@ -30,10 +30,10 @@
       <p v-if="settings.length === 0" class="empty" data-testid="context-settings-empty">{{ t('memory.context.settingsEmpty') }}</p>
       <button class="memory-button" data-testid="context-settings-add" :aria-expanded="adding" :disabled="busy" @click="adding = !adding">{{ t(adding ? 'common.cancel' : 'memory.context.add') }}</button>
       <form v-if="adding" class="context-form" data-testid="context-settings-form" novalidate @submit.prevent="createSetting">
-        <label>{{ t('memory.context.scopeLabel') }}<select v-model="draft.scope" :disabled="busy" data-testid="context-scope"><option v-for="scope in scopes" :key="scope" :value="scope">{{ t(`memory.context.scope.${scope}`) }}</option></select></label>
+        <label>{{ t('memory.context.scopeLabel') }}<ActionSelect><select :aria-label="t('memory.context.scopeLabel')" v-model="draft.scope" :disabled="busy" data-testid="context-scope"><option v-for="scope in scopes" :key="scope" :value="scope">{{ t(`memory.context.scope.${scope}`) }}</option></select></ActionSelect></label>
         <label v-if="draft.scope !== 'installation'">{{ t(draft.scope === 'repository' ? 'memory.context.repositoryId' : 'memory.context.sessionPlaceholder') }}<input v-model="draft.key" :disabled="busy" :maxlength="draft.scope === 'repository' ? 36 : 64" data-testid="context-key" required /></label>
-        <label>{{ t('memory.context.agent') }}<select v-model="draft.agent" :disabled="busy" data-testid="context-agent"><option value="">{{ t('memory.context.allAgents') }}</option><option v-for="agent in agents" :key="agent" :value="agent">{{ agent }}</option></select></label>
-        <label>{{ t('memory.context.modeLabel') }}<select v-model="draft.mode" :disabled="busy" data-testid="context-mode"><option v-for="mode in modes" :key="mode" :value="mode">{{ t(`memory.context.mode.${mode}`) }}</option></select></label>
+        <label>{{ t('memory.context.agent') }}<ActionSelect><select :aria-label="t('memory.context.agent')" v-model="draft.agent" :disabled="busy" data-testid="context-agent"><option value="">{{ t('memory.context.allAgents') }}</option><option v-for="agent in agents" :key="agent" :value="agent">{{ agent }}</option></select></ActionSelect></label>
+        <label>{{ t('memory.context.modeLabel') }}<ActionSelect><select :aria-label="t('memory.context.modeLabel')" v-model="draft.mode" :disabled="busy" data-testid="context-mode"><option v-for="mode in modes" :key="mode" :value="mode">{{ t(`memory.context.mode.${mode}`) }}</option></select></ActionSelect></label>
         <label>{{ t('memory.context.maxTokens') }}<input v-model="draft.tokens" :disabled="busy" type="number" min="1" max="2000" step="1" :placeholder="t('memory.context.inheritTokens')" data-testid="context-tokens" /></label>
         <p class="hint form-wide">{{ t('memory.context.tokensHint') }}</p>
         <p v-if="createError" class="error form-wide" role="alert" data-testid="context-settings-create-error">{{ t(createError) }}</p>
@@ -44,6 +44,7 @@
 </template>
 
 <script setup lang="ts">
+import ActionSelect from '../ActionSelect.vue'
 import { reactive, ref, watch } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 import type { ContextSettings } from '../../types/memory'
@@ -142,6 +143,6 @@ void refresh()
 .context-form label { display: grid; gap: 7px; min-width: 0; font-size: 12px; color: var(--fg-secondary); }
 .form-wide { grid-column: 1 / -1; }
 @media (max-width: 600px) { .context-form { grid-template-columns: minmax(0, 1fr); } }
-.memory-context-settings{padding:0;border:0;background:transparent;min-width:0}.memory-context-settings h3{font-size:16px;margin:0 0 12px}.memory-context-settings .hint{font-size:12px;line-height:1.7;color:var(--muted);margin:8px 0}.memory-context-settings .row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:14px 0;font-size:13px}.modes{display:flex;gap:6px}.scope strong{font-size:13px}.scope span{font-size:12px}.modes button{font-size:12px}.modes button.active{color:var(--accent);background:var(--accent-muted);border-color:var(--accent)}.context-form select,.context-form input{box-sizing:border-box;width:100%;min-width:0;font:inherit;font-size:13px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:7px;padding:9px 10px}.actions{display:flex;gap:8px}.error{color:var(--error)}
-@media(max-width:600px){.context-form input,.context-form select{font-size:16px;min-height:44px}.memory-context-settings button{min-height:44px}}
+.memory-context-settings{padding:0;border:0;background:transparent;min-width:0}.memory-context-settings h3{font-size:16px;margin:0 0 12px}.memory-context-settings .hint{font-size:12px;line-height:1.7;color:var(--muted);margin:8px 0}.memory-context-settings .row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:14px 0;font-size:13px}.modes{display:flex;gap:6px}.scope strong{font-size:13px}.scope span{font-size:12px}.modes button{font-size:12px}.modes button.active{color:var(--accent);background:var(--accent-muted);border-color:var(--accent)}.context-form input{box-sizing:border-box;width:100%;min-width:0;font:inherit;font-size:13px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:7px;padding:9px 10px}.actions{display:flex;gap:8px}.error{color:var(--error)}
+@media(max-width:600px){.context-form input{font-size:16px;min-height:44px}.memory-context-settings button{min-height:44px}}
 </style>

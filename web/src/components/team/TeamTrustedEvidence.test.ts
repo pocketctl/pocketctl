@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, expect, test, vi } from 'vitest'
 import TeamTrustedEvidence from './TeamTrustedEvidence.vue'
@@ -9,6 +10,8 @@ const report={evidence_id:'e',submission_id:'s',connector_id:'ci-unit',principal
 const wrappers:Array<ReturnType<typeof mount>>=[]
 function render(){const w=mount(TeamTrustedEvidence,{props:{taskId:'task',currentUserId:1,submission:{submission_id:'s',spec_revision:2,code_revision:'abc'} as any,evidence:[report,{...report,evidence_id:'other',submission_id:'old',check_id:'wrong-check'}],available:true}});wrappers.push(w);return w}
 afterEach(()=>{wrappers.splice(0).forEach(w=>w.unmount());vi.resetAllMocks()})
+useLocale().setLocale('zh')
+
 test('shows only exact submission/spec/code reports and renders report text without HTML',async()=>{
  api.readTrustedEvidence.mockResolvedValue('<script>do not execute</script>');const w=render();expect(w.text()).not.toContain('wrong-check');expect(w.text()).toContain('不代替人工验收')
  await w.get('button').trigger('click');await flushPromises();expect(w.get('pre').text()).toContain('<script>');expect(w.find('script').exists()).toBe(false)

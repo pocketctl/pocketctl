@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ActionSelect from '../ActionSelect.vue'
 import { ref, watch } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 import type { MemoryReviewPolicyDocument } from '../../types/memory'
@@ -28,7 +29,7 @@ const floor = props.document?.minimum_approvals ?? 1
   <section class="memory-review-policy-editor">
     <template v-if="automationPolicy">
       <p class="memory-governance-muted">{{ t('memory.governance.automation.mode') }}: {{ automationPolicy.effective_mode }} · {{ t('memory.governance.automation.adviceOnly') }}</p>
-      <label class="memory-policy-field">{{ t('memory.governance.automation.policyMode') }}<select v-model="automationMode" :disabled="!canEdit"><option value="off">off</option><option value="shadow">shadow</option><option value="assist">assist</option></select></label>
+      <label class="memory-policy-field">{{ t('memory.governance.automation.policyMode') }}<ActionSelect><select :aria-label="t('memory.governance.automation.policyMode')" v-model="automationMode" :disabled="!canEdit"><option value="off">off</option><option value="shadow">shadow</option><option value="assist">assist</option></select></ActionSelect></label>
       <label class="memory-policy-field">{{ t('memory.governance.automation.model') }}<input v-model="automationModel" maxlength="200" :disabled="!canEdit"/></label>
       <button class="memory-button" type="button" :disabled="!canEdit||!automationModel.trim()" @click="emit('save-automation',{...(automationPolicy.document??{promptVersion:'review-v1'}),mode:automationMode,model:automationModel})">{{ t('common.save') }}</button>
     </template>

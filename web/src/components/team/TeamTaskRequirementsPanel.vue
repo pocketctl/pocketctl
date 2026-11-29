@@ -18,7 +18,7 @@
       <form @submit.prevent="m.prepare('save')">
         <fieldset :disabled="!m.canEdit">
           <label v-for="key in fields" :key="key" class="team-form-field"><span>{{ t(`team.requirements.${key}`) }}</span><textarea v-model="m.draft[key]" :data-testid="`requirements-${key}`" maxlength="10000" rows="3" /></label>
-          <label class="team-form-field"><span>{{ t('team.requirements.repository') }}</span><select :value="m.draft.repository?.kind??'git'" @change="repositoryKind"><option value="git">{{ t('team.requirements.git') }}</option><option value="not_applicable">{{ t('team.requirements.not_applicable') }}</option></select></label>
+          <label class="team-form-field"><span>{{ t('team.requirements.repository') }}</span><ActionSelect><select :aria-label="t('team.requirements.repository')" :disabled="!m.canEdit" :value="m.draft.repository?.kind??'git'" @change="repositoryKind"><option value="git">{{ t('team.requirements.git') }}</option><option value="not_applicable">{{ t('team.requirements.not_applicable') }}</option></select></ActionSelect></label>
           <label v-if="m.draft.repository?.kind==='not_applicable'" class="team-form-field"><span>{{ t('team.requirements.repository_reason') }}</span><textarea v-model="m.draft.repository.reason" maxlength="1000" rows="2" /></label>
           <label v-else class="team-form-field"><span>{{ t('team.requirements.repository_url') }}</span><input :value="m.draft.repository?.kind==='git'?m.draft.repository.url:''" maxlength="2048" inputmode="url" @input="repositoryURL" /></label>
           <div class="row"><button type="submit" class="btn primary" data-testid="requirements-save">{{ t('common.save') }}</button><button type="button" class="btn" @click="m.discard">{{ t('team.requirements.discard') }}</button></div>
@@ -38,6 +38,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import ActionSelect from '../ActionSelect.vue'
 import {reactive} from 'vue'
 import {useLocale} from '../../composables/useLocale'
 import {useTeamTaskRequirements} from '../../composables/useTeamTaskRequirements'
@@ -56,7 +57,7 @@ function repositoryURL(e:Event){const url=(e.target as HTMLInputElement).value;m
 .requirements-panel { margin:16px 0; padding:16px; border:1px solid var(--border); border-radius:var(--radius-lg); background:var(--surface); font-size:12px; line-height:1.7; }
 fieldset { border:0; padding:0; margin:0; display:grid; gap:12px; min-width:0; }
 .team-form-field { display:grid; gap:6px; margin-bottom:10px; }
-input,textarea,select { width:100%; box-sizing:border-box; padding:9px 10px; border:1px solid var(--border); border-radius:var(--radius-md); background:var(--bg); color:var(--fg); font:inherit; }
+input,textarea { width:100%; box-sizing:border-box; padding:9px 10px; border:1px solid var(--border); border-radius:var(--radius-md); background:var(--bg); color:var(--fg); font:inherit; }
 textarea { resize:vertical; } .muted { color:var(--fg-secondary); } .panel-error { color:var(--danger); }
 .confirmation,.recovery,.override-record { margin:12px 0; padding:12px; border:1px solid var(--border); border-radius:var(--radius-md); } .confirmation button+button { margin-left:8px; }
 .history { padding-left:20px; } .history li { margin:12px 0; } .preserve,pre { white-space:pre-wrap; overflow-wrap:anywhere; } pre { font:inherit; } h3,h4 { font-weight:550; } button:disabled,fieldset:disabled { opacity:.6; }

@@ -3,3 +3,50 @@
 .delivery-panel .btn:hover,.task-management .btn:hover{border-color:var(--fg-secondary)}
 .delivery-panel .btn.primary,.task-management .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .delivery-panel .btn:disabled,.task-management .btn:disabled{opacity:.5;cursor:not-allowed}
+
+.task-workform, .delivery-memory, .task-steps { container-type: inline-size; min-width: 0; overflow-wrap: anywhere; }
+.task-workform { display: grid; gap: 14px; color: var(--fg); font-size: 14px; line-height: 1.5; }
+.task-workform :is(form, fieldset, .editor-card), .task-workform label { display: grid; gap: 10px; min-width: 0; }
+.task-workform form { gap: 18px; }
+.task-workform :is(fieldset, .template-recovery, .task-spec, .task-directory, details), .delivery-memory, .delivery-source, .task-steps .step {
+  margin: 0; padding: 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+}
+.task-workform :is(legend, summary, h4), .delivery-source summary { font-weight: 600; color: var(--fg); }
+.task-workform legend { padding-inline: 5px; }
+.task-workform :is(h4, p, ul, ol), .delivery-memory :is(h4, p) { margin: 0; }
+.task-workform p, .delivery-memory p { color: var(--fg-secondary); line-height: 1.65; }
+.task-workform label { align-content: start; gap: 6px; font-size: 13px; font-weight: 500; }
+.task-workform :is(textarea, input:not([type=checkbox])) {
+  width: 100%; min-width: 0; box-sizing: border-box; padding: 9px 11px; border: 1px solid var(--border);
+  border-radius: 7px; background: var(--bg); color: var(--fg); font: inherit;
+}
+.task-workform textarea { resize: vertical; min-height: 4.5em; }
+.task-workform label:has(> input[type=checkbox]) { display: flex; align-items: baseline; gap: 8px; }
+.task-tools, .task-workform .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.task-workform .actions { justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--border); }
+.task-workform button:not(.action-select-trigger):not([role=option]):not([role=combobox]):not([class*="action-select"]) {
+  justify-self: start; min-height: 36px; padding: 7px 12px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface); color: var(--fg); font: inherit; cursor: pointer;
+}
+.task-workform button[data-primary] { background: var(--accent) !important; color: white !important; border-color: var(--accent) !important; justify-self: end !important; }
+.task-workform button:disabled { opacity: .5; cursor: not-allowed; }
+.task-workform .template-directory { padding: 0; list-style: none; }
+.task-workform :is(.template-directory, .editor-card, details[open] > summary) { margin-block: 8px; }
+.task-workform .editor-card { padding-block: 12px; border-top: 1px solid var(--border); }
+.task-workform .task-pair { display: grid; gap: 12px; }
+@container (min-width: 400px) { .task-workform .task-pair { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+.delivery-memory, .delivery-source, .task-steps .step { margin-block: 12px; }
+.delivery-memory { display: grid; gap: 8px; }
+.delivery-memory header, .task-steps .step header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+.memory-state, .step-state { background: var(--bg-secondary,var(--bg)); color: var(--fg-secondary); font-size: 12px; padding: 2px 8px; border-radius: 6px; }
+.task-workform dl, .task-steps .step dl { display: grid; grid-template-columns: fit-content(35%) minmax(0,1fr); gap: 8px 12px; margin-bottom: 0; }
+.task-workform dt, .task-steps dt { color: var(--fg-secondary); }
+.task-workform dd, .task-steps dd { margin: 0; white-space: pre-wrap; }
+.delivery-source summary, .task-workform summary, .task-steps summary { cursor: pointer; padding-block: 4px; }
+.task-workform [role=alert], .delivery-memory [role=alert] { color: var(--error); }
+.plan-scheduling .accepted-version { padding:16px; margin-block:14px; background:var(--surface); border:1px solid var(--border); border-radius:10px; }
+.accepted-version .version-fields { display:grid; grid-template-columns:repeat(2,fit-content(50%)); gap:8px; }
+.accepted-version .version-fields > :is(p,label,div) { grid-column:1/-1; }
+.accepted-version textarea { box-sizing:border-box; width:100%; min-height:5em; color:var(--fg); }
+.task-steps .step .task-tools .btn { margin:0; }
+.task-steps .step .task-tools { padding-top:8px; }

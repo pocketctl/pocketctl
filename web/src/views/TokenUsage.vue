@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ActionSelect from '../components/ActionSelect.vue'
 import {formatUsageTokens as token, formatUsageShare as percent, formatUsageWithShare, hasChartableComposition, dashboardComposition} from '../utils/usageTokenFormat'
 import {computed,onMounted,onBeforeUnmount,ref,nextTick,watch} from 'vue'
 import {useRoute} from 'vue-router'
@@ -114,10 +115,12 @@ onMounted(u.load)
 <div class="page-wrap design-surface content tokens-page pu">
   <div class="pu-filters">
     <label>{{tr('主机')}}
-      <select v-model="daemon" :aria-label="tr('统计主机')">
-        <option value="all">{{tr('全部主机')}}</option>
-        <option v-for="h in hosts" :key="h.daemon_id" :value="h.daemon_id">{{h.name}}{{h.historical?tr(' · 历史'):''}}</option>
-      </select>
+      <ActionSelect>
+        <select v-model="daemon" :aria-label="tr('统计主机')">
+          <option value="all">{{tr('全部主机')}}</option>
+          <option v-for="h in hosts" :key="h.daemon_id" :value="h.daemon_id">{{h.name}}{{h.historical?tr(' · 历史'):''}}</option>
+        </select>
+      </ActionSelect>
     </label>
     <span class="pu-note">{{tr('个人账户 · UTC')}}</span>
   </div>
@@ -146,9 +149,11 @@ onMounted(u.load)
         <h2>{{hostName}}</h2>
         <small><template v-if="panelMeta">{{panelMeta.requested_from.slice(0,10)}} — {{panelMeta.as_of.slice(0,10)}} · UTC · {{coverageLabel(panelMeta.coverage)}}</template></small>
       </div>
-      <select v-model="range" :aria-label="tr('分析时间范围')">
-        <option v-for="[key,label] in ranges" :key="key" :value="key">{{label}}</option>
-      </select>
+      <ActionSelect>
+        <select v-model="range" :aria-label="tr('分析时间范围')">
+          <option v-for="[key,label] in ranges" :key="key" :value="key">{{label}}</option>
+        </select>
+      </ActionSelect>
     </div>
     <div ref="panel" :style="{minHeight:panelHeight+'px'}">
       <div v-if="error && summary" role="alert" class="pu-banner">

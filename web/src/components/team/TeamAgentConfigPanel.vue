@@ -5,11 +5,11 @@
    <p v-if="loading" role="status">正在读取主机能力…</p>
    <p v-if="error" role="alert">{{ error }} <button type="button" @click="load">重试加载</button></p>
    <template v-if="capability">
-    <label>配置来源<select v-model="mode"><option value="default">默认配置（创建时快照）</option><option value="custom">仅本会话自定义</option></select></label>
+    <label>配置来源<ActionSelect><select aria-label="配置来源" v-model="mode"><option value="default">默认配置（创建时快照）</option><option value="custom">仅本会话自定义</option></select></ActionSelect></label>
     <p>默认来源：{{ teamConfigSourceLabel(capability.default_source) }}。仅影响该会话的独立 Agent，下次调用生效。</p>
-    <label>模型<select v-model="runtime.model" :disabled="mode==='default'||!canModel" @change="normalizeEffort"><option v-for="m in capability.models" :key="m.id" :value="m.id">{{ m.id }}</option></select></label>
-    <label>思考强度<select v-model="runtime.reasoning_effort" :disabled="mode==='default'||!canEffort||!efforts.length"><option :value="null">由模型决定</option><option v-for="effort in efforts" :key="effort" :value="effort">{{ teamEffortLabel(effort) }}</option></select></label>
-    <label>权限<select v-model="runtime.permission_profile" :disabled="mode==='default'||!isOwner"><option v-for="p in capability.permission_profiles" :key="p" :value="p">{{ teamPermissionLabel(p) }}</option></select></label>
+    <label>模型<ActionSelect><select aria-label="模型" v-model="runtime.model" :disabled="mode==='default'||!canModel" @change="normalizeEffort"><option v-for="m in capability.models" :key="m.id" :value="m.id">{{ m.id }}</option></select></ActionSelect></label>
+    <label>思考强度<ActionSelect><select aria-label="思考强度" v-model="runtime.reasoning_effort" :disabled="mode==='default'||!canEffort||!efforts.length"><option :value="null">由模型决定</option><option v-for="effort in efforts" :key="effort" :value="effort">{{ teamEffortLabel(effort) }}</option></select></ActionSelect></label>
+    <label>权限<ActionSelect><select aria-label="权限" v-model="runtime.permission_profile" :disabled="mode==='default'||!isOwner"><option v-for="p in capability.permission_profiles" :key="p" :value="p">{{ teamPermissionLabel(p) }}</option></select></ActionSelect></label>
     <p v-if="!isOwner">只有 Agent 所有者可修改权限边界；模型和强度须在预授权范围内。</p>
     <p v-if="bindingConfig">{{ ({unresolved:'待确认',pending:'下次调用生效',applied:'已应用',rejected:'应用被拒绝'})[bindingConfig.status] }} · 修订 {{ bindingConfig.config_revision }}</p>
     <p v-if="bindingConfig?.applied_config">最近实际应用：{{ bindingConfig.applied_config.model }} / {{ bindingConfig.applied_config.reasoning_effort ? teamEffortLabel(bindingConfig.applied_config.reasoning_effort) : '默认强度' }} / {{ teamPermissionLabel(bindingConfig.applied_config.permission_profile) }}（修订 {{ bindingConfig.applied_revision }}）</p>
@@ -21,6 +21,7 @@
  </ActionList>
 </template>
 <script setup lang="ts">
+import ActionSelect from '../ActionSelect.vue'
 import {computed,onMounted,ref,watch} from 'vue'
 import ActionList from '../ActionList.vue'
 import {teamConfigSourceLabel,teamPermissionLabel,teamEffortLabel} from '../../utils/teamLabels'
@@ -55,5 +56,5 @@ async function save(){if(!capability.value||!snapshot.value||busy.value)return;b
 onMounted(load)
 </script>
 <style scoped>
-.agent-config{display:grid;gap:16px;padding:20px 24px;overflow-wrap:anywhere}.agent-config p{margin:0;color:var(--fg-secondary);font-size:12px;line-height:1.6}.agent-config label{display:grid;gap:8px;font-size:13px}.agent-config select{width:100%;min-height:36px;padding:8px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px}.agent-config button{justify-self:start}.agent-config fieldset{margin:0;min-width:0;padding:14px;border:1px solid var(--border);border-radius:8px;display:grid;gap:12px}.agent-config fieldset label{display:flex;align-items:center;gap:8px}.agent-config legend{font-size:13px;font-weight:600}button{min-height:36px;padding:8px 14px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--accent)}button:disabled{opacity:.5}
+.agent-config{display:grid;gap:16px;padding:20px 24px;overflow-wrap:anywhere}.agent-config p{margin:0;color:var(--fg-secondary);font-size:12px;line-height:1.6}.agent-config label{display:grid;gap:8px;font-size:13px}.agent-config button{justify-self:start}.agent-config fieldset{margin:0;min-width:0;padding:14px;border:1px solid var(--border);border-radius:8px;display:grid;gap:12px}.agent-config fieldset label{display:flex;align-items:center;gap:8px}.agent-config legend{font-size:13px;font-weight:600}button{min-height:36px;padding:8px 14px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--accent)}button:disabled{opacity:.5}
 </style>

@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import {flushPromises,mount} from '@vue/test-utils'
 import {beforeEach,expect,test,vi} from 'vitest'
 import {ref} from 'vue'
@@ -13,6 +14,8 @@ const props={taskId:'task',teamId:'team',currentUserId:1,available:true,submissi
 const status={source:{task_id:'task',submission_id:'sub',decision_id:'decision',spec_revision:4,submission_version:2,state:'available'},candidates:{pending:1,stale:0,rejected:0},personal_claims:{confirmed:0,current:0},extraction_state:'succeeded'}
 const options={global:{stubs:{RouterLink:{props:['to'],template:'<a :data-target="JSON.stringify(to)"><slot/></a>'}}}}
 beforeEach(()=>{client.read.mockReset().mockResolvedValue(status);user.value={id:1}})
+useLocale().setLocale('zh')
+
 test('links exact submission and decision into the existing personal review flow',async()=>{
  const w=mount(Component,{props,...options});await flushPromises()
  expect(w.text()).toContain('待个人确认 1 条');expect(w.text()).toContain('不会自动发布到团队')

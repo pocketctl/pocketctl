@@ -4,7 +4,7 @@
     <button ref="trigger" type="button" class="action-select-trigger" :disabled="disabled" :aria-label="accessibleLabel" aria-haspopup="listbox" :aria-expanded="open" :aria-controls="menuId" @click="toggle" @keydown="onTriggerKey">
       <span>{{ selectedLabel }}</span><WorkspaceIcon name="down" />
     </button>
-    <Teleport :to="teleportTo">
+    <Teleport :to="menuHost">
       <section v-if="open" :id="menuId" ref="menu" class="action-select-content" role="listbox" :aria-label="accessibleLabel" :style="position" @keydown="onMenuKey">
         <template v-for="(item, index) in items" :key="index">
           <div v-if="item.group && (index === 0 || items[index - 1]?.group !== item.group)" class="action-select-group">{{ item.group }}</div>
@@ -22,8 +22,9 @@ import '../assets/action-select.css'
 import WorkspaceIcon from './WorkspaceIcon.vue'
 // Keep the original select and its Vue v-model handler as the source of truth.
 // This preserves numbers, undefined values, object options and all existing change handlers.
-const {teleportTo='body'}=defineProps<{teleportTo?:string|HTMLElement}>()
+const {teleportTo}=defineProps<{teleportTo?:string|HTMLElement}>()
 const root = ref<HTMLElement>(), trigger = ref<HTMLButtonElement>(), menu = ref<HTMLElement>()
+const menuHost = ref<string | HTMLElement>('body')
 const menuId = `action-select-${useId()}`
 const open = ref(false), disabled = ref(false), hasSelect = ref(false), label = ref(''), focused = ref(0)
 type Item = { label: string; group: string; selected: boolean; disabled: boolean }
@@ -38,7 +39,7 @@ function sync() {
   if (!select) { close(false); return }
   if (select.tabIndex !== -1) select.tabIndex = -1
   if (select.getAttribute('aria-hidden') !== 'true') select.setAttribute('aria-hidden', 'true')
-  disabled.value = select.disabled
+  disabled.value = select.matches(':disabled')
   label.value = select.getAttribute('aria-label') || (select.id ? Array.from(document.querySelectorAll('label')).find(item => item.htmlFor === select!.id)?.textContent?.trim() : '') || ''
   const next = Array.from(select.options).map(option => ({ label: option.textContent?.trim() || '', group: option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : '', selected: option.selected, disabled: option.disabled || (option.parentElement instanceof HTMLOptGroupElement && option.parentElement.disabled) }))
   const key = JSON.stringify(next)
@@ -59,6 +60,7 @@ async function focusOption(index: number) {
 }
 async function show(last = false) {
   sync(); if (disabled.value || !items.value.length) return
+  menuHost.value = teleportTo || root.value?.closest<HTMLElement>('dialog, [role="dialog"]') || 'body'
   open.value = true; place()
   let index = items.value.findIndex(item => item.selected && !item.disabled)
   if (last) index = items.value.map((item, i) => item.disabled ? -1 : i).filter(i => i >= 0).at(-1) ?? -1
@@ -68,7 +70,7 @@ async function show(last = false) {
 function close(restore = true) { if (!open.value) return; open.value = false; if (restore) trigger.value?.focus() }
 function toggle() { if (open.value) close(); else void show() }
 function choose(index: number) {
-  if (!select || disabled.value || items.value[index]?.disabled) return
+  if (!select || select.matches(':disabled') || !items.value[index] || items.value[index].disabled) return
   select.selectedIndex = index
   select.dispatchEvent(new Event('change', { bubbles: true }))
   sync(); close()

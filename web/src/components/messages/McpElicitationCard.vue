@@ -16,10 +16,12 @@
         <span>{{ field.schema.title || field.name }}<i v-if="field.required"> *</i></span>
         <small v-if="field.schema.description">{{ field.schema.description }}</small>
 
-        <select v-if="singleOptions(field.schema).length" v-model="values[field.name]" :data-field="field.name" :disabled="controlsDisabled">
-          <option value="" disabled>Select…</option>
-          <option v-for="option in singleOptions(field.schema)" :key="option.value" :value="option.value">{{ option.title }}</option>
-        </select>
+        <ActionSelect v-if="singleOptions(field.schema).length">
+          <select :aria-label="field.schema.title || field.name" v-model="values[field.name]" :data-field="field.name" :disabled="controlsDisabled">
+            <option value="" disabled>Select…</option>
+            <option v-for="option in singleOptions(field.schema)" :key="option.value" :value="option.value">{{ option.title }}</option>
+          </select>
+        </ActionSelect>
         <div v-else-if="field.schema.type === 'array'" class="options">
           <label v-for="option in arrayOptions(field.schema)" :key="option.value">
             <input type="checkbox" :data-field="field.name" :data-option="option.value" :checked="arrayValue(field.name).includes(option.value)" :disabled="controlsDisabled" @change="toggleArray(field.name, option.value)">
@@ -59,6 +61,7 @@
 </template>
 
 <script setup lang="ts">
+import ActionSelect from '../ActionSelect.vue'
 import { computed, reactive } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 
@@ -157,7 +160,7 @@ header, footer { display: flex; align-items: center; gap: 8px; }
 .field > span { font-size: 13px; font-weight: 600; }
 .field i, .error { color: var(--error); font-style: normal; }
 .field small { color: var(--fg-tertiary); }
-input, select { padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); color: var(--fg); }
+input { padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); color: var(--fg); }
 .options { display: flex; flex-wrap: wrap; gap: 10px; }
 .boolean { display: flex; align-items: center; gap: 6px; }
 button { padding: 7px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
