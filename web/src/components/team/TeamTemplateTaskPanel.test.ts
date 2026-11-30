@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import {mount,flushPromises} from '@vue/test-utils'
 import {beforeEach,afterEach,expect,test,vi} from 'vitest'
 import {IDBFactory} from 'fake-indexeddb'
@@ -31,6 +32,8 @@ async function click(label:string){const b=wrapper.findAll('button').find(b=>b.t
 async function fill(){await wrapper.get('select[aria-label="协作模板"]').setValue('template');await wrapper.get('select[aria-label="模板版本"]').setValue('1');await click('读取所选版本');await wrapper.get('select[aria-label="执行者 执行 Agent"]').setValue('offer');await wrapper.get('select[aria-label="审查人 验收人"]').setValue('2')}
 async function submit(){await wrapper.get('form').trigger('submit');await click('确认创建草稿');await vi.waitFor(()=>expect(api.createTemplateTask).toHaveBeenCalled());await flushPromises()}
 async function unknown(){await render();await fill();api.createTemplateTask.mockRejectedValueOnce(new TeamApiError(0,{error:{code:'network_error'}}));await submit();return (await journal.loadCreation(scope(),'session'))!}
+useLocale().setLocale('zh')
+
 test('explicit version and all roles required; cancel makes no request and confirmation creates only draft',async()=>{
  await render();expect(api.getTeamTemplate).not.toHaveBeenCalled();await fill();expect(api.getTeamTemplate).toHaveBeenCalledWith('team','template',1,expect.objectContaining({userId:2,origin:getRelayOrigin(),isCurrent:expect.any(Function)}))
  await wrapper.get('form').trigger('submit');await click('取消');expect(api.createTemplateTask).not.toHaveBeenCalled();await submit()

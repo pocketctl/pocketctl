@@ -9,3 +9,8 @@
 .action-select-content>button:hover:not(:disabled),.action-select-content>button:focus-visible{background:var(--surface-hover)}.action-select-content>button:disabled{opacity:.4;cursor:not-allowed}.action-select-group{padding:8px 10px 3px;color:var(--fg-tertiary);font-size:10px}
 
 .action-select-native select{min-width:0;border-radius:6px}
+
+@media (max-width: 768px) {
+  .action-select-trigger { min-height: 44px; font-size: 14px; }
+  .action-select-content > button { min-height: 46px; font-size: 14px; }
+}

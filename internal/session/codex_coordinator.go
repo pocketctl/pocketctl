@@ -627,6 +627,8 @@ func (c *codexCoordinator) startEventPumpLocked() {
 	}()
 	c.pumpWG.Add(1)
 	go func() { defer c.pumpWG.Done(); c.reapThreads(ctx) }()
+	// Several large histories can overwhelm the shared app-server at startup.
+	recoverySlots := make(chan struct{}, 2)
 	for _, threadID := range c.managedThreadSnapshot() {
 		if _, strict := c.adoptedThreads.Load(threadID); strict {
 			c.adopting.Store(threadID, true)
@@ -636,7 +638,7 @@ func (c *codexCoordinator) startEventPumpLocked() {
 		}
 		c.reserveRecoveredThread(threadID)
 		if c.beginSubscription(threadID) {
-			c.startTerminalThreadSubscription(ctx, client, generation, threadID, projector)
+			c.startTerminalThreadSubscription(ctx, client, generation, threadID, projector, recoverySlots)
 		}
 	}
 }
@@ -657,10 +659,16 @@ func (c *codexCoordinator) reserveRecoveredThread(threadID string) {
 	}
 }
 
-func (c *codexCoordinator) startTerminalThreadSubscription(parent context.Context, client codexRuntimeClient, generation uint64, threadID string, projector *codexProjection) {
+func (c *codexCoordinator) startTerminalThreadSubscription(parent context.Context, client codexRuntimeClient, generation uint64, threadID string, projector *codexProjection, recoverySlots chan struct{}) {
 	c.subscriptionWG.Add(1)
 	go func() {
 		defer c.subscriptionWG.Done()
+		select {
+		case recoverySlots <- struct{}{}:
+			defer func() { <-recoverySlots }()
+		case <-parent.Done():
+			return
+		}
 		c.subscribeThread(parent, client, generation, threadID, projector, true)
 	}()
 }
@@ -1366,7 +1374,7 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 	}
 	c.sm.EnsureSessionLoaded(threadID)
 	restoredActivityAt, hasRestoredActivity := c.sm.SessionActivityAt(threadID)
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
 	var resumed struct {
 		Thread json.RawMessage `json:"thread"`
@@ -1450,12 +1458,17 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 			NextCursor string            `json:"nextCursor"`
 		}
 		params := map[string]any{
-			"threadId": threadID, "itemsView": "full", "sortDirection": "asc", "limit": 100,
+			"threadId": threadID, "itemsView": "full", "sortDirection": "asc", "limit": 8,
 		}
 		if cursor != "" {
 			params["cursor"] = cursor
 		}
-		if err := client.Call(ctx, "thread/turns/list", params, &page); err != nil {
+		// Each page gets its own deadline. Time spent replaying earlier pages
+		// to Relay must not use up the deadline for reading the next one.
+		pageCtx, cancelPage := context.WithTimeout(parent, 45*time.Second)
+		err := client.Call(pageCtx, "thread/turns/list", params, &page)
+		cancelPage()
+		if err != nil {
 			slog.Default().Warn("Codex terminal thread hydration failed", "thread", threadID, "generation", generation, "error", err)
 			break
 		}

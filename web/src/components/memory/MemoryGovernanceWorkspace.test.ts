@@ -53,10 +53,10 @@ describe('MemoryGovernanceQueue', () => {
       props: { entries: [entry], loading: false, error: null },
     })
     expect(wrapper.find('.memory-governance-statement').text()).toContain('gated deploy statement')
-    const buttons = wrapper.findAll('button')
+    const buttons = wrapper.findAll('article .memory-governance-actions .memory-button')
     await buttons[0].trigger('click')
     expect(wrapper.emitted('decide')?.[0]).toEqual([entry.candidate.candidate_id, 'approve'])
-    await buttons[3].trigger('click')
+    await wrapper.get('.memory-governance-publish').trigger('click')
     expect(wrapper.emitted('publish')?.[0]).toEqual([entry.candidate.candidate_id, 'new'])
   })
 
@@ -86,7 +86,7 @@ describe('MemoryGovernanceQueue', () => {
   test('delegated publication is visibly off and does not borrow review votes',async()=>{
     const hashed={...entry,current_revision:{...entry.current_revision,bundle_hash:'a'.repeat(64)},delegated_publish_mode:'off' as const}
     const wrapper=mount(MemoryGovernanceQueue,{props:{entries:[hashed],loading:false,error:null,executors:[]}})
-    const button=wrapper.findAll('details')[0].get('button')
+    const button=wrapper.findAll('details')[0].get('button.memory-button')
     expect(button.attributes('disabled')).toBeDefined()
     expect(wrapper.findAll('details')[0].text()).toContain('memory.governance.delegation.copy')
     await button.trigger('click');expect(wrapper.emitted('delegate')).toBeUndefined()

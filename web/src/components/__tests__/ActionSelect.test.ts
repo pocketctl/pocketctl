@@ -1,6 +1,6 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
-import { afterEach, expect, test } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 import ActionSelect from '../ActionSelect.vue'
 const wrappers: ReturnType<typeof mount>[] = []
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); document.body.replaceChildren() })
@@ -44,4 +44,20 @@ test('disabled controls cannot open and hidden native input is not a tab stop', 
   expect(wrapper.get('select').attributes('tabindex')).toBe('-1')
   await wrapper.get('.action-select-trigger').trigger('click'); await flushPromises()
   expect(document.querySelector('[role="listbox"]')).toBeNull()
+})
+
+test('keeps options in their dialog and lets Escape close the selector first', async () => {
+  const onEscape = vi.fn()
+  const wrapper = mount(defineComponent({
+    components: { ActionSelect }, setup: () => ({ onEscape }),
+    template: '<section role="dialog" @keydown.esc="onEscape"><ActionSelect><select aria-label="Account"><option>A</option><option>B</option></select></ActionSelect></section>',
+  }), { attachTo: document.body })
+  wrappers.push(wrapper)
+  const trigger = wrapper.get('.action-select-trigger')
+  await trigger.trigger('click')
+  const menu = wrapper.get('[role="listbox"]')
+  await menu.trigger('keydown', { key: 'Escape' })
+  expect(wrapper.find('[role="listbox"]').exists()).toBe(false)
+  expect(onEscape).not.toHaveBeenCalled()
+  expect(document.activeElement).toBe(trigger.element)
 })

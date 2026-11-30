@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import {ref} from 'vue'
 import {mount,flushPromises} from '@vue/test-utils'
 import {beforeEach,afterEach,expect,test,vi} from 'vitest'
@@ -16,6 +17,8 @@ const click=async(w:ReturnType<typeof mount>,text:string)=>{await w.findAll('but
 async function render(){const w=mount(TeamTaskPlanEditor,{props:{taskId:'task',currentUserId:1,available:true,execution}});wrappers.push(w);await flushPromises();return w}
 beforeEach(()=>{vi.resetAllMocks();saved.value=null;api.getTaskPlan.mockResolvedValue({task_id:'task',revision:1,writes_enabled:true,plan:{revision:1,team_session_id:'session',steps:[step]}});api.getTaskPlanEditingOptions.mockResolvedValue(choices)})
 afterEach(()=>wrappers.splice(0).forEach(w=>w.unmount()))
+useLocale().setLocale('zh')
+
 test('saving a draft requires review and preserves exact CAS and current Context without activation',async()=>{
  const w=await render();await click(w,'编辑计划草稿');await w.get('[aria-label="步骤 1 标题"]').setValue('Revised')
  await w.get('form').trigger('submit');await flushPromises();expect(commands.submit).not.toHaveBeenCalled();expect(w.text()).toContain('不会激活')

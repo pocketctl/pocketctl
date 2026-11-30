@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import {afterEach,beforeEach,expect,test,vi} from 'vitest'
 import {flushPromises,mount} from '@vue/test-utils'
 import {ref} from 'vue'
@@ -15,6 +16,8 @@ const wrappers:ReturnType<typeof mount>[]=[]
 async function render(){const w=mount(TeamTaskTemplateSource,{props:{teamId:'team',taskId:'task',currentUserId:2,available:true}});wrappers.push(w);await flushPromises();return w}
 beforeEach(()=>{vi.resetAllMocks();user.value={id:2};api.read.mockResolvedValue(response())})
 afterEach(()=>wrappers.splice(0).forEach(w=>w.unmount()))
+useLocale().setLocale('zh')
+
 test('shows immutable version and original bindings; budget remains advice',async()=>{const w=await render();expect(w.text()).toContain('Repair v1');expect(w.text()).toContain('Agent · offer');expect(w.text()).toContain('成员 2');expect(w.text()).toContain('实际限制以执行预算为准');expect(api.read).toHaveBeenCalledTimes(1);expect(api.read.mock.calls[0].slice(0,2)).toEqual(['team','task']);expect(w.find('button').exists()).toBe(false)})
 test('ordinary task hides template section',async()=>{api.read.mockResolvedValue({task_id:'task',source:null});const w=await render();expect(w.find('[aria-label="模板来源"]').exists()).toBe(false)})
 test('wrong task or malformed role mapping never displays snapshot',async()=>{api.read.mockResolvedValue({...response(),task_id:'other'});const w=await render();expect(w.text()).not.toContain('Repair');expect(w.text()).toContain('无法核对');const r=response();r.source.role_bindings.reviewer='2';expect(validTaskTemplateSource(r,'task')).toBe(false)})

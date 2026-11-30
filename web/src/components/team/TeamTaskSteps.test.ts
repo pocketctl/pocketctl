@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import TeamTaskSteps from './TeamTaskSteps.vue'
@@ -13,6 +14,8 @@ const wrappers:Array<ReturnType<typeof mount>>=[]
 async function render(){const w=mount(TeamTaskSteps,{props:{taskId:'task',currentUserId:1,available:true},global:{stubs:{TeamTaskPlanControls:true,TeamTaskPlanEditor:true}}});wrappers.push(w);await flushPromises();return w}
 beforeEach(()=>{vi.resetAllMocks();api.getTaskPlanExecution.mockResolvedValue(execution());api.getTaskPlan.mockResolvedValue({task_id:'task',revision:2,plan:{revision:1,steps:[step]}});api.getTaskContext.mockImplementation(async(_task,attempt)=>context(attempt))})
 afterEach(()=>wrappers.splice(0).forEach(w=>w.unmount()))
+useLocale().setLocale('zh')
+
 test('reads the active revision instead of silently adopting a newer draft; unknown tokens remain unknown',async()=>{
  const w=await render();expect(api.getTaskPlan).toHaveBeenCalledWith('task',1);expect(w.text()).toContain('生效计划 v1');expect(w.text()).toContain('已暂停')
  await w.findAll('button').find(b=>b.text()==='查看执行预算')!.trigger('click')

@@ -6,11 +6,13 @@
     <header class="memory-phase4-commandbar">
       <label class="memory-phase4-repository-field">
         <span>{{ t('memory.codegraph.repository') }}</span>
-        <select :value="repositoryId" :disabled="scopeUnavailable" data-testid="memory-codegraph-catalog" @change="selectRepository">
-          <option value="">{{ t('memory.codegraph.choose_repository') }}</option>
-          <option v-if="repositoryId && !repositories.some(r=>r.repository_id===repositoryId)" :value="repositoryId">{{ repositoryId }}</option>
-          <option v-for="repo in repositories" :key="repo.repository_id" :value="repo.repository_id">{{ repo.repository_key }} · {{ t('memory.codegraph.state.'+repo.state) }}</option>
-        </select>
+        <ActionSelect>
+          <select :aria-label="t('memory.codegraph.repository')" :value="repositoryId" :disabled="scopeUnavailable" data-testid="memory-codegraph-catalog" @change="selectRepository">
+            <option value="">{{ t('memory.codegraph.choose_repository') }}</option>
+            <option v-if="repositoryId && !repositories.some(r=>r.repository_id===repositoryId)" :value="repositoryId">{{ repositoryId }}</option>
+            <option v-for="repo in repositories" :key="repo.repository_id" :value="repo.repository_id">{{ repo.repository_key }} · {{ t('memory.codegraph.state.'+repo.state) }}</option>
+          </select>
+        </ActionSelect>
       </label>
       <button type="button" class="memory-button" :disabled="loading || catalogLoading || scopeUnavailable"
         data-testid="memory-codegraph-retry" @click="refresh">{{ t('memory.phase4.refresh') }}</button>
@@ -122,6 +124,7 @@
 </template>
 
 <script setup lang="ts">
+import ActionSelect from '../ActionSelect.vue'
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 import { getMemoryCodeGraph, listMemoryCodeRepositories, type MemoryGraphScopeContext } from '../../services/memoryClient'
@@ -244,6 +247,5 @@ function oppositeKey(edge: MemoryCodeGraphEdge): string {
 .memory-codegraph-setup pre { overflow-x: auto; padding: 12px; border-radius: 8px; background: var(--bg-secondary); font-size: 12px; }
 .memory-codegraph-scope-id, .memory-codegraph-copy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
 .memory-codegraph-scope-id code { overflow-wrap: anywhere; min-width: 0; user-select: text; }
-.memory-phase4-repository-field select { width: 100%; max-width: 100%; min-width: 0; height: 37px; padding: 0 10px; border: 1px solid var(--border); border-radius: 7px; color: var(--fg); background: var(--surface); font-size: 12px; }
 :deep(.memory-scope-chip-personal) { color: var(--fg); }
 </style>

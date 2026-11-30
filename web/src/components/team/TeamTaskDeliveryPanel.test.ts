@@ -1,3 +1,4 @@
+import { useLocale } from '../../composables/useLocale'
 import { IDBFactory } from 'fake-indexeddb'
 import { ref } from 'vue'
 import { TeamDeliveryOperationJournal } from '../../services/teamDeliveryOperationJournal'
@@ -160,6 +161,8 @@ describe('Task delivery authority UI',()=>{
   expect(w.text()).not.toContain('PRIVATE OLD RESULT')
  })
 })
+
+useLocale().setLocale('zh')
 
 test('offline remount restores a readable snapshot and verified cached bytes but disables all decisions',async()=>{
  const d=data(),bytes=new TextEncoder().encode('proof').buffer;d.submissions[0].manifest[0].byte_size=5;d.submissions[0].manifest[0].sha256=createHash('sha256').update('proof').digest('hex')

@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -158,8 +159,7 @@ func TestCodexHandoffIdentityAcceptsNodeScript(t *testing.T) {
 	}
 	dir := t.TempDir()
 	script := filepath.Join(dir, "codex cli.js")
-	ready := filepath.Join(dir, "ready")
-	source := "#!/usr/bin/env node\nrequire('fs').writeFileSync(process.env.READY_FILE, 'ready'); setInterval(() => {}, 1000);\n"
+	source := "#!/usr/bin/env node\nprocess.stdout.write('1'); setInterval(() => {}, 1000);\n"
 	if err := os.WriteFile(script, []byte(source), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -168,21 +168,33 @@ func TestCodexHandoffIdentityAcceptsNodeScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := filepath.Join(dir, "app.sock")
+	readyReader, readyWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readyReader.Close()
+
 	cmd := exec.Command(node, script, "app-server", "-c", "thread_unload_delay_secs=0", "--listen", "unix://"+endpoint)
-	cmd.Env = append(os.Environ(), "READY_FILE="+ready)
+	cmd.Stdout = readyWriter
+	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
+		_ = readyWriter.Close()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		if _, err := os.Stat(ready); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("Node fixture not ready")
-		}
-		time.Sleep(time.Millisecond)
+	// Close the parent's writer so a child that exits before signaling yields EOF.
+	if err := readyWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := readyReader.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var ready [1]byte
+	if _, err := io.ReadFull(readyReader, ready[:]); err != nil {
+		t.Fatalf("Node fixture did not signal readiness: %v", err)
+	}
+	if ready[0] != '1' {
+		t.Fatalf("unexpected Node fixture readiness byte: %q", ready[0])
 	}
 	birth, err := platform.ProcessStartIdentity(cmd.Process.Pid)
 	if err != nil {
