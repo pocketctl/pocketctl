@@ -120,6 +120,7 @@ export type AttentionInteractionRouteResult =
       accepted: false
       code:
         | 'session_not_found'
+        | 'approval_inactive'
         | 'daemon_unreachable'
         | 'observer_read_only'
         | 'interaction_unsupported'

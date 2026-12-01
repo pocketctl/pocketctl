@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,9 +21,10 @@ const (
 )
 
 type StopIntent struct {
-	Token     string    `json:"token"`
-	Status    string    `json:"status"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Token         string    `json:"token"`
+	Status        string    `json:"status"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	CommandLocked bool      `json:"command_locked,omitempty"`
 }
 
 func StopIntentPath() string {
@@ -31,19 +33,27 @@ func StopIntentPath() string {
 }
 func lifecycleLockPath() string { return StopIntentPath() + ".lock" }
 
-var lifecycleLocker = platform.NewLogicalLocker("daemon-lifecycle")
+var (
+	lifecycleLocker   = platform.NewLogicalLocker("daemon-lifecycle")
+	stopCommandLocker = platform.NewLogicalLocker("daemon-stop-command")
+	ErrStopInProgress = errors.New("daemon stop is in progress or was interrupted. Run pocketctl daemon stop again to finish it")
+)
 
-func acquireLifecycleLock() (io.Closer, error) {
+func tryLifecycleLock() (io.Closer, error) {
 	path := lifecycleLockPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
 	_ = os.Chmod(filepath.Dir(path), 0o700)
+	return lifecycleLocker.Acquire(path)
+}
+
+func acquireLifecycleLock() (io.Closer, error) {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		lock, err := lifecycleLocker.Acquire(path)
-		if err == nil {
-			return lock, nil
+		lock, err := tryLifecycleLock()
+		if !errors.Is(err, platform.ErrInstanceLockHeld) {
+			return lock, err
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -105,22 +115,34 @@ func newIntentToken() string {
 }
 
 func BeginExplicitStopTransaction() (StopIntent, error) {
-	lock, err := acquireLifecycleLock()
+	return beginExplicitStopTransaction(false)
+}
+
+func beginExplicitStopTransaction(commandLocked bool) (StopIntent, error) {
+	lock, err := tryLifecycleLock()
 	if err != nil {
 		return StopIntent{}, err
 	}
 	defer lock.Close()
-	if current, exists, readErr := readStopIntent(); readErr == nil && exists && current.Status == StopIntentActive {
+	current, exists, err := readStopIntent()
+	if err != nil {
+		return StopIntent{}, err
+	}
+	if exists && current.Status == StopIntentActive {
 		return current, nil
 	}
-	intent := StopIntent{Token: newIntentToken(), Status: StopIntentActive, UpdatedAt: time.Now().UTC()}
+	intent := StopIntent{Token: newIntentToken(), Status: StopIntentActive, UpdatedAt: time.Now().UTC(), CommandLocked: commandLocked}
 	return intent, writeStopIntent(intent)
 }
 
 func BeginExplicitStopIntent() error { _, err := BeginExplicitStopTransaction(); return err }
 
 func CompleteExplicitStopTransaction(token string) error {
-	lock, err := acquireLifecycleLock()
+	return completeStopTransaction(token, nil)
+}
+
+func completeStopTransaction(token string, cleanup func() error) error {
+	lock, err := tryLifecycleLock()
 	if err != nil {
 		return err
 	}
@@ -135,35 +157,32 @@ func CompleteExplicitStopTransaction(token string) error {
 	if !exists || current.Token != token || current.Status != StopIntentActive {
 		return fmt.Errorf("stop intent generation changed")
 	}
+	if cleanup != nil {
+		if err := cleanup(); err != nil {
+			return err
+		}
+	}
 	current.Status, current.UpdatedAt = StopIntentComplete, time.Now().UTC()
 	return writeStopIntent(current)
 }
 
-func PublishDaemonPID(pid int, replacement bool, observed *StopIntent) error {
-	lock, err := acquireLifecycleLock()
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
+// Check the generation again while holding the lifecycle lock. A launcher may
+// have inspected it before forking, or waited for a previous instance to exit.
+func validateStartIntent(replacement bool, observed *StopIntent) error {
 	current, exists, err := readStopIntent()
 	if err != nil {
 		return err
 	}
-	if replacement {
-		if exists {
-			return fmt.Errorf("explicit stop intent blocks replacement publication")
-		}
-	} else if exists {
-		if observed == nil || current.Status != StopIntentComplete || observed.Status != StopIntentComplete || current.Token != observed.Token {
-			return fmt.Errorf("stop intent changed before daemon publication")
-		}
-		if err := os.Remove(StopIntentPath()); err != nil {
-			return err
-		}
-	} else if observed != nil {
-		return fmt.Errorf("observed stop intent changed before daemon publication")
+	if exists && current.Status == StopIntentActive {
+		return ErrStopInProgress
 	}
-	return WritePID(pid)
+	if replacement && exists {
+		return fmt.Errorf("explicit stop intent blocks replacement publication")
+	}
+	if exists != (observed != nil) || (exists && (observed.Status != StopIntentComplete || observed.Token != current.Token)) {
+		return fmt.Errorf("stop intent changed before daemon publication")
+	}
+	return nil
 }
 
 func ClearExplicitStopIntent() error {

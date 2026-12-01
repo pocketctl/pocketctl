@@ -62,6 +62,7 @@ import type {
   AttentionInteractionCommand,
   AttentionInteractionRouteResult,
 } from './attention-inbox/types.js';
+import { lockPendingInboxApproval } from './attention-inbox/approval-lifecycle.js';
 import {
   isCreateCapableAgentType,
   isObserverAgentType,
@@ -3397,6 +3398,9 @@ export class Router {
           const daemonId = policy.daemonId;
           if (daemonId) this.sessionToDaemon.set(command.session_id, daemonId);
           if (!daemonId) return { accepted: false, code: 'daemon_unreachable' };
+          if (command.type === 'approval_response' && !await lockPendingInboxApproval(
+            lockedClient, userId, daemonId, command.session_id, command.request_id,
+          )) return { accepted: false, code: 'approval_inactive' };
 
           const daemon = this.daemons.get(daemonId);
           if (!daemon || daemon.ws.readyState !== 1 || daemon.userId !== userId) {
@@ -4037,7 +4041,10 @@ export class Router {
         const command=row.command;
         if(!['approval_response','question_response','question_reject'].includes(command?.type)||command.session_id!==row.session_id||command.request_id!==row.request_id)continue;
         const policy=await db.getSessionRuntimePolicy(client as unknown as pg.Pool,row.session_id,Number(row.owner_user_id));
-        if(!policy||policy.daemonId!==row.daemon_id||isObserverAgentType(policy.agentType)){
+        if(!policy||policy.daemonId!==row.daemon_id||isObserverAgentType(policy.agentType)
+          || (command.type === 'approval_response' && !await lockPendingInboxApproval(
+            client, Number(row.owner_user_id), row.daemon_id, row.session_id, row.request_id,
+          ))){
           await client.query(`UPDATE team_private_command_outbox SET state='expired' WHERE command_id=$1`,[row.command_id]);continue;
         }
         this.send(daemon.ws,attentionNativeCommand(command,daemon.collaborationCapabilities,policy.agentType));

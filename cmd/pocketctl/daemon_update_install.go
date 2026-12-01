@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/i18n"
 	"github.com/pocketctl/pocketctl/internal/update"
@@ -86,22 +88,48 @@ func runPrivilegedUpdateInstall(args []string) error {
 	return update.InstallVerified(args[1], path, binary.SHA)
 }
 
-func waitUpdatedDaemon(tag string, timeout time.Duration) error {
+func waitUpdatedDaemon(tag string, timeout time.Duration, expected *config.DaemonSecurityPolicy) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		pid, running, err := daemon.RuntimeStatus()
-		if err == nil && running {
-			state, err := daemon.ReadState()
-			if err == nil && state.PID == pid {
-				valid, err := daemon.VerifyRuntimeIdentity(pid, state.RuntimeInstanceToken)
-				if err == nil && valid && sameReleaseVersion(state.Version, tag) {
-					return nil
-				}
-			}
+		ready, err := updatedDaemonReady(tag, expected)
+		if err != nil || ready {
+			return err
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("installed %s, but could not verify the restarted daemon version within %s; run pocketctl daemon status", tag, timeout)
+}
+
+func updatedDaemonReady(tag string, expected *config.DaemonSecurityPolicy) (bool, error) {
+	pid, running, err := daemon.RuntimeStatus()
+	if err != nil || !running {
+		return false, nil
+	}
+	state, err := daemon.ReadState()
+	if err != nil || state.PID != pid || !sameReleaseVersion(state.Version, tag) {
+		return false, nil
+	}
+	var policy config.DaemonSecurityPolicy
+	if expected != nil {
+		job, err := serviceMgr.Status()
+		if err != nil || !job.Loaded || !job.Running || job.PID != pid {
+			return false, nil
+		}
+		policy, err = config.LoadDaemonSecurityPolicy()
+		if err != nil {
+			return false, err
+		}
+	}
+	valid, err := daemon.VerifyRuntimeIdentity(pid, state.RuntimeInstanceToken)
+	if err != nil || !valid {
+		return false, nil
+	}
+	if expected != nil && (!slices.Equal(policy.AllowedCwdRoots, expected.AllowedCwdRoots) ||
+		policy.AllowDangerousRemotePermissions != expected.AllowDangerousRemotePermissions ||
+		policy.TrustedActionPolicy != expected.TrustedActionPolicy) {
+		return false, fmt.Errorf("restarted LaunchAgent policy differs from its pre-update policy")
+	}
+	return true, nil
 }
 
 func sameReleaseVersion(a, b string) bool {

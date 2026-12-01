@@ -602,6 +602,8 @@
   "attention.state_unknown": "Result unknown",
   "attention.state_resolved": "Handled",
   "attention.state_expired": "Expired",
+  "attention.expired_archived": "This approval expired when the session was archived.",
+  "attention.expired_exited": "This approval expired when the session ended.",
   "attention.time_now": "Now",
   "attention.time_minutes": "{{count}}m ago",
   "attention.time_hours": "{{count}}h ago",

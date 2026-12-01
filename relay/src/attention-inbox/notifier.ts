@@ -16,6 +16,7 @@ interface AttentionNotification {
   itemID: string
   revision: number
   operation: 'changed' | 'removed'
+  removalReason: 'session_deleted' | 'retention'
 }
 
 export interface AttentionNotifierDependencies {
@@ -46,7 +47,8 @@ function parseNotification(message: NotificationMessage): AttentionNotification 
     if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return null
     if (operation !== 'changed' && operation !== 'removed') return null
     if (!entity) return null
-    return { entity, userID, itemID, revision, operation }
+    return { entity, userID, itemID, revision, operation,
+      removalReason: value.reason === 'session_deleted' ? 'session_deleted' : 'retention' }
   } catch {
     return null
   }
@@ -112,7 +114,7 @@ export function createAttentionNotifier(dependencies: AttentionNotifierDependenc
           schema_version: 1,
           item_id: notification.itemID,
           last_revision: notification.revision,
-          reason: 'retention',
+          reason: notification.removalReason,
         })
         return
       }

@@ -333,7 +333,7 @@ func TestRestartDaemonAbortsOnUncertainStatus(t *testing.T) {
 	fake := &fakeDaemonController{statusErr: errors.New("unverifiable")}
 	started := withFakeDaemonController(t, fake)
 
-	if err := RestartDaemon(); err == nil {
+	if _, err := RestartDaemon(); err == nil {
 		t.Fatal("RestartDaemon must abort when runtime status is uncertain")
 	}
 	if fake.stopCalls != 0 || *started {
@@ -352,7 +352,7 @@ func TestRestartDaemonRequiresPersistedSecurityPolicyBeforeStopping(t *testing.T
 		t.Fatal(err)
 	}
 
-	err = RestartDaemon()
+	_, err = RestartDaemon()
 	if err == nil || !strings.Contains(err.Error(), "security policy") {
 		t.Fatalf("RestartDaemon error=%v want persisted security policy failure", err)
 	}
@@ -409,7 +409,7 @@ func TestRestartDaemonRestoresPersistedSecurityPolicyArguments(t *testing.T) {
 		startDaemonAfterUpdate = restoreStart
 	})
 
-	if err := RestartDaemon(); err != nil {
+	if _, err := RestartDaemon(); err != nil {
 		t.Fatalf("RestartDaemon: %v", err)
 	}
 	want := []string{
@@ -428,7 +428,7 @@ func TestRestartDaemonVerifiesBeforeStopAndStart(t *testing.T) {
 	fake := &fakeDaemonController{statusPID: 4242, statusRunning: true}
 	started := withFakeDaemonController(t, fake)
 
-	if err := RestartDaemon(); err != nil {
+	if _, err := RestartDaemon(); err != nil {
 		t.Fatalf("RestartDaemon: %v", err)
 	}
 	if fake.stopCalls != 1 {
@@ -443,7 +443,7 @@ func TestRestartDaemonSkipsIdleDaemon(t *testing.T) {
 	fake := &fakeDaemonController{statusPID: 0, statusRunning: false}
 	started := withFakeDaemonController(t, fake)
 
-	if err := RestartDaemon(); err != nil {
+	if _, err := RestartDaemon(); err != nil {
 		t.Fatalf("RestartDaemon: %v", err)
 	}
 	if fake.stopCalls != 0 || *started {
@@ -455,10 +455,41 @@ func TestRestartDaemonDoesNotStartWhenSafeStopFails(t *testing.T) {
 	fake := &fakeDaemonController{statusPID: 4242, statusRunning: true, stopErr: errors.New("identity changed mid-stop")}
 	started := withFakeDaemonController(t, fake)
 
-	if err := RestartDaemon(); err == nil {
+	if _, err := RestartDaemon(); err == nil {
 		t.Fatal("RestartDaemon must fail when the safe stop fails")
 	}
 	if *started {
 		t.Fatal("no new daemon may start when the old one was not safely stopped")
+	}
+}
+
+func TestRestartDaemonUsesVerifiedLaunchAgent(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart_error_%t", fail), func(t *testing.T) {
+			fake := &fakeDaemonController{statusPID: 4242, statusRunning: true}
+			standalone := withFakeDaemonController(t, fake)
+			previous := prepareLaunchAgentUpdate
+			t.Cleanup(func() { prepareLaunchAgentUpdate = previous })
+			nativeStarts := 0
+			prepareLaunchAgentUpdate = func(pid int, path string) (func() error, error) {
+				if pid != 4242 || !filepath.IsAbs(path) || fake.stopCalls != 0 {
+					t.Fatalf("preflight: PID %d, path %s, stops %d", pid, path, fake.stopCalls)
+				}
+				return func() error {
+					nativeStarts++
+					if fake.stopCalls != 1 {
+						t.Fatal("native restart before verified shutdown")
+					}
+					if fail {
+						return errors.New("bootstrap failed")
+					}
+					return nil
+				}, nil
+			}
+			policy, err := RestartDaemon()
+			if policy == nil || (err != nil) != fail || *standalone || nativeStarts != 1 {
+				t.Fatalf("supervised=%t, error=%v, standalone=%t, native starts=%d", policy != nil, err, *standalone, nativeStarts)
+			}
+		})
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/i18n"
+	"github.com/pocketctl/pocketctl/internal/service"
 	"github.com/pocketctl/pocketctl/internal/session"
 )
 
@@ -283,7 +284,7 @@ func (a daemonProcessAdapter) Stop() error                       { return a.stop
 // daemonProcesses is swappable for tests.
 var daemonProcesses DaemonProcessController = daemonProcessAdapter{
 	status: daemon.RuntimeStatus,
-	stop:   daemon.Stop,
+	stop:   daemon.StopForUpdate,
 }
 
 // startDaemonAfterUpdate is swappable for tests.
@@ -301,28 +302,30 @@ var startDaemonAfterUpdate = func(args []string) (int, error) {
 	return cmd.Process.Pid, nil
 }
 
+var prepareLaunchAgentUpdate = service.PrepareLaunchAgentUpdate
+
 // RestartDaemon restarts the daemon only after the daemon package's verified
 // lifecycle authority confirms it was running and has been safely stopped.
-// Any uncertain status aborts the restart without signaling anything.
-func RestartDaemon() error {
+// For a LaunchAgent it returns the original policy for post-restart verification.
+func RestartDaemon() (*config.DaemonSecurityPolicy, error) {
 	pid, running, err := daemonProcesses.RuntimeStatus()
 	if err != nil {
-		return fmt.Errorf("abort daemon restart, runtime status uncertain: %w", err)
+		return nil, fmt.Errorf("abort daemon restart, runtime status uncertain: %w", err)
 	}
 	if !running {
 		fmt.Println(i18n.T("update.daemon_idle"))
-		return nil
+		return nil, nil
 	}
 	policy, err := config.LoadDaemonSecurityPolicy()
 	if err != nil {
-		return fmt.Errorf("abort daemon restart, load security policy: %w", err)
+		return nil, fmt.Errorf("abort daemon restart, load security policy: %w", err)
 	}
 	validatedPolicy, err := session.NewCwdPolicy(policy.AllowedCwdRoots)
 	if err != nil {
-		return fmt.Errorf("abort daemon restart, validate security policy: %w", err)
+		return nil, fmt.Errorf("abort daemon restart, validate security policy: %w", err)
 	}
 	if !slices.Equal(validatedPolicy.Roots(), policy.AllowedCwdRoots) {
-		return fmt.Errorf("abort daemon restart, persisted security policy is not canonical")
+		return nil, fmt.Errorf("abort daemon restart, persisted security policy is not canonical")
 	}
 	restartArgs := []string{"daemon", "start"}
 	for _, root := range policy.AllowedCwdRoots {
@@ -333,17 +336,29 @@ func RestartDaemon() error {
 	}
 	restartArgs = append(restartArgs, "--trusted-action-policy", policy.TrustedActionPolicy)
 
-	fmt.Println(i18n.T("update.daemon_restarting", pid))
-	if err := daemonProcesses.Stop(); err != nil {
-		return fmt.Errorf("stop daemon before restart (PID %d): %w", pid, err)
+	executable, err := ExecutablePath()
+	if err != nil {
+		return nil, err
+	}
+	restartService, err := prepareLaunchAgentUpdate(pid, executable)
+	if err != nil {
+		return nil, err
 	}
 
+	fmt.Println(i18n.T("update.daemon_restarting", pid))
+	if err := daemonProcesses.Stop(); err != nil {
+		return nil, fmt.Errorf("stop daemon before restart (PID %d): %w", pid, err)
+	}
+
+	if restartService != nil {
+		return &policy, restartService()
+	}
 	newPid, err := startDaemonAfterUpdate(restartArgs)
 	if err != nil {
-		return fmt.Errorf("restart daemon: %w", err)
+		return nil, fmt.Errorf("restart daemon: %w", err)
 	}
 	fmt.Println(i18n.T("update.daemon_restarted", newPid))
-	return nil
+	return nil, nil
 }
 
 // --- helpers ---

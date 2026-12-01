@@ -17,6 +17,7 @@ import type { SupportedLanguage } from './config/language.js';
 import { sanitizeJSONBPayload } from './jsonb-payload.js';
 import { initDurableIngressSchema } from './schema/durable-ingress.js';
 import { initAttentionInboxSchema } from './attention-inbox/schema.js';
+import { initApprovalLifecycleSchema } from './attention-inbox/approval-lifecycle.js';
 import { initExtensionSchema } from './extensions/schema.js';
 import { initSessionDocumentSchema } from './session-documents/schema.js';
 import { initSessionOrganizationSchema } from './session-organization/schema.js';
@@ -869,6 +870,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await initSessionOrganizationSchema(pool);
   await initSessionLifecycleSchema(pool);
   await initNativeSessionAliasSchema(pool);
+  await initApprovalLifecycleSchema(pool);
   await initSessionHistoryBodySchema(pool);
   await initMessageQueueSchema(pool);
   await initArchiveObjectJobSchema(pool);
@@ -4129,8 +4131,7 @@ export async function deleteSessionInTransaction(
     await client.query(`DELETE FROM session_document_versions WHERE session_id = $1`, [sessionId]);
     await client.query(`DELETE FROM session_documents WHERE session_id = $1`, [sessionId]);
     await deleteSessionEvents(client,sessionId,options.pagedPurge===true);
-    await client.query(`DELETE FROM attention_items
-      WHERE session_id = $1 OR (session_id = ANY($2::varchar[]) AND user_id = $3)`, routeParams);
+    await client.query('SELECT remove_session_attention_items($1,$2::varchar[],$3)', routeParams);
     await client.query(`DELETE FROM subagents
       WHERE parent_session_id=ANY($1::varchar[]) OR agent_id=ANY($1::varchar[])`, [[sessionId,...historicalIds]]);
     await client.query(`UPDATE session_archive_object_deletions q SET deletion_subject_session_id=$1

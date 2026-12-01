@@ -488,6 +488,10 @@ var messages = map[string]msg{
 		"Relay: %s (connecting in background)",
 		"Relay: %s (后台连接中)",
 	},
+	"daemon.stop_incomplete": {
+		"Daemon stop is in progress or was interrupted. Run pocketctl daemon stop again to finish it, then retry start.",
+		"上次 daemon 停止操作尚未完成。请再次运行 pocketctl daemon stop 完成停机，然后重新启动。",
+	},
 	"daemon.start_failed": {
 		"daemon failed to start — check logs: %s",
 		"守护进程启动失败 — 请查看日志: %s",

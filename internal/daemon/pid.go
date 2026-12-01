@@ -3,13 +3,12 @@ package daemon
 import (
 	"errors"
 	"fmt"
-
-	"github.com/pocketctl/pocketctl/internal/config"
 	"os"
 	"path/filepath"
 	"strconv"
 	"time"
 
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/platform"
 )
 
@@ -336,102 +335,133 @@ func VerifyRuntimeIdentity(expectedPID int, expectedToken string) (bool, error) 
 	return true, nil
 }
 
-// Stop sends SIGTERM to the daemon, waits up to 5s for graceful exit,
-// then sends SIGKILL if the process hasn't exited.
-func Stop() error {
-	pid, runtimeToken, running, statusErr := runtimeIdentityStatus()
-	if statusErr != nil {
-		return statusErr
-	}
-	if !running {
-		return fmt.Errorf("daemon process not running")
-	}
-	intent, err := BeginExplicitStopTransaction()
-	if err != nil {
-		return fmt.Errorf("write stop intent: %w", err)
-	}
-	stoppedAny := false
-	for attempts := 0; attempts < 4; attempts++ {
-		stopped, stopErr := stopVerifiedRuntimeIdentity(
-			pid,
-			runtimeToken,
-			VerifyRuntimeIdentity,
-			func(pid int) error {
-				return stopDaemonProcessWithIdentity(
-					pid,
-					runtimeToken,
-					defaultProc,
-					VerifyRuntimeIdentity,
-					waitForDaemonProcessExit,
-				)
-			},
-		)
-		if stopErr != nil {
-			return stopErr
-		}
-		stoppedAny = stoppedAny || stopped
-		currentPID, currentToken, replaced, replacementErr := waitForReplacementIdentity(pid, runtimeToken)
-		if replacementErr != nil {
-			return replacementErr
-		}
-		if replaced {
-			pid, runtimeToken = currentPID, currentToken
-			continue
-		}
-		break
-	}
-	removeRuntimePIDFiles()
-	if err := CleanupOpenCodeServeAfterForcedStop(); err != nil {
-		return fmt.Errorf("daemon stopped but opencode cleanup failed: %w", err)
-	}
-	if err := CompleteExplicitStopTransaction(intent.Token); err != nil {
+// One initial attempt and at most two ownership retries for the entire command.
+// A fresh observation is required before every signal, including on retry.
+const maxStopRetries = 2
+
+func Stop() error { return stop(false) }
+
+// StopForUpdate follows the updater's verified running observation. The owner
+// can exit before this call; a separate explicit stop must still win.
+func StopForUpdate() error { return stop(true) }
+
+func stop(forUpdate bool) error {
+	path := StopIntentPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if !stoppedAny {
-		return fmt.Errorf("daemon process not running (stale pid file removed)")
+	operation, err := stopCommandLocker.Acquire(path + ".owner.lock")
+	if errors.Is(err, platform.ErrInstanceLockHeld) {
+		return ErrStopInProgress
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	defer operation.Close()
+
+	intent, exists, err := readStopIntent()
+	if err != nil {
+		return err
+	}
+	if forUpdate && exists {
+		return fmt.Errorf("explicit stop intent blocks update restart")
+	}
+	if !exists || intent.Status != StopIntentActive {
+		intent = StopIntent{}
+	}
+	for attempt := 0; attempt <= maxStopRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(stopOwnershipSettlePeriod)
+		}
+		err = stopAttempt(&intent, forUpdate || attempt > 0)
+		if !errors.Is(err, ErrRuntimeStatusUncertain) && !errors.Is(err, platform.ErrInstanceLockHeld) {
+			return err
+		}
+	}
+	return fmt.Errorf("could not verify daemon shutdown after %d attempts: %w", maxStopRetries+1, err)
 }
 
-func stopVerifiedRuntimeIdentity(
-	pid int,
-	runtimeToken string,
-	verify func(int, string) (bool, error),
-	signal func(int) error,
-) (bool, error) {
-	verified, err := verify(pid, runtimeToken)
-	if err != nil || !verified {
-		return false, err
+func stopAttempt(intent *StopIntent, recheck bool) error {
+	if intent.Token != "" || recheck {
+		// Check the kernel locks first. Once the owner has gone, an obsolete
+		// or unreadable PID file is not evidence of a running process.
+		done, err := finishStopIfUnowned(intent)
+		if done || err != nil {
+			return err
+		}
 	}
-	if err := signal(pid); err != nil {
-		return false, err
+	pid, runtimeToken, running, err := runtimeIdentityStatus()
+	if err != nil {
+		return err
 	}
-	return true, nil
-}
-
-func waitForReplacementIdentity(previousPID int, previousToken string) (int, string, bool, error) {
-	deadline := time.Now().Add(stopOwnershipSettlePeriod)
-	for time.Now().Before(deadline) {
-		currentPID, currentToken, running, err := runtimeIdentityStatus()
+	if intent.Token == "" {
+		if !running {
+			return fmt.Errorf("daemon process not running")
+		}
+		*intent, err = beginExplicitStopTransaction(true)
 		if err != nil {
-			return 0, "", false, err
+			return fmt.Errorf("write stop intent: %w", err)
 		}
-		if running && (currentPID != previousPID || currentToken != previousToken) {
-			return currentPID, currentToken, true, nil
-		}
-		time.Sleep(stopPollInterval)
 	}
-	return 0, "", false, nil
+	if running {
+		if !intent.CommandLocked {
+			if err := checkLegacyStopCommand(); err != nil {
+				return err
+			}
+		}
+		err := stopDaemonProcessWithIdentity(pid, runtimeToken, defaultProc, VerifyRuntimeIdentity, waitForDaemonProcessExit)
+		if err != nil {
+			return err
+		}
+	}
+	done, err := finishStopIfUnowned(intent)
+	if err == nil && !done {
+		return fmt.Errorf("%w: daemon instance lock is still held", ErrRuntimeStatusUncertain)
+	}
+	return err
 }
 
-func removeRuntimePIDFiles() {
+// A final snapshot is insufficient: keep every current and compatibility
+// lock through cleanup and completion of this exact generation.
+func finishStopIfUnowned(intent *StopIntent) (bool, error) {
+	if err := prepareLegacyRuntimeLockDir(); err != nil {
+		return false, err
+	}
 	dirs, err := runtimeDirectories()
 	if err != nil {
-		return
+		return false, err
 	}
-	for _, dir := range dirs {
-		_ = os.Remove(filepath.Join(dir, "daemon.pid"))
+	locks, err := lockRuntimeDirectories(dirs)
+	if errors.Is(err, platform.ErrInstanceLockHeld) {
+		return false, nil
 	}
+	if err != nil {
+		return false, err
+	}
+	defer locks.Close()
+	if intent.Token == "" {
+		*intent, err = beginExplicitStopTransaction(true)
+		if err != nil {
+			return false, err
+		}
+	}
+	err = completeStopTransaction(intent.Token, func() error {
+		if !intent.CommandLocked {
+			if err := checkLegacyStopCommand(); err != nil {
+				return err
+			}
+		}
+		if err := CleanupOpenCodeServeAfterForcedStop(); err != nil {
+			return fmt.Errorf("daemon stopped but opencode cleanup failed: %w", err)
+		}
+		for _, dir := range dirs {
+			if err := os.Remove(filepath.Join(dir, "daemon.pid")); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove stopped daemon PID: %w", err)
+			}
+		}
+		return nil
+	})
+	return true, err
 }
 
 func stopDaemonProcessWithIdentity(

@@ -23,6 +23,7 @@ function service(options: {
 } = {}) {
   const claimed = options.claim ?? { outcome: 'claimed', item: item(), receiptId: '42' }
   const repository = {
+    getItem: vi.fn(async () => claimed.item),
     claimAction: vi.fn(async () => claimed),
     restoreSubmission: vi.fn(async () => undefined),
   }

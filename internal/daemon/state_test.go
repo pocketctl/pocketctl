@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/platform"
 )
 
@@ -187,6 +188,7 @@ func TestOpenCodeServeStateForcedDaemonStopCleanup(t *testing.T) {
 	}
 	daemonLock := acquireTestDaemonInstanceLock(t, 424242)
 	defer daemonLock.Close()
+	fake.exitLock = daemonLock
 	if err := Stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -248,11 +250,18 @@ type forcedDaemonProcess struct {
 	terminated, killed bool
 	alive              bool
 	terminateErr       error
+	exitLock           io.Closer
 }
 
 func (p *forcedDaemonProcess) IsAlive(pid int) bool    { return p.alive && !p.killed }
 func (p *forcedDaemonProcess) Terminate(pid int) error { p.terminated = true; return p.terminateErr }
-func (p *forcedDaemonProcess) Kill(pid int) error      { p.killed = true; return nil }
+func (p *forcedDaemonProcess) Kill(pid int) error {
+	p.killed = true
+	if p.exitLock != nil {
+		return p.exitLock.Close()
+	}
+	return nil
+}
 
 func TestDaemonStopTerminateErrorFallsBackByLiveness(t *testing.T) {
 	alive := &forcedDaemonProcess{alive: true, terminateErr: fmt.Errorf("no control pipe")}
@@ -280,8 +289,9 @@ func TestDaemonStopTerminateErrorFallsBackByLiveness(t *testing.T) {
 }
 
 type replacementRaceProcess struct {
-	alive   map[int]bool
-	stopped []int
+	alive    map[int]bool
+	stopped  []int
+	exitLock io.Closer
 }
 
 func (p *replacementRaceProcess) IsAlive(pid int) bool { return p.alive[pid] }
@@ -299,7 +309,7 @@ func (p *replacementRaceProcess) Terminate(pid int) error {
 		}
 		return WritePID(202)
 	}
-	return nil
+	return p.exitLock.Close()
 }
 func (p *replacementRaceProcess) Kill(pid int) error {
 	p.alive[pid] = false
@@ -326,6 +336,7 @@ func TestDaemonStopIntentStopsReplacementThatClaimedFirst(t *testing.T) {
 	}
 	daemonLock := acquireTestDaemonInstanceLock(t, 101)
 	defer daemonLock.Close()
+	fake.exitLock = daemonLock
 	if err := Stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -503,6 +514,10 @@ func TestDaemonStopIntentPersistsUntilExplicitStartClears(t *testing.T) {
 }
 
 func TestDaemonLifecycleTransactionsClosePublicationRaces(t *testing.T) {
+	publish := func(pid int, replacement bool, observed *StopIntent) error {
+		return PublishDaemonStart(&DaemonState{PID: pid}, config.DaemonSecurityPolicy{TrustedActionPolicy: "off"}, replacement, observed)
+	}
+
 	t.Setenv("HOME", t.TempDir())
 	// 1: start observes none, then Stop publishes ACTIVE.
 	observedNone, exists, err := ObserveStopIntent()
@@ -513,7 +528,7 @@ func TestDaemonLifecycleTransactionsClosePublicationRaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := PublishDaemonPID(11, false, nil); err == nil {
+	if err := publish(11, false, nil); err == nil {
 		t.Fatal("start published after newer stop intent")
 	}
 	if err := CompleteExplicitStopTransaction(active1.Token); err != nil {
@@ -524,7 +539,7 @@ func TestDaemonLifecycleTransactionsClosePublicationRaces(t *testing.T) {
 	if err != nil || !exists || complete1.Status != StopIntentComplete {
 		t.Fatalf("complete=%+v exists=%v err=%v", complete1, exists, err)
 	}
-	if err := PublishDaemonPID(12, false, &complete1); err != nil {
+	if err := publish(12, false, &complete1); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.Remove(PIDPath())
@@ -542,7 +557,7 @@ func TestDaemonLifecycleTransactionsClosePublicationRaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := PublishDaemonPID(13, false, &stale); err == nil {
+	if err := publish(13, false, &stale); err == nil {
 		t.Fatal("stale token cleared fresh active stop")
 	}
 	current, _, _ := ObserveStopIntent()
@@ -564,7 +579,7 @@ func TestDaemonLifecycleTransactionsClosePublicationRaces(t *testing.T) {
 	if err := CompleteExplicitStopTransaction(active3.Token); err != nil {
 		t.Fatal(err)
 	}
-	if err := PublishDaemonPID(14, true, nil); err == nil {
+	if err := publish(14, true, nil); err == nil {
 		t.Fatal("replacement published after completed stop")
 	}
 	if _, err := os.Stat(PIDPath()); !os.IsNotExist(err) {

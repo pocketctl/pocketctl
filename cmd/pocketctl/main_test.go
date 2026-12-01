@@ -24,6 +24,7 @@ import (
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/i18n"
 	"github.com/pocketctl/pocketctl/internal/platform"
@@ -840,40 +841,6 @@ func TestDetachedStartupFailureRendersLocalizedSafeUncertaintyDetail(t *testing.
 	}
 }
 
-func TestInitialDaemonStateFailureStopsStartupContinuation(t *testing.T) {
-	initial := daemon.DaemonState{
-		DaemonID:             "daemon-1",
-		PID:                  101,
-		RuntimeInstanceToken: "runtime-token",
-	}
-	var continued bool
-	var released bool
-	err := persistInitialDaemonStateAndContinue(
-		initial,
-		func(state *daemon.DaemonState) error {
-			if state.PID != 101 || state.RuntimeInstanceToken != "runtime-token" {
-				t.Fatalf("initial state=%+v", state)
-			}
-			return errors.New("disk full")
-		},
-		func() {
-			released = true
-		},
-		func(*daemonStatePersistence) {
-			continued = true
-		},
-	)
-	if err == nil || !strings.Contains(err.Error(), "disk full") {
-		t.Fatalf("error=%v", err)
-	}
-	if continued {
-		t.Fatal("client/loop continuation ran after initial state write failure")
-	}
-	if !released {
-		t.Fatal("startup resources were not released after initial state write failure")
-	}
-}
-
 func TestDaemonStatePersistenceDoesNotRegressConnectionWhenSessionsChange(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	persistence := newDaemonStatePersistence(daemon.DaemonState{
@@ -1359,7 +1326,7 @@ func TestDaemonNormalStartClearsOnlyCompletedStopIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer claimed.Close()
-	if err := daemon.PublishDaemonPID(303, false, &complete); err != nil {
+	if err := daemon.PublishDaemonStart(&daemon.DaemonState{PID: 303}, config.DaemonSecurityPolicy{TrustedActionPolicy: "off"}, false, &complete); err != nil {
 		t.Fatal(err)
 	}
 	defer os.Remove(daemon.PIDPath())

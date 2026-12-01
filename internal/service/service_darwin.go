@@ -117,6 +117,10 @@ func parseLaunchctlPrint(out string) Info {
 			if state == "" {
 				state = value
 			}
+		case "program":
+			if info.ProgramPath == "" {
+				info.ProgramPath = value
+			}
 		case "pid":
 			if pid, err := strconv.Atoi(value); err == nil {
 				info.PID = pid

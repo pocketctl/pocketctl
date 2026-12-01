@@ -50,5 +50,6 @@ type Info struct {
 	PID          int
 	LastExitCode *int
 	UnitPath     string
+	ProgramPath  string // launchd's loaded program, which can differ from the on-disk plist
 	Detail       string
 }

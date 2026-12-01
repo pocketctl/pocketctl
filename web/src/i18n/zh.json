@@ -602,6 +602,8 @@
   "attention.state_unknown": "结果未知",
   "attention.state_resolved": "已处理",
   "attention.state_expired": "已过期",
+  "attention.expired_archived": "会话已归档，此审批已失效。",
+  "attention.expired_exited": "会话已退出，此审批已失效。",
   "attention.time_now": "刚刚",
   "attention.time_minutes": "{{count}} 分钟前",
   "attention.time_hours": "{{count}} 小时前",

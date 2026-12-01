@@ -490,6 +490,19 @@ describe('useAttentionInbox store', () => {
     expect(store.itemById(baseItem.item_id)?.state).toBe('resolved')
   })
 
+  test.each(['open', 'submit'])('drops a deleted approval on a stale %s and ignores the older snapshot', async action => {
+    const { store, submit, mutate } = harness()
+    await store.start()
+    const request = action === 'open' ? mutate : submit
+    request.mockRejectedValueOnce(new AttentionInboxApiError(404, { error: { code: 'item_not_found' } }))
+    const accepted = action === 'open' ? await store.markSeen(baseItem.item_id) : await store.submit(baseItem.item_id, 'once')
+    expect(accepted).toBe(false)
+    expect(store.itemById(baseItem.item_id)).toBeUndefined()
+    await store.refresh({ type: 'global' })
+    expect(store.itemById(baseItem.item_id)).toBeUndefined()
+    expect(store.actionableCount({type:'global'})).toBe(0)
+  })
+
   test('submits one explicit action with revision and a fresh idempotency key', async () => {
     const { store, submit } = harness()
     await store.start()

@@ -10,6 +10,7 @@ import type {
 } from './types.js'
 
 export interface AttentionActionRepository {
+  getItem(userId: number, itemId: string): Promise<AttentionItemRecord | null>
   claimAction(input: {
     userId: number
     itemId: string
@@ -194,6 +195,13 @@ export class AttentionInboxService {
         userId: input.userId, itemId: input.itemId,
         idempotencyKey: input.idempotencyKey, errorCode,
       })
+      if (command.type === 'approval_response') {
+        const current = await this.dependencies.repository.getItem(input.userId, input.itemId)
+        if (!current) return { outcome: 'error', code: 'item_not_found' }
+        if (current.state === 'expired' || current.state === 'resolved') {
+          return { outcome: 'resolved_elsewhere', item: current, final: true }
+        }
+      }
       return { outcome: 'error', code: errorCode }
     }
     return { outcome: 'submitted', receiptId: claim.receiptId, item: claim.item, final: false }

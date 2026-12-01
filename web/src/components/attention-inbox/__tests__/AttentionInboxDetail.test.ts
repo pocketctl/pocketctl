@@ -23,6 +23,16 @@ function render(context: AttentionInboxContext, provider?: AttentionInboxItem['p
   return mount(AttentionInboxDetail, { props: { item: item(context, provider), actions: [], readOnly: false } })
 }
 
+test.each([['session_exited', 'attention.expired_exited'], ['session_archived', 'attention.expired_archived']])(
+  'shows the reason for an expired approval from %s', async (reason, label) => {
+    const wrapper = render({}, 'codex')
+    await wrapper.setProps({ item: { ...item({}, 'codex'), state: 'expired', resolution: { source: 'session_lifecycle', reason } } })
+    expect(wrapper.get('footer').text()).toContain(label)
+    expect(wrapper.text()).not.toContain('attention.terminal_available')
+    expect(wrapper.find('[data-action-id]').exists()).toBe(false)
+  },
+)
+
 describe('approval command context', () => {
   test('renders the production OpenCode nested command with the command label', () => {
     const wrapper = render({ command: '', permission_name: 'bash', input: { command: 'printf V055-GLM-ALLOW-OK' }, metadata: { command: 'printf V055-GLM-ALLOW-OK' } })

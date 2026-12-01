@@ -88,7 +88,7 @@
     </div>
 
     <footer>
-      <span>{{ t('attention.terminal_available') }}</span>
+      <span>{{ t(footerLabel) }}</span>
       <button type="button" data-testid="attention-open-session" @click="$emit('open-session')">{{ t('attention.open_session') }} →</button>
     </footer>
   </section>
@@ -119,6 +119,12 @@ const selectedAnswers = ref<string[][]>([])
 const customAnswers = ref<string[]>([])
 const questions = computed(() => props.item.context.questions ?? [])
 const providerLabel = computed(() => teamProviderLabel(props.item.provider))
+const footerLabel = computed(() => {
+  if (props.item.state === 'expired' && props.item.resolution?.source === 'session_lifecycle') {
+    return props.item.resolution.reason === 'session_archived' ? 'attention.expired_archived' : 'attention.expired_exited'
+  }
+  return 'attention.terminal_available'
+})
 function nonEmptyText(value: unknown): string {
   return typeof value === 'string' && value.trim() ? value : ''
 }
