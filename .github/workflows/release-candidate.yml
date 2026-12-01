@@ -8,6 +8,10 @@ run-name: Release candidate ${{ inputs.version }} @ ${{ inputs.candidate_sha }}
         description: Full SHA of the current filtered public master commit
         required: true
         type: string
+      master_run_id:
+        description: Successful release.yml run for the exact public commit
+        required: true
+        type: string
       version:
         description: Candidate version in vX.Y.Z or vX.Y.Z-rcN format
         required: true
@@ -15,6 +19,7 @@ run-name: Release candidate ${{ inputs.version }} @ ${{ inputs.candidate_sha }}
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: release-candidate-${{ inputs.version }}-${{ inputs.candidate_sha }}
@@ -46,121 +51,18 @@ jobs:
             "$PUBLIC_MASTER_SHA" \
             "$SOURCE_VERSION"
 
-  public-fact-contract:
-    needs: validate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.candidate_sha }}
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Scan tracked source for secrets
-        run: bash scripts/secret-scan.sh
-
-      - name: Verify public mirror dependencies
-        run: node scripts/tests/github-mirror-contract.test.mjs
-
-  managed-agent-gate:
-    needs: public-fact-contract
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.candidate_sha }}
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.25'
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: |
-            relay/package-lock.json
-            web/package-lock.json
-
-      - name: Install Relay and Web dependencies
-        run: |
-          npm ci --prefix relay
-          npm ci --prefix web
-
-      - name: OpenCode managed terminal gate (Unix launcher and IPC)
-        run: make test-opencode-managed
-
-      - name: Codex managed terminal gate (official TUI and app-server)
-        run: make test-codex-managed
-
-      - name: Relay tests and build
-        working-directory: relay
-        run: |
-          npm test
-          npm run build
-
-      - name: Web tests and build
-        working-directory: web
-        run: |
-          npm test
-          npm run build
-
-      - name: Vet Go packages
-        run: go vet ./...
-
-  build:
-    needs: managed-agent-gate
-    strategy:
-      matrix:
-        include:
-          - os: darwin
-            arch: arm64
-            ext: ""
-          - os: darwin
-            arch: amd64
-            ext: ""
-          - os: linux
-            arch: amd64
-            ext: ""
-          - os: linux
-            arch: arm64
-            ext: ""
-    runs-on: ${{ matrix.os == 'darwin' && 'macos-15' || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.candidate_sha }}
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.25'
-
-      - name: Build exact candidate binary
+      - name: Verify master run and its four immutable build artifacts
         env:
-          CGO_ENABLED: ${{ matrix.os == 'darwin' && '1' || '' }}
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.master_run_id }}
+          SHA: ${{ inputs.candidate_sha }}
           VERSION: ${{ inputs.version }}
-        run: make build-release VERSION="$VERSION" RELEASE_OUTPUT="pocketctl_${{ matrix.os }}_${{ matrix.arch }}${{ matrix.ext }}"
-
-      - name: Verify native macOS artifact
-        if: matrix.os == 'darwin'
-        env:
-          TARGET_ARCH: ${{ matrix.arch }}
-          EXPECTED_SHA: ${{ inputs.candidate_sha }}
-        run: bash scripts/verify-darwin-release.sh "pocketctl_darwin_$TARGET_ARCH" "$TARGET_ARCH" "$EXPECTED_SHA"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pocketctl_${{ matrix.os }}_${{ matrix.arch }}${{ matrix.ext }}
-          path: pocketctl_${{ matrix.os }}_${{ matrix.arch }}${{ matrix.ext }}
-          if-no-files-found: error
-          retention-days: 14
+        run: |
+          source scripts/lib/release-contract.sh
+          require_master_build_artifacts "$GITHUB_REPOSITORY" "$RUN_ID" "$SHA" "$VERSION"
 
   package:
-    needs: [validate, managed-agent-gate, build]
+    needs: validate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -170,6 +72,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.master_run_id }}
+          pattern: gate-${{ inputs.version }}-${{ inputs.candidate_sha }}-pocketctl_*
 
       - name: Prepare checksummed release candidate bundle
         run: |
