@@ -70,6 +70,10 @@ test('reconciles inclusive Codex components and total-only evidence on ingest an
  const live=await dashboard()
  expect(live.analysis).toMatchObject({total:'26683',input:null,requests:null})
  expect(live.composition).toEqual({input:'60',output:'20',cache_read:'40',cache_create:'0',known_total:'120',unknown_total:'26563'})
+ expect(live.analysis.series.find((point:{bucket_start:string})=>point.bucket_start.startsWith(date))).toMatchObject({
+  total:'26683', input:null, requests:null, composition:live.composition,
+ })
+ expect(live.heatmap.days.find((point:{date:string})=>point.date===date).composition).toEqual(live.composition)
  expect(await refreshHistoryDay(pool,day)).toBe(true)
  vi.stubEnv('PERSONAL_USAGE_HISTORY_READ','true')
  vi.stubEnv('PERSONAL_USAGE_HISTORY_READ_OWNERS',String(owner))

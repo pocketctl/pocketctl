@@ -91,6 +91,57 @@ it('keeps the range control, overview and folded heatmap mounted while a new ran
   w.unmount()
 })
 
+it('opens each period with its own confirmed subtotals and request evidence', async () => {
+  const data = structuredClone(fixture.dashboard)
+  const scalar = {input:null, output:null, cache_read:null, cache_create:null, requests:null}
+  const mixed = {
+    ...scalar, total:'10000', confirmed_requests:'2',
+    composition:{input:'100', output:'50', cache_read:'9843', cache_create:'0', known_total:'9993', unknown_total:'7'},
+  }
+  Object.assign(data.analysis.series[0]!, mixed)
+  Object.assign(data.analysis.series[1]!, scalar, {total:'70'})
+  Object.assign(data.analysis.series[2]!, scalar, {total:null})
+  Object.assign(data.heatmap.days[0]!, mixed)
+  vi.stubGlobal('fetch', vi.fn(async () => ({ok:true, json:async () => data})))
+  const view = mount(TokenUsage, {attachTo:document.body})
+  try {
+    await flushPromises()
+    const panel = view.get('.pu-period-popover')
+    const el = panel.element as HTMLElement
+    // happy-dom lacks the native Popover API. Exercise the real chart click,
+    // data binding, rendering and close flow with only the browser surface stubbed.
+    let open = false
+    el.showPopover = () => { open = true }
+    el.hidePopover = () => { open = false }
+    const matches = el.matches.bind(el)
+    el.matches = selector => selector === ':popover-open' ? open : matches(selector)
+    const bars = view.findAll('.pu-day')
+    const checkMixed = () => {
+      expect(panel.text()).toContain('已确认小计')
+      expect(panel.findAll('.pu-kv').map(row => row.text())).toEqual([
+        '输入100 · 1.0%', '输出50 · 0.5%', '缓存读取10K · 98.4%', '缓存写入0 · 0.0%',
+        '未确认构成7 · 0.1%', '模型请求已确认 2 次',
+      ])
+    }
+    expect(bars[0]!.findAll('.pu-bar')).toHaveLength(5)
+    await bars[0]!.trigger('click')
+    await flushPromises()
+    checkMixed()
+    await bars[1]!.trigger('click')
+    expect(panel.text()).toContain('仅有总量')
+    expect(panel.findAll('.pu-kv').map(row => row.text())).toEqual(['模型请求未知'])
+    await bars[2]!.trigger('click')
+    expect(panel.text()).toContain('未采集')
+    expect(panel.text()).not.toContain('仅有总量')
+    await view.get('.calendar button').trigger('click')
+    await flushPromises()
+    checkMixed()
+    expect(fetch).toHaveBeenCalledTimes(1)
+  } finally {
+    view.unmount()
+  }
+})
+
 it.each([
   { input: null, output: null, total: '10800', label: '未确认构成', amount: '11K' },
   { input: '4950', output: null, total: '10800', label: '未确认构成', amount: '11K' },

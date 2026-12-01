@@ -3,6 +3,7 @@ import pg from 'pg'
 import { initDB } from '../db.js'
 import { resolvePersonalUsageScope } from '../usage-analytics/scope.js'
 import { readTokenRows, type TokenRow } from '../usage-analytics/token-repository.js'
+import { series } from '../usage-analytics/token-service.js'
 import type { AuthorizedUsageScope, Window } from '../usage-analytics/contracts.js'
 
 const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1'
@@ -49,6 +50,23 @@ async function projection(logical: string, total: number, version = 'normalized-
     VALUES($1,'residual-a','residual-session',$2,$2,$4,'fixture','new','2026-11-13T10:00:00Z','2026-11-15','source',$3,0,0,0,$3,'same-request','normalized')`, [owner, logical, total, version])
 }
 const sum = (rows: TokenRow[]) => rows.reduce((n, row) => n + BigInt(row.total), 0n)
+
+test('retains deduplicated evidence when the same SQL group also contains a missing request ID', async () => {
+  await projection('first', 100)
+  await projection('repeat', 20)
+  await projection('unidentified', 30)
+  await db.query("UPDATE usage_token_projection SET request_id=NULL WHERE owner_user_id=$1 AND logical_usage_id='unidentified'", [owner])
+  await daily(7, 'old', '2026-11-13')
+  const rows = await readTokenRows(db, scope(), window, {aggregate:true})
+  const group = rows.find(row => row.model === 'new')!
+  expect(group.requests).toBeNull()
+  expect(group.request_keys).toHaveLength(1)
+  const result = series(rows, '7d', new Date('2026-11-15T12:00:00Z'))
+  expect(result.series.find(day => day.bucket_start.startsWith('2026-11-13'))).toMatchObject({
+    total:'157', requests:null, confirmed_requests:'1',
+    composition:{input:'150', output:'0', cache_read:'0', cache_create:'0', known_total:'150', unknown_total:'7'},
+  })
+})
 
 // Catches subtracting only the latest revision, using the projection's date/model,
 // double deduction from multiple accounting versions, and treating metadata alone as coverage.
