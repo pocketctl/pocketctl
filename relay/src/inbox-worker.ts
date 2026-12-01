@@ -1,3 +1,5 @@
+import type pg from 'pg'
+import { isCanonicalLiveContinuation } from './ingress/live-continuation.js'
 import { observeWorkerStage } from './worker-observability.js'
 import {
   InboxRepository,
@@ -9,7 +11,7 @@ import type { EventMaterializer } from './materialization/event-materializer.js'
 import type { MaterializationInput, MaterializationResult } from './materialization/types.js'
 import type { RealtimeOutboxWriter } from './materialization/realtime-outbox.js'
 import { isSessionDocumentArtifactEvent } from './session-documents/materializer.js'
-import { observeInboxOldest, workerBacklog, workerBatchSize, workerClaimedRows, workerDrainPasses, workerRetries } from './metrics.js'
+import { observeInboxOldest, workerBacklog, workerBatchSize, workerClaimedRows, workerLiveHandoffs, workerDrainPasses, workerRetries } from './metrics.js'
 import { isSideEffectFreeReplay } from './materialization/replay-batch-policy.js'
 import { INBOX_MAX_ATTEMPTS } from './ingress/types.js'
 
@@ -20,7 +22,7 @@ const CLAIM_HEARTBEAT_INTERVAL_MS = 100_000
 const DEFAULT_DRAIN_PASSES = 32
 
 export interface InboxWorkerDeps {
-  repository: Pick<InboxRepository, 'claimBatch' | 'complete' | 'reschedule' | 'deadLetter' | 'resetStaleClaims' | 'renewClaims'> & Partial<Pick<InboxRepository, 'readReplayPrefix'>>
+  repository: Pick<InboxRepository, 'claimBatch' | 'complete' | 'reschedule' | 'deadLetter' | 'resetStaleClaims' | 'renewClaims'> & Partial<Pick<InboxRepository, 'readReplayPrefix' | 'readLiveFollowers' | 'claimLiveSuccessor'>>
   materializer: Pick<EventMaterializer, 'materialize'> & Partial<Pick<EventMaterializer, 'materializeReplayBatch'>>
   artifactMaterializer?: { materialize(input: MaterializationInput): Promise<MaterializationResult> }
   outboxWriter?: Pick<RealtimeOutboxWriter, 'complete'> & Partial<Pick<RealtimeOutboxWriter, 'completeReplayBatch'>>
@@ -121,7 +123,8 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
     receivedAt: row.receivedAt, context: row.materializationContext,
   })
 
-  async function processRow(row: InboxRow, assertClaim: () => Promise<void>): Promise<void> {
+  async function processRow(row: InboxRow, assertClaim: () => Promise<void>,
+    afterCompletion?: (client: pg.PoolClient) => Promise<void>): Promise<boolean> {
     try {
       await assertClaim()
       const materializer = isSessionDocumentArtifactEvent(row.eventType)
@@ -132,17 +135,7 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
         error.name = 'SessionDocumentMaterializerUnavailableError'
         throw error
       }
-      const result = await observeWorkerStage('materialize', () => materializer.materialize({
-        inboxId: row.inboxId,
-        userId: row.userId,
-        daemonId: row.daemonId,
-        daemonGeneration: row.daemonGeneration,
-        sessionId: row.sessionId,
-        eventType: row.eventType,
-        payload: row.payload,
-        receivedAt: row.receivedAt,
-        context: row.materializationContext,
-      }, undefined, { assertClaim }))
+      const result = await observeWorkerStage('materialize', () => materializer.materialize(materializationInput(row), undefined, { assertClaim }))
       if (deps.outboxWriter) {
         await observeWorkerStage('complete', () => deps.outboxWriter!.complete(
           row.inboxId,
@@ -150,32 +143,35 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
           result.deliveries,
           deps.workerId,
           row.attempts,
+          ...(afterCompletion ? [afterCompletion] : []),
         ))
       } else {
         await deps.repository.complete(row.inboxId, result.eventId, deps.workerId, row.attempts)
       }
+      return true
     } catch (error) {
-      if (error instanceof LostClaimError) return
+      if (error instanceof LostClaimError) return false
       const errorCode = safeMaterializationError(error)
       if (isPermanentMaterializationError(error) || row.attempts >= INBOX_MAX_ATTEMPTS) {
         try {
           await deps.repository.deadLetter(row.inboxId, row.attempts, errorCode, deps.workerId)
         } catch (writeError) {
-          if (writeError instanceof LostClaimError) return
+          if (writeError instanceof LostClaimError) return false
           throw writeError
         }
         deps.onDeadLetter?.(row, errorCode, row.priorityClass === 0)
         workerRetries.inc({ outcome: 'dead_letter' })
-        return
+        return false
       }
       const availableAt = new Date(now().getTime() + retryDelayMs(row.attempts, random))
       try {
         await deps.repository.reschedule(row.inboxId, row.attempts, availableAt, errorCode, deps.workerId)
         workerRetries.inc({ outcome: 'rescheduled' })
       } catch (writeError) {
-        if (writeError instanceof LostClaimError) return
+        if (writeError instanceof LostClaimError) return false
         throw writeError
       }
+      return false
     }
   }
 
@@ -201,7 +197,7 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
     let heartbeatRun: Promise<void> | undefined
 
     const scheduleHeartbeat = (): void => {
-      if (leaseClosed || heartbeatTimer || activeClaims.size === 0) return
+      if (leaseClosed || heartbeatTimer || heartbeatRun || activeClaims.size === 0) return
       heartbeatTimer = setTimer(() => {
         heartbeatTimer = undefined
         if (leaseClosed) return
@@ -211,12 +207,16 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
         if (fences.length === 0) return
         const run = deps.repository.renewClaims(fences, deps.workerId)
           .then((renewed) => {
-            for (const claim of activeClaims.values()) {
-              if (claim.owned && !renewed.has(claim.fence.inboxId)) claim.owned = false
+            for (const fence of fences) {
+              const claim = activeClaims.get(fence.inboxId)
+              if (claim && !renewed.has(fence.inboxId)) claim.owned = false
             }
           })
           .catch(() => {
-            for (const claim of activeClaims.values()) claim.owned = false
+            for (const fence of fences) {
+              const claim = activeClaims.get(fence.inboxId)
+              if (claim) claim.owned = false
+            }
           })
           .finally(() => {
             if (heartbeatRun === run) heartbeatRun = undefined
@@ -270,8 +270,32 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
               // spending their retries. Preserve the established head retry path.
             }
           }
-          await processRow(row, assertClaim)
-          activeClaims.delete(row.inboxId)
+          let current = row
+          let followers: InboxRow[] | undefined
+          const limit = Math.min(batchSize, 8)
+          const processNext = async (client: pg.PoolClient) => {
+            followers ??= await deps.repository.readLiveFollowers!(client, row, limit - 1)
+            const candidate = followers.shift()
+            if (candidate) return deps.repository.claimLiveSuccessor!(client, candidate, deps.workerId)
+          }
+          const eligible = limit > 1 && deps.repository.readLiveFollowers && deps.repository.claimLiveSuccessor
+            && deps.outboxWriter && isCanonicalLiveContinuation(row)
+          while (true) {
+            const owned = async () => {
+              if (!activeClaims.get(current.inboxId)?.owned) throw new LostClaimError(current.inboxId)
+            }
+            let successor: InboxRow | undefined
+            const handoff = eligible && (!followers || followers.length > 0)
+              ? async (client: pg.PoolClient) => { successor = await processNext(client) } : undefined
+            const completed = await processRow(current, owned, handoff)
+            activeClaims.delete(current.inboxId)
+            if (!completed || !successor) break
+            current = successor
+            activeClaims.set(current.inboxId, { fence: { inboxId: current.inboxId, attempts: current.attempts }, owned: true })
+            workerLiveHandoffs.inc()
+            workerClaimedRows.inc()
+            scheduleHeartbeat()
+          }
         }
       }
     }

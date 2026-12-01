@@ -15,7 +15,7 @@ const enabled=process.env.RUN_POSTGRES_INTEGRATION==='1'&&Boolean(process.env.TE
  },30000)
  beforeEach(async()=>{await pool.query('TRUNCATE users,daemons RESTART IDENTITY CASCADE')})
  afterAll(async()=>{await pool?.end()})
- test.each(['completed','failed','missing-receipt','generation-mismatch','wrong-owner','earlier-terminal','unaccepted','other-uncertainty','forged-terminal','subagent','nonterminal','receipt-auth-mismatch','missing-generation','terminal-before-receipt','receipt-pending'])( '%s preserves the original Call identity and authority',async scenario=>{
+ test.each(['completed','failed','missing-receipt','missing-transport-receipt','generation-mismatch','wrong-owner','earlier-terminal','unaccepted','other-uncertainty','forged-terminal','subagent','nonterminal','receipt-auth-mismatch','missing-generation','terminal-before-receipt','receipt-pending'])( '%s preserves the original Call identity and authority',async scenario=>{
   const f=await humanTeamFixture(pool),owner=f.users[0],daemon='uncertain-daemon',offer='uncertain-offer',native='uncertain-native',repo=new TeamDispatchRepository(pool)
   await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'isolated','online',$2,'[{"type":"claude-code","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`,[daemon,owner])
   await pool.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'claude-code')`,[offer,f.teamId,owner,daemon])
@@ -29,8 +29,16 @@ const enabled=process.env.RUN_POSTGRES_INTEGRATION==='1'&&Boolean(process.env.TE
   if(scenario==='other-uncertainty')await pool.query("UPDATE collaboration_calls SET outcome='dispatch_internal_error' WHERE call_id=$1",[id])
   const receipt={type:'collaboration_dispatch_receipt',session_id:native,seq:5,status:'accepted',collaboration:scenario==='receipt-auth-mismatch'?{...claimed!.authorization,owner_user_id:f.users[1]}:claimed!.authorization}
   const terminal={type:scenario==='nonterminal'?'agent_text':'turn_status',session_id:native,seq:scenario==='terminal-before-receipt'?3:10,turn_status:scenario==='failed'?'failed':'completed',...(scenario==='subagent'?{is_subagent:true}:{}),...(scenario==='nonterminal'?{text:'Still running'}:{})}
-  const persist=async(seq:number,type:string,payload:unknown)=>pool.query(`INSERT INTO event_inbox(user_id,daemon_id,daemon_generation,seq,dedup_key,session_id,event_type,priority_class,status,payload) VALUES($1,$2,77,$3,$4,$5,$6,0,2,$7::jsonb)`,[owner,daemon,seq,'uncertain:'+seq,native,type,JSON.stringify(payload)])
-  if(scenario!=='missing-receipt')await persist(5,receipt.type,receipt)
+  const persist = (seq: number, type: string, payload: unknown, includeTransportReceipt = true) => pool.query(`
+   WITH persisted AS (
+    INSERT INTO event_inbox(user_id,daemon_id,daemon_generation,seq,dedup_key,session_id,event_type,priority_class,status,payload)
+    VALUES($1,$2,77,$3,$4,$5,$6,0,2,$7::jsonb)
+    RETURNING inbox_id,daemon_id,daemon_generation,seq
+   )
+   INSERT INTO event_inbox_receipt(inbox_id,daemon_id,daemon_generation,seq)
+   SELECT inbox_id,daemon_id,daemon_generation,seq FROM persisted WHERE $8::boolean
+  `, [owner, daemon, seq, 'uncertain:'+seq, native, type, JSON.stringify(payload), includeTransportReceipt])
+  if(scenario!=='missing-receipt')await persist(5,receipt.type,receipt,scenario!=='missing-transport-receipt')
   if(scenario==='receipt-pending')await pool.query("UPDATE event_inbox SET status=1 WHERE seq=5")
   if(scenario==='earlier-terminal')await persist(8,'turn_status',{...terminal,seq:8})
   if(scenario!=='forged-terminal')await persist(terminal.seq,terminal.type,terminal)

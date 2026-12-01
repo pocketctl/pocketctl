@@ -443,6 +443,49 @@ describe('inbox worker', () => {
     expect(repository.complete).toHaveBeenCalledTimes(2)
   })
 
+  test.each(['missing', 'failure'])('a pending predecessor heartbeat (%s) cannot revoke its newly claimed successor', async outcome => {
+    const head = row({ payload: { seq: 1, type: 'agent_text', session_id: 'session-1', streaming: true,
+      stream_id: 'stream', turn_id: 'turn', text: 'a', chunk_seq: 1, byte_offset: 1,
+      event_id: 'a', previous_event_id: 'prior' } })
+    const child = row({ inboxId: 2, seq: 2, payload: { ...head.payload, seq: 2, chunk_seq: 2, byte_offset: 2,
+      event_id: 'b', previous_event_id: 'a' } })
+    const releaseHead = deferred<void>(), releaseChild = deferred<void>(), releaseHeartbeat = deferred<void>()
+    const repository = {
+      resetStaleClaims: vi.fn().mockResolvedValue(0), claimBatch: vi.fn().mockResolvedValue([head]),
+      readLiveFollowers: vi.fn().mockResolvedValue([child]), claimLiveSuccessor: vi.fn().mockResolvedValue(child),
+      renewClaims: vi.fn(async () => {
+        await releaseHeartbeat.promise
+        if (outcome === 'failure') throw Error('connection lost')
+        return new Set<number>()
+      }), complete: vi.fn(), reschedule: vi.fn(), deadLetter: vi.fn(),
+    }
+    const materialize = vi.fn(async (input: { inboxId: number }, _hooks: unknown, options: { assertClaim(): Promise<void> }) => {
+      await (input.inboxId === 1 ? releaseHead : releaseChild).promise
+      await options.assertClaim()
+      return { eventId: input.inboxId, deliveries: [] }
+    })
+    const outbox = { complete: vi.fn(async (...args: Parameters<import('../materialization/realtime-outbox.js').RealtimeOutboxWriter['complete']>) => {
+      await args[5]?.({} as never)
+    }) }
+    const timers: (() => void)[] = []
+    const worker = createInboxWorker({ repository, materializer: { materialize } as never,
+      outboxWriter: outbox, workerId: 'worker', shardCount: 1, shardIndex: 0, maxDrainPasses: 1,
+      setTimer: callback => { timers.push(callback); return 1 as never }, clearTimer: vi.fn() })
+    const running = worker.runOnce()
+    await vi.waitFor(() => expect(materialize).toHaveBeenCalledTimes(1))
+    timers[0]()
+    expect(repository.renewClaims).toHaveBeenCalledWith([{ inboxId: 1, attempts: 1 }], 'worker')
+    releaseHead.resolve()
+    await vi.waitFor(() => expect(materialize).toHaveBeenCalledTimes(2))
+    expect(timers).toHaveLength(1)
+    releaseHeartbeat.resolve()
+    await vi.waitFor(() => expect(timers).toHaveLength(2))
+    releaseChild.resolve()
+    await running
+    expect(outbox.complete.mock.calls.map(args => args[0])).toEqual([1, 2])
+    expect(repository.reschedule).not.toHaveBeenCalled()
+  })
+
   test('stops late effects when a heartbeat reports that the worker lost its claim', async () => {
     const effectGate = deferred<void>()
     let heartbeat: (() => void) | undefined

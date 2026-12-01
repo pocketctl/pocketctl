@@ -1,7 +1,9 @@
 // During a rolling upgrade either reviewed producer can schedule the same append work.
+export const SINGLE_WRITE_CAPTURE_SHA256='4ea9378533ee5c6d1a987e080b6003861af94450d5a9bb95230c0f7de467a87b'
 export const APPEND_CAPTURE_SHA256 = [
  '9994082cfa6f1bba3789d62f4483a11946c45b06da0033f3036c52d60b1a4ac2',
  '400e484485bf6b27ea4800732555d325f875be2297093412da94c0dbe2487094',
+ SINGLE_WRITE_CAPTURE_SHA256,
 ]
 
 // Only the migrator can enroll installations. Keep one open accumulator per

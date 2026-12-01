@@ -3,7 +3,7 @@ import {SHARED_GRANT_FUNCTIONS} from './grant-contract.js'
 import {SHARED_SOURCE_PROCESSING_PIN_FUNCTIONS} from './processing-pin-contract.js'
 import {SHARED_SOURCE_COMMIT_FENCE_FUNCTIONS} from './commit-fence-contract.js'
 import {SHARED_INPUT_START_FUNCTIONS} from './input-start-contract.js'
-import {APPEND_CAPTURE_SHA256} from './offline-projection-contract.js'
+import {APPEND_CAPTURE_SHA256,SINGLE_WRITE_CAPTURE_SHA256} from './offline-projection-contract.js'
 import {SHARED_SOURCE_DISTRIBUTION_FUNCTIONS} from './distribution-contract.js'
 import {assertTransportMetadataContract} from '../../sources/transport-state.js'
 import {assertTeamSemanticLegacySchema} from '../../sources/team-semantic-migration.js'
@@ -170,11 +170,19 @@ export async function assertRelayEventAppendCapture(db:Pick<pg.PoolClient,'query
  const row=(await db.query(`SELECT EXISTS(SELECT 1 FROM pg_proc p
    WHERE p.oid=to_regprocedure('shared.capture_memory_relay_events()') AND p.prosecdef
     AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=ANY($1::text[])
+    AND (encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')<>$2 OR EXISTS(
+     SELECT 1 FROM pg_proc h WHERE h.oid=to_regprocedure('shared.mark_memory_source_dirty(text,text,boolean)')
+      AND h.provolatile='v' AND h.prorettype='bigint'::regtype AND h.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+    AND h.prosecdef AND h.proconfig=ARRAY['search_path=pg_catalog, shared']
+      AND encode(sha256(convert_to(h.prosrc,'UTF8')),'hex')='117bf4ce3eb8cc6d6b95794a296a328d92f8d205f415e6663ec6dcdf524c3d6e'
+      AND h.proowner=(SELECT proowner FROM pg_proc WHERE oid=to_regprocedure('shared.mark_memory_source_dirty(text,text)'))
+      AND has_function_privilege(p.proowner,h.oid,'EXECUTE')
+      AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(h.proacl,acldefault('f',h.proowner))) WHERE grantee<>h.proowner)))
     AND NOT EXISTS(SELECT 1 FROM (VALUES ('memory_source_capture_insert',4),('memory_source_capture_update',16)) e(name,kind)
      WHERE NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=to_regclass('public.events') AND t.tgname=e.name
        AND t.tgfoid=p.oid AND t.tgtype=e.kind AND t.tgenabled IN('O','A'))))
    AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('shared.memory_source_work')
-     AND attname='event_append_revision' AND atttypid='int8'::regtype AND NOT attisdropped) AS ready`,[APPEND_CAPTURE_SHA256])).rows[0]
+     AND attname='event_append_revision' AND atttypid='int8'::regtype AND NOT attisdropped) AS ready`,[APPEND_CAPTURE_SHA256,SINGLE_WRITE_CAPTURE_SHA256])).rows[0]
  if(row?.ready!==true)throw Error('relay_event_append_capture_migration_required')
 }
 

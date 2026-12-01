@@ -85,6 +85,12 @@ export const workerClaimedRows = new Counter({
   registers: [registry],
 })
 
+export const workerLiveHandoffs = new Counter({
+  name: 'pocketctl_inbox_worker_live_handoffs_total',
+  help: 'Live successor claims acknowledged by the predecessor completion transaction',
+  registers: [registry],
+})
+
 export const workerDrainPasses = new Histogram({
   name: 'pocketctl_inbox_worker_drain_passes',
   help: 'Productive claim passes per inbox worker drain run',

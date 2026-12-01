@@ -90,6 +90,11 @@ function hasCapability(value: unknown, capability: string): boolean {
   return Array.isArray(value) && value.includes(capability)
 }
 
+const activeNativeCall = `
+  FROM collaboration_calls call JOIN team_agent_offers offer ON offer.offer_id = call.offer_id
+  WHERE call.native_session_id = $1 AND offer.daemon_id = $2 AND offer.owner_user_id = $3
+    AND call.state IN ('dispatched', 'accepted')`
+
 export class TeamDispatchRepository {
   constructor(
     private readonly pool: pg.Pool,
@@ -409,13 +414,18 @@ export class TeamDispatchRepository {
     if (!projectionKind) return null
     const terminal = dispatchTerminalStatus(message) !== null
     const agentText = projectionKind === 'agent_message'
+    const nativeIdentity = [sessionId, daemonId, ownerUserId]
+    if (agentText) {
+      const probe = await this.pool.query<{ found: boolean }>(
+        `SELECT EXISTS (SELECT 1 ${activeNativeCall}) AS found`, nativeIdentity,
+      )
+      if (!probe.rows[0].found) return null
+    }
     return this.transaction(async client => {
       let call = (await client.query(
         `SELECT call.*, offer.owner_user_id, offer.daemon_id, offer.provider
-         FROM collaboration_calls call JOIN team_agent_offers offer ON offer.offer_id = call.offer_id
-         WHERE call.native_session_id = $1 AND offer.daemon_id = $2 AND offer.owner_user_id = $3
-           AND call.state IN ('dispatched', 'accepted')
-         ORDER BY call.dispatched_at DESC LIMIT 1 FOR UPDATE OF call`, [sessionId, daemonId, ownerUserId],
+         ${activeNativeCall}
+         ORDER BY call.dispatched_at DESC LIMIT 1 FOR UPDATE OF call`, nativeIdentity,
       )).rows[0]
       if (!call && terminal && message.type === 'turn_status' && Number.isSafeInteger(daemonGeneration)) {
         // A disconnect is uncertainty about transport, not proof of native

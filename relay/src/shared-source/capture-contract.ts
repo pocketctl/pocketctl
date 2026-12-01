@@ -12,15 +12,31 @@ const metadata=(alias:string)=>`jsonb_build_object(${[
  'body_session_id','body_manifest_id','body_chunk_ordinal','body_activity_epoch','body_owner_user_id',
 ].map(name=>`'${name}',${alias}.${name}`).join(',')})`
 export const RELAY_EVENT_CAPTURE_FUNCTION = `CREATE OR REPLACE FUNCTION shared.capture_memory_relay_events() RETURNS TRIGGER
-  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,shared AS $$ DECLARE r RECORD;new_revision BIGINT;BEGIN
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,shared AS $$ DECLARE r RECORD;BEGIN
    ${SKIP_UNPUBLISHED_STATEMENT}
+   IF TG_OP='UPDATE' THEN
+    IF NOT EXISTS(SELECT 1 FROM capture_new n FULL JOIN capture_old o USING(id)
+      WHERE n.id IS NULL OR o.id IS NULL OR n.effect_status IS DISTINCT FROM 'completed' OR o.effect_status IS DISTINCT FROM 'pending'
+       OR n.body_storage IS DISTINCT FROM 'hot' OR n.owner_retired IS DISTINCT FROM FALSE
+       OR (n.user_id,n.session_id,n.owner_retired,n.event_type,n.created_at,n.source_sequence,n.canonical_payload_hash,n.source_classification,
+           n.source_header_version,n.source_body_change_revision,n.body_storage,n.body_session_id,n.body_manifest_id,n.body_chunk_ordinal,n.body_activity_epoch,n.body_owner_user_id)
+        IS DISTINCT FROM
+          (o.user_id,o.session_id,o.owner_retired,o.event_type,o.created_at,o.source_sequence,o.canonical_payload_hash,o.source_classification,
+           o.source_header_version,o.source_body_change_revision,o.body_storage,o.body_session_id,o.body_manifest_id,o.body_chunk_ordinal,o.body_activity_epoch,o.body_owner_user_id))
+    THEN
+     FOR r IN SELECT DISTINCT (e.user_id::text||':'||e.session_id) COLLATE "C" AS root FROM capture_new e
+       WHERE shared.memory_event_capture_eligible(${eligible('e')})
+        AND NOT EXISTS(SELECT 1 FROM public.sessions s WHERE s.session_id=e.session_id AND s.source='app_review_demo') ORDER BY root
+      LOOP PERFORM shared.mark_memory_source_dirty('relay_event',r.root,TRUE);END LOOP;
+     RETURN NULL;
+    END IF;
+   END IF;
    IF TG_OP='INSERT' THEN
     FOR r IN SELECT DISTINCT (e.user_id::text||':'||e.session_id) COLLATE "C" AS root FROM capture_new e
       WHERE shared.memory_event_capture_eligible(${eligible('e')})
        AND NOT EXISTS(SELECT 1 FROM public.sessions s WHERE s.session_id=e.session_id AND s.source='app_review_demo') ORDER BY root
      LOOP
-      new_revision=shared.mark_memory_source_dirty('relay_event',r.root);
-      UPDATE shared.memory_source_work SET event_append_revision=new_revision WHERE source_kind='relay_event' AND root_key=r.root;
+      PERFORM shared.mark_memory_source_dirty('relay_event',r.root,TRUE);
      END LOOP;
    ELSIF TG_OP='DELETE' THEN
     FOR r IN SELECT DISTINCT (e.user_id::text||':'||e.session_id) COLLATE "C" AS root FROM capture_old e
@@ -52,10 +68,7 @@ export const RELAY_EVENT_CAPTURE_FUNCTION = `CREATE OR REPLACE FUNCTION shared.c
     ) SELECT root,bool_or(dirty) AS dirty,bool_or(storage) AS storage,bool_or(append) AS append FROM changes GROUP BY root ORDER BY root COLLATE "C"
      LOOP
       IF r.dirty THEN
-       new_revision=shared.mark_memory_source_dirty('relay_event',r.root);
-       IF r.append THEN
-        UPDATE shared.memory_source_work SET event_append_revision=new_revision WHERE source_kind='relay_event' AND root_key=r.root;
-       END IF;
+       PERFORM shared.mark_memory_source_dirty('relay_event',r.root,r.append);
       END IF;
       IF r.storage THEN PERFORM shared.mark_memory_source_storage_changed('relay_event',r.root);END IF;
      END LOOP;

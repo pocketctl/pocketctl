@@ -1,3 +1,4 @@
+import { isTinyContinuation } from './live-continuation.js'
 import { buildDedupKey, classifyDaemonEvent, normalizeSessionId } from './event-policy.js'
 import { FairIngressQueue, type EnqueueResult } from './fair-queue.js'
 import type { InboxRepository } from './inbox-repository.js'
@@ -28,15 +29,6 @@ export interface IngressControllerDependencies {
   flushDelayMs?: number;
   chunkFlushDelayMs?: number;
   retryDelayMs?: number;
-}
-
-function isTinyContinuation(payload: Record<string, unknown>): boolean {
-  return payload.type === 'agent_text' && payload.streaming === true
-    && typeof payload.stream_id === 'string' && payload.stream_id.length > 0
-    && typeof payload.chunk_seq === 'number' && payload.chunk_seq > 0
-    && typeof payload.byte_offset === 'number' && payload.byte_offset > 0
-    && typeof payload.text === 'string' && payload.text.length > 0 && Buffer.byteLength(payload.text) <= 256
-    && !payload.final && !payload.replace && !payload.resync && !payload.usage && !payload.message_phase;
 }
 
 export function checkpointKey(daemonId: string, daemonGeneration: number): string {
