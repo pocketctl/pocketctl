@@ -621,6 +621,7 @@ func (c *codexCoordinator) startEventPumpLocked() {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.pumpCancel = cancel
 	projector := newCodexProjection(c.generation)
+	projector.usageHome = c.codexHome
 	c.replaceInteractionsLocked(newCodexInteractions(c.sm, c.generation, c.runtime.Client))
 	interactions := c.interactions
 	client, generation := c.runtime.Client, c.generation
@@ -711,11 +712,14 @@ func (c *codexCoordinator) consumeEventsWithInteractions(ctx context.Context, in
 	for {
 		select {
 		case <-ctx.Done():
+			c.flushPendingUsage(projector, time.Now(), true)
 			return
 		case now := <-ticker.C:
 			c.retryAdmissions(ctx, projector, interactions, now)
+			c.flushPendingUsage(projector, now, false)
 		case message, ok := <-inbound:
 			if !ok {
+				c.flushPendingUsage(projector, time.Now(), true)
 				if ctx.Err() == nil {
 					go c.reconnectClient(projector.generation)
 				}
@@ -1056,6 +1060,16 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 			return
 		}
 	}
+	// A cold rollout can be large. Resolve usage before serializing the live
+	// and historical publishers so another thread can keep hydrating.
+	isUsage := message.Method == "thread/tokenUsage/updated"
+	var events []protocol.DaemonEvent
+	if isUsage {
+		events = projector.Project(message)
+		if !c.admissionGenerationCurrent(projector.generation) {
+			return
+		}
+	}
 	c.projectionMu.Lock()
 	defer c.projectionMu.Unlock()
 	c.observeTurnNotification(message)
@@ -1067,7 +1081,11 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 	if threadID, status, ok := codexThreadStatusNotification(message); ok {
 		c.reconcileActiveTurnStatus(threadID, status)
 	}
-	events := projector.Project(message)
+	if !isUsage {
+		events = projector.Project(message)
+	} else if len(events) == 1 && c.queueUsage(projector, events[0], received) {
+		return
+	}
 	for i := range events {
 		e := &events[i]
 		if e.Type == "user_text" && message.Method == "item/completed" {

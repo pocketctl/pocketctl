@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto'
 import type pg from 'pg'
 import {UsageError,type AuthorizedUsageScope,type UsageRange,type Window} from './contracts.js'
 import {buckets,granularity,rangeWindow} from './range.js'
-import {candidateAuthoritySQL,callSourceSQL,historyWindowsSQL,scopeWindowsSQL} from './history-query.js'
+import {candidateAuthoritySQL,callSourceColumns,callSourceSQL,historyWindowsSQL,scopeWindowsSQL,skillSourceColumns} from './history-query.js'
 import {historyParams} from './token-repository.js'
 
 export function callWindowsSQL(history: boolean): string {
@@ -10,13 +10,18 @@ export function callWindowsSQL(history: boolean): string {
 }
 
 async function readCallRows(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,w:Window,kind:'calls'|'skills',history:boolean) {
+ const columns=kind==='calls'?callSourceColumns:skillSourceColumns
  const dimensions=kind==='calls'?'tool_kind,tool_name,mcp_server':'skill_key,skill_name'
  const outcomes=kind==='calls'?`,
   COALESCE(sum(n) FILTER(WHERE outcome='success' AND has_start),0)::text AS success,
   COALESCE(sum(n) FILTER(WHERE outcome='failure' AND has_start),0)::text AS failure,
   COALESCE(sum(n) FILTER(WHERE outcome='unknown' OR NOT has_start),0)::text AS unknown`:''
  return (await db.query(`
- WITH ${callWindowsSQL(history)}, source_rows AS MATERIALIZED (${callSourceSQL(kind,history)}),
+ WITH ${callWindowsSQL(history)}, source_rows AS MATERIALIZED (
+  SELECT owner_user_id,daemon_id,day,${columns},SUM(n) AS n
+  FROM (${callSourceSQL(kind,history)}) raw
+  GROUP BY owner_user_id,daemon_id,day,${columns}
+ ),
  ${candidateAuthoritySQL('source_rows')}
  SELECT ${dimensions},f.day::text AS date,sum(n)::text AS count${outcomes},
    ARRAY_AGG(DISTINCT a.current_session)

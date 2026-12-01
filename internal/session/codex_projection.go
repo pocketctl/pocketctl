@@ -52,7 +52,9 @@ type codexProjection struct {
 	completedTurn  map[string]struct{}
 	threadStatus   map[string]string
 	threadCwd      map[string]string
+	usageHome      string
 	usageRollouts  map[string]*codexUsageRollout
+	pendingUsage   []codexPendingUsage // owned by the connection's event pump
 	threadRevision map[string]uint64
 	parts          map[string]codexProjectedPart
 	turnDiff       map[string]string
@@ -152,6 +154,18 @@ func (p *codexProjection) ProjectHistorical(in codexapp.Inbound) []protocol.Daem
 }
 
 func (p *codexProjection) project(in codexapp.Inbound, historical bool) (events []protocol.DaemonEvent) {
+	if in.ID != nil { // server requests are handled by the interaction broker.
+		return nil
+	}
+	if in.Method == "thread/tokenUsage/updated" {
+		p.mu.Lock()
+		events = p.projectUsage(in.Params)
+		p.mu.Unlock()
+		if len(events) > 0 {
+			p.resolveUsageModel(&events[0])
+		}
+		return events
+	}
 	defer func() {
 		for i := range events {
 			e := &events[i]
@@ -164,9 +178,6 @@ func (p *codexProjection) project(in codexapp.Inbound, historical bool) (events 
 	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if in.ID != nil { // server requests are handled by the interaction broker.
-		return nil
-	}
 	switch in.Method {
 	case "thread/name/updated":
 		var params struct {
@@ -197,8 +208,6 @@ func (p *codexProjection) project(in codexapp.Inbound, historical bool) (events 
 		return p.projectTextDelta(in.Method, "agent_reasoning", in.Params)
 	case "item/commandExecution/outputDelta":
 		return p.projectOutputDelta(in.Params)
-	case "thread/tokenUsage/updated":
-		return p.projectUsage(in.Params)
 	default:
 		return nil
 	}
@@ -218,8 +227,8 @@ func (p *codexProjection) projectThreadStarted(raw json.RawMessage) []protocol.D
 		return nil
 	}
 	if path := params.Thread.Path; path != "" {
-		if prior := p.usageRollouts[params.Thread.ID]; prior == nil || prior.path != path {
-			p.usageRollouts[params.Thread.ID] = &codexUsageRollout{path: path}
+		if prior := p.usageRollouts[params.Thread.ID]; prior == nil || prior.hint != path {
+			p.usageRollouts[params.Thread.ID] = &codexUsageRollout{hint: path}
 		}
 	}
 	if params.Thread.Cwd != "" {
@@ -786,8 +795,7 @@ func (p *codexProjection) projectUsage(raw json.RawMessage) []protocol.DaemonEve
 			TotalTokens:     params.TokenUsage.Last.TotalTokens,
 		},
 	}
-	model := p.usageRollouts[params.ThreadID].modelForTurn(params.ThreadID, params.TurnID)
-	usageEvent.UsageMeta = usageanalytics.Metadata("codex-managed", "", "", "", model, "includes_cache", 0)
+	usageEvent.UsageMeta = usageanalytics.Metadata("codex-managed", "", "", "", "", "includes_cache", 0)
 	stampTurnIdentity(&usageEvent, params.ThreadID, params.TurnID, "")
 	return []protocol.DaemonEvent{usageEvent}
 }
