@@ -199,7 +199,7 @@ describe('Team Agent evidence', () => {
 
     expect(candidateForProvider({
       daemon_id: 'd5', hostname: 'five', status: 'online', agents: [{ type: 'codex', manageable: true }],
-      collaboration_capabilities: ['team_collaboration_dispatch_v1', 'team_collaboration_context_v1'],
+      collaboration_capabilities: ['team_collaboration_dispatch_v1', 'team_collaboration_context_v1','team_codex_context_idle_v1'],
     }, 'codex', 'ctm_a')).toMatchObject({ managed_callable: true, dispatch_supported: true, availability: 'online' })
   })
 })

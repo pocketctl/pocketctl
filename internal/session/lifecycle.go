@@ -227,7 +227,8 @@ func (sm *SessionManager) CreateSession(ctx context.Context, config protocol.Ses
 	// session without trusting a model-supplied identifier.
 	extraEnv := []string{"POCKETCTL_SESSION_ID=" + sessionID}
 	caps := adapter.Capabilities(config.Agent)
-	if caps.SupportsApprovalHook && sm.approvalEnabled && sm.approvals != nil {
+	// Team print sessions attach the hook to each actual CLI invocation.
+	if !config.ClaudePrintSession && caps.SupportsApprovalHook && sm.approvalEnabled && sm.approvals != nil {
 		if err := approval.EnsureHooks(resolvedCwd, sm.pocketctlPath); err != nil {
 			needsApprovalLoop := config.Permission == nil ||
 				(config.Permission.Agent == adapter.AgentClaude &&
@@ -983,8 +984,10 @@ func (sm *SessionManager) KillSession(sessionID string) error {
 	sm.mu.Lock()
 	ps, ok := sm.sessions[sessionID]
 	cwd := ""
+	projectHook := false
 	if ok {
 		cwd = ps.Cwd
+		projectHook = !ps.ClaudePrintSession
 	}
 	sm.mu.Unlock()
 	if !ok {
@@ -1067,7 +1070,7 @@ func (sm *SessionManager) KillSession(sessionID string) error {
 			ps.Status = protocol.StatusKilled
 			ps.LastActivityAt = time.Now()
 			sm.mu.Unlock()
-			if cwd != "" {
+			if cwd != "" && projectHook {
 				_ = approval.RemoveHooks(cwd)
 			}
 			// Scheme A/C: release cwd registry + file locks on forced kill.
@@ -1078,7 +1081,7 @@ func (sm *SessionManager) KillSession(sessionID string) error {
 			return nil
 		}
 	}
-	if cwd != "" {
+	if cwd != "" && projectHook {
 		_ = approval.RemoveHooks(cwd)
 	}
 	// Scheme A/C: even on graceful kill, release the cwd slot and file locks.

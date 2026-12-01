@@ -15,12 +15,14 @@
     <p v-if="execution.runtime">{{ copyText('暂停或取消只影响后续预留。已经发出的调用继续运行。') }}</p>
     <p v-if="!execution.execution_enabled">{{ copyText('服务端未开放新步骤执行；仍可查阅已有记录。') }}</p>
     <p v-if="execution.scheduler.last_error_code">{{ copyText('调度待处理：{0}', [taskDiagnosticLabel(execution.scheduler.last_error_code)]) }}</p>
-    <TeamTaskPlanControls :task-id="taskId" :current-user-id="currentUserId" :available="available && !revoked" :execution="execution" :plan="plan" :draft="newDraft||undefined" :members="members" :offers="management?.display_offers" @changed="operationChanged" @revoked="clear(); revoked=true; emit('revoked')" />
+    <TeamTaskPlanControls ref="controls" :task-id="taskId" :current-user-id="currentUserId" :available="available && !revoked" :execution="execution" :plan="plan" :draft="newDraft||undefined" :members="members" :offers="management?.display_offers" @changed="operationChanged" @revoked="clear(); revoked=true; emit('revoked')" />
     <article v-for="step in plan.plan.steps" :key="step.step_id" class="step">
      <header><h4>{{ step.title }}</h4><span class="step-state">{{ taskStepLabel(latest(step.step_id)?.state) }}</span></header><p>{{ step.required?copyText('必需步骤'):copyText('可选步骤') }} · {{ step.depends_on.length?copyText('依赖：{0}', [step.depends_on.map(title).join('、')]):copyText('无前置依赖') }}</p>
      <details><summary>{{ copyText('目标与验收') }}</summary><dl><dt>{{ copyText('任务目标') }}</dt><dd>{{ step.instruction }}</dd><dt>{{ copyText('验收标准') }}</dt><dd>{{ step.acceptance }}</dd></dl></details>
      <p v-if="latest(step.step_id)?.call_state">{{ copyText('原调用：{0} · 步骤状态可能稍后同步', [callLabel(latest(step.step_id)?.call_state)]) }}</p>
-     <div class="task-tools" v-for="attempt in execution.attempts.filter(a=>a.step_id===step.step_id)" :key="attempt.attempt_id"><button class="btn" @click="selected=attempt.attempt_id; page='delivery'">{{ copyText('第 {0} 次 · 查看步骤交付', [attempt.attempt_no]) }}</button><button :key="attempt.attempt_id" class="btn" :aria-pressed="selected===attempt.attempt_id" :disabled="contextLoading" @click="select(attempt.attempt_id)">{{ copyText('第 {0} 次 · {1} · 查看上下文', [attempt.attempt_no, taskStepLabel(attempt.state)]) }}</button></div>
+     <div class="task-tools" v-for="attempt in execution.attempts.filter(a=>a.step_id===step.step_id)" :key="attempt.attempt_id"><button class="btn" @click="selected=attempt.attempt_id; page='delivery'">{{ copyText('第 {0} 次 · 查看步骤交付', [attempt.attempt_no]) }}</button><button :key="attempt.attempt_id" class="btn" :aria-pressed="selected===attempt.attempt_id" :disabled="contextLoading" @click="select(attempt.attempt_id)">{{ copyText('第 {0} 次 · {1} · 查看上下文', [attempt.attempt_no, taskStepLabel(attempt.state)]) }}</button>
+      <TeamCodeAttemptReceipt v-if="attempt.code_workspace" :attempt="attempt" :workspace="attempt.code_workspace" :title="title" :can-select="canSelectInput" @select="id=>controls?.selectInput(id)" />
+     </div>
     </article>
    </template>
    <button class="btn" @click="page='budget'">{{ copyText('查看执行预算') }}</button>
@@ -44,15 +46,18 @@ import type { DeliveryManagement } from '../../types/teamDelivery'
 import { getDeliveryManagement } from '../../services/teamDeliveryClient'
 import { TeamApiError } from '../../services/teamClient'
 import { getTaskContext, getTaskPlan, getTaskPlanExecution } from '../../services/teamPlanClient'
-import { taskDiagnosticLabel as taskDiagnosticLabelSource, taskStepLabel as taskStepLabelSource, type TaskContext, type TaskPlanExecution, type TaskPlanSnapshot } from '../../types/teamPlan'
+import { canCreateTaskStepVersion, taskDiagnosticLabel as taskDiagnosticLabelSource, taskStepLabel as taskStepLabelSource, type TaskContext, type TaskPlanExecution, type TaskPlanSnapshot } from '../../types/teamPlan'
 const taskDiagnosticLabel = (...args: Parameters<typeof taskDiagnosticLabelSource>) => copyText(taskDiagnosticLabelSource(...args))
 const taskStepLabel = (...args: Parameters<typeof taskStepLabelSource>) => copyText(taskStepLabelSource(...args))
 import TeamTaskDeliveryPanel from './TeamTaskDeliveryPanel.vue'
 import TeamTaskPlanEditor from './TeamTaskPlanEditor.vue'
+import TeamCodeAttemptReceipt from './TeamCodeAttemptReceipt.vue'
 import TeamTaskPlanControls from './TeamTaskPlanControls.vue'
 import TeamTaskBudget from './TeamTaskBudget.vue'
 import TeamTaskRecovery from './TeamTaskRecovery.vue'
 
+const controls=ref<InstanceType<typeof TeamTaskPlanControls>|null>(null)
+function canSelectInput(id:string) {return !!execution.value && canCreateTaskStepVersion(execution.value,id)}
 const { t } = useLocale()
 const props=defineProps<{taskId:string;currentUserId:number;available:boolean;members?:TeamMember[]}>()
 const emit=defineEmits<{revoked:[]}>()

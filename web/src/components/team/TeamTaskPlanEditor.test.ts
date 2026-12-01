@@ -49,3 +49,15 @@ test('locked check IDs preserve whitespace exactly while editing another step',a
  await w.get('form').trigger('submit');await w.get('form').trigger('submit');await flushPromises()
  expect(commands.submit.mock.calls[0][0].input.steps[0]).toEqual(locked)
 })
+test('reselects an expired workspace explicitly and keeps the narrower step paths and tools', async () => {
+ const old = { kind:'merge', repository:'service', base_sha:'a'.repeat(40), grant_revision:'b'.repeat(64), paths:['api/v1'], tools:['git'] }
+ const grant = {...old, grant_revision:'c'.repeat(64), paths:['api'], tools:['git','test']}
+ api.getTaskPlan.mockResolvedValue({task_id:'task',revision:1,writes_enabled:true,plan:{team_session_id:'session',steps:[{...step,code:old}]}})
+ api.getTaskPlanEditingOptions.mockResolvedValue({...choices,sessions:[{...choices.sessions[0],code_workspaces_by_offer:{offer:[grant]}}]})
+ const w=await render();await click(w,'编辑计划草稿')
+ expect(w.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+ await w.get('select[aria-label="执行工作区授权"]').setValue(grant.grant_revision)
+ expect(w.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
+ await w.get('form').trigger('submit');await w.get('form').trigger('submit');await flushPromises()
+ expect(commands.submit.mock.calls[0][0].input.steps[0].code).toEqual({...old,grant_revision:grant.grant_revision})
+})

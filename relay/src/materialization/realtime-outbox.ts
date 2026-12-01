@@ -56,6 +56,8 @@ function toOutboxRow(row: Record<string, unknown>): RealtimeOutboxRow {
   }
 }
 
+class SuccessorHandoffError extends Error {}
+
 export class RealtimeOutboxWriter {
   constructor(private readonly pool: pg.Pool) {}
 
@@ -87,12 +89,25 @@ export class RealtimeOutboxWriter {
     deliveries: MaterializedDelivery[],
     workerId: string,
     attempts: number,
+    afterCompletion?: (client: pg.PoolClient) => Promise<void>,
   ): Promise<void> {
-    const durableDeliveries = deliveries.map((delivery) => ({
-      ...delivery,
-      inboxId,
-    }))
+    const durableDeliveries = deliveries.map(delivery => ({ ...delivery, inboxId }))
+    try {
+      await this.completeTransaction(inboxId, eventId, durableDeliveries, workerId, attempts, afterCompletion)
+    } catch (error) {
+      if (!(error instanceof SuccessorHandoffError)) throw error
+      // The callback failed before COMMIT. Retry the same predecessor fence
+      // without a handoff. Materialization and its post-commit effects already ran.
+      await this.completeTransaction(inboxId, eventId, durableDeliveries, workerId, attempts)
+    }
+  }
+
+  private async completeTransaction(
+    inboxId: number, eventId: number | null, durableDeliveries: DurableDelivery[], workerId: string,
+    attempts: number, afterCompletion?: (client: pg.PoolClient) => Promise<void>,
+  ): Promise<void> {
     const client = await this.pool.connect()
+    let discardClient = false
     try {
       await client.query('BEGIN')
       const completed = await client.query(
@@ -112,16 +127,23 @@ export class RealtimeOutboxWriter {
       if (completed.rowCount !== 1) throw new LostClaimError(inboxId)
       await this.enqueue(client, durableDeliveries)
       await client.query(`SELECT pg_notify('pocketctl_realtime', $1)`, [String(inboxId)])
+      if (afterCompletion) {
+        try {
+          await afterCompletion(client)
+        } catch (cause) {
+          throw new SuccessorHandoffError('live successor handoff failed', { cause })
+        }
+      }
       await client.query('COMMIT')
     } catch (error) {
       try {
         await client.query('ROLLBACK')
       } catch {
-        // Preserve the transaction failure.
+        discardClient = true
       }
       throw error
     } finally {
-      client.release()
+      client.release(discardClient || undefined)
     }
   }
   /** Called only inside the locked prefix materialization transaction. */

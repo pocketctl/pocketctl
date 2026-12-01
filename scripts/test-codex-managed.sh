@@ -4,6 +4,67 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+run_ios_tests() {
+  if [[ -d ios ]] && command -v swift >/dev/null 2>&1 && command -v swiftc >/dev/null 2>&1; then
+    echo "[Codex/3] iOS Codex and generic session source-regression tests"
+    for test_file in ios/Tests/Codex*RegressionTests.swift; do
+      swift "$test_file"
+    done
+
+    swift ios/Tests/SessionComposerRegressionTests.swift
+    (
+      swift_test_dir="$(mktemp -d)"
+      trap 'rm -rf "$swift_test_dir"' EXIT
+      swiftc \
+        ios/Pocketctl/Models/AgentPlan.swift \
+        ios/Tests/AgentPlanRegressionTests.swift \
+        -o "$swift_test_dir/AgentPlanRegressionTests"
+      "$swift_test_dir/AgentPlanRegressionTests"
+      swiftc \
+        ios/Pocketctl/Models/AgentFileChange.swift \
+        ios/Pocketctl/Models/ChatMessage.swift \
+        ios/Pocketctl/Models/AgentPlan.swift \
+        ios/Pocketctl/Models/AgentPermissionConfig.swift \
+        ios/Pocketctl/Models/OpenCodeInteraction.swift \
+        ios/Pocketctl/Models/Session.swift \
+        ios/Pocketctl/Models/SubAgent.swift \
+        ios/Pocketctl/Models/User.swift \
+        ios/Pocketctl/Models/WebSocketEvent.swift \
+        ios/Pocketctl/Utils/L10n.swift \
+        ios/Pocketctl/Utils/SessionReplyProjection.swift \
+        ios/Pocketctl/Utils/SessionEventPolicy.swift \
+        ios/Pocketctl/Utils/UnifiedDiffParser.swift \
+        ios/Tests/SessionEventRegressionTests.swift \
+        -o "$swift_test_dir/SessionEventRegressionTests"
+      "$swift_test_dir/SessionEventRegressionTests"
+      swiftc -D POCKETCTL_REAL_SESSION_MODELS \
+        ios/Pocketctl/Models/AgentFileChange.swift \
+        ios/Pocketctl/Models/ChatMessage.swift \
+        ios/Pocketctl/Models/AgentPlan.swift \
+        ios/Pocketctl/Models/AgentPermissionConfig.swift \
+        ios/Pocketctl/Models/OpenCodeInteraction.swift \
+        ios/Pocketctl/Models/Session.swift \
+        ios/Pocketctl/Models/SubAgent.swift \
+        ios/Pocketctl/Models/User.swift \
+        ios/Pocketctl/Models/WebSocketEvent.swift \
+        ios/Pocketctl/Utils/L10n.swift \
+        ios/Pocketctl/Utils/SessionReplyProjection.swift \
+        ios/Pocketctl/Utils/UnifiedDiffParser.swift \
+        ios/Pocketctl/Utils/SessionEventPolicy.swift \
+        ios/Tests/AgentFileChangeRegressionTests.swift \
+        -o "$swift_test_dir/AgentFileChangeRegressionTests"
+      "$swift_test_dir/AgentFileChangeRegressionTests"
+    )
+  else
+    echo "[Codex/3] SKIP iOS source-regression tests: iOS source or swift/swiftc is unavailable"
+  fi
+}
+
+if [[ "${1:-}" == --ios-only ]]; then
+  run_ios_tests
+  exit
+fi
+
 echo "[Codex/1] Go launcher, app-server, lifecycle, interaction and E2E race tests"
 go test -race -p 1 \
   ./internal/agentcontrol \
@@ -31,59 +92,7 @@ echo "[Codex/2] Web managed composer, interaction projection and cards"
     src/components/messages/__tests__/FileChangeBottomSheet.test.ts
 )
 
-if [[ -d ios ]] && command -v swift >/dev/null 2>&1 && command -v swiftc >/dev/null 2>&1; then
-  echo "[Codex/3] iOS Codex and generic session source-regression tests"
-  for test_file in ios/Tests/Codex*RegressionTests.swift; do
-    swift "$test_file"
-  done
-
-  swift ios/Tests/SessionComposerRegressionTests.swift
-  (
-    swift_test_dir="$(mktemp -d)"
-    trap 'rm -rf "$swift_test_dir"' EXIT
-    swiftc \
-      ios/Pocketctl/Models/AgentPlan.swift \
-      ios/Tests/AgentPlanRegressionTests.swift \
-      -o "$swift_test_dir/AgentPlanRegressionTests"
-    "$swift_test_dir/AgentPlanRegressionTests"
-    swiftc \
-      ios/Pocketctl/Models/AgentFileChange.swift \
-      ios/Pocketctl/Models/ChatMessage.swift \
-      ios/Pocketctl/Models/AgentPlan.swift \
-      ios/Pocketctl/Models/AgentPermissionConfig.swift \
-      ios/Pocketctl/Models/OpenCodeInteraction.swift \
-      ios/Pocketctl/Models/Session.swift \
-      ios/Pocketctl/Models/SubAgent.swift \
-      ios/Pocketctl/Models/User.swift \
-      ios/Pocketctl/Models/WebSocketEvent.swift \
-      ios/Pocketctl/Utils/L10n.swift \
-      ios/Pocketctl/Utils/SessionReplyProjection.swift \
-      ios/Pocketctl/Utils/SessionEventPolicy.swift \
-      ios/Pocketctl/Utils/UnifiedDiffParser.swift \
-      ios/Tests/SessionEventRegressionTests.swift \
-      -o "$swift_test_dir/SessionEventRegressionTests"
-    "$swift_test_dir/SessionEventRegressionTests"
-    swiftc -D POCKETCTL_REAL_SESSION_MODELS \
-      ios/Pocketctl/Models/AgentFileChange.swift \
-      ios/Pocketctl/Models/ChatMessage.swift \
-      ios/Pocketctl/Models/AgentPlan.swift \
-      ios/Pocketctl/Models/AgentPermissionConfig.swift \
-      ios/Pocketctl/Models/OpenCodeInteraction.swift \
-      ios/Pocketctl/Models/Session.swift \
-      ios/Pocketctl/Models/SubAgent.swift \
-      ios/Pocketctl/Models/User.swift \
-      ios/Pocketctl/Models/WebSocketEvent.swift \
-      ios/Pocketctl/Utils/L10n.swift \
-      ios/Pocketctl/Utils/SessionReplyProjection.swift \
-      ios/Pocketctl/Utils/UnifiedDiffParser.swift \
-      ios/Pocketctl/Utils/SessionEventPolicy.swift \
-      ios/Tests/AgentFileChangeRegressionTests.swift \
-      -o "$swift_test_dir/AgentFileChangeRegressionTests"
-    "$swift_test_dir/AgentFileChangeRegressionTests"
-  )
-else
-  echo "[Codex/3] SKIP iOS source-regression tests: iOS source or swift/swiftc is unavailable"
-fi
+run_ios_tests
 
 if [[ "${POCKETCTL_RELEASE_GATE:-0}" == "1" ]]; then
   echo "[Codex/4] Full Relay and Web tests/builds"

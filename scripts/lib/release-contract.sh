@@ -209,6 +209,26 @@ wait_for_github_master_gate() {
   release_contract_error "timed out waiting ${timeout_seconds}s for GitHub master gate on $commit_sha"
 }
 
+# Cross-run downloads must name a successful build of this repo's public master.
+require_master_build_artifacts() (
+  set -euo pipefail
+  local repo="$1" run="$2" sha="$3" version="$4"
+  [[ "$run" =~ ^[1-9][0-9]*$ ]] || return 1
+  require_full_git_sha "$sha" || return 1
+  require_release_version "$version" || return 1
+  local api="repos/$repo/actions/runs/$run"
+  gh api "$api" | jq -e --arg sha "$sha" --arg repo "$repo" '
+    .path == ".github/workflows/release.yml" and .head_branch == "master"
+    and .head_sha == $sha and .head_repository.full_name == $repo
+    and (.event == "push" or .event == "workflow_dispatch")
+    and .status == "completed" and .conclusion == "success"' >/dev/null || return 1
+  gh api --paginate --slurp "$api/artifacts" | jq -e --arg prefix "gate-$version-$sha-pocketctl_" '
+    [.[].artifacts[]] as $assets |
+    all($assets[]; .expired == false and .size_in_bytes > 0) and
+    ([$assets[].name] | sort) ==
+      (["darwin_amd64","darwin_arm64","linux_amd64","linux_arm64"] | map($prefix + .) | sort)' >/dev/null
+)
+
 # Dispatch a new release-candidate run for one exact public master commit and
 # wait for that newly created run. Pre-existing successful runs are excluded so
 # each release attempt has an auditable, fresh acceptance result.
@@ -216,8 +236,15 @@ wait_for_github_release_candidate() (
   local repo="$1"
   local commit_sha="$2"
   local version="$3"
-  local timeout_seconds="${4:-1800}"
-  local workflow="${5:-release-candidate.yml}"
+  shift 3
+  local master_run_id=""
+  if [[ "${1:-}" == --master-run ]]; then
+    master_run_id="${2:-}"
+    [[ "$master_run_id" =~ ^[1-9][0-9]*$ ]] || { release_contract_error "invalid master run ID"; return 1; }
+    shift 2
+  fi
+  local timeout_seconds="${1:-1800}"
+  local workflow="${2:-release-candidate.yml}"
   local expected_title="Release candidate $version @ $commit_sha"
   local deadline=$(( $(date +%s) + timeout_seconds ))
   local existing_runs run_rows run_id status conclusion display_title head_sha
@@ -234,6 +261,9 @@ wait_for_github_release_candidate() (
     return 1
   }
 
+  if [[ -z "$master_run_id" ]]; then
+    master_run_id=$(wait_for_github_master_gate "$repo" "$commit_sha") || return 1
+  fi
   existing_runs=$(mktemp)
   trap 'rm -f "$existing_runs"' EXIT
   gh run list \
@@ -247,7 +277,8 @@ wait_for_github_release_candidate() (
     --repo "$repo" \
     --ref master \
     -f "candidate_sha=$commit_sha" \
-    -f "version=$version" || return 1
+    -f "version=$version" \
+    -f "master_run_id=$master_run_id" || return 1
 
   while (( $(date +%s) < deadline )); do
     run_rows=$(gh run list \

@@ -2,9 +2,10 @@ import { TRUSTED_EVIDENCE_COLUMNS } from './evidence-service.js'
 import { deliveryFailureCode } from './delivery-diagnostics.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type pg from 'pg'
+import type { FrozenPlanInput } from './plan-inputs.js'
 import { requireTeamAccess } from './access.js'
 import { TeamRepositoryError } from './repository.js'
-import { requireDeliverySource } from './delivery-source.js'
+import { deliveryNativeBindingMatches, requireDeliverySource } from './delivery-source.js'
 import { TeamMemorySourceProjector, type TeamMemorySourceProjectorLike } from './memory-source-projector.js'
 import { artifactDigest, boundedText, DELIVERY_LIMITS, stableDigest, validateAcceptance, validateMutation, validateReviewPolicy, validateSubmission,
   type AcceptanceInput, type ArtifactManifest, type DeliveryMutation, type PrepareSubmission, type SubmissionEvidence, type TaskReviewPolicy } from './delivery-contract.js'
@@ -34,7 +35,7 @@ export async function requireTaskDeliveryComplete(db: DB, taskId: string): Promi
   const row = (await db.query<{ allowed: boolean }>('SELECT team_task_delivery_complete($1) AS allowed', [taskId])).rows[0]
   if (row?.allowed) return
   // Diagnose only current delivery heads; historical and unrelated optional files do not block completion.
-  const revoked = (await db.query<{ revoked: boolean }>(`WITH current_submissions AS (
+  const diagnostic = (await db.query<{ revoked: boolean; planned: boolean }>(`WITH current_submissions AS (
     SELECT h.latest_submission_id AS submission_id, h.spec_revision FROM team_task_delivery_heads h
     WHERE h.task_id=$1 AND NOT EXISTS(SELECT 1 FROM team_task_plan_runtime WHERE task_id=$1)
     UNION ALL
@@ -52,9 +53,11 @@ export async function requireTaskDeliveryComplete(db: DB, taskId: string): Promi
     JOIN team_artifact_revocations r ON r.submission_id=s.submission_id AND r.artifact_id=artifact->>'id'
     WHERE (artifact->>'required')::boolean OR EXISTS(SELECT 1 FROM jsonb_array_elements(s.evidence) e
       WHERE e->>'artifact_id'=artifact->>'id' AND p.required_checks ? (e->>'check_id'))
-  ) AS revoked`, [taskId])).rows[0]?.revoked
-  throw new TeamRepositoryError('acceptance_required', revoked
-    ? '当前交付的必需附件或验收证据已撤销，无法完成任务。请重新提交有效附件并完成验收；历史验收记录仍保留。'
+  ) AS revoked, EXISTS(SELECT 1 FROM team_task_plan_runtime WHERE task_id=$1) AS planned`, [taskId])).rows[0]
+  if (diagnostic?.revoked) throw new TeamRepositoryError('acceptance_required',
+    '当前交付的必需附件或验收证据已撤销，无法完成任务。请重新提交有效附件并完成验收；历史验收记录仍保留。')
+  throw new TeamRepositoryError('acceptance_required', diagnostic?.planned
+    ? '请确认必需步骤及其上游交付已验收，附件和证据可用。若上游已更新，请按依赖顺序为仍引用旧交付的步骤生成新版本并验收。'
     : '当前交付尚未满足完成条件，请确认当前版本已验收通过且必需附件和证据可用。')
 }
 
@@ -249,7 +252,8 @@ export class TeamDeliveryService {
           JOIN users u ON u.id=o.owner_user_id AND u.team_enabled
           JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id AND d.status='online'
           WHERE b.team_session_id=s.team_session_id AND b.state='active'
-            AND d.collaboration_capabilities @> '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]'::jsonb),'[]') AS offer_ids
+            AND d.collaboration_capabilities @> '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]'::jsonb
+            AND (o.provider <> 'codex' OR d.collaboration_capabilities ?| array['team_codex_context_fresh_v1','team_codex_context_idle_v1'])),'[]') AS offer_ids
         FROM collaboration_sessions s JOIN collaboration_session_participants p ON p.team_session_id=s.team_session_id
         WHERE s.team_id=$1 AND s.state='active' AND p.user_id=$2 AND p.state='active'
         ORDER BY s.created_at DESC,s.team_session_id`, [task.team_id, actor])).rows
@@ -286,7 +290,7 @@ export class TeamDeliveryService {
         SELECT h.task_id,h.spec_revision,h.revision,h.latest_submission_id,h.attempt_id,a.call_id FROM team_step_delivery_heads h
           JOIN team_task_step_attempts a ON a.attempt_id=h.attempt_id AND a.task_id=h.task_id
           WHERE $4 AND a.state IN ('reserved','dispatched','running','awaiting_review')
-      ) SELECT c.call_id,c.task_id,c.team_session_id,c.operation,c.native_session_id,c.code_workspace,h.attempt_id,
+      ) SELECT c.call_id,c.task_id,c.team_session_id,c.operation,c.native_session_id,c.code_workspace,c.codex_fresh_thread,c.previous_native_session_id,h.attempt_id,
         c.binding_id,c.binding_revision,c.offer_id,c.offer_revision,o.provider,o.team_id,
         f.spec_revision,h.revision,h.latest_submission_id,p.primary_offer_id,COALESCE(x.revision,0) AS export_revision
       FROM collaboration_calls c
@@ -303,7 +307,7 @@ export class TeamDeliveryService {
         AND o.owner_user_id=$2 AND o.daemon_id=$1 AND o.state='active' AND o.revision=c.offer_revision
       JOIN collaboration_session_agent_bindings b ON b.binding_id=c.binding_id AND b.team_session_id=c.team_session_id
         AND b.offer_id=c.offer_id AND b.owner_user_id=$2 AND b.state='active' AND b.revision=c.binding_revision
-        AND (c.code_workspace IS NOT NULL OR b.native_session_id=c.native_session_id)
+        AND (c.code_workspace IS NOT NULL OR ${deliveryNativeBindingMatches})
       JOIN collaboration_team_memberships m ON m.team_id=team.team_id AND m.user_id=$2 AND m.state='active' AND m.role<>'viewer'
       WHERE c.state='completed' AND c.native_session_id IS NOT NULL AND c.operation IN ('create','message')
         AND NOT EXISTS(SELECT 1 FROM deleted_sessions gone WHERE gone.session_id=c.native_session_id)
@@ -323,6 +327,7 @@ export class TeamDeliveryService {
         latest_submission_id: row.latest_submission_id, delivery_role: row.primary_offer_id === row.offer_id ? 'primary' : 'contribution',
         authorization: {
           protocol_version: 1, operation: row.operation, call_id: row.call_id, team_session_id: row.team_session_id,
+          ...(row.codex_fresh_thread ? { codex_fresh_thread: true, ...(row.previous_native_session_id ? { previous_native_session_id: row.previous_native_session_id } : {}) } : {}),
           binding_id: row.binding_id, binding_revision: Number(row.binding_revision), offer_id: row.offer_id,
           offer_revision: Number(row.offer_revision), owner_user_id: actor, daemon_id: daemonId,
           delivery: { ...(row.code_workspace?{code:row.code_workspace}:{}),task_id: row.task_id, spec_revision: Number(row.spec_revision), ...(row.attempt_id ? { attempt_id: row.attempt_id } : {}) },
@@ -332,7 +337,7 @@ export class TeamDeliveryService {
     }
   }
   async reportExportStatus(taskId: string, actor: number, daemonId: string, callId: string, input: { expected_revision: number; phase: string; error_code: string }) {
-    const codes = ['manifest_unavailable','manifest_invalid','artifact_too_large','artifact_unavailable','source_changed','transport_unavailable','authorization_changed','revision_conflict','quota_exceeded','retry_pending']
+    const codes = ['manifest_unavailable','manifest_invalid','artifact_too_large','artifact_unavailable','code_changes_uncommitted','code_path_outside_grant','source_changed','transport_unavailable','authorization_changed','revision_conflict','quota_exceeded','retry_pending']
     if (!Number.isSafeInteger(input.expected_revision) || input.expected_revision < 0 ||
       !['waiting_for_files','publication_pending','blocked'].includes(input.phase) || !codes.includes(input.error_code)) {
       throw new TeamRepositoryError('invalid_request', 'invalid export diagnostic')
@@ -340,8 +345,8 @@ export class TeamDeliveryService {
     return this.transaction(async client => {
       const task = await this.task(client,taskId,actor,true)
       await this.requireCallScope(client, taskId, callId)
-      const source = (await client.query(`SELECT c.call_id,c.state,c.native_session_id,c.binding_revision,c.offer_revision,
-          b.revision AS current_binding_revision,b.native_session_id AS current_native_session_id,b.state AS binding_state,
+      const source = (await client.query(`SELECT c.call_id,c.state,c.native_session_id,c.code_workspace,c.binding_revision,c.offer_revision,
+          b.revision AS current_binding_revision,${deliveryNativeBindingMatches} AS native_binding_matches,b.state AS binding_state,
           o.revision AS current_offer_revision,o.state AS offer_state,f.spec_revision
         FROM collaboration_calls c JOIN team_agent_offers o ON o.offer_id=c.offer_id AND o.team_id=$5
         JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id
@@ -361,7 +366,8 @@ export class TeamDeliveryService {
       this.editable(task)
       await this.requireActiveAttempt(client, taskId, 'export_status')
       const head = await this.head(client,taskId)
-      if (source.state !== 'completed' || !source.native_session_id || source.native_session_id !== source.current_native_session_id ||
+      const isolatedCode = this.options.attemptId && source.code_workspace
+      if (source.state !== 'completed' || !source.native_session_id || (!isolatedCode && !source.native_binding_matches) ||
           source.binding_state !== 'active' || source.offer_state !== 'active' || Number(source.binding_revision) !== Number(source.current_binding_revision) ||
           Number(source.offer_revision) !== Number(source.current_offer_revision) || Number(source.spec_revision) !== Number(head.spec_revision)) {
         throw new TeamRepositoryError('invalid_state','source no longer eligible for export')
@@ -487,6 +493,17 @@ export class TeamDeliveryService {
         const bundle=rows.find(f=>f.artifact_id==='team-code-bundle'), data=rows.find(f=>f.artifact_id==='team-code-manifest')
         let m
         try{m=JSON.parse(data.content_bytes.toString('utf8'))}catch{throw new TeamRepositoryError('artifact_integrity','代码清单无效')}
+        if ((source.code_workspace.kind === 'develop' && source.code_workspace.upstream?.length) || m?.prepared_sha !== undefined || m?.code_inputs !== undefined) {
+          const attempt = (await client.query('SELECT frozen_inputs FROM team_task_step_attempts WHERE task_id=$1 AND attempt_id=$2 AND call_id=$3',
+            [taskId, this.options.attemptId, source.call_id])).rows[0]
+          const inputs = ((attempt?.frozen_inputs ?? []) as FrozenPlanInput[]).filter(input => input.code)
+            .map(({step_id, attempt_id, submission_id, code_revision}) => ({step_id, attempt_id, submission_id, code_revision}))
+          if (inputs.length || m?.code_inputs !== undefined || m?.prepared_sha !== undefined) {
+            if (source.code_workspace.kind !== 'develop' || !inputs.length || !Array.isArray(m?.code_inputs) || stableDigest(m.code_inputs) !== stableDigest(inputs)
+              || typeof m.prepared_sha !== 'string' || !/^[0-9a-f]{40}$/.test(m.prepared_sha) || m.prepared_sha === m.head_sha
+              || (inputs.length === 1 && inputs[0].code_revision !== m.prepared_sha)) throw new TeamRepositoryError('artifact_integrity','开发提交与冻结的代码输入不一致')
+          }
+        }
         const headerEnd=bundle.content_bytes.indexOf(Buffer.from('\n\n'))
         const header=headerEnd>0 && headerEnd<32768 ? bundle.content_bytes.subarray(0,headerEnd).toString('utf8').split('\n'):[]
         const pack:Buffer=bundle.content_bytes.subarray(headerEnd+2)

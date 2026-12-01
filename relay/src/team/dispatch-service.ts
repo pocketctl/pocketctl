@@ -337,7 +337,7 @@ export class TeamDispatchService {
 
     const nativeSessionId = typeof message.session_id === 'string' ? message.session_id : ''
     if (message.type === 'session_created' && nativeSessionId && authorization.operation === 'create') {
-      if (!await this.repository.bindNativeSession(authorization.call_id, daemonId, ownerUserId, nativeSessionId)) return
+      if (!await this.repository.bindNativeSession(authorization.call_id, daemonId, ownerUserId, nativeSessionId, authorization.previous_native_session_id)) return
       await this.settleCreatedSession(accounting, nativeSessionId)
       return
     }
@@ -354,6 +354,7 @@ export class TeamDispatchService {
         callId: authorization.call_id, daemonId, ownerUserId,
         contextVersion: Number(teamContext.context_version), contentHash: String(teamContext.content_hash ?? ''),
         payloadHash: String(teamContext.payload_hash ?? ''), accepted: message.status === 'accepted',
+        uncertain: message.status === 'uncertain',
         outcome: typeof message.reason === 'string' ? message.reason : null,
       })
       if (!recorded || message.status !== 'accepted') {
@@ -362,13 +363,23 @@ export class TeamDispatchService {
       return
     }
     if (message.type !== 'collaboration_dispatch_receipt') return
-    const status = message.status === 'accepted' ? 'accepted' : 'rejected'
+    const status = message.status === 'accepted' ? 'accepted' : message.status === 'uncertain' ? 'uncertain' : 'rejected'
     const reason = typeof message.reason === 'string' ? message.reason : null
+    if (message.code_workspace_receipt !== undefined) {
+      const workspace = message.code_workspace_receipt as Record<string, unknown> | null
+      if (!workspace || !accounting?.code_workspace || authorization.operation !== 'create'
+          || authorization.team_session_id !== accounting.team_session_id || authorization.delivery?.task_id !== accounting.task_id
+          || workspace.attempt_id !== authorization.delivery?.attempt_id || workspace.lease_generation !== String(accounting.code_workspace.lease_generation)
+          || (status === 'accepted' && !nativeSessionId)) return
+    }
     if (accounting?.state === status) teamDuplicateSuppressedTotal.inc({ source: 'receipt_replay' })
     if (nativeSessionId && authorization.operation === 'create') {
-      await this.repository.bindNativeSession(authorization.call_id, daemonId, ownerUserId, nativeSessionId)
+      if (!await this.repository.bindNativeSession(authorization.call_id, daemonId, ownerUserId, nativeSessionId, authorization.previous_native_session_id)) return
     }
-    if (!await this.repository.recordReceipt(authorization.call_id, daemonId, ownerUserId, status, reason)) {
+    const recorded = message.code_workspace_receipt === undefined
+      ? await this.repository.recordReceipt(authorization.call_id, daemonId, ownerUserId, status, reason)
+      : await this.repository.recordReceipt(authorization.call_id, daemonId, ownerUserId, status, reason, message.code_workspace_receipt)
+    if (!recorded) {
       teamDuplicateSuppressedTotal.inc({ source: 'receipt' })
       return
     }

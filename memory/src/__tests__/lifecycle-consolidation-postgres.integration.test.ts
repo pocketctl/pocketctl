@@ -1,5 +1,5 @@
 import {createPurgeRepository} from '../purge/repository.js'
-import {settleNativeStage} from '../jobs/stage-recovery.js'
+import {recoverDueStageJobs,settleNativeStage} from '../jobs/stage-recovery.js'
 import {inspectCurationRecovery,recoverDueCurationCheckpoints} from '../curation/recover-checkpoints.js'
 import pg from 'pg'
 import {randomUUID} from 'node:crypto'
@@ -142,6 +142,51 @@ suite('lifecycle consolidation transaction (synthetic provider, not model accept
   expect(JSON.stringify(generate.mock.calls)).not.toContain('UNKNOWN_EXCLUDED_CANARY')
   expect((await pool.query('SELECT disposition,complete FROM memory_source_processing_receipts')).rows).toEqual([{disposition:'provenance_unknown',complete:false}])
  })
+ test.each([true,false])('closure of an isolated mixed dialogue respects the current policy revision (current=%s)',async current=>{
+  const f=await fixture(true),generate=vi.fn(async()=>success())
+  await worker({generateJson:generate} as TextGenerator).consolidate(f.job,signal())
+  // The fixture exercises projected sources; bind that same persisted result
+  // to the native dialogue intake key understood by the failure observer.
+  await pool.query("UPDATE memory_task_bundles SET task_key='dialogue:consolidation-turn' WHERE bundle_id=$1",[f.bundleId])
+  if(!current) await pool.query('UPDATE memory_curation_policies SET revision=revision+1 WHERE installation_id=$1',[f.personal])
+  const job=(await pool.query(`UPDATE memory_jobs SET state='running',claimed_by='fixture',claim_epoch=7,
+   claim_expires_at=clock_timestamp()+interval '1 hour' WHERE job_id=$1 RETURNING *`,[f.job.job_id])).rows[0]
+  const client=await pool.connect()
+  try {
+   await client.query('BEGIN')
+   expect(await settleNativeStage(client,job,'curation_commit_outcome_unknown',true)).toBe(true)
+   await client.query('COMMIT')
+  } finally {await client.query('ROLLBACK');client.release()}
+  expect((await pool.query('SELECT status,next_probe_at IS NULL AS stopped FROM memory_stage_dispositions')).rows[0])
+   .toEqual({status:current?'resolved':'isolated',stopped:current})
+  expect((await pool.query('SELECT disposition,complete FROM memory_source_processing_receipts')).rows)
+   .toEqual([{disposition:'provenance_unknown',complete:false}])
+  expect(generate).toHaveBeenCalledTimes(1)
+ })
+ test('a reconciled, charged legacy run stops stage polling and retains its negative outcome',async()=>{
+  const f=await fixture(),generate=vi.fn(async()=>success())
+  await worker({generateJson:generate} as TextGenerator).consolidate(f.job,signal())
+  await pool.query("DELETE FROM memory_curation_calls")
+  await pool.query("UPDATE memory_curation_runs SET state='failed',result=NULL,checkpoint_protocol=NULL,reconciliation_code='external_result_unconfirmed',recovery_at=NULL")
+  await pool.query("UPDATE memory_task_bundles SET state='failed',reason_code='external_result_unconfirmed'")
+  const job=(await pool.query(`UPDATE memory_jobs SET state='running',claimed_by='fixture',claim_epoch=7,
+   claim_expires_at=clock_timestamp()+interval '1 hour' WHERE job_id=$1 RETURNING *`,[f.job.job_id])).rows[0]
+  const client=await pool.connect()
+  try {
+   await client.query('BEGIN')
+   expect(await settleNativeStage(client,job,'publication_interrupted',true)).toBe(true)
+   await client.query('COMMIT')
+  } finally {await client.query('ROLLBACK');client.release()}
+  const result=async()=>(await pool.query('SELECT status,reason,next_probe_at IS NULL AS stopped FROM memory_stage_dispositions')).rows[0]
+  const terminal={status:'isolated',reason:'external_result_unconfirmed',stopped:true}
+  expect(await result()).toEqual(terminal)
+  // A disposition written by the previous revision still has a probe deadline.
+  await pool.query('UPDATE memory_stage_dispositions SET next_probe_at=clock_timestamp()')
+  expect(await recoverDueStageJobs(pool)).toEqual({probed:1,queued:0,resolved:0,failed:0})
+  expect(await result()).toEqual(terminal)
+  expect((await pool.query('SELECT state,recovery_at FROM memory_curation_runs')).rows[0]).toEqual({state:'failed',recovery_at:null})
+  expect(generate).toHaveBeenCalledTimes(1)
+ })
  test('AC-15 known budget block retries the same run under current authority',async()=>{
   const f=await fixture(),generate=vi.fn().mockResolvedValueOnce({ok:false,code:'budget_exceeded',retryable:true}).mockResolvedValueOnce(success())
   const w=worker({generateJson:generate} as TextGenerator)
@@ -171,12 +216,33 @@ suite('lifecycle consolidation transaction (synthetic provider, not model accept
   expect(generate).toHaveBeenCalledTimes(1)
   expect((await pool.query('SELECT state,error_code FROM memory_curation_runs')).rows).toEqual([{state:'provider_result_unknown',error_code:'provider_result_unknown'}])
  })
- test('a primary timeout followed by fallback budget refusal is held instead of retried as free budget waiting',async()=>{
-  const f=await fixture(),generate=vi.fn(async()=>({ok:false,code:'budget_exceeded',retryable:false,timeoutFallback:{primary:{code:'http_error',detail:'timeout',billingUncertain:true,budgetReservationId:'synthetic-reservation'}}}))
-  const w=worker({generateJson:generate} as unknown as TextGenerator)
-  await w.consolidate(f.job,signal());await w.consolidate(f.job,signal())
+ test.each([true,false])('a lost response checkpoint COMMIT acknowledgement never sends a paid window twice (committed=%s)',async committed=>{
+  const f=await fixture(),generate=vi.fn(async()=>success()),generator={generateJson:generate} as TextGenerator
+  const original=pg.Client.prototype.query
+  let saving:pg.Client|undefined
+  const query=vi.spyOn(pg.Client.prototype,'query').mockImplementation(function(this:pg.Client,...args:unknown[]){
+   if(typeof args[0]==='string'&&args[0].includes("UPDATE memory_curation_calls SET state='saved'")) saving=this
+   if(this===saving&&args[0]==='COMMIT'){
+    saving=undefined
+    return this.query(committed?'COMMIT':'ROLLBACK').then(()=>{throw Object.assign(Error('connection closed'),{code:'ECONNRESET'})})
+   }
+   return Reflect.apply(original,this,args)
+  } as typeof original)
+  try{await expect(worker(generator).consolidate(f.job,signal())).rejects.toThrow()}
+  finally{query.mockRestore()}
+  expect((await pool.query('SELECT state,response IS NOT NULL AS saved FROM memory_curation_calls')).rows)
+   .toEqual([{state:committed?'saved':'possible',saved:committed}])
+  await pool.query("UPDATE memory_curation_runs SET claim_expires_at=now()-interval '1 second',recovery_at=now()")
+  await worker(generator).consolidate(f.job,signal())
   expect(generate).toHaveBeenCalledTimes(1)
-  expect((await pool.query('SELECT state,error_code FROM memory_curation_runs')).rows).toEqual([{state:'provider_result_unknown',error_code:'provider_result_unknown'}])
+  expect((await pool.query("SELECT count(*)::int n,sum(input_tokens)::int tokens FROM memory_usage_outbox WHERE operation='curation'")).rows[0]).toEqual({n:1,tokens:20})
+  const result=(await pool.query('SELECT state,result IS NOT NULL AS saved FROM memory_curation_runs')).rows[0]
+  if(committed) expect(result).toEqual({state:'completed',saved:true})
+  else {
+   expect(result.saved).toBe(false)
+   expect(result.state).not.toBe('completed')
+   expect((await pool.query('SELECT 1 FROM memory_source_processing_receipts WHERE complete')).rows).toEqual([])
+  }
  })
  test('long consolidation renews the run while its queue claim is live',async()=>{
   const f=await fixture()
@@ -504,7 +570,10 @@ suite('lifecycle consolidation transaction (synthetic provider, not model accept
   const args={installationId:f.personal,runIds:ids}
   expect((await inspectCurationRecovery(pool,args)).map(r=>r.disposition)).toEqual(ids.map(()=>'external_result_unconfirmed'))
   expect((await pool.query("SELECT count(*)::int n FROM memory_task_bundles WHERE state='blocked'")).rows[0].n).toBe(4)
-  await inspectCurationRecovery(pool,{...args,apply:true});await inspectCurationRecovery(pool,{...args,apply:true})
+  await inspectCurationRecovery(pool,{...args,apply:true})
+  await pool.query('UPDATE memory_curation_runs SET recovery_at=now() WHERE run_id=ANY($1::uuid[])',[ids])
+  await inspectCurationRecovery(pool,{...args,apply:true})
+  expect((await pool.query('SELECT 1 FROM memory_curation_runs WHERE run_id=ANY($1::uuid[]) AND recovery_at IS NOT NULL',[ids])).rowCount).toBe(0)
   expect((await pool.query("SELECT count(*)::int n FROM memory_task_bundles WHERE state='failed' AND reason_code='external_result_unconfirmed'")).rows[0].n).toBe(4)
   expect((await pool.query("SELECT sum(input_tokens)::int total FROM memory_curation_runs")).rows[0].total).toBe(112)
   expect((await pool.query("SELECT count(*)::int n FROM memory_source_processing_receipts WHERE complete")).rows[0].n).toBe(0)

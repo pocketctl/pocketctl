@@ -198,7 +198,7 @@ func TestDSHClientToolAndQuestionContracts(t *testing.T) {
 	if status.Status != protocol.StatusWaitingQuestion || question.Type != "question_request" {
 		t.Fatalf("question must keep the session waiting: %#v %#v", status, question)
 	}
-	c.startTurn("native", 1)
+	c.startTurn("native", 1, true, time.Time{})
 	for len(out) > 0 {
 		e := <-out
 		if e.Type == "session_status" && e.Status != protocol.StatusWaitingQuestion {

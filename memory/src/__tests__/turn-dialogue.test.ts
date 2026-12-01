@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { isOperationalDialogueText } from '../episodes/dialogue-operation.js'
-import { certifiedCodexDialogue, readDialogueText, selectDialogue, type Member } from '../episodes/turn-dialogue.js'
+import { certifiedCodexDialogue, readDialogueText, resolveDialogueAnswers, selectDialogue, type Member } from '../episodes/turn-dialogue.js'
 
 function row(id: string, kind: string, header: Member['header'] = {}): Member {
   return { id, kind, header, hash: id, at: new Date(0), proof: null }
@@ -30,6 +30,66 @@ describe('turn dialogue input', () => {
       selectDialogue([prompt, last, row('5', 'agent_text', { message_phase: 'final_answer' }), terminal]),
     ).toThrow('final_message_unconfirmed')
   })
+  const answer = (id: string, fields: Member['header'] = {}) =>
+    row(id, 'agent_text', {message_phase:'final_answer', ...fields})
+  const usage = {type:'agent_text', dialogue_message_id:'claude-message', usage:{input_tokens:3},
+    usage_meta:{version:1, provider:'claude-code', source_usage_id:'claude-message',
+      request_id:'claude-message', mode:'cumulative'}}
+  const assistant = (rows: Member[]) => selectDialogue([prompt, ...rows, terminal])
+    .groups.filter(g => g.anchor.kind === 'agent_text')
+
+  it('keeps the original final text when legacy Claude usage shares its message identity', () => {
+    const metadata = answer('2', {dialogue_message_id:'claude-message'})
+    const real = answer('3', {dialogue_message_id:'claude-message'})
+    const bodies = new Map<string, Member['header']>([['2', usage], ['3', {...usage, text:'实际结论'}]])
+    expect([...resolveDialogueAnswers(assistant([metadata, real]), bodies).texts]).toEqual([['3','实际结论']])
+    expect(() => resolveDialogueAnswers(assistant([metadata]), bodies)).toThrow('message_incomplete')
+    for (const changed of [{...usage, text:''}, {...usage, snapshot:null}, {...usage, part_id:'part'},
+      {...usage, chunk_seq:0}, {...usage, usage_meta:{...usage.usage_meta, source_usage_id:'other'}},
+      {...usage, usage_meta:null}]) {
+      bodies.set('2', changed)
+      expect(() => resolveDialogueAnswers(assistant([metadata, real]), bodies)).toThrow('message_incomplete')
+    }
+  })
+
+  it('coalesces snapshot and stream only with common native identity, proof and verified bytes', () => {
+    const text = '同一段原文', hash = createHash('sha256').update(text).digest('hex')
+    const snapshot = answer('2', {event_id:'native-event'})
+    const stream = answer('3', {event_id:'native-event', part_id:'native-part', stream_id:'wire',
+      final:true, chunk_seq:0, byte_offset:0, content_hash:hash, total_bytes:Buffer.byteLength(text)})
+    const bodies = new Map([['2',{snapshot:text}], ['3',{text}]] as [string, Member['header']][])
+    const groups = assistant([snapshot,stream])
+    const result = resolveDialogueAnswers(groups,bodies)
+    expect([...result.texts]).toEqual([['2',text]])
+    expect(result.aliases.get('2')).toEqual([stream])
+    expect(() => readDialogueText({...snapshot,header:{...snapshot.header,content_hash:'0'.repeat(64)}},
+      [snapshot],bodies)).toThrow('message_incomplete')
+    bodies.set('2',{snapshot:'不同原文'})
+    expect(() => resolveDialogueAnswers(groups,bodies)).toThrow('final_message_unconfirmed')
+    bodies.set('3',{text:'篡改'})
+    expect(() => resolveDialogueAnswers(groups,bodies)).toThrow('message_incomplete')
+    expect(() => assistant([snapshot,{...stream,proof:{skill_state:'unknown'}}])).toThrow('final_message_unconfirmed')
+    expect(() => assistant([snapshot,answer('3',{event_id:'other-native-event'})])).toThrow('final_message_unconfirmed')
+  })
+
+  it('keeps distinct final messages in verified producer order and rejects missing or contradictory edges', () => {
+    const proof = (id:string, seq:string, role:string, parents:string[]) => ({version:1, producer:'claude',
+      session_id:'session', turn_id:'turn', event_id:id, sequence:seq, invocation_id:'native-turn',
+      source_role:role, lineage_complete:true, skill_state:'non_skill', derived_from_event_ids:parents})
+    const start = {...prompt,proof:proof('user','1','user',[])}
+    const first = {...answer('3',{part_id:'one'}),proof:proof('one','2','assistant',['user'])}
+    const second = {...answer('4',{part_id:'two'}),proof:proof('two','3','assistant',['one'])}
+    const end = {...terminal,proof:proof('end','4','system',['two'])}
+    const select = (rows:Member[]) => selectDialogue([start,...rows], 'session','turn')
+    expect(select([first,second,end]).groups.map(g => g.anchor.id)).toEqual(['1','3','4'])
+    for (const rows of [[second,first,end],[first,{...second,proof:proof('two','3','assistant',['user'])},end],
+      [first,second,{...end,proof:proof('end','3','system',['two'])}], [first,second,terminal],
+      [first,{...second,proof:proof('two','3','assistant',['one','absent'])},end],
+      [first,second,{...row('8','control'),proof:{invocation_id:'native-turn'}},end]]) {
+      expect(() => select(rows)).toThrow('final_message_unconfirmed')
+    }
+  })
+
   it('reads a final stream by UTF-8 offset and sequence even when the completion frame has no text', () => {
     const text = '测试abc',
       hash = createHash('sha256').update(text).digest('hex').slice(0, 16)
@@ -48,6 +108,10 @@ describe('turn dialogue input', () => {
       ['6', { text: '' }],
     ])
     expect(readDialogueText(end, [end, chunk], bodies)).toBe(text)
+    const replay = {...chunk,id:'7'}
+    bodies.set(replay.id,{text})
+    expect(readDialogueText(end, [end,chunk,replay], bodies)).toBe(text)
+    expect(() => readDialogueText(end,[end,chunk,{...replay,hash:'changed'}],bodies)).toThrow('message_incomplete')
     expect(() => readDialogueText(end, [end], bodies)).toThrow('message_incomplete')
     expect(() => readDialogueText(end, [chunk, end], new Map([['5', { text: '更改abc' }]]))).toThrow(
       'message_incomplete',

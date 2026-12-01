@@ -10,6 +10,15 @@ import (
 
 // CodexDeveloperItemTag identifies native developer history owned by PocketCtl.
 const CodexDeveloperItemTag = "pocketctl-memory-context"
+const CodexTeamFragmentTagPrefix = CodexDeveloperItemTag + "-part-"
+
+func IsCodexContextTag(tag string) bool {
+	if tag == CodexDeveloperItemTag {
+		return true
+	}
+	part, ok := strings.CutPrefix(tag, CodexTeamFragmentTagPrefix)
+	return ok && len(part) == 6 && part != "000000" && strings.Trim(part, "0123456789") == ""
+}
 
 // BuildCodexInput preserves the normal UserInput contract. Hidden context
 // must be sent separately through thread/inject_items, which accepts raw
@@ -69,6 +78,6 @@ func IsCodexContextItem(raw json.RawMessage) bool {
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return false
 	}
-	return probe.Role == "developer" && (probe.Tag == CodexDeveloperItemTag ||
+	return probe.Role == "developer" && (IsCodexContextTag(probe.Tag) ||
 		(probe.Type == "message" && strings.HasPrefix(probe.ID, CodexDeveloperItemTag+":") && len(probe.ID) > len(CodexDeveloperItemTag)+1))
 }

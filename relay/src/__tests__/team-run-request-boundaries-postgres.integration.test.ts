@@ -34,7 +34,7 @@ withDatabase('Team Run request contract acceptance (PostgreSQL)', () => {
     // Isolated account/capability input; this is not evidence of a native run.
     await pool.query(`INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
       VALUES($1,'request-host','[{"type":"codex","manageable":true}]','online',$2,
-        '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`, [key, owner])
+        '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`, [key, owner])
     const offer = await teams.addAgentOffer({ teamId: team.id, actorUserId: owner, daemonId: key, provider: 'codex', runtimeProfileId: null, expectedRevision: 1, requestId: key })
     const session = await sessions.createSession({ teamId: team.id, actorUserId: owner, title: 'Request contract', taskId: null, offerIds: [offer.id], requestId: key })
     await new TeamContextService(pool).create({ sessionId: session.id, actorUserId: owner, expectedRevision: 0, requestId: key, goal: 'Run contract', consensus: [], openQuestions: [], references: [] })

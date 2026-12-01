@@ -1,11 +1,13 @@
-/** No body columns or network calls. Only trusted Relay/Memory service roles
- * receive these functions; end-user authority remains the reader/job fence. */
-export const SHARED_SOURCE_WORK_FUNCTIONS=[
- `ALTER TABLE shared.memory_source_work ADD COLUMN IF NOT EXISTS event_append_revision BIGINT`,
- `ALTER TABLE shared.memory_source_work ADD COLUMN IF NOT EXISTS dirty_since TIMESTAMPTZ`,
- `UPDATE shared.memory_source_work SET dirty_since=updated_at WHERE dirty_since IS NULL AND processed_revision<revision`,
- `ALTER TABLE shared.memory_source_work ALTER COLUMN dirty_since SET DEFAULT clock_timestamp()`,
- `CREATE OR REPLACE FUNCTION shared.mark_memory_source_dirty(p_kind TEXT,p_root TEXT) RETURNS BIGINT
+// Keep the released two-argument body byte-for-byte stable for rolling upgrades.
+// Both entry points use identical tuple/advisory locking and dirty/lease policy.
+function dirtyFunction(withAppendMarker:boolean):string {
+ const parameter=withAppendMarker?',p_append BOOLEAN':''
+ const column=withAppendMarker?',event_append_revision':''
+ const initialMarker=withAppendMarker?',CASE WHEN p_append THEN 1 END':''
+ const updatedMarker=withAppendMarker
+  ? 'event_append_revision=CASE WHEN p_append THEN memory_source_work.revision+1 ELSE memory_source_work.event_append_revision END,'
+  : ''
+ return `CREATE OR REPLACE FUNCTION shared.mark_memory_source_dirty(p_kind TEXT,p_root TEXT${parameter}) RETURNS BIGINT
   LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,shared AS $$
   DECLARE r BIGINT;lock_attempt INT=0;lock_deadline TIMESTAMPTZ;found_work BOOLEAN;advisory_locked BOOLEAN=FALSE;BEGIN
    -- Existing publishers first serialize on the tuple with bounded NOWAIT
@@ -34,12 +36,24 @@ export const SHARED_SOURCE_WORK_FUNCTIONS=[
     -- Recheck under that ownership to avoid an invisible unique-index wait if
     -- a prior creator committed between our missing observation and TRY lock.
    END LOOP;
-   INSERT INTO shared.memory_source_work(source_kind,root_key,revision) VALUES(p_kind,p_root,1)
-    ON CONFLICT(source_kind,root_key) DO UPDATE SET dirty_since=CASE WHEN memory_source_work.processed_revision=memory_source_work.revision THEN clock_timestamp() ELSE COALESCE(memory_source_work.dirty_since,clock_timestamp()) END,revision=memory_source_work.revision+1,updated_at=clock_timestamp(),
+   INSERT INTO shared.memory_source_work(source_kind,root_key,revision${column}) VALUES(p_kind,p_root,1${initialMarker})
+    ON CONFLICT(source_kind,root_key) DO UPDATE SET dirty_since=CASE WHEN memory_source_work.processed_revision=memory_source_work.revision THEN clock_timestamp() ELSE COALESCE(memory_source_work.dirty_since,clock_timestamp()) END,revision=memory_source_work.revision+1,${updatedMarker}updated_at=clock_timestamp(),
       available_at=CASE WHEN memory_source_work.lease_token IS NULL THEN clock_timestamp() ELSE memory_source_work.available_at END,
       dead_at=CASE WHEN memory_source_work.last_error_code IN ('provider_result_unknown','budget_hold') THEN memory_source_work.dead_at ELSE NULL END,
       attempt=CASE WHEN memory_source_work.last_error_code IN ('provider_result_unknown','budget_hold') OR memory_source_work.lease_token IS NOT NULL THEN memory_source_work.attempt ELSE 0 END
-    RETURNING revision INTO r; RETURN r; END $$`,
+    RETURNING revision INTO r; RETURN r; END $$`
+}
+export const APPEND_DIRTY_FUNCTION=dirtyFunction(true)
+/** No body columns or network calls. Only trusted Relay/Memory service roles
+ * receive these functions; end-user authority remains the reader/job fence. */
+export const SHARED_SOURCE_WORK_FUNCTIONS=[
+ `ALTER TABLE shared.memory_source_work ADD COLUMN IF NOT EXISTS event_append_revision BIGINT`,
+ `ALTER TABLE shared.memory_source_work ADD COLUMN IF NOT EXISTS dirty_since TIMESTAMPTZ`,
+ `UPDATE shared.memory_source_work SET dirty_since=updated_at WHERE dirty_since IS NULL AND processed_revision<revision`,
+ `ALTER TABLE shared.memory_source_work ALTER COLUMN dirty_since SET DEFAULT clock_timestamp()`,
+ dirtyFunction(false),
+ APPEND_DIRTY_FUNCTION,
+ `REVOKE ALL ON FUNCTION shared.mark_memory_source_dirty(TEXT,TEXT,BOOLEAN) FROM PUBLIC`,
  `CREATE OR REPLACE FUNCTION shared.claim_memory_source_work(p_worker TEXT,p_seconds INTEGER,p_limit INTEGER,p_prefer_append BOOLEAN)
   RETURNS SETOF shared.memory_source_work LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,shared AS $$ BEGIN
    IF p_worker IS NULL OR p_seconds IS NULL OR p_limit IS NULL OR length(p_worker) NOT BETWEEN 1 AND 128 OR p_seconds NOT BETWEEN 5 AND 300 OR p_limit NOT BETWEEN 1 AND 256

@@ -113,6 +113,7 @@ var (
 
 type SessionManager struct {
 	adoptionOwner           string
+	memoryDispatchOwner     string // authenticated daemon startup scope
 	adoptionSources         sync.Map
 	adoptions               *codexAdoptionService
 	memorySources           *memorySourceLedger

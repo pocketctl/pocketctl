@@ -73,7 +73,7 @@ export async function inspectCurationRecovery(pool:pg.Pool,input:Input):Promise<
      await c.query(`UPDATE memory_curation_runs SET reconciliation_code='external_result_unconfirmed',
       state=CASE WHEN $3 THEN 'provider_result_unknown' ELSE state END,
       completed_at=CASE WHEN $3 THEN clock_timestamp() ELSE completed_at END,
-      reconciled_at=clock_timestamp(),recovery_at=NULL WHERE installation_id=$1 AND run_id=$2 AND reconciliation_code IS DISTINCT FROM 'external_result_unconfirmed'`,[input.installationId,runId,Boolean(isolatedExpiry)])
+      reconciled_at=clock_timestamp(),recovery_at=NULL WHERE installation_id=$1 AND run_id=$2 AND (reconciliation_code IS DISTINCT FROM 'external_result_unconfirmed' OR recovery_at IS NOT NULL)`,[input.installationId,runId,Boolean(isolatedExpiry)])
      await c.query(`UPDATE memory_task_bundles SET state='failed',reason_code='external_result_unconfirmed',updated_at=clock_timestamp()
        WHERE installation_id=$1 AND bundle_id=$2 AND revision=$3 AND source_digest=$4 AND body_state='present'
        AND state IN('running','blocked','failed') AND reason_code IS DISTINCT FROM 'external_result_unconfirmed'`,

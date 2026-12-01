@@ -13,7 +13,7 @@ import {installUsageTimingHooks,startUsageTiming,type UsageTiming} from './obser
 
 export type PersonalEndpoint='dashboard'|'sessions'|'session'|'calls'|'object'|'coverage'
 
-const allowedQuery=['contract','daemon','range','snapshot_token','page','limit','q','category','kind','call_object_id','skill_object_id']
+const allowedQuery=['contract','daemon','range','snapshot_token','page','limit','q','category','kind','call_object_id','skill_object_id','include_dashboard']
 function historyEnabled(actor: number) {
  if(process.env.PERSONAL_USAGE_HISTORY_READ!=='true')return false
  const owners=process.env.PERSONAL_USAGE_HISTORY_READ_OWNERS
@@ -26,6 +26,9 @@ export async function personalUsageQuery(
  if(process.env.PERSONAL_USAGE_ENABLED!=='true')throw new UsageError('personal_usage_not_enabled',503)
  assertPersonalQuery(q)
  if(Object.keys(q).some(k=>!allowedQuery.includes(k)))throw new UsageError('invalid_query')
+ const includeDashboard=q.include_dashboard==='1'
+ if(q.include_dashboard!==undefined && (!includeDashboard || q.snapshot_token!==undefined ||
+    (endpoint!=='sessions' && endpoint!=='calls')))throw new UsageError('invalid_query')
  if(q.contract!==undefined&&q.contract!=='personal-v1')throw new UsageError('unsupported_contract')
  const range=parseRange(q.range),daemon=q.daemon===undefined?'all':q.daemon
  if(typeof daemon!=='string'||daemon.length>64||!daemon)throw new UsageError('invalid_daemon')
@@ -53,18 +56,18 @@ export async function personalUsageQuery(
   ).rowCount===1)
   if(timing)timing.history=history
   const w=rangeWindow(range,asOf)
-  const scope=await measure('authorization',()=>resolvePersonalUsageScope(client,actor,daemon,rangeWindow('all',asOf)))
+  const scopeWindow=rangeWindow('all',asOf)
+  const scope=await measure('authorization',()=>resolvePersonalUsageScope(client,actor,daemon,scopeWindow))
   if(snapshot&&snapshot.authorization_revision!==scope.authorizationRevision)throw new UsageError('snapshot_authorization_changed',409)
   // The ledger only appends until account deletion. SUM detects late commits
   // with lower allocated sequence values as well as newly allocated ones.
+  // Personal scope gives every authorized host this same 365-day window.
   const revision=await measure('snapshot',async()=>String((await client.query(`
    SELECT COALESCE(${historyWatermark?'SUM':'MAX'}(c.revision),0)::text AS revision FROM usage_scope_changes c
-   WHERE c.owner_user_id=$1 AND EXISTS(
-    SELECT 1 FROM jsonb_to_recordset($2::jsonb) w("ownerUserId" int,"daemonId" text,"from" timestamptz,"toExclusive" timestamptz)
-    WHERE w."ownerUserId"=c.owner_user_id AND w."daemonId"=c.daemon_id
-      AND c.from_at<w."toExclusive" AND c.to_exclusive>w."from"
-      ${historyWatermark?`AND (NOT c.legacy_day OR (c.from_at>=w."from" AND c.to_exclusive<=w."toExclusive"))`:''})
-  `,[actor,JSON.stringify(scope.windows)])).rows[0].revision))
+   WHERE c.owner_user_id=$1 AND c.daemon_id=ANY($2::text[])
+    AND c.from_at<$4::timestamptz AND c.to_exclusive>$3::timestamptz
+    ${historyWatermark?`AND (NOT c.legacy_day OR (c.from_at>=$3::timestamptz AND c.to_exclusive<=$4::timestamptz))`:''}
+  `,[actor,scope.windows.map(w=>w.daemonId),scopeWindow.from,scopeWindow.toExclusive])).rows[0].revision))
   if(snapshot&&snapshot.revision!==revision)throw new UsageError('snapshot_changed',409)
   // Only read-service SQL uses this adapter; existing pool query overloads stay
   // available to callers. Timing counts every query, including a failed one.
@@ -75,15 +78,19 @@ export async function personalUsageQuery(
    if(endpoint==='calls'||endpoint==='object')return getPersonalCalls(db,scope,range,asOf,q,endpoint==='object'?id:undefined,history)
    return {coverage:await readUsageCoverage(db,scope,w),reason:'Observed record dates are not continuous collection coverage.'}
   })
-  const meta={
+  // A fresh list can recover the visible overview and page after a stale
+  // snapshot in the same authorized repeatable-read transaction.
+  const dashboard=includeDashboard?await measure('result',()=>getPersonalDashboard(db,scope,range,asOf,history&&historyComponents)):null
+  const snapshotToken=q.snapshot_token??issueSnapshot({actor,daemon,range,as_of:asOf.toISOString(),revision,authorization_revision:scope.authorizationRevision})
+  const withMeta=(value:typeof data)=>({meta:{
    contract:'personal-v1',accounting_version:'normalized-v1',scope:{kind:'personal',daemon},range,window_days:w.days,
    timezone:'UTC',requested_from:w.from,to_exclusive:asOf.toISOString(),as_of:asOf.toISOString(),
-   display_from:data.analysis?.display_from??data.display_from??w.from,granularity:data.analysis?.granularity??data.granularity??'day',
-   coverage:data.analysis?.coverage??(typeof data.coverage==='string'?data.coverage:'unknown'),
-   snapshot_token:q.snapshot_token??issueSnapshot({actor,daemon,range,as_of:asOf.toISOString(),revision,authorization_revision:scope.authorizationRevision}),revision,
-  }
+   display_from:value.analysis?.display_from??value.display_from??w.from,granularity:value.analysis?.granularity??value.granularity??'day',
+   coverage:value.analysis?.coverage??(typeof value.coverage==='string'?value.coverage:'unknown'),
+   snapshot_token:snapshotToken,revision,
+  },...value})
   await client.query('COMMIT')
-  return {meta,...data}
+  return dashboard?{...withMeta(data),dashboard:withMeta(dashboard)}:withMeta(data)
  }catch(error){
   try{await client.query('ROLLBACK')}catch{destroy=true}
   const code=(error as {code?:string}).code

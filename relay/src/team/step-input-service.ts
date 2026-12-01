@@ -80,6 +80,11 @@ export class TeamStepInputService {
       requireBoundedStepInputs(frozen)
       if(stableDigest(frozen)!==call.input_hash) throw new TeamRepositoryError('artifact_integrity','step input snapshot hash mismatch')
       const current=await freezeAcceptedPlanInputs(client,identity.task_id,Number(call.plan_revision),call.step_id,frozen.map(i=>({step_id:i.step_id,attempt_id:i.attempt_id,submission_id:i.submission_id})))
+      // Reservations predating inherited Git heads keep their canonical bytes
+      // and the legacy daemon's full-history write-grant validation.
+      current.forEach((input, index) => {
+        if (frozen[index].code_input_heads === undefined) delete input.code_input_heads
+      })
       if(stableDigest(current)!==call.input_hash) throw new TeamRepositoryError('artifact_unavailable','frozen accepted input changed')
       // The exact canonical JSON bytes let non-JS consumers verify the hash
       // without depending on locale sorting or language-specific escaping.

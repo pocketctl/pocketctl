@@ -73,6 +73,7 @@ export class TeamSessionService {
       publish: (session,users,events) => { for(const event of events)this.notifier.event?.(session,users,event) },
       enqueue: ids => this.notifier.dispatch?.(ids),
       enabled: this.deliveryEnabledForTeam,
+      memoryContextBridge: this.memoryContextBridge,
       plans: new TeamPlanService(pool,{writesEnabledForTeam:plansEnabledForTeam}),
     })
   }

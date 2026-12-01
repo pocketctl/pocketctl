@@ -425,6 +425,8 @@ type DaemonEvent struct {
 	FlowScope          string `json:"flow_scope,omitempty"`
 	ContentClass       string `json:"content_class,omitempty"`
 	ClassifierVersion  string `json:"classifier_version,omitempty"`
+
+	CodeWorkspaceReceipt *TeamCodeWorkspaceReceipt `json:"code_workspace_receipt,omitempty"`
 }
 
 type CodexCreationCapabilities struct {
@@ -645,22 +647,24 @@ type RegisterMessage struct {
 // CollaborationAuthorization is a Relay-authored, daemon-enforced binding for
 // one Team Agent operation. It never grants arbitrary native-session access.
 type CollaborationAuthorization struct {
-	Delivery           *TeamDeliveryBinding `json:"delivery,omitempty"`
-	RequestedConfig    *TeamRuntimeConfig   `json:"requested_config,omitempty"`
-	ConfigRevision     int64                `json:"config_revision,omitempty"`
-	ConfigHash         string               `json:"config_hash,omitempty"`
-	CapabilityRevision string               `json:"capability_revision,omitempty"`
-	ExecutionMode      string               `json:"execution_mode,omitempty"`
-	ProtocolVersion    int                  `json:"protocol_version"`
-	Operation          string               `json:"operation"`
-	CallID             string               `json:"call_id"`
-	TeamSessionID      string               `json:"team_session_id"`
-	BindingID          string               `json:"binding_id"`
-	BindingRevision    int64                `json:"binding_revision"`
-	OfferID            string               `json:"offer_id"`
-	OfferRevision      int64                `json:"offer_revision"`
-	OwnerUserID        int                  `json:"owner_user_id"`
-	DaemonID           string               `json:"daemon_id"`
+	CodexFreshThread        bool                 `json:"codex_fresh_thread,omitempty"`
+	PreviousNativeSessionID string               `json:"previous_native_session_id,omitempty"`
+	Delivery                *TeamDeliveryBinding `json:"delivery,omitempty"`
+	RequestedConfig         *TeamRuntimeConfig   `json:"requested_config,omitempty"`
+	ConfigRevision          int64                `json:"config_revision,omitempty"`
+	ConfigHash              string               `json:"config_hash,omitempty"`
+	CapabilityRevision      string               `json:"capability_revision,omitempty"`
+	ExecutionMode           string               `json:"execution_mode,omitempty"`
+	ProtocolVersion         int                  `json:"protocol_version"`
+	Operation               string               `json:"operation"`
+	CallID                  string               `json:"call_id"`
+	TeamSessionID           string               `json:"team_session_id"`
+	BindingID               string               `json:"binding_id"`
+	BindingRevision         int64                `json:"binding_revision"`
+	OfferID                 string               `json:"offer_id"`
+	OfferRevision           int64                `json:"offer_revision"`
+	OwnerUserID             int                  `json:"owner_user_id"`
+	DaemonID                string               `json:"daemon_id"`
 }
 
 type CollaborationContext struct {

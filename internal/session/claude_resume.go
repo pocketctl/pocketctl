@@ -11,7 +11,7 @@ import (
 // A remotely requested one-shot resume is daemon-owned even when its history
 // came from a terminal. Wire that subprocess to the broker; do not change the
 // original terminal process or user-global hooks.
-func (sm *SessionManager) claudeResumeEnv(sessionID, cwd string, permission *protocol.PermissionConfig, env []string) ([]string, error) {
+func (sm *SessionManager) claudeResumeEnv(sessionID, cwd string, permission *protocol.PermissionConfig, env []string, projectHook bool) ([]string, error) {
 	if env == nil {
 		env = os.Environ()
 	}
@@ -23,8 +23,10 @@ func (sm *SessionManager) claudeResumeEnv(sessionID, cwd string, permission *pro
 	}
 	env = setEnvValue(env, "POCKETCTL_PERM_MODE", mode)
 	if sm.approvalEnabled && sm.approvals != nil {
-		if err := approval.EnsureHooks(cwd, sm.pocketctlPath); err != nil {
-			return nil, fmt.Errorf("approval hook injection failed for Claude resume (fail closed): %w", err)
+		if projectHook {
+			if err := approval.EnsureHooks(cwd, sm.pocketctlPath); err != nil {
+				return nil, fmt.Errorf("approval hook injection failed for Claude resume (fail closed): %w", err)
+			}
 		}
 		env = setEnvValue(env, "POCKETCTL_APPROVAL_SOCK", sm.approvals.SocketPath())
 	}

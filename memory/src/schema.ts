@@ -1,3 +1,4 @@
+import {CANDIDATE_SETTLEMENT_INDEX_MIGRATION} from './curation/candidate-settlement-indexes.js'
 import {STAGE_RECOVERY_MIGRATION} from './jobs/stage-recovery-schema.js'
 import {INDEX_CALL_MIGRATION} from './retrieval/index-call-migration.js'
 import {USAGE_DELIVERY_ISOLATION_STATEMENTS} from './reporting/usage-delivery-migration.js'
@@ -90,6 +91,8 @@ const MIGRATION_LOCK_KEY = 57_100_019_883_100_021
 interface Migration {
   version: number
   statements: readonly string[]
+  /** Autocommit preparation for catalog operations that must span transactions. */
+  prepare?:(client:pg.PoolClient,namespace:MemoryNamespace)=>Promise<void>
 }
 
 export const MEMORY_MIGRATIONS: readonly Migration[] = [
@@ -2348,6 +2351,7 @@ export const MEMORY_MIGRATIONS: readonly Migration[] = [
   {version:113,statements:USAGE_DELIVERY_ISOLATION_STATEMENTS},
   STAGE_RECOVERY_MIGRATION,
   INDEX_CALL_MIGRATION,
+  CANDIDATE_SETTLEMENT_INDEX_MIGRATION,
 ]
 
 /** Apply every pending migration exactly once under a startup lock. */
@@ -2381,6 +2385,7 @@ export async function applyMemorySchema(pool: pg.Pool,options:{namespace?:Memory
       }
       for (const migration of MEMORY_MIGRATIONS) {
         if (done.has(migration.version)) continue
+        await migration.prepare?.(client,namespace)
         await client.query('BEGIN')
         try {
           for (const statement of migration.statements) {
@@ -2388,7 +2393,7 @@ export async function applyMemorySchema(pool: pg.Pool,options:{namespace?:Memory
           }
           // This replacement pins its own search path. Leave unrelated
           // shared-contract functions at their existing narrower settings.
-          if(namespace==='memory'&&![CURATION_NATIVE_AUTHORITY_MIGRATION.version,CONTEXT_NATIVE_RECEIPT_MIGRATION.version,SNAPSHOT_PROVENANCE_MIGRATION.version,105,106].includes(migration.version))await pinMemoryFunctions(client)
+          if(migration.statements.length&&namespace==='memory'&&![CURATION_NATIVE_AUTHORITY_MIGRATION.version,CONTEXT_NATIVE_RECEIPT_MIGRATION.version,SNAPSHOT_PROVENANCE_MIGRATION.version,105,106].includes(migration.version))await pinMemoryFunctions(client)
           await client.query(
             'INSERT INTO memory_schema_migrations (version) VALUES ($1)',
             [migration.version],

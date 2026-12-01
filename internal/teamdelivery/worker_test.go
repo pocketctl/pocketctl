@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/protocol"
+	"github.com/pocketctl/pocketctl/internal/teamcode"
 )
 
 type workerFixture struct {
@@ -17,6 +18,16 @@ type workerFixture struct {
 	page     JobPage
 	cursors  []string
 	statuses []ExportDiagnostic
+}
+
+func TestGitExportDiagnosticReportsOnlyTheBoundedReason(t *testing.T) {
+	for cause, code := range map[error]string{teamcode.ErrUncommitted: "code_changes_uncommitted", teamcode.ErrOutsideGrant: "code_path_outside_grant"} {
+		err := fmt.Errorf("delivery_manifest_invalid: %w: private-path", cause)
+		got := exportDiagnostic(protocol.TeamDeliveryJob{ExportRevision: 7}, err)
+		if got.Phase != "blocked" || got.ErrorCode != code || got.ExpectedRevision != 7 || DiagnosticCode(err) != code {
+			t.Fatalf("wrong diagnostic for %v: %+v", cause, got)
+		}
+	}
 }
 
 func (f *workerFixture) ReportStatus(_ context.Context, _ protocol.TeamDeliveryJob, status ExportDiagnostic) error {

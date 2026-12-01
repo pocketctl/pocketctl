@@ -1,3 +1,4 @@
+import { followsLiveContinuation } from './live-continuation.js'
 import type pg from 'pg'
 import type { AckCheckpoint, IngressEnvelope, PriorityClass } from './types.js'
 import type { MaterializationContext } from '../materialization/types.js'
@@ -496,6 +497,59 @@ export class InboxRepository {
       inboxClaimSeconds.observe(Math.max(0, (performance.now() - claimStartedAt) / 1000))
     }
   }
+  // Called inside the first child's completion transaction. Followers are
+  // merely observed here. No attempt is spent until its predecessor completes.
+  async readLiveFollowers(client: pg.PoolClient, head: InboxRow, limit: number): Promise<InboxRow[]> {
+    // The LIMIT precedes all eligibility checks so a blocker cannot expose its suffix.
+    // Window the cheap checks first, avoiding JSON serialization after a non-live head.
+    // Bound logical wire bytes too: TOAST can compress a very large envelope.
+    const result = await client.query<ClaimedRow>(`WITH heads AS MATERIALIZED (
+        SELECT i.* FROM event_inbox i WHERE daemon_id=$1 AND daemon_generation=$2 AND status IN (0,1)
+        ORDER BY seq,inbox_id LIMIT $3
+      ), candidates AS (
+        SELECT h.*, bool_and(status=0 AND available_at<=NOW() AND priority_class=1 AND event_type='agent_text')
+          OVER (ORDER BY seq,inbox_id) AS live_prefix FROM heads h
+      ), bounded AS (
+        SELECT inbox_id, bool_and(CASE
+          WHEN NOT live_prefix THEN false
+          WHEN pg_column_size(payload)>$4 OR pg_column_size(materialization_context)>$4 THEN false
+          ELSE octet_length(payload::text)::bigint + octet_length(materialization_context::text)
+            + octet_length(dedup_key) + coalesce(octet_length(claimed_by),0)
+            + coalesce(octet_length(last_error),0) <= $4 END)
+          OVER (ORDER BY seq,inbox_id) AS fits FROM candidates
+      )
+      SELECT h.* FROM heads h JOIN bounded USING(inbox_id) WHERE fits ORDER BY h.seq,h.inbox_id`,
+      [head.daemonId, head.daemonGeneration, Math.min(limit, 7), 8192])
+    const followers: InboxRow[] = []
+    let previous = head
+    for (const raw of result.rows) {
+      const row = toInboxRow(raw)
+      if (!followsLiveContinuation(previous, row)) break
+      followers.push(row)
+      previous = row
+    }
+    return followers
+  }
+
+  // New lower-sequence ingress or another claimant may invalidate a preview.
+  // Probe the first unresolved row (including delayed/claimed blockers) again.
+  async claimLiveSuccessor(client: pg.PoolClient, candidate: InboxRow, workerId: string): Promise<InboxRow | undefined> {
+    const claimed = await client.query<Pick<ClaimedRow, 'attempts' | 'claimed_at'>>(`WITH unlocked AS (
+        SELECT inbox_id FROM event_inbox
+        WHERE inbox_id=$1 AND attempts=$3 AND status=0 AND available_at<=NOW()
+          AND inbox_id=(SELECT inbox_id FROM event_inbox WHERE daemon_id=$4 AND daemon_generation=$5
+            AND status IN (0,1) ORDER BY seq,inbox_id LIMIT 1)
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE event_inbox SET status=1,attempts=attempts+1,claimed_at=NOW(),claimed_by=$2,last_error=NULL
+      WHERE inbox_id IN (SELECT inbox_id FROM unlocked)
+      RETURNING attempts,claimed_at`, [candidate.inboxId, workerId, candidate.attempts, candidate.daemonId, candidate.daemonGeneration])
+    const lease = claimed.rows[0]
+    // Ingress payload, identity and context are immutable after persistence.
+    if (lease) return { ...candidate, status: 1, attempts: lease.attempts, claimedAt: lease.claimed_at,
+      claimedBy: workerId, lastError: null }
+  }
+
   /** Read a bounded prefix. Followers remain pending until the atomic batch commits. */
   async readReplayPrefix(head: InboxRow, limit = 32): Promise<InboxRow[]> {
     if (head.priorityClass !== 2 || !isSideEffectFreeReplay({ ...head, context: head.materializationContext }))

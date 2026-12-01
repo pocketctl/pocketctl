@@ -18,7 +18,7 @@ export function historyWindowQuery(tokens=false) { return scopeWindowsSQL + `,
    AND h.day >= (w.start_at AT TIME ZONE 'UTC')::date
    AND h.day < (w.end_at AT TIME ZONE 'UTC')::date
   WHERE h.built_revision=h.revision
-   ${tokens?"AND (h.tokens='[]'::jsonb OR h.token_composition_revision=h.revision)":''}
+   ${tokens?"AND (h.token_composition_revision=h.revision OR h.tokens='[]'::jsonb)":''}
    AND (h.day::timestamp AT TIME ZONE 'UTC') >= w.start_at
  ),
  live_windows AS MATERIALIZED (
@@ -44,6 +44,15 @@ export const historyWindowsSQL=historyWindowQuery()
 // generated for a single date. We resolve current session authority at read time.
 export const tokenSourceColumns = `source_session,parent_session_id,child_agent_id,agent_type,model,
  request_id,attribution_revoked`
+// Keep fully known splits in their own group so composition can still report
+// confirmed components when another row has only a scalar total.
+export const tokenCompleteSplit = '(input IS NOT NULL AND output IS NOT NULL AND cache_read IS NOT NULL AND cache_create IS NOT NULL)'
+export const sumProjectedTokens = `
+ CASE WHEN bool_and(input IS NOT NULL) THEN sum(input) END AS input,
+ CASE WHEN bool_and(output IS NOT NULL) THEN sum(output) END AS output,
+ CASE WHEN bool_and(cache_read IS NOT NULL) THEN sum(cache_read) END AS cache_read,
+ CASE WHEN bool_and(cache_create IS NOT NULL) THEN sum(cache_create) END AS cache_create,
+ sum(total) AS total,bool_and(quality='normalized' AND time_basis='source') AS verified`
 export const tokenSourceShape = `source_session text,parent_session_id text,child_agent_id text,
  agent_type text,model text,request_id text,attribution_revoked boolean,
  input numeric,output numeric,cache_read numeric,cache_create numeric,total numeric,verified boolean`
@@ -68,7 +77,10 @@ export const historyResidualSQL = `
   JOIN token_usage_facts f ON f.user_id=d.user_id AND f.daemon_id=d.daemon_id
    AND f.usage_date=d.date AND f.model=d.model
   JOIN usage_source_metadata m ON m.fact_key=f.fact_key
-  WHERE EXISTS (
+  -- A live gap can be today's partial date or an unused historical date.
+  -- Check the small daily relation before touching raw accounting tables.
+  WHERE EXISTS (SELECT 1 FROM daily)
+   AND EXISTS (
     SELECT 1 FROM usage_token_projection p
     WHERE p.owner_user_id=f.user_id AND p.daemon_id=f.daemon_id
       AND p.source_session=m.source_session AND p.logical_usage_id=m.logical_usage_id

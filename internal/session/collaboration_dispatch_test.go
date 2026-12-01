@@ -947,3 +947,20 @@ func TestCreateCollaborationRetirementPersistenceFailureKeepsQuarantine(t *testi
 		t.Fatalf("retirement persistence failure allowed duplicate create: %v attempts=%d", err, *created)
 	}
 }
+
+func TestCodexTeamCallClaimSurvivesIndependentAdmissions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	release, err := reserveCodexTeamCall("frozen-call")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reserveCodexTeamCall("frozen-call"); !errors.Is(err, ErrCollaborationDuplicateCall) {
+		t.Fatalf("duplicated durable Call: %v", err)
+	}
+	if err = release(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reserveCodexTeamCall("frozen-call"); err != nil {
+		t.Fatalf("deterministically rejected native admission cannot retry: %v", err)
+	}
+}

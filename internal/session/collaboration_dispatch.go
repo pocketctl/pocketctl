@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/pocketctl/pocketctl/internal/teamcode"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/memorycontext"
 	"github.com/pocketctl/pocketctl/internal/protocol"
+	"github.com/pocketctl/pocketctl/internal/teamcode"
 )
 
 var (
@@ -40,6 +40,7 @@ func workspaceKey(a *protocol.CollaborationAuthorization) string {
 }
 
 type collaborationNativeBinding struct {
+	FreshCallID       string `json:",omitempty"`
 	CodeAttempt       string
 	PreparedCodeHead  string
 	CodeLease         int64
@@ -57,6 +58,15 @@ type collaborationNativeBinding struct {
 	OwnerUserID       int
 	DaemonID          string
 	Agent             string
+}
+
+// The logical binding is shared across calls. Its stock Codex writers and export
+// sources have separate directories, including while an older export is pending.
+func (b collaborationNativeBinding) directoryKey() string {
+	if b.FreshCallID != "" && b.CodeAttempt == "" {
+		return b.BindingID + "\x00codex-call\x00" + b.FreshCallID
+	}
+	return attemptKey(b.BindingID, b.CodeAttempt)
 }
 
 func ValidateCollaborationAuthorization(auth *protocol.CollaborationAuthorization, operation string) error {
@@ -257,6 +267,24 @@ func (sm *SessionManager) disposeFailedCollaborationSession(binding collaboratio
 	return nil
 }
 
+// TeamCodeWorkspaceReceipt attests successful preparation only for the native
+// process and locally prepared Git workspace bound to this exact lease.
+func (sm *SessionManager) TeamCodeWorkspaceReceipt(auth *protocol.CollaborationAuthorization, native string, result error) *protocol.TeamCodeWorkspaceReceipt {
+	if result == nil {
+		if auth == nil || codeAttempt(auth) == "" || native == "" {
+			return nil
+		}
+		sm.collaborationMu.Lock()
+		binding, ok := sm.collaborationBindings[workspaceKey(auth)]
+		sm.collaborationMu.Unlock()
+		if !ok || binding.NativeSessionID != native || binding.PreparedCodeHead == "" ||
+			binding.CodeLease != auth.Delivery.Code.LeaseGeneration {
+			return nil
+		}
+	}
+	return teamcode.WorkspaceReceipt(auth, result)
+}
+
 // CreateCollaborationSession creates a daemon-local session in an isolated,
 // operator-authorized directory. No remote cwd or private session ID is accepted.
 func (sm *SessionManager) CreateCollaborationSession(ctx context.Context, auth *protocol.CollaborationAuthorization, teamContext *protocol.CollaborationContext, agent, content string) (string, error) {
@@ -312,6 +340,41 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 		return "", fmt.Errorf("%w: no daemon-local workspace root", ErrCwdNotAuthorized)
 	}
 
+	var previous *collaborationNativeBinding
+	var releaseClaim func() error
+	if auth.CodexFreshThread {
+		if agent != adapter.AgentCodex || !sm.turnEnabled() || teamContext == nil || teamContext.StableText == "" || collaborationHasSelectedMemory(teamContext) {
+			return "", fmt.Errorf("fresh Codex Team thread requires frozen Team Context without selected Memory")
+		}
+		if permission == nil {
+			cap := sm.TeamConfigCapabilities(ctx, agent)
+			if cap == nil || cap.CodexContextCapability != protocol.CapabilityTeamCodexFresh {
+				return "", ErrCollaborationAuthorization
+			}
+			permission, err = teamPermission(agent, cap.DefaultConfig.PermissionProfile)
+			if err != nil {
+				return "", err
+			}
+		}
+		releaseClaim, err = reserveCodexTeamCall(auth.CallID)
+		if err != nil {
+			return "", err
+		}
+		defer func() {
+			if releaseClaim != nil && createErr != nil && !errors.Is(createErr, errNativeSessionCreateUncertain) {
+				createErr = errors.Join(createErr, releaseClaim())
+			}
+		}()
+		if auth.PreviousNativeSessionID != "" {
+			prior, err := sm.previousCodexTeamThread(ctx, auth, roots[0])
+			if err != nil {
+				return "", err
+			}
+			previous = &prior
+		}
+	} else if auth.PreviousNativeSessionID != "" {
+		return "", ErrCollaborationAuthorization
+	}
 	sm.collaborationMu.Lock()
 	if sm.collaborationBindings == nil {
 		sm.collaborationBindings = make(map[string]collaborationNativeBinding)
@@ -319,7 +382,15 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 	if sm.collaborationCalls == nil {
 		sm.collaborationCalls = make(map[string]string)
 	}
-	if old, exists := sm.collaborationBindings[workspaceKey(auth)]; exists {
+	if _, exists := sm.collaborationCalls[auth.CallID]; exists {
+		sm.collaborationMu.Unlock()
+		return "", ErrCollaborationDuplicateCall
+	}
+	if old, exists := sm.collaborationBindings[workspaceKey(auth)]; exists && (previous == nil || old != *previous) {
+		if auth.CodexFreshThread {
+			sm.collaborationMu.Unlock()
+			return "", ErrCollaborationBinding
+		}
 		if auth.RequestedConfig == nil || (old.ConfigRevision > auth.ConfigRevision || (old.ConfigRevision == auth.ConfigRevision && old.ConfigHash == auth.ConfigHash)) || old.TeamSessionID != auth.TeamSessionID || old.OwnerUserID != auth.OwnerUserID || old.OfferID != auth.OfferID || old.DaemonID != auth.DaemonID {
 			sm.collaborationMu.Unlock()
 			return "", ErrCollaborationBinding
@@ -332,21 +403,20 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 			sm.collaborationMu.Unlock()
 			return "", ErrCollaborationSessionBusy
 		}
-		if err := sm.disposeFailedCollaborationSession(old, collaborationWorkspace(roots[0], workspaceKey(auth)), ps); err != nil {
+		if err := sm.disposeFailedCollaborationSession(old, collaborationWorkspace(roots[0], old.directoryKey()), ps); err != nil {
 			sm.collaborationMu.Unlock()
 			return "", err
 		}
 		delete(sm.collaborationBindings, workspaceKey(auth))
-	}
-	if _, exists := sm.collaborationCalls[auth.CallID]; exists {
-		sm.collaborationMu.Unlock()
-		return "", ErrCollaborationDuplicateCall
 	}
 	binding := collaborationNativeBinding{
 		ConfigRevision: auth.ConfigRevision, ConfigHash: auth.ConfigHash,
 		CodeAttempt: codeAttempt(auth), NativeSessionID: "creating", TeamSessionID: auth.TeamSessionID, BindingID: auth.BindingID,
 		BindingRevision: auth.BindingRevision, OfferID: auth.OfferID, OfferRevision: auth.OfferRevision,
 		OwnerUserID: auth.OwnerUserID, DaemonID: auth.DaemonID, Agent: agent,
+	}
+	if auth.CodexFreshThread {
+		binding.FreshCallID = auth.CallID
 	}
 	if auth.RequestedConfig != nil {
 		binding.RuntimeModel = auth.RequestedConfig.Model
@@ -357,11 +427,25 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 	}
 	sm.collaborationBindings[workspaceKey(auth)] = binding
 	sm.collaborationMu.Unlock()
-	workspace := collaborationWorkspace(roots[0], workspaceKey(auth))
+	workspace := collaborationWorkspace(roots[0], binding.directoryKey())
+	if auth.CodexFreshThread {
+		ctx = context.WithValue(ctx, codexTeamFirstTurnKey{}, &codexTeamFirstTurn{cwd: workspace})
+	}
 	var created *ProcessState
 	defer func() {
 		if createErr != nil && !errors.Is(createErr, errNativeSessionCreateUncertain) {
-			createErr = errors.Join(createErr, sm.rollbackCollaborationCreate(binding, auth.CallID, workspace, created))
+			cleanupErr := sm.rollbackCollaborationCreate(binding, auth.CallID, workspace, created)
+			if cleanupErr != nil {
+				releaseClaim = nil // An unclosed native session must retain its durable claim.
+			}
+			createErr = errors.Join(createErr, cleanupErr)
+			if previous != nil {
+				sm.collaborationMu.Lock()
+				if _, exists := sm.collaborationBindings[workspaceKey(auth)]; !exists {
+					sm.collaborationBindings[workspaceKey(auth)] = *previous
+				}
+				sm.collaborationMu.Unlock()
+			}
 		}
 	}()
 
@@ -372,7 +456,7 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 	selectedMemory := collaborationHasSelectedMemory(teamContext)
 	stepInputs := auth.Delivery != nil && auth.Delivery.AttemptID != ""
 	initialPrompt := prompt
-	if stepInputs || selectedMemory || register != nil || agent == adapter.AgentClaude || agent == adapter.AgentDSH {
+	if auth.CodexFreshThread || stepInputs || selectedMemory || register != nil || agent == adapter.AgentClaude || agent == adapter.AgentDSH {
 		initialPrompt = ""
 	}
 	cfg := protocol.SessionConfig{Agent: agent, Cwd: workspace, Prompt: initialPrompt, AutoCreateDir: true, ClaudePrintSession: agent == adapter.AgentClaude, Permission: permission}
@@ -404,6 +488,20 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 	}
 	if err != nil {
 		return "", err
+	}
+	if ticket, ok := ctx.Value(codexTeamFirstTurnKey{}).(*codexTeamFirstTurn); ok {
+		if ticket.threadID != nativeSessionID || ticket.client == nil || created == nil {
+			return "", ErrCollaborationBinding
+		}
+		sm.mu.RLock()
+		backend, managed := created.Backend.(*CodexAppServerBackend)
+		sm.mu.RUnlock()
+		if !managed {
+			return "", ErrCollaborationBinding
+		}
+		if err := backend.verifyTeamWriter(ctx, nativeSessionID); err != nil {
+			return "", err
+		}
 	}
 	prepareCtx, preparation, finishPreparation := sm.startTeamStepPreparation(ctx, auth, nativeSessionID, controlSnapshot)
 	defer finishPreparation()
@@ -441,7 +539,7 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 			return "", e
 		}
 		if e = teamcode.Prepare(prepareCtx, workspace, repo, auth); e != nil {
-			return "", e
+			return "", fmt.Errorf("%w: %w", teamcode.ErrPreparation, e)
 		}
 		head, e := teamcode.Head(prepareCtx, workspace)
 		if e != nil {
@@ -456,7 +554,7 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 			return "", e
 		}
 	}
-	if stepInputs || selectedMemory || register != nil || agent == adapter.AgentClaude || agent == adapter.AgentDSH {
+	if auth.CodexFreshThread || stepInputs || selectedMemory || register != nil || agent == adapter.AgentClaude || agent == adapter.AgentDSH {
 		base, baseErr := prepareCollaborationContext(teamContext)
 		if baseErr != nil {
 			return "", baseErr
@@ -476,8 +574,14 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 			SkipMemoryContext: true,
 		}); err != nil {
 			sm.recordMemoryContextReceipt(ctx, selected, false, "dispatch_failed")
+			if auth.CodexFreshThread && errors.Is(err, errNativeSessionCreateUncertain) {
+				return nativeSessionID, err
+			}
 			return "", err
 		}
+	}
+	if previous != nil {
+		sm.releaseRotatedCodexTeamRuntime(ctx, *previous, roots[0])
 	}
 	return nativeSessionID, nil
 }
@@ -485,6 +589,9 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 // DispatchCollaborationMessage drives only the session recorded for the exact
 // binding tuple. Duplicate call IDs are never executed again.
 func (sm *SessionManager) DispatchCollaborationMessage(ctx context.Context, auth *protocol.CollaborationAuthorization, teamContext *protocol.CollaborationContext, nativeSessionID, content, requestID, msgID string) error {
+	if auth != nil && (auth.CodexFreshThread || auth.PreviousNativeSessionID != "") {
+		return ErrCollaborationAuthorization
+	}
 	if strings.HasPrefix(nativeSessionID, "agentteams-") {
 		if auth == nil || requestID != "team-"+auth.CallID {
 			return ErrCollaborationAuthorization

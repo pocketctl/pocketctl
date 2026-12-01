@@ -41,14 +41,84 @@ describeWithDatabase('Team session acceptance boundaries (PostgreSQL)', () => {
     const daemonIds = [`${key}-one`, `${key}-two`]
     await pool.query(`INSERT INTO daemons (daemon_id, hostname, agents, status, user_id, collaboration_capabilities)
       VALUES ($1, 'one', '[{"type":"codex","manageable":true}]', 'online', $2,
-        '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]'),
+        '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]'),
       ($3, 'two', '[{"type":"codex","manageable":true}]', 'online', $4,
-        '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`, [daemonIds[0], owner, daemonIds[1], member])
+        '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`, [daemonIds[0], owner, daemonIds[1], member])
     const first = await teams.addAgentOffer({ teamId: team.id, actorUserId: owner, daemonId: daemonIds[0], provider: 'codex', runtimeProfileId: null, expectedRevision: 3, requestId: key })
     const second = await teams.addAgentOffer({ teamId: team.id, actorUserId: member, daemonId: daemonIds[1], provider: 'codex', runtimeProfileId: null, expectedRevision: 4, requestId: key })
     const session = await service.createSession({ teamId: team.id, actorUserId: owner, title: 'Acceptance', taskId: null, offerIds: [first.id, second.id], requestId: key })
     return { key, owner, member, teams, service, team, session, first, second, daemonIds, membership: accepted.membership! }
   }
+
+  test('personal detail and summary project the managed conversation only for its authorized owner', async () => {
+    const f = await fixture()
+    const native = f.key
+    const binding = f.session.agent_bindings.find(b => b.offer_id === f.first.id)!
+    await pool.query(`INSERT INTO sessions(session_id,daemon_id,user_id,agent_type,status) VALUES($1,$2,$3,'codex','idle')`, [native, f.daemonIds[0], f.owner])
+    process.env.JWT_SECRET ||= 'team-personal-session-test-secret'
+    const { default: Fastify } = await import('fastify')
+    const { registerSessionOrganizationRoutes } = await import('../session-organization/routes.js')
+    const { registerAttentionNotificationRoutes } = await import('../attention-inbox/notification-routes.js')
+    const { AttentionNotificationRepository } = await import('../attention-inbox/notification-repository.js')
+    const { signAccessToken, verifyAccessTokenWithRevocation } = await import('../auth.js')
+    const { isCollaborationManagedSession } = await import('../session-message-admissions.js')
+    const app = Fastify()
+    registerSessionOrganizationRoutes(app, { pool, broadcast: () => {} })
+    registerAttentionNotificationRoutes(app, { pool, repository: new AttentionNotificationRepository(pool,'personal-binding-test'), enabled:true, verifyAccessToken: verifyAccessTokenWithRevocation })
+    const owner = await signAccessToken(f.owner, `${f.key}.owner@example.test`)
+    const outsider = await signAccessToken(f.member, `${f.key}.member@example.test`)
+    const target = {team_id:f.team.id, team_session_id:f.session.id}
+    const get = (route:string, token:string) => app.inject({method:'GET',url:route,headers:{authorization:`Bearer ${token}`}})
+    async function check(expected:unknown) {
+      expect(await isCollaborationManagedSession(pool,f.owner,native)).toBe(expected !== null)
+      expect(await isCollaborationManagedSession(pool,f.member,native)).toBe(false)
+      for (const suffix of ['/summary','']) {
+        const route = `/api/sessions/${native}${suffix}`
+        const r = await get(route,owner)
+        expect(r.statusCode).toBe(200)
+        expect(r.headers['cache-control']).toContain('no-store')
+        expect((suffix ? r.json() : r.json().session).team_binding).toEqual(expected)
+        expect((await get(route+'?user_id='+f.owner, outsider)).statusCode).toBe(404)
+      }
+    }
+    try {
+      await check(null)
+      await pool.query('UPDATE collaboration_session_agent_bindings SET native_session_id=$1 WHERE binding_id=$2',[native,binding.id])
+      await check({state:'active',target})
+      const write = await f.service.appendMessage({sessionId:f.session.id,actorUserId:f.owner,requestId:f.key,content:'Team task',targetMode:'offers',targetOfferIds:[f.first.id],referenceEventId:null})
+      await pool.query(`UPDATE collaboration_calls SET native_session_id=$1, binding_id=$2, code_workspace='{"kind":"develop"}' WHERE call_id=$3`,[native,binding.id,write.call_ids[0]])
+      await check({state:'active',target})
+      const secondGroup = await f.service.createSession({
+        teamId: f.team.id, actorUserId: f.owner, title: 'Second conversation', taskId: null,
+        offerIds: [f.first.id], requestId: 'second-'+f.key,
+      })
+      const otherBinding = secondGroup.agent_bindings[0].id
+      await pool.query('UPDATE collaboration_session_agent_bindings SET native_session_id=$1 WHERE binding_id=$2', [native,otherBinding])
+      await check({state:'restricted',target:null})
+      await pool.query("UPDATE collaboration_session_agent_bindings SET state='removed' WHERE binding_id=$1", [otherBinding])
+      await check({state:'active',target})
+      await pool.query('UPDATE collaboration_session_agent_bindings SET native_session_id=NULL WHERE binding_id=$1',[binding.id])
+      await pool.query("UPDATE collaboration_sessions SET state='paused' WHERE team_session_id=$1",[f.session.id])
+      await check({state:'paused',target})
+      await pool.query('UPDATE collaboration_calls SET code_workspace=NULL WHERE call_id=$1',[write.call_ids[0]])
+      await check(null)
+      await pool.query(`UPDATE collaboration_calls SET code_workspace='{"kind":"develop"}' WHERE call_id=$1`,[write.call_ids[0]])
+      await pool.query("UPDATE collaboration_team_memberships SET state='removed' WHERE team_id=$1 AND user_id=$2",[f.team.id,f.owner])
+      await check({state:'restricted',target:null})
+      await pool.query("UPDATE collaboration_team_memberships SET state='active' WHERE team_id=$1 AND user_id=$2",[f.team.id,f.owner])
+      await pool.query("UPDATE collaboration_session_participants SET state='removed' WHERE team_session_id=$1 AND user_id=$2",[f.session.id,f.owner])
+      await check({state:'restricted',target:null})
+      await pool.query("UPDATE collaboration_session_participants SET state='active' WHERE team_session_id=$1 AND user_id=$2",[f.session.id,f.owner])
+      await pool.query('UPDATE users SET team_enabled=false WHERE id=$1',[f.owner])
+      await check({state:'restricted',target:null})
+      await pool.query('UPDATE users SET team_enabled=true WHERE id=$1',[f.owner])
+      await pool.query("UPDATE collaboration_session_agent_bindings SET state='removed' WHERE binding_id=$1", [binding.id])
+      await check(null)
+      await pool.query("UPDATE collaboration_session_agent_bindings SET state='active' WHERE binding_id=$1", [binding.id])
+      await pool.query("UPDATE collaboration_sessions SET state='ended' WHERE team_session_id=$1",[f.session.id])
+      await check(null)
+    } finally { await app.close() }
+  })
 
   test('creates a zero-Agent conversation, validates participants atomically and reauthorizes replay', async () => {
     const f = await fixture()

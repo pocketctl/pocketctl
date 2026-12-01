@@ -330,6 +330,9 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 		return nil, errors.New("本轮结束后可调用")
 	}
 	if executeTurn || (name == "model" && args != "") {
+		if b.freshTeamRuntime() {
+			return nil, ErrCollaborationBinding
+		}
 		current, release, opErr := b.beginThreadOperation(ctx, id, false)
 		if opErr != nil {
 			return nil, opErr

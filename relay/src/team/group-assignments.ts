@@ -7,7 +7,8 @@ import { TeamRepositoryError } from './repository.js'
 import { createInitialTaskSpec } from './delivery-service.js'
 import { TeamPlanService } from './plan-service.js'
 import { validateTaskPlan, type TaskPlanStep } from './plan-contract.js'
-import type { TeamEvent } from './types.js'
+import type { TeamContextReference, TeamEvent } from './types.js'
+import { TeamAssignmentMaterialError, type TeamMemoryContextBridge } from './memory-context-bridge.js'
 
 type Client = pg.PoolClient
 type DraftMode = 'original' | 'independent' | 'plan'
@@ -49,6 +50,7 @@ interface Hooks {
   enqueue(ids: string[]): void
   enabled(team: string): boolean
   plans: TeamPlanService
+  memoryContextBridge?: TeamMemoryContextBridge
 }
 const fail = (message: string): never => {
   throw new TeamRepositoryError('invalid_request', message)
@@ -124,10 +126,31 @@ const steps = (items: Item[]): TaskPlanStep[] =>
 export class TeamGroupAssignments {
   constructor(private readonly hooks: Hooks) {}
 
+  private async discussionUpdates(client: Client, session: string, roots: string[], after: number) {
+    // Agent replies point to their triggering post through their call. Member replies link directly.
+    return (await client.query<{event_id: string; event_seq: number; content: string; author_user_id: number | null; author_offer_id: string | null}>(`
+      WITH RECURSIVE thread(event_id,event_seq) AS (
+        SELECT event_id,event_seq FROM collaboration_events WHERE team_session_id=$1 AND event_id=ANY($2::text[])
+        UNION
+        SELECT reply.event_id,reply.event_seq FROM thread parent CROSS JOIN LATERAL (
+          SELECT e.event_id,e.event_seq FROM collaboration_events e
+          WHERE e.team_session_id=$1 AND e.reference_event_id=parent.event_id AND e.kind IN ('member_message','agent_message')
+          UNION ALL
+          SELECT e.event_id,e.event_seq FROM collaboration_calls c JOIN collaboration_events e ON e.call_id=c.call_id
+          WHERE c.team_session_id=$1 AND c.event_id=parent.event_id AND e.team_session_id=$1 AND e.kind='agent_message'
+        ) reply WHERE reply.event_seq>parent.event_seq
+      ) SELECT e.event_id,e.event_seq::float8 AS event_seq,e.content,e.author_user_id,e.author_offer_id
+        FROM thread t JOIN collaboration_events e ON e.event_id=t.event_id
+        WHERE t.event_seq>$3 AND NOT (e.event_id=ANY($2::text[]))
+        ORDER BY t.event_seq LIMIT 16`, [session,roots,after])).rows
+  }
+
   private async view(client: Client, session: string, id: string) {
     if (!uuid.test(id)) return missing()
     const row = (
-      await client.query('SELECT * FROM team_session_assignments WHERE team_session_id=$1 AND assignment_id=$2', [
+      await client.query(`SELECT a.*,COALESCE(a.reviewed_through_seq,e.event_seq) AS reviewed_through_seq
+          FROM team_session_assignments a JOIN collaboration_events e ON e.event_id=a.source_event_id
+          WHERE a.team_session_id=$1 AND a.assignment_id=$2`, [
         session,
         id,
       ])
@@ -135,14 +158,24 @@ export class TeamGroupAssignments {
     if (!row) return missing()
     const items = (
       await client.query(
-        `SELECT i.*,t.state AS task_state,c.state AS call_state,c.call_id,latest.state AS step_state,latest.attempt_id FROM team_session_assignment_items i
+        `SELECT i.*,t.state AS task_state,c.state AS call_state,c.call_id,latest.state AS step_state,latest.attempt_id,
+        s.version::int AS submission_version,CASE WHEN s.submission_id IS NOT NULL THEN COALESCE(d.decision,'pending_review') END AS delivery_state
+        FROM team_session_assignment_items i
       LEFT JOIN team_tasks t ON t.task_id=i.task_id LEFT JOIN collaboration_calls c ON c.event_id=i.event_id AND c.offer_id=i.offer_id
       LEFT JOIN LATERAL (SELECT a.state,a.attempt_id FROM team_task_step_attempts a WHERE a.task_id=i.task_id AND a.step_id=i.item_id AND i.event_id IS NULL ORDER BY a.attempt_no DESC LIMIT 1) latest ON true
+      LEFT JOIN team_task_delivery_heads h ON h.task_id=i.task_id AND i.event_id IS NOT NULL
+      LEFT JOIN team_step_delivery_heads sh ON sh.task_id=i.task_id AND sh.attempt_id=latest.attempt_id
+      LEFT JOIN team_task_submissions s ON s.task_id=i.task_id AND s.submission_id=COALESCE(sh.latest_submission_id,h.latest_submission_id)
+        AND s.spec_revision=COALESCE(sh.spec_revision,h.spec_revision) AND s.state='published' AND s.delivery_role='primary'
+      LEFT JOIN team_acceptance_decisions d ON d.submission_id=s.submission_id
       WHERE i.assignment_id=$1 ORDER BY i.position`,
         [id],
       )
     ).rows
-    return { ...row, context_version: Number(row.context_version), items }
+    const reviewedThrough = Number(row.reviewed_through_seq)
+    const roots = [row.thread_event_id, row.source_event_id, ...row.references_snapshot.map((r: {event_id: string}) => r.event_id)]
+    const updates = row.confirmed_by ? [] : await this.discussionUpdates(client, session, roots, reviewedThrough)
+    return { ...row, context_version: Number(row.context_version), reviewed_through_seq: reviewedThrough, discussion_updates: updates, items }
   }
 
   async find(session: string, actor: number, key: string, value: string) {
@@ -208,6 +241,8 @@ export class TeamGroupAssignments {
           await this.edit(client, session, draft, b)
         } else if (!draft.confirmed_by) {
           if (!draft.items.length) return fail('请先保存并核对分工')
+          if (draft.discussion_updates.length)
+            throw new TeamRepositoryError('revision_conflict', '原帖或引用的回答有新回复，请重新核对原帖并保存分工。', draft.revision)
           if (Number(session.current_context_version) !== draft.context_version)
             throw new TeamRepositoryError('context_revision_conflict', '共享材料已更新，请重新保存并核对')
           for (const item of draft.items) {
@@ -219,6 +254,27 @@ export class TeamGroupAssignments {
               target.owner_user_id !== item.owner_user_id
             )
               return stale(draft.revision)
+          }
+          if (draft.context_version > 0) {
+            const snapshot = (await client.query<{content_hash: string; context_references: TeamContextReference[]; created_by_user_id: number}>(
+              'SELECT content_hash,context_references,created_by_user_id FROM collaboration_context_versions WHERE team_session_id=$1 AND version=$2',
+              [sessionId, draft.context_version],
+            )).rows[0]
+            if (!snapshot || (draft.context_hash && draft.context_hash !== snapshot.content_hash)) {
+              throw new TeamRepositoryError('context_revision_conflict', '共享材料已更新，请重新保存并核对')
+            }
+            const refs = snapshot.context_references
+            if (!Array.isArray(refs) || refs.some(ref => !ref || typeof ref !== 'object')) {
+              throw new TeamAssignmentMaterialError('verification_unavailable', draft.items, [], [])
+            }
+            const memory = refs.filter(ref => ref.source_kind !== 'team_event')
+            if (memory.length) {
+              if (!this.hooks.memoryContextBridge) throw new TeamAssignmentMaterialError('verification_unavailable', draft.items, refs, memory)
+              await this.hooks.memoryContextBridge.validateAssignment(client, {
+                sessionId, actorUserId: actor, contextAuthorUserId: Number(snapshot.created_by_user_id),
+                references: refs, items: draft.items,
+              })
+            }
           }
           calls.push(...(await this.confirm(client, session, actor, draft, events)))
           const members = await client.query(
@@ -316,7 +372,8 @@ export class TeamGroupAssignments {
       JOIN users u ON u.id=o.owner_user_id AND u.team_enabled
       JOIN collaboration_team_memberships m ON m.team_id=o.team_id AND m.user_id=u.id AND m.state='active'
       WHERE b.team_session_id=$1 AND b.offer_id=$2 AND b.state='active'
-      AND d.collaboration_capabilities @> '["team_task_delivery_v1","team_collaboration_dispatch_v1","team_collaboration_context_v1"]'::jsonb FOR SHARE OF b,o,d,u,m`,
+      AND d.collaboration_capabilities @> '["team_task_delivery_v1","team_collaboration_dispatch_v1","team_collaboration_context_v1"]'::jsonb
+      AND (o.provider <> 'codex' OR d.collaboration_capabilities ?| ARRAY['team_codex_context_fresh_v1','team_codex_context_idle_v1']) FOR SHARE OF b,o,d,u,m`,
         [session.team_session_id, item.offer_id, session.team_id],
       )
     ).rows[0]
@@ -358,11 +415,20 @@ export class TeamGroupAssignments {
       return fail('引用无效')
     const refs = (
       await client.query(
-        `SELECT event_id,author_user_id,author_offer_id,content FROM collaboration_events WHERE team_session_id=$1 AND event_id=ANY($2::text[]) AND kind IN ('member_message','agent_message') ORDER BY event_seq`,
+        `SELECT event_id,event_seq::float8 AS event_seq,author_user_id,author_offer_id,content FROM collaboration_events WHERE team_session_id=$1 AND event_id=ANY($2::text[]) AND kind IN ('member_message','agent_message') ORDER BY event_seq`,
         [session.team_session_id, ids],
       )
     ).rows
     if (refs.length !== ids.length) return missing()
+    const updates: {event_id: string; event_seq: number}[] = draft.discussion_updates
+    const lastSeen = updates.at(-1)?.event_seq ?? draft.reviewed_through_seq
+    if (updates.length && b.reviewed_through_seq !== lastSeen && !updates.every(r => ids.includes(r.event_id)))
+      throw new TeamRepositoryError('revision_conflict', '原帖或引用的回答有新回复，请重新核对原帖并保存分工。', draft.revision)
+    // A newly selected older reference can have replies in a different thread.
+    // Reopen that part of history before confirmation instead of treating it as already reviewed.
+    const oldRefs = new Set(draft.references_snapshot.map((r: {event_id: string}) => r.event_id))
+    const through = Math.min(lastSeen, ...refs.filter(r => !oldRefs.has(r.event_id) && r.event_id !== draft.source_event_id && r.event_id !== draft.thread_event_id).map(r => r.event_seq))
+
     if (Buffer.byteLength(JSON.stringify(refs)) + Buffer.byteLength(b.proposal) > 24000)
       return fail('必需方案与引用超过上下文预算，请缩小选取范围')
     await client.query('DELETE FROM team_session_assignment_items WHERE assignment_id=$1', [draft.assignment_id])
@@ -398,9 +464,9 @@ export class TeamGroupAssignments {
       )
     }
     await client.query(
-      `UPDATE team_session_assignments SET mode=$2,proposal=$3,references_snapshot=$4::jsonb,revision=revision+1,context_version=$5,
+      `UPDATE team_session_assignments SET mode=$2,proposal=$3,references_snapshot=$4::jsonb,revision=revision+1,context_version=$5,reviewed_through_seq=$7,
       context_hash=(SELECT content_hash FROM collaboration_context_versions WHERE team_session_id=$6 AND version=$5) WHERE assignment_id=$1`,
-      [draft.assignment_id, mode, b.proposal, JSON.stringify(refs), b.context_version, session.team_session_id],
+      [draft.assignment_id, mode, b.proposal, JSON.stringify(refs), b.context_version, session.team_session_id, through],
     )
   }
 

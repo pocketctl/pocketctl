@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -31,12 +32,19 @@ func runCollaborationSessionCreate(ctx context.Context, client *ws.Client, sm *s
 			return registerCollaborationSession(ctx, grants, cmd.RequestID, id)
 		})
 	if err != nil {
+		status, reason := "rejected", classifyCreateError(err.Error())
+		if errors.Is(err, session.ErrCollaborationDuplicateCall) {
+			reason = "duplicate_request"
+		}
+		if cmd.Collaboration != nil && cmd.Collaboration.CodexFreshThread && session.IsNativeSessionCreateUncertain(err) {
+			status, reason = "uncertain", "native_session_create_uncertain"
+		}
 		if cmd.TeamContext != nil {
 			client.SendMsg(protocol.DaemonEvent{Type: "collaboration_context_receipt", RequestID: cmd.RequestID,
-				MsgID: cmd.MsgID, Status: "rejected", Reason: err.Error(), Collaboration: cmd.Collaboration, TeamContext: cmd.TeamContext})
+				MsgID: cmd.MsgID, SessionID: nativeSessionID, Status: status, Reason: err.Error(), Collaboration: cmd.Collaboration, TeamContext: cmd.TeamContext})
 		}
 		client.SendMsg(protocol.DaemonEvent{Type: "collaboration_dispatch_receipt", RequestID: cmd.RequestID,
-			MsgID: cmd.MsgID, Status: "rejected", Reason: classifyCreateError(err.Error()), Error: err.Error(), Collaboration: cmd.Collaboration})
+			MsgID: cmd.MsgID, SessionID: nativeSessionID, Status: status, Reason: reason, Error: err.Error(), Collaboration: cmd.Collaboration, CodeWorkspaceReceipt: sm.TeamCodeWorkspaceReceipt(cmd.Collaboration, nativeSessionID, err)})
 		return
 	}
 	cwd, _ := sm.GetSessionCwd(nativeSessionID)
@@ -54,7 +62,7 @@ func runCollaborationSessionCreate(ctx context.Context, client *ws.Client, sm *s
 			RequestID: cmd.RequestID, MsgID: cmd.MsgID, Status: "accepted", Collaboration: cmd.Collaboration, TeamContext: cmd.TeamContext})
 	}
 	client.SendMsg(protocol.DaemonEvent{Type: "collaboration_dispatch_receipt", SessionID: nativeSessionID,
-		RequestID: cmd.RequestID, MsgID: cmd.MsgID, Status: "accepted", Collaboration: cmd.Collaboration})
+		RequestID: cmd.RequestID, MsgID: cmd.MsgID, Status: "accepted", Collaboration: cmd.Collaboration, CodeWorkspaceReceipt: sm.TeamCodeWorkspaceReceipt(cmd.Collaboration, nativeSessionID, nil)})
 	if cmd.Agent == "agentteams" {
 		sm.BeginAgentTeamsCall(ctx, cmd.Collaboration.CallID)
 	}

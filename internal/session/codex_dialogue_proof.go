@@ -17,11 +17,19 @@ import (
 // A shared app-server ACK authenticates one input. Its native clientId and a
 // full, completed turn inventory are needed before certifying any output.
 type codexDialogueInput struct {
+	scope                            string
 	recorded                         time.Time
 	root                             *protocol.MemorySourceProvenance
 	nativeTurn, clientID, promptHash string
 	generation                       uint64
 	ambiguous                        bool
+	requestID                        string
+	uncertain                        bool
+	restored                         bool
+	seen                             bool
+	terminalAt                       time.Time
+	certificateID                    string
+	durableCertificate               bool
 }
 
 // Decode only metadata and the two dialogue messages. Tool output and file diffs
@@ -71,7 +79,7 @@ func (c *codexCoordinator) rememberDialogueInputLocked(in UserMessageInput, nati
 	key := codexDialogueKey{thread: in.SessionID, turn: nativeTurn}
 	root := memoryInputProvenance(in, logicalTurn, "codex")
 	if previous, ok := c.dialogueInputs[key]; ok && previous.generation == c.generation {
-		if root == nil || previous.root.EventID != root.EventID {
+		if root == nil || previous.root.EventID != root.EventID || previous.promptHash != dialogueSHA(prompt) {
 			previous.ambiguous = true
 			c.dialogueInputs[key] = previous
 		}
@@ -90,7 +98,15 @@ func (c *codexCoordinator) rememberDialogueInputLocked(in UserMessageInput, nati
 		}
 		delete(c.dialogueInputs, oldest)
 	}
-	c.dialogueInputs[key] = codexDialogueInput{recorded: time.Now(), root: root, nativeTurn: nativeTurn, clientID: in.MsgID, promptHash: dialogueSHA(prompt), generation: c.generation}
+	ambiguous := false
+	for other, entry := range c.dialogueInputs {
+		if other != key && entry.generation == c.generation && entry.root.EventID == root.EventID {
+			entry.ambiguous = true
+			c.dialogueInputs[other] = entry
+			ambiguous = true
+		}
+	}
+	c.dialogueInputs[key] = codexDialogueInput{scope: c.dialogueInputScopeLocked(in, nativeTurn), ambiguous: ambiguous, recorded: time.Now(), root: root, nativeTurn: nativeTurn, requestID: in.RequestID, clientID: in.MsgID, promptHash: dialogueSHA(prompt), generation: c.generation}
 }
 
 // Accept simple native inspections only. A parsed subcommand cannot vouch
@@ -167,6 +183,9 @@ func (in codexDialogueInput) certify(t codexDialogueTurn) (*protocol.MemorySourc
 			return nil, "codex_operation_unverified"
 		}
 	}
+	if in.uncertain {
+		return nil, "dispatch_unconfirmed"
+	}
 	if user == nil || in.ambiguous {
 		return nil, "codex_input_unconfirmed"
 	}
@@ -186,6 +205,11 @@ func (in codexDialogueInput) certify(t codexDialogueTurn) (*protocol.MemorySourc
 }
 
 func (c *codexCoordinator) completedDialogueReceipt(generation uint64, thread string, raw json.RawMessage) *protocol.MemorySourceProvenance {
+	p, _ := c.completedDialogueReceiptAt(generation, thread, raw, false, time.Now())
+	return p
+}
+
+func (c *codexCoordinator) completedDialogueReceiptAt(generation uint64, thread string, raw json.RawMessage, historical bool, received time.Time) (*protocol.MemorySourceProvenance, time.Time) {
 	var params struct {
 		ThreadID string `json:"threadId"`
 		Turn     struct {
@@ -194,24 +218,30 @@ func (c *codexCoordinator) completedDialogueReceipt(generation uint64, thread st
 		} `json:"turn"`
 	}
 	if json.Unmarshal(raw, &params) != nil || params.ThreadID != thread || params.Turn.ID == "" {
-		return nil
+		return nil, time.Time{}
 	}
 	var unconfirmed string
-	if c.sm != nil {
+	if !historical && c.sm != nil {
 		unconfirmed = c.sm.waitMemoryCodexDispatch(thread)
 	}
 	key := codexDialogueKey{thread: thread, turn: params.Turn.ID}
 	c.mu.Lock()
 	in, ok := c.dialogueInputs[key]
-	if !ok || in.generation != generation || c.generation != generation || c.runtime == nil {
+	if !ok || in.seen || historical && !in.restored || in.generation != generation || c.generation != generation || c.runtime == nil {
 		c.mu.Unlock()
-		return nil
+		return nil, time.Time{}
 	}
-	delete(c.dialogueInputs, key)
+	if !in.recorded.Add(codexDispatchHandoffTTL).After(time.Now()) || in.scope != "" && in.scope != c.dialogueScopeLocked() || params.Turn.Status != "completed" || in.root.EventID == unconfirmed {
+		delete(c.dialogueInputs, key)
+		c.persistDialogueResolutionLocked()
+		c.mu.Unlock()
+		slog.Info("Codex dispatch handoff invalidated", "session_id", thread, "native_turn", params.Turn.ID, "reason", "expired_scope_changed_or_unconfirmed")
+		return nil, time.Time{}
+	}
 	client := c.runtime.Client
 	c.mu.Unlock()
-	if params.Turn.Status != "completed" || in.root.EventID == unconfirmed {
-		return nil
+	if in.restored && !c.recoveredDialogueThread(thread) {
+		return nil, time.Time{}
 	}
 	// No inventory is decoded for observer-only completions.
 	var full struct {
@@ -222,33 +252,79 @@ func (c *codexCoordinator) completedDialogueReceipt(generation uint64, thread st
 	}
 	t := full.Turn
 	reason := ""
-	if t.View != "full" || len(t.Items) == 0 {
+	if !historical && (t.View != "full" || len(t.Items) == 0) {
 		t, reason = readCompletedDialogueTurn(client, thread, t.ID)
 	}
-	c.mu.Lock()
-	current := c.generation == generation && c.runtime != nil && c.runtime.Client == client
-	c.mu.Unlock()
-	if !current {
-		return nil
-	}
+	var proof *protocol.MemorySourceProvenance
 	if reason == "" {
-		var proof *protocol.MemorySourceProvenance
 		proof, reason = in.certify(t)
-		if proof != nil {
-			return proof
-		}
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	latest, ok := c.dialogueInputs[key]
+	if !ok || latest.seen || latest.generation != generation || latest.root.EventID != in.root.EventID || c.generation != generation || c.runtime == nil || c.runtime.Client != client {
+		return nil, time.Time{}
+	}
+	if latest.scope != "" && latest.scope != c.dialogueScopeLocked() {
+		return nil, time.Time{}
+	}
+	in = latest
+	// A steer may have entered the native writer while we read its inventory.
+	if in.uncertain {
+		proof, reason = nil, "dispatch_unconfirmed"
+	} else if in.ambiguous {
+		proof, reason = nil, "codex_input_unconfirmed"
+	}
+	if proof != nil {
+		if in.certificateID != "" && in.certificateID != proof.EventID {
+			slog.Warn("Codex dispatch handoff invalidated", "reason", "changed_terminal_inventory")
+			return nil, time.Time{}
+		}
+		if in.scope == "" {
+			delete(c.dialogueInputs, key)
+			return proof, received
+		}
+		if in.certificateID == "" && !historical {
+			in.terminalAt = received.UTC()
+			if in.terminalAt.Before(in.recorded) {
+				in.terminalAt = in.recorded.UTC()
+			}
+		}
+		// Remember the first transport timestamp for exact replay. The stored
+		// fingerprint can reject a changed history, never authorize a certificate.
+		in.certificateID = proof.EventID
+		c.dialogueInputs[key] = in
+		if !in.durableCertificate {
+			if err := c.persistDialoguePinLocked(key, in); err != nil {
+				// Keep the first fingerprint for an exact retry. The normal lifecycle
+				// event proceeds with unknown provenance when persistence fails.
+				slog.Warn("Codex dialogue certificate withheld", "session_id", thread, "native_turn", key.turn, "error", err)
+				return nil, time.Time{}
+			}
+			in.durableCertificate = true
+		}
+		in.seen = true
+		c.dialogueInputs[key] = in
+		return proof, in.terminalAt
+	}
+
+	if in.certificateID != "" {
+		return nil, time.Time{}
+	}
+	delete(c.dialogueInputs, key)
+	c.persistDialogueResolutionLocked()
+
 	ev := protocol.DaemonEvent{Type: protocol.EventTypeTurnStatus, SessionID: thread, TurnID: in.root.TurnID,
 		EventID: turn.StatusEventID(in.root.TurnID, protocol.TurnStateCompleted)}
 	stampUnknownMemorySource(&ev, "codex")
 	p := ev.MemorySource
 	p.SourcePath = "managed_dispatch"
-	if !in.ambiguous {
+	if !in.ambiguous && !in.uncertain {
 		p.AcceptedInputEventID = in.root.EventID
 	}
 	p.SourceGapReason = reason
 	slog.Info("Codex dialogue certificate unavailable", "session_id", thread, "turn_id", p.TurnID, "accepted_input_event_id", p.AcceptedInputEventID, "reason", reason)
-	return p
+	return p, received
 }
 
 // Only a full inventory of the exact native turn is eligible. A successor
@@ -288,4 +364,39 @@ func readCompletedDialogueTurn(client codexRuntimeClient, thread, nativeTurn str
 		params["cursor"] = page.NextCursor
 	}
 	return codexDialogueTurn{}, "codex_history_unavailable"
+}
+
+// A prior turn may complete after a successor starts, or while the daemon is
+// down. Publish only its authenticated terminal, never an "idle" transition
+// for the current session. Preserve the original transport timestamp on retry.
+func attachCodexDialogueTerminal(events []protocol.DaemonEvent, p *codexProjection, raw json.RawMessage, proof *protocol.MemorySourceProvenance, at time.Time) []protocol.DaemonEvent {
+	for i := range events {
+		e := &events[i]
+		if e.Type == protocol.EventTypeTurnStatus && e.TurnStatus == protocol.TurnStateCompleted && e.SessionID == proof.SessionID && e.TurnID == proof.TurnID {
+			e.MemorySource = proof
+			if !at.IsZero() {
+				e.LastActivityAt = at.UTC().Format(time.RFC3339Nano)
+			} else {
+				e.Resync = true
+			}
+			return events
+		}
+	}
+	var params struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(raw, &params) != nil || params.Turn.ID == "" || logicalCodexTurnID(proof.SessionID, params.Turn.ID) != proof.TurnID {
+		return events
+	}
+	e := p.turnStatusEvent(proof.SessionID, params.Turn.ID, protocol.TurnStateCompleted, "native:completed")
+	e.MemorySource = proof
+	if !at.IsZero() {
+		e.LastActivityAt = at.UTC().Format(time.RFC3339Nano)
+	} else {
+		e.Resync = true
+	}
+	e.Resync = true
+	return append(events, e)
 }

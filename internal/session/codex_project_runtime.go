@@ -22,6 +22,10 @@ import (
 // never reconfigured or force-migrated to opt an existing thread into skills.
 var projectGeneration atomic.Uint64
 
+func (c *codexCoordinator) privateProjectSupported(caps agentcontrol.CodexCapabilities) bool {
+	return c.projectCwd != "" && c.startPrivateProject != nil && (caps.IdleOnlyContext || c.teamProject && caps.AtomicContext)
+}
+
 func (c *codexCoordinator) runtimeStatePath() string {
 	if c.statePath != "" {
 		return c.statePath
@@ -85,6 +89,15 @@ func (p *CodexRuntimeProvider) projectCoordinatorForHome(cwd, homeID string) (*c
 	c := p.coordinatorFactory(profile)
 	c.configureCodexHome(profile)
 	c.projectCwd = canonical
+	// Reserve this namespace for private, daemon-assigned Team workspaces, including after restart.
+	parent := filepath.Dir(canonical)
+	keyBytes, keyErr := hex.DecodeString(filepath.Base(canonical))
+	if c.sm != nil && keyErr == nil && len(keyBytes) == 12 {
+		c.sm.mu.RLock()
+		roots := c.sm.cwdPolicy.Roots()
+		c.sm.mu.RUnlock()
+		c.teamProject = len(roots) > 0 && parent == filepath.Join(roots[0], ".pocketctl", "team")
+	}
 	c.statePath = filepath.Join(projectStateDir(), key+".state")
 	// Safe JSON integer, distinct from the legacy generation and other projects.
 	c.generation = uint64(time.Now().UnixMilli())*1000 + projectGeneration.Add(1)%1000

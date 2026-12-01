@@ -123,7 +123,113 @@ it('aborts superseded section, detail and unmounted requests and ignores late re
   expect((await second).name).toBe('AbortError')
 })
 
-it('refreshes one snapshot after simultaneous section/detail conflicts and replays current filters', async () => {
+it.each([
+  ['sessions', 'snapshot_changed'],
+  ['calls', 'snapshot_expired'],
+] as const)('recovers %s and its visible dashboard together while signed reads keep failing', async (tab, conflict) => {
+  const refreshed = {
+    ...dashboard('atomic'),
+    hosts: [{ daemon_id: 'current-host', name: 'Current host', historical: false }],
+    overview: { ...fixture.dashboard.overview, all: { ...fixture.dashboard.overview.all, total: '123456789' } },
+    heatmap: { ...fixture.dashboard.heatmap, active_days: 79 },
+  }
+  const payload = tab === 'calls' ? fixture.calls : fixture.sessions
+  const bundle = defer<ReturnType<typeof ok>>()
+  apiGetAuth.mockImplementation(path => {
+    const request = url(path)
+    if (request.pathname === '/api/tokens/dashboard') return ok(dashboard('first'))
+    if (request.searchParams.get('include_dashboard') === '1') return bundle.promise
+    return failed(conflict)
+  })
+  const usage = openUsage()
+  await usage.load()
+  usage.tab.value = tab
+  usage.page.value = 3
+  usage.category.value = 'mcp'
+  usage.search.value = 'needle'
+  usage.association.value = { skill_object_id: 'skill' }
+  const section = usage.loadSection()
+  await flushPromises()
+  const requests = apiGetAuth.mock.calls.map(([path]) => url(path))
+  expect(requests).toHaveLength(3)
+  expect(requests[2]!.pathname).toBe(requests[1]!.pathname)
+  const common = { contract: 'personal-v1', daemon: 'all', range: '30d', page: '3', limit: '20',
+    ...(tab === 'calls' ? { category: 'mcp' } : { q: 'needle', skill_object_id: 'skill' }) }
+  expect(Object.fromEntries(requests[1]!.searchParams)).toEqual({ ...common, snapshot_token: 'first' })
+  expect(Object.fromEntries(requests[2]!.searchParams)).toEqual({ ...common, include_dashboard: '1' })
+  expect(usage.dashboard.value?.meta.snapshot_token).toBe('first')
+  expect(usage[tab].value).toBeNull()
+  bundle.resolve(ok({ ...payload, meta: refreshed.meta, dashboard: refreshed }))
+  await section
+  expect(usage[tab].value.meta.snapshot_token).toBe('atomic')
+  expect(usage.dashboard.value?.meta.snapshot_token).toBe('atomic')
+  expect(usage.summary.value?.overview).toEqual(refreshed.overview)
+  expect(usage.summary.value?.heatmap.active_days).toBe(79)
+  expect(usage.hosts.value).toEqual(refreshed.hosts)
+  expect(usage.error.value).toBe('')
+})
+
+it.each([['snapshot_authorization_changed', 409], ['authorization_required', 403], ['authorization_required', 401]] as const)(
+  'clears the old summary and section on a %s refusal of the fresh combined read', async (code, status) => {
+    apiGetAuth.mockImplementation(path => {
+      const r = url(path)
+      if (r.pathname === '/api/tokens/dashboard') return ok(dashboard('first'))
+      return r.searchParams.has('include_dashboard') ? failed(code, status) : failed('snapshot_changed')
+    })
+    const usage = openUsage()
+    await usage.load()
+    usage.tab.value = 'calls'
+    await usage.loadSection()
+    expect(usage.summary.value).toBeNull()
+    expect(usage.hosts.value).toBeNull()
+    expect(usage.calls.value).toBeNull()
+    expect(usage.error.value).toBe(code)
+    expect(apiGetAuth).toHaveBeenCalledTimes(3)
+  },
+)
+
+it('replays a concurrent detail against the fresh snapshot installed by the list', async () => {
+  const refreshed = dashboard('fresh')
+  const bundle = defer<ReturnType<typeof ok>>()
+  apiGetAuth.mockImplementation(path => {
+    const r = url(path)
+    if (r.pathname === '/api/tokens/dashboard') return ok(dashboard('first'))
+    if (r.searchParams.has('include_dashboard')) return bundle.promise
+    if (r.searchParams.get('snapshot_token') === 'first') return failed('snapshot_expired')
+    return ok({ ...fixture.sessions, meta: refreshed.meta })
+  })
+  const usage = openUsage()
+  await usage.load()
+  usage.tab.value = 'sessions'
+  const list = usage.loadSection()
+  const detail = usage.detail('/detail')
+  await flushPromises()
+  bundle.resolve(ok({ ...fixture.sessions, meta: refreshed.meta, dashboard: refreshed }))
+  await list
+  expect((await detail).meta.snapshot_token).toBe('fresh')
+  expect(usage.sessions.value.meta.snapshot_token).toBe('fresh')
+  const requests = apiGetAuth.mock.calls.map(([path]) => url(path))
+  expect(requests.filter(r => r.pathname.endsWith('/dashboard'))).toHaveLength(1)
+  expect(requests.filter(r => r.pathname === '/detail').map(r => r.searchParams.get('snapshot_token'))).toEqual(['first', 'fresh'])
+})
+
+it('rejects a combined response containing two different snapshots', async () => {
+  apiGetAuth.mockImplementation(path => {
+    const r = url(path)
+    if (r.pathname.endsWith('/dashboard')) return ok(dashboard('first'))
+    return r.searchParams.has('include_dashboard') ?
+      ok({ ...fixture.calls, meta: dashboard('calls').meta, dashboard: dashboard('other') }) : failed('snapshot_changed')
+  })
+  const usage = openUsage()
+  await usage.load()
+  usage.tab.value = 'calls'
+  await usage.loadSection()
+  expect(usage.calls.value).toBeNull()
+  expect(usage.summary.value).toBeNull()
+  expect(usage.error.value).toBe('upgrade_required')
+})
+
+it('uses the legacy refresh once after an older Relay rejects the combined read', async () => {
   const renewed = defer<ReturnType<typeof ok>>()
   let dashboards = 0
   apiGetAuth.mockImplementation(path => {
@@ -131,6 +237,7 @@ it('refreshes one snapshot after simultaneous section/detail conflicts and repla
     if (request.pathname === '/api/tokens/dashboard') {
       return ++dashboards === 1 ? ok(dashboard('first')) : renewed.promise
     }
+    if (request.searchParams.has('include_dashboard')) return failed('invalid_query', 400)
     if (request.searchParams.get('snapshot_token') === 'first') {
       return failed(request.pathname === '/detail' ? 'snapshot_expired' : 'snapshot_changed')
     }
@@ -150,9 +257,10 @@ it('refreshes one snapshot after simultaneous section/detail conflicts and repla
   await Promise.all([section, detail])
   const requests = apiGetAuth.mock.calls.map(([path]) => url(path))
   const sections = requests.filter(r => r.pathname === '/api/tokens/sessions').map(r => Object.fromEntries(r.searchParams))
-  expect(sections).toEqual(['first', 'renewed'].map(snapshot_token => ({
-    contract: 'personal-v1', daemon: 'all', range: '30d', snapshot_token,
+  expect(sections).toEqual([{ snapshot_token: 'first' }, { include_dashboard: '1' }, { snapshot_token: 'renewed' }].map(extra => ({
+    contract: 'personal-v1', daemon: 'all', range: '30d',
     page: '3', limit: '20', q: 'filtered', call_object_id: 'call-1',
+    ...extra,
   })))
   expect(requests.filter(r => r.pathname === '/detail').map(r => r.searchParams.get('snapshot_token'))).toEqual(['first', 'renewed'])
   expect(usage.error.value).toBe('')
@@ -170,7 +278,7 @@ it.each([
   await usage.load()
   usage.tab.value = 'calls'
   await usage.loadSection()
-  expect(dashboards).toBe(expectedAttempts)
+  expect(dashboards).toBe(1)
   expect(apiGetAuth.mock.calls.filter(([path]) => url(path).pathname === '/api/usage/calls')).toHaveLength(expectedAttempts)
   expect(usage.error.value).toBe(code)
 })
@@ -218,36 +326,38 @@ it('discards a pending detail when identity changes even if the token is the sam
   expect(searchQueries).toEqual(['account-specific title', ''])
 })
 
-it('uses the refreshed snapshot only for the new section after navigation during recovery', async () => {
-  const renewed = defer<ReturnType<typeof ok>>()
-  let dashboards = 0
+it('discards a late combined response after navigating to a different section and filter', async () => {
+  const stale = defer<ReturnType<typeof ok>>()
+  const refreshed = dashboard('new-calls')
   apiGetAuth.mockImplementation(path => {
     const request = url(path)
-    if (request.pathname === '/api/tokens/dashboard') {
-      return ++dashboards === 1 ? ok(dashboard('first')) : renewed.promise
-    }
+    if (request.pathname === '/api/tokens/dashboard') return ok(dashboard('first'))
     if (request.searchParams.get('snapshot_token') === 'first') return failed('snapshot_changed')
-    return ok(fixture.calls)
+    return request.pathname === '/api/tokens/sessions' ? stale.promise :
+      ok({ ...fixture.calls, meta: refreshed.meta, dashboard: refreshed })
   })
   const usage = openUsage()
   await usage.load()
   usage.tab.value = 'sessions'
   void usage.loadSection()
   await flushPromises()
-  expect(dashboards).toBe(2)
+  expect(apiGetAuth.mock.calls.at(-1)![0]).toContain('include_dashboard=1')
   usage.tab.value = 'calls'
   usage.category.value = 'mcp'
   await flushPromises()
-  expect(apiGetAuth.mock.calls.find(([path]) => path.startsWith('/api/tokens/sessions'))![1].signal.aborted).toBe(true)
+  expect(apiGetAuth.mock.calls.find(([path]) => path.startsWith('/api/tokens/sessions') && path.includes('include_dashboard'))![1].signal.aborted).toBe(true)
 
-  renewed.resolve(ok(dashboard('renewed')))
+  stale.resolve(ok({ ...fixture.sessions, meta: dashboard('stale').meta, dashboard: dashboard('stale') }))
   await flushPromises()
   const sections = apiGetAuth.mock.calls.map(([path]) => url(path)).filter(r => r.pathname !== '/api/tokens/dashboard')
   expect(sections.map(r => [r.pathname, r.searchParams.get('snapshot_token'), r.searchParams.get('category')])).toEqual([
     ['/api/tokens/sessions', 'first', null],
-    ['/api/usage/calls', 'renewed', 'mcp'],
+    ['/api/tokens/sessions', null, null],
+    ['/api/usage/calls', 'first', 'mcp'],
+    ['/api/usage/calls', null, 'mcp'],
   ])
-  expect(usage.calls.value).toBeTruthy()
+  expect(usage.calls.value.meta.snapshot_token).toBe('new-calls')
+  expect(usage.dashboard.value?.meta.snapshot_token).toBe('new-calls')
   expect(usage.sessions.value).toBeNull()
 })
 

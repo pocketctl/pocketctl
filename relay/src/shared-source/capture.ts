@@ -1,3 +1,4 @@
+import {assertAppendDirtyPrepared} from './upgrade-event-capture.js'
 import {TURN_DIALOGUE_CAPTURE,TURN_DIALOGUE_INDEXES} from './turn-dialogue-capture.js'
 import {assertNativeInputStartCompatible} from './input-start.js'
 import {RELAY_SESSION_CAPTURE_SQL} from './session-capture.js'
@@ -30,6 +31,7 @@ export async function applyRelaySourceCapture(pool:pg.Pool):Promise<void>{
   await c.query('BEGIN');await c.query("SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='5s'")
   await c.query("SELECT pg_advisory_xact_lock(hashtextextended('shared-source-contract-v1',0))")
   await assertRelayCaptureMigrationCompatible(c as unknown as pg.Pool)
+  await assertAppendDirtyPrepared(c)
   for(const sql of [...RELAY_SOURCE_HEADER_SQL,...RELAY_SOURCE_CAPTURE_SQL,...RELAY_SESSION_CAPTURE_SQL])await c.query(sql)
   await c.query(`DROP TRIGGER IF EXISTS memory_window_capture_insert ON public.events;
    DROP TRIGGER IF EXISTS memory_window_capture_update ON public.events;

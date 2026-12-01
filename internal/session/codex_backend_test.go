@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
@@ -959,5 +961,81 @@ func TestCodexQueuedNewTurnRejectsNativeBusyWithoutSteering(t *testing.T) {
 		if len(rpc.calls) != 0 {
 			t.Fatalf("queued message made native calls: %+v", rpc.calls)
 		}
+	}
+}
+
+func TestStockCodexFreshTeamContextRequiresPristineOwnedThread(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, nativeID, turns string
+		accept                        bool
+	}{
+		{"idle-new", "idle", "thread", "[]", true},
+		{"active", "active", "thread", "[]", false},
+		{"unknown", "notLoaded", "thread", "[]", false},
+		{"wrong-thread", "idle", "foreign", "[]", false},
+		{"previous-turn", "idle", "thread", `[{"id":"old"}]`, false},
+		{"missing-turns", "idle", "thread", `null`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, rpc := nativeMemoryCodexBackend(t)
+			b.coord.hiddenContextProof = codexRuntimeSnapshot{}
+			b.coord.teamProject = true
+			b.coord.runtimeCapabilities.IdleOnlyContext = false
+			b.coord.runtimeCapabilities.AtomicContext = true
+			ctx := withUserMessageCorrelation(context.Background(), userMessageCorrelation{RequireContext: true, InputMode: protocol.InputModeNewTurn, MsgID: "team-call"})
+			ticket := &codexTeamFirstTurn{threadID: "thread", client: rpc, generation: b.generation, cwd: b.coord.projectCwd}
+			ctx = context.WithValue(ctx, codexTeamFirstTurnKey{}, ticket)
+			rpc.results["thread/read"] = json.RawMessage(fmt.Sprintf(`{"thread":{"id":%q,"cwd":%q,"status":{"type":%q},"turns":%s}}`, tc.nativeID, b.coord.projectCwd, tc.status, tc.turns))
+			pack := &memorycontext.PreparedContext{StableText: "frozen Team instructions"}
+			cfg := protocol.SessionConfig{Cwd: b.coord.projectCwd, Permission: &protocol.PermissionConfig{SandboxMode: "read-only", ApprovalPolicy: "on-request"}}
+			delivered, err := b.startTurnWithContextResult(ctx, "thread", "question", cfg, pack)
+			if tc.accept {
+				if err != nil || !delivered || len(rpc.calls) != 2 || rpc.calls[0].method != "thread/read" || rpc.calls[1].method != "turn/start" {
+					t.Fatalf("delivery=%v, err=%v, calls=%+v", delivered, err, rpc.calls)
+				}
+				s := string(rpc.calls[1].params)
+				if !strings.Contains(s, `"additionalContext"`) || !strings.Contains(s, `frozen Team instructions`) || !strings.Contains(s, `"type":"readOnly"`) {
+					t.Fatal(s)
+				}
+				b.coord.setActiveTurn("thread", "")
+				if _, err = b.startTurnWithContextResult(ctx, "thread", "replay", cfg, pack); err == nil || len(rpc.calls) != 2 {
+					t.Fatalf("ticket reused: %v %+v", err, rpc.calls)
+				}
+			} else if err == nil || delivered || len(rpc.calls) != 1 || rpc.calls[0].method != "thread/read" {
+				t.Fatalf("unproven admission: %v %v %+v", delivered, err, rpc.calls)
+			}
+		})
+	}
+}
+
+func TestStockCodexTeamContextKeepsProtocolFieldsAndUTF8Bytes(t *testing.T) {
+	directory := ".pocketctl-deliveries/" + strings.Repeat("9d", 32)
+	wantedField := `"directory":"` + directory + `"`
+	text := `{"padding":"` + strings.Repeat("甲", 1320) + `",` + wantedField + `,"body":"` + strings.Repeat("乙", 9000) + `"}`
+	entries := codexAdditionalContext(text, true)
+	var keys []string
+	for key := range entries {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var joined strings.Builder
+	foundField := false
+	for i, key := range keys {
+		entry := entries[key]
+		value := entry["value"]
+		if key != fmt.Sprintf("pocketctl-memory-context-part-%06d", i+1) || entry["kind"] != "application" || len(value) == 0 || len(value) > codexAdditionalContextValueBytes || !utf8.ValidString(value) {
+			t.Fatalf("invalid application fragment %s (%d bytes)", key, len(value))
+		}
+		joined.WriteString(value)
+		foundField = foundField || strings.Contains(value, wantedField)
+	}
+	if joined.String() != text || !foundField {
+		t.Fatalf("Team field intact: %t, concatenated %d of %d bytes", foundField, joined.Len(), len(text))
+	}
+	if single := codexAdditionalContext(strings.Repeat("a", 4000), true); len(single) != 1 || len(single[memorycontext.CodexDeveloperItemTag]["value"]) != 4000 {
+		t.Fatal("stock native boundary should fit exactly")
+	}
+	if personal := codexAdditionalContext(text, false); len(personal) != 1 || personal[memorycontext.CodexDeveloperItemTag]["value"] != text {
+		t.Fatal("non-Team Memory handoff changed")
 	}
 }

@@ -265,8 +265,13 @@ export interface TeamMemoryBinding {
   updated_at: string
 }
 
+export interface AssignmentMaterialFailure {
+  reason?:'source_unavailable'|'read_access_changed'|'verification_unavailable'
+  affected_item_ids?:string[]
+  affected_materials?:Array<{reference_index:number;source_kind:string}>
+}
 export interface TeamApiErrorBody {
-  error?: {
+  error?: AssignmentMaterialFailure & {
     code?: string
     message?: string
     retryable?: boolean

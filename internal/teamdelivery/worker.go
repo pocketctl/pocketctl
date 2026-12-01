@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/protocol"
+	"github.com/pocketctl/pocketctl/internal/teamcode"
 )
 
 type WorkerAPI interface {
@@ -65,6 +66,12 @@ func DiagnosticCode(err error) string {
 	var h *HTTPError
 	if errors.As(err, &h) {
 		return h.Code
+	}
+	if errors.Is(err, teamcode.ErrUncommitted) {
+		return "code_changes_uncommitted"
+	}
+	if errors.Is(err, teamcode.ErrOutsideGrant) {
+		return "code_path_outside_grant"
 	}
 	code := strings.SplitN(err.Error(), ":", 2)[0]
 	if artifactID.MatchString(code) {
@@ -188,6 +195,8 @@ func exportDiagnostic(job protocol.TeamDeliveryJob, err error) ExportDiagnostic 
 		return result
 	}
 	switch {
+	case code == "code_changes_uncommitted" || code == "code_path_outside_grant":
+		result.Phase, result.ErrorCode = "blocked", code
 	case code == "delivery_manifest_unavailable":
 		result.Phase, result.ErrorCode = "waiting_for_files", "manifest_unavailable"
 	case code == "delivery_artifact_too_large":

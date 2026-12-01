@@ -23,6 +23,35 @@ suite('atomic projection keeps inclusive cache and logical replay unique',async(
 suite('metadata survives canonical body removal',async()=>{await pool.query("UPDATE events SET payload='{}' WHERE id=$1",[event]);await pool.query('DELETE FROM usage_token_projection WHERE owner_user_id=$1',[owner]);await pool.query('SELECT usage_project_token_fact(f) FROM token_usage_facts f WHERE fact_key=$1',['t'+owner+'rev']);expect((await pool.query('SELECT model FROM usage_token_projection WHERE owner_user_id=$1',[owner])).rows[0].model).toBe('model-b')})
 suite('out-of-order cross-midnight result merges one logical invocation',async()=>{const base={inboxId:1,userId:owner,daemonId:'u'+owner,sessionId:'s'+owner,receivedAt:received,context:{agentType:'claude-code'}};const result={version:1,invocation_id:'call1',revision:2,tool_kind:'unknown',outcome:'failure',occurred_at:'2026-11-14T00:00:01Z'};await projectUsageCall(pool,{...base,eventType:'tool_result',payload:{call_meta:result}},event);const start={...result,revision:2,tool_kind:'mcp',tool_name:'mcp__server__tool',mcp_server:'server',outcome:'unknown',occurred_at:'2026-11-13T23:59:59Z'};for(let i=0;i<10;i++)await projectUsageCall(pool,{...base,eventType:'tool_call',payload:{call_meta:start}},event);const rows=(await pool.query('SELECT * FROM usage_call_facts WHERE owner_user_id=$1',[owner])).rows;expect(rows).toHaveLength(1);expect(rows[0].outcome).toBe('failure');expect(rows[0].occurred_at.toISOString()).toBe('2026-11-13T23:59:59.000Z');expect(rows[0].tool_kind).toBe('mcp');await projectUsageCall(pool,{...base,eventType:'tool_call',payload:{call_meta:{...start,revision:10}}},event);expect((await pool.query('SELECT outcome FROM usage_call_facts WHERE owner_user_id=$1',[owner])).rows[0].outcome).toBe('failure');await projectUsageCall(pool,{...base,eventType:'tool_result',payload:{call_meta:{...result,revision:3,outcome:'success'}}},event);expect((await pool.query('SELECT outcome FROM usage_call_facts WHERE owner_user_id=$1',[owner])).rows[0].outcome).toBe('success')})
 suite('real PostgreSQL personal routes authorize hosts and keep null gaps',async()=>{const data:any=await personalUsageQuery(pool,owner,{range:'all'},'dashboard');expect(data.hosts.find((h:any)=>h.daemon_id==='u'+owner).name).toBe('Current Mac');expect(data.hosts.some((h:any)=>h.daemon_id==='u'+other)).toBe(false);expect(data.heatmap.days).toHaveLength(90);expect(data.analysis.input).toBe('50');await expect(personalUsageQuery(pool,owner,{daemon:'u'+other},'dashboard')).rejects.toThrow('daemon_not_found');for(const endpoint of ['sessions','calls','coverage'] as const){const result:any=await personalUsageQuery(pool,owner,{range:'all',snapshot_token:data.meta.snapshot_token},endpoint);expect(result.meta.as_of).toBe(data.meta.as_of)}})
+
+suite('fresh list and dashboard share one snapshot after an earlier usage change', async () => {
+  const query = { range: 'all', daemon: 'u' + owner, page: '1', limit: '1' }
+  const before = await personalUsageQuery(pool, owner, query, 'dashboard')
+  const key = 'snapshot-recovery-' + owner
+  await pool.query(`INSERT INTO usage_token_projection(owner_user_id,daemon_id,source_session,logical_usage_id,
+    source_fact_key,agent_type,model,occurred_at,received_at,time_basis,input,output,cache_read,cache_create,total,quality)
+    VALUES($1,$2,$3,$4,$4,'fixture','recovered-model',now()-interval '1 minute',now(),'source',7,0,0,0,7,'normalized')`,
+    [owner, query.daemon, 's' + owner, key])
+  try {
+    const stale = { ...query, snapshot_token: before.meta.snapshot_token }
+    await expect(personalUsageQuery(pool, owner, stale, 'sessions')).rejects.toThrow('snapshot_changed')
+    const fresh = { ...query, include_dashboard: '1' }
+    for (const endpoint of ['sessions', 'calls'] as const) {
+      const { dashboard, ...section } = await personalUsageQuery(pool, owner, fresh, endpoint)
+      const signed = { ...query, snapshot_token: section.meta.snapshot_token }
+      expect(dashboard).toEqual(await personalUsageQuery(pool, owner, signed, 'dashboard'))
+      expect(section).toEqual(await personalUsageQuery(pool, owner, signed, endpoint))
+      expect(dashboard.meta.snapshot_token).toBe(section.meta.snapshot_token)
+      expect(dashboard.hosts.some((host: { daemon_id: string }) => host.daemon_id === 'u' + other)).toBe(false)
+    }
+    await expect(personalUsageQuery(pool, owner, fresh, 'coverage')).rejects.toThrow('invalid_query')
+    await expect(personalUsageQuery(pool, owner, { ...fresh, ...stale }, 'sessions')).rejects.toThrow('invalid_query')
+    await expect(personalUsageQuery(pool, owner, { ...fresh, daemon: 'u' + other }, 'sessions')).rejects.toThrow('daemon_not_found')
+  } finally {
+    await pool.query('DELETE FROM usage_token_projection WHERE owner_user_id=$1 AND logical_usage_id=$2', [owner, key])
+  }
+})
+
 suite('legacy multi-model residuals are mutually exclusive',async()=>{await pool.query("INSERT INTO token_daily_stats(user_id,daemon_id,date,model,input) VALUES($1,$2,'2026-11-14','model-a',200),($1,$2,'2026-11-14','model-z',300)",[owner,'u'+owner]);const asOf=new Date('2026-11-15T12:00:00Z'),w=rangeWindow('all',asOf),scope=await resolvePersonalUsageScope(pool,owner,'all',w),rows=await readTokenRows(pool,scope,w);expect(rows.reduce((n,r)=>n+BigInt(r.total),0n)).toBe(440n)})
 
 suite('revoked and visible usage in one day/model preserve exact unattributed subtotal and invalidate snapshots',async()=>{

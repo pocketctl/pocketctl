@@ -47,7 +47,7 @@ func (sm *SessionManager) TeamConfigCapabilities(ctx context.Context, agent stri
 		if err != nil {
 			return nil
 		}
-		models = sm.teamCodexModels(ctx)
+		models, c.CodexContextCapability = sm.teamCodexModels(ctx)
 		c.DefaultConfig.Model = teamCodexConfigValue(profile.Home, "model")
 		for _, m := range models {
 			if c.DefaultConfig.Model == "" && m.IsDefault {
@@ -275,31 +275,51 @@ func teamCodexConfigValue(home, key string) string {
 	}
 	return ""
 }
-func (sm *SessionManager) teamCodexModels(ctx context.Context) []protocol.ModelOption {
+func (sm *SessionManager) teamCodexModels(ctx context.Context) ([]protocol.ModelOption, string) {
+	sm.mu.RLock()
+	roots := sm.cwdPolicy.Roots()
+	sm.mu.RUnlock()
+	if !sm.turnEnabled() || len(roots) == 0 {
+		return nil, ""
+	}
 	cfg, err := agentcontrol.LoadConfig()
 	if err != nil || cfg.Codex.State != agentcontrol.StateEnabled {
-		return nil
+		return nil, ""
 	}
 	p := sm.CodexRuntimeProvider()
 	binary, version, err := p.resolve()
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 	caps, err := p.probe(ctx, binary, version)
-	if err != nil || !caps.Managed() || !caps.ThreadInjection || !caps.Approvals {
-		return nil
+	if err != nil || !caps.Managed() || !caps.ThreadInjection || !caps.Approvals || caps.Version != version || caps.SchemaHash == "" {
+		return nil, ""
+	}
+	mode := ""
+	if codexPrivateProjectStarter("") != nil {
+		switch {
+		case caps.HiddenContext && caps.IdleOnlyContext:
+			mode = protocol.CapabilityTeamCodexIdle
+		case caps.AtomicContext && !caps.IdleOnlyContext:
+			if _, rejected := p.sharedTeamWriters.Load([3]string{binary, version, caps.SchemaHash}); !rejected {
+				mode = protocol.CapabilityTeamCodexFresh
+			}
+		}
+	}
+	if mode == "" {
+		return nil, ""
 	}
 	coord, _, err := p.coordinatorForHomeID("")
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 	if _, err = coord.ensureStarted(ctx, binary, version, caps); err != nil {
 		slog.Warn("Team Codex model discovery runtime unavailable", "error", err)
-		return nil
+		return nil, ""
 	}
 	client, _, ok := coord.backendClient()
 	if !ok {
-		return nil
+		return nil, ""
 	}
 	var result struct {
 		Data []struct {
@@ -314,7 +334,7 @@ func (sm *SessionManager) teamCodexModels(ctx context.Context) []protocol.ModelO
 	}
 	if err = client.Call(ctx, "model/list", map[string]any{"limit": 100}, &result); err != nil {
 		slog.Warn("Team Codex model discovery failed", "error", err)
-		return nil
+		return nil, ""
 	}
 	models := []protocol.ModelOption{}
 	for _, m := range result.Data {
@@ -331,7 +351,7 @@ func (sm *SessionManager) teamCodexModels(ctx context.Context) []protocol.ModelO
 		}
 		models = append(models, option)
 	}
-	return models
+	return models, mode
 }
 
 func (sm *SessionManager) teamReadOnlySession(id string) bool {

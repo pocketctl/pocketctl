@@ -1,7 +1,7 @@
 <template>
   <TeamOverlay drawer :title="saved?.confirmed_by ? '已确认的分工' : reviewed ? '核对分工' : '方案与分工'" @close="emit('close')">
     <div class="group-form" :aria-busy="busy">
-      <p v-if="error" role="alert">{{ error }} <button class="btn" @click="load" :disabled="busy">重新核对原帖</button></p>
+      <p v-if="error" role="alert">{{ error }} <button class="btn" @click="load" :disabled="busy">{{ copyText('重新核对原帖') }}</button></p>
       <template v-if="saved">
         <section class="proposal">
           <h3>定稿方案</h3>
@@ -9,6 +9,14 @@
           <textarea v-if="editing" aria-label="定稿方案" v-model="proposal" rows="3" :disabled="busy" />
           <p v-else class="statement">{{ proposal }}</p>
           <details><summary>查看原帖</summary><blockquote>{{ saved.source_text }}</blockquote></details>
+        </section>
+        <section v-if="saved.discussion_updates?.length" class="proposal" aria-live="polite">
+          <h3>{{ copyText('需要核对的新回复') }}</h3>
+          <div v-for="reply in saved.discussion_updates" :key="reply.event_id">
+            <small>{{ reply.author_user_id ? memberName(reply.author_user_id) : agentIdentity(reply.author_offer_id || '') }}</small>
+            <blockquote>{{ reply.content }}</blockquote>
+            <label v-if="editing"><input type="checkbox" v-model="refs" :value="reply.event_id" />{{ copyText('引用这条回复') }}</label>
+          </div>
         </section>
         <fieldset v-if="editing" :disabled="busy">
           <label>怎样实施<ActionSelect teleport-to=".group-form"><select aria-label="怎样实施" v-model="mode" @change="originalAgent">
@@ -85,7 +93,7 @@
             <label
               >必需检查（每行一项）<textarea
                 :value="item.required_checks.join('\n')"
-                @change="item.required_checks = lines($event)"
+                @input="item.required_checks = ($event.target as HTMLTextAreaElement).value.split('\n')"
               />
             </label>
             <div v-if="mode === 'plan' && items.length > 1">
@@ -107,11 +115,12 @@
               <template v-if="mode==='plan' && item.code"><dt>工作区</dt><dd>{{ item.code.repository }} · {{ item.code.base_sha }} · {{ item.code.kind }} · {{ item.code.paths.join('、') }} · {{ item.code.tools.join('、') }}</dd></template>
               <template v-if="mode==='plan' && item.depends_on.length"><dt>先验收</dt><dd>{{ item.depends_on.map(id=>items.find(i=>i.item_id===id)?.instruction || id).join('、') }}</dd></template>
               </dl>
-              <span v-if="saved.confirmed_by">{{ stateName(item.step_state || item.call_state || item.task_state) }}</span>
+              <span v-if="saved.confirmed_by">{{ item.delivery_state ? deliveryName(item.delivery_state) : stateName(item.step_state || item.call_state || item.task_state) }}<template v-if="item.submission_version"> · v{{ item.submission_version }}</template></span>
               <button class="btn" v-if="item.task_id" @click="emit('task', item.task_id)">查看任务</button>
             </div>
           </article>
         </section>
+        <button v-if="saved.confirmed_by" class="btn" :disabled="busy" @click="load">{{ copyText('刷新分工状态') }}</button>
         <p v-if="saved.confirmed_by">{{ memberName(saved.confirmed_by) }} 已确认<span v-if="mode==='plan'"> · 打开任务的执行步骤，核对并激活计划。</span></p>
       </template>
       <p v-else-if="!busy && !error">这条消息还没有共享委托。</p>
@@ -126,13 +135,14 @@
 </template>
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useTeamDeliveryText } from '../../composables/useTeamDeliveryText'
 import { teamProviderLabel } from '../../utils/teamProvider'
 import ActionSelect from '../ActionSelect.vue'
 import TeamOverlay from './TeamOverlay.vue'
 import { teamRequest } from '../../services/teamClient'
 import { useAuth } from '../../composables/useAuth'
 import { getRelayOrigin } from '../../composables/useEnv'
-import type { TeamEvent, TeamMember, TeamSession, TeamCodeStep } from '../../types/team'
+import type { AssignmentMaterialFailure, TeamEvent, TeamMember, TeamSession, TeamCodeStep } from '../../types/team'
 interface Item {
   code?: TeamCodeStep
   item_id: string
@@ -143,11 +153,15 @@ interface Item {
   required_checks: string[]
   depends_on: string[]
   task_id?: string
+  delivery_state?: string
+  submission_version?: number
   step_state?: string
   call_state?: string
   task_state?: string
 }
+interface DiscussionReply { event_id: string; event_seq: number; content: string; author_user_id?: number; author_offer_id?: string }
 interface Assignment {
+  discussion_updates?: DiscussionReply[]
   assignment_id: string
   source_text: string
   proposal: string
@@ -160,6 +174,7 @@ interface Assignment {
   references_snapshot: { event_id: string; content: string }[]
   items: Item[]
 }
+const { copyText } = useTeamDeliveryText()
 const props = defineProps<{
   session: TeamSession
   source: TeamEvent
@@ -199,10 +214,14 @@ const referencedEvents = computed(() => {
   const entries = new Map(
     (saved.value?.references_snapshot ?? []).map((e) => [e.event_id, { id: e.event_id, content: e.content }]),
   )
+  for (const reply of saved.value?.discussion_updates ?? []) entries.set(reply.event_id,{ id:reply.event_id,content:reply.content })
   for (const event of props.events)
     if (['member_message', 'agent_message'].includes(event.kind)) entries.set(event.id, event)
   return [...entries.values()]
 })
+function deliveryName(value: string) {
+  return copyText(({ accepted: '已验收', changes_requested: '需修改', pending_review: '待验收' } as Record<string,string>)[value] ?? value)
+}
 function stateName(value?: string) {
   return (
     (
@@ -296,7 +315,7 @@ const payload = computed(() => ({
     instruction: i.instruction,
     acceptance: i.acceptance,
     reviewer_user_id: i.reviewer_user_id,
-    required_checks: i.required_checks,
+    required_checks: i.required_checks.map(check => check.trim()).filter(Boolean),
     depends_on: mode.value === 'plan' ? i.depends_on : [],
   })),
 }))
@@ -314,6 +333,14 @@ function apply(a: Assignment | null) {
   expanded.value = items.value.length === 1 ? items.value[0].item_id : ''
   baseline.value = JSON.stringify(payload.value)
 }
+function materialMessage(issue: AssignmentMaterialFailure) {
+  const reason = issue.reason === 'verification_unavailable' ? '暂时无法核对共享材料，请稍后重新核对原帖。'
+    : issue.reason === 'read_access_changed' ? '执行者的材料读取权限已变化，请调整授权或分工后重新核对。'
+    : '共享来源已不可用，请更新群里的材料后重新核对。'
+  const affected = items.value.filter(i => issue.affected_item_ids?.includes(i.item_id)).map(i => i.instruction)
+  const materials = (issue.affected_materials ?? []).map(m => copyText('材料 {0} · {1}', [m.reference_index + 1,m.source_kind]))
+  return [copyText(reason), ...affected, ...materials].join(' · ')
+}
 async function run(action: () => Promise<void>) {
   if (busy.value) return
   busy.value = true
@@ -322,7 +349,8 @@ async function run(action: () => Promise<void>) {
     await action()
   } catch (e) {
     reviewed.value = false
-    error.value = e instanceof Error ? e.message : String(e)
+    const issue = (e as {material?: AssignmentMaterialFailure} | null)?.material
+    error.value = issue ? materialMessage(issue) : e instanceof Error ? e.message : String(e)
   } finally {
     busy.value = false
   }
@@ -342,6 +370,12 @@ function load() {
       path + '/by-source/' + encodeURIComponent(props.source.id),
       { identity },
     )
+    if (result.assignment && saved.value && result.assignment.assignment_id === saved.value.assignment_id && !result.assignment.confirmed_by &&
+        result.assignment.revision === saved.value.revision) {
+      saved.value = result.assignment
+      reviewed.value = false
+      return
+    }
     apply(result.assignment ?? (props.canEdit ? await write('POST', '', { source_event_id: props.source.id }) : null))
   })
 }
@@ -349,6 +383,7 @@ function save() {
   return run(async () => {
     if (!saved.value) return
     if (
+      saved.value.discussion_updates?.length ||
       edited.value ||
       !saved.value.items.length ||
       props.session.current_context_version !== saved.value.context_version
@@ -357,10 +392,11 @@ function save() {
         await write('PATCH', '/' + saved.value.assignment_id, {
           ...payload.value,
           expected_revision: saved.value.revision,
+          reviewed_through_seq: saved.value.discussion_updates?.at(-1)?.event_seq,
           context_version: props.session.current_context_version,
         }),
       )
-    reviewed.value = true
+    reviewed.value = !saved.value?.discussion_updates?.length
   })
 }
 function confirm() {

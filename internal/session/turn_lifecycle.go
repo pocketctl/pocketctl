@@ -626,6 +626,10 @@ func (sm *SessionManager) ObserveTurnStatusEvent(ev protocol.DaemonEvent) bool {
 			if _, err := sm.turns.Terminalize(key, ev.TurnID, ev.TurnStatus, ev.TurnReason, ev.TurnConfidence); err != nil {
 				return false // illegal/contradictory transition — do not publish
 			}
+		} else if ev.Resync && ev.TurnStatus == protocol.TurnStateCompleted && ev.MemorySource != nil && ev.MemorySource.SourcePath == "managed_dispatch" &&
+			ev.MemorySource.Producer == "codex" && ev.MemorySource.SessionID == ev.SessionID && ev.SourceTurnID != "" && ev.TurnID == logicalCodexTurnID(ev.SessionID, ev.SourceTurnID) && ev.MemorySource.TurnID == ev.TurnID {
+			// An exact recovered native terminal cannot close its running successor.
+			return sm.turns.ClaimEmission(ev.TurnID, ev.TurnStatus)
 		} else if active.State == protocol.TurnStateRunning && active.SourceTurnID != "" &&
 			ev.SourceTurnID == active.SourceTurnID && turn.CanTransition(protocol.TurnStateRunning, ev.TurnStatus) {
 			// Merge only after explicit source binding. An uncorrelated late
@@ -667,6 +671,10 @@ func (sm *SessionManager) agentForTurn(active turn.TurnRecord) string {
 // of the same session that are still active are abandoned — a subagent turn
 // cannot outlive the user intent that spawned it (review P1-7).
 func (sm *SessionManager) terminalizeTurn(key turn.ActorKey, rec turn.TurnRecord, state, reason, confidence string) {
+	sm.terminalizeObservedTurn(key, rec, state, reason, confidence, false)
+}
+
+func (sm *SessionManager) terminalizeObservedTurn(key turn.ActorKey, rec turn.TurnRecord, state, reason, confidence string, resync bool) {
 	if !sm.turnEnabled() {
 		return
 	}
@@ -674,7 +682,9 @@ func (sm *SessionManager) terminalizeTurn(key turn.ActorKey, rec turn.TurnRecord
 	if err != nil {
 		return // typed: stale, illegal or already terminal — never a guess
 	}
-	sm.emitTurnStatus(final, state, reason)
+	event := turn.StatusEvent(final, state, reason)
+	event.Resync = resync
+	sm.outputCh <- event
 	sm.finishTerminalizedTurn(final, state)
 }
 

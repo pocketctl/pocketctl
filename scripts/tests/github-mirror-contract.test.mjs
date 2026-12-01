@@ -52,22 +52,21 @@ assert.match(
   'Makefile release profile must remove build-machine paths',
 )
 
-for (const workflowName of ['release.yml', 'release-candidate.yml']) {
-  const releaseWorkflow = fs.readFileSync(
-    path.join(repoRoot, '.github/workflows', workflowName),
-    'utf8',
-  )
-  assert.match(
-    releaseWorkflow,
-    /\bmake build-release\b/,
-    `${workflowName} must use the centralized release build profile`,
-  )
-  assert.doesNotMatch(
-    releaseWorkflow,
-    /\bgo build\s+-ldflags/,
-    `${workflowName} must not duplicate release linker flags`,
-  )
-}
+const masterWorkflow = fs.readFileSync(path.join(repoRoot, '.github/workflows/release.yml'), 'utf8')
+assert.match(masterWorkflow, /\bmake build-release\b/, 'master builds the four release binaries')
+assert.doesNotMatch(masterWorkflow, /\bgo build\s+-ldflags/, 'use the centralized release linker flags')
+const build = masterWorkflow.indexOf('make build-release')
+const verify = masterWorkflow.indexOf('bash scripts/verify-darwin-release.sh', build)
+const upload = masterWorkflow.indexOf('uses: actions/upload-artifact', build)
+assert.ok(
+  verify > build && upload > verify,
+  `release.yml must verify the built Darwin binary before upload`,
+)
+const verification = masterWorkflow.slice(masterWorkflow.lastIndexOf('      - name:', verify), upload)
+assert.match(verification, /if: matrix\.os == 'darwin'/)
+assert.ok(verification.includes('TARGET_ARCH: ${{ matrix.arch }}'))
+assert.ok(verification.includes('EXPECTED_SHA: ${{ github.sha }}'))
+assert.ok(verification.includes('verify-darwin-release.sh "pocketctl_darwin_$TARGET_ARCH" "$TARGET_ARCH" "$EXPECTED_SHA"'))
 
 for (const match of workflowText.matchAll(/\bmake\s+([A-Za-z0-9._-]+)/g)) {
   const target = match[1]

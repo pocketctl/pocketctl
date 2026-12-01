@@ -34,8 +34,8 @@ describeWithDatabase('Team message receipts and recipient identity acceptance (P
     await teams.respondToInvitation({invitationId:invitation.id,actorUserId:member,action:'accepted',expectedRevision:1,requestId:key})
     const daemons=[`${key}-one`,`${key}-two`]
     await pool.query(`INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
-      VALUES($1,'one','[{"type":"codex","manageable":true}]','online',$2,'["team_collaboration_dispatch_v1","team_collaboration_context_v1"]'),
-      ($3,'two','[{"type":"codex","manageable":true}]','online',$4,'["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`,[daemons[0],owner,daemons[1],member])
+      VALUES($1,'one','[{"type":"codex","manageable":true}]','online',$2,'["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]'),
+      ($3,'two','[{"type":"codex","manageable":true}]','online',$4,'["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`,[daemons[0],owner,daemons[1],member])
     const one=await teams.addAgentOffer({teamId:team.id,actorUserId:owner,daemonId:daemons[0],provider:'codex',runtimeProfileId:null,expectedRevision:3,requestId:key})
     const two=await teams.addAgentOffer({teamId:team.id,actorUserId:member,daemonId:daemons[1],provider:'codex',runtimeProfileId:null,expectedRevision:4,requestId:key})
     const session=await sessions.createSession({teamId:team.id,actorUserId:owner,title:'Message receipt',taskId:null,offerIds:[one.id],requestId:key})

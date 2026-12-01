@@ -13,7 +13,28 @@ import (
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
 )
 
+// CodexDispatchHandoff retains native ACK identities for the enclosing runtime.
+// A terminal fingerprint and timestamp pin retries to the original event.
+type CodexDispatchHandoff struct {
+	Scope  string               `json:"scope"`
+	Inputs []CodexDispatchInput `json:"inputs"`
+}
+
+type CodexDispatchInput struct {
+	Session       string    `json:"session"`
+	NativeTurn    string    `json:"native_turn"`
+	RequestID     string    `json:"request_id"`
+	MessageID     string    `json:"message_id"`
+	RootID        string    `json:"root_id"`
+	PromptHash    string    `json:"prompt_hash"`
+	AcceptedAt    time.Time `json:"accepted_at"`
+	TerminalAt    time.Time `json:"terminal_at,omitzero"`
+	CertificateID string    `json:"certificate_id,omitempty"`
+	Gap           string    `json:"gap,omitempty"`
+}
+
 type CodexAppServerState struct {
+	Dispatch             *CodexDispatchHandoff         `json:"dispatch,omitempty"`
 	Cwd                  string                        `json:"cwd,omitempty"`
 	CodexHomeID          string                        `json:"codex_home_id,omitempty"`
 	CodexHome            string                        `json:"codex_home,omitempty"`
@@ -55,6 +76,13 @@ func WriteCodexAppServerStateAt(path string, state *CodexAppServerState) error {
 		return err
 	}
 	raw, err := json.Marshal(state)
+	if state.Dispatch != nil && len(raw) > 128<<10 {
+		// Leave room for the mandatory process/lease registry in older readers.
+		// An omitted optional ACK recovers as an unbound observation.
+		base := *state
+		base.Dispatch = nil
+		raw, err = json.Marshal(&base)
+	}
 	if err != nil {
 		return err
 	}

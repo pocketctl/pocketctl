@@ -23,13 +23,47 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && process.env.TEST
     await pool.query(`INSERT INTO collaboration_teams(team_id,name,creator_user_id) VALUES($1,'config',$2)`,[teamId,owner])
     for (const u of [owner,member]) await pool.query(`INSERT INTO collaboration_team_memberships(membership_id,team_id,user_id,role) VALUES($1,$2,$3,$4)`,[`m-${key}-${u}`,teamId,u,u===owner?'admin':'member'])
     const capability={schema_version:2,revision:'cap-1',models:[{id:'model-a',reasoning_efforts:['low','high']},{id:'model-b',reasoning_efforts:[]}],permission_profiles:['request_approval','read_only'],default_config:{model:'model-a',reasoning_effort:'low',permission_profile:'request_approval'},default_source:'local-settings',runtime_switch:'recreate',read_only:true}
-    await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'config','online',$2,$3::jsonb,$4::jsonb)`,[daemon,owner,JSON.stringify([{type:'codex',manageable:true,team_config:capability}]),JSON.stringify(['team_collaboration_dispatch_v1','team_collaboration_context_v1','team_collaboration_config_v2'])])
+    await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'config','online',$2,$3::jsonb,$4::jsonb)`,[daemon,owner,JSON.stringify([{type:'codex',manageable:true,team_config:capability}]),JSON.stringify(['team_collaboration_dispatch_v1','team_collaboration_context_v1','team_collaboration_config_v2','team_codex_context_fresh_v1'])])
     await pool.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider,config_policy) VALUES($1,$2,$3,$4,'codex','{"overridable_fields":["model","reasoning_effort"]}')`,[offer,teamId,owner,daemon])
     const sessions=new TeamSessionService(pool),configs=new TeamAgentConfigService(pool)
     const create=(id:string)=>sessions.createSession({teamId,actorUserId:owner,title:id,taskId:null,offerIds:[offer],participantUserIds:[member],requestId:id})
     const session=await create('first')
     return {owner,member,offer,session,sessions,configs,create,daemon,capability}
   }
+  test('requires review of new replies to frozen discussion before group dispatch', async () => {
+    const f = await fixture()
+    const queued: string[] = []
+    const sessions = new TeamSessionService(pool, {dispatch: ids => { queued.push(...ids) }}, undefined, undefined, () => true)
+    await pool.query(`UPDATE daemons SET collaboration_capabilities=collaboration_capabilities || '["team_task_delivery_v1"]'::jsonb WHERE daemon_id=$1`, [f.daemon])
+    const say = async (content: string, referenceEventId: string | null = null) => (await sessions.appendMessage({
+      sessionId: f.session.id, actorUserId: f.member, requestId: randomUUID(), content,
+      targetMode: 'discussion', targetOfferIds: [], referenceEventId, contextVersion: 0,
+    })).event
+    const root = await say('How should we save the order?')
+    const answer = await say('Share the order', root.id)
+    const group = sessions.assignments
+    const draft = await group.mutate(f.session.id, f.owner, 'open', '', {request_id: randomUUID(), source_event_id: root.id})
+    const item = {item_id:'api',offer_id:f.offer,instruction:'Implement order',acceptance:'Review order',reviewer_user_id:f.member,required_checks:[],depends_on:[]}
+    const edit = {expected_revision:draft.revision, context_version:0, mode:'independent', proposal:answer.content, reference_event_ids:[answer.id], items:[item], reviewed_through_seq:answer.event_seq}
+    const saved = await group.mutate(f.session.id, f.owner, 'edit', draft.assignment_id, {...edit, request_id:randomUUID()})
+    const correction = await say('Correction: per member', answer.id)
+    await say('A separate topic')
+    const confirm = (revision: number) => group.mutate(f.session.id, f.owner, 'confirm', draft.assignment_id, {request_id:randomUUID(), expected_revision:revision})
+    await expect(confirm(saved.revision)).rejects.toMatchObject({code:'revision_conflict'})
+    expect(queued).toEqual([])
+    const fresh = await group.find(f.session.id, f.member, 'source', root.id)
+    expect(fresh).toMatchObject({discussion_updates:[{event_id:correction.id, content:correction.content}]})
+    await expect(group.mutate(f.session.id,f.owner,'edit',draft.assignment_id,{...edit,expected_revision:saved.revision,request_id:randomUUID()})).rejects.toMatchObject({code:'revision_conflict'})
+    const reviewed = await group.mutate(f.session.id,f.owner,'edit',draft.assignment_id,{...edit,expected_revision:saved.revision,
+      proposal:correction.content,reference_event_ids:[correction.id],reviewed_through_seq:correction.event_seq, request_id:randomUUID()})
+    await say('Another unrelated topic')
+    const confirmed = await confirm(reviewed.revision)
+    expect(confirmed.items).toHaveLength(1)
+    expect(queued).toHaveLength(1)
+    await say('After confirmation', correction.id)
+    expect((await confirm(reviewed.revision)).items[0].task_id).toBe(confirmed.items[0].task_id)
+    expect(queued).toHaveLength(1)
+  })
   test.each(['independent','plan'])('group %s is shared, revision-fenced and confirmed exactly once',async mode=>{
     const f=await fixture(), queued:string[]=[]
     const sessions=new TeamSessionService(pool,{dispatch: ids=>{queued.push(...ids)}},undefined,undefined,()=>true,()=>false,()=>true)

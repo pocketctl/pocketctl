@@ -17,6 +17,7 @@ import { createCurationExecutor } from '../../curation/executor.js'
 import { createCurationWorker, curationTransaction } from '../../curation/worker.js'
 import { loadCurrentLifecycleSources } from '../../curation/task-repository.js'
 import { loadLifecycleHealth } from '../../reporting/lifecycle-health.js'
+import { reviewDialogueGap } from '../../episodes/review-dialogue-gap.js'
 import { compileDialogue } from '../../episodes/compile-dialogue.js'
 import { SharedSourceReader } from '@pocketctl/session-source'
 import { withSourceJobExecution } from '../../sources/source-execution.js'
@@ -73,6 +74,44 @@ const url = process.env.TURN_DIALOGUE_TEST_DATABASE_URL
       await expect(reader.getHeads(binding.scope,binding.root,[first])).rejects.toMatchObject({code:'deleted'})
     }finally{await f.pool.query('ALTER TABLE memory.retired_archive_fixture RENAME TO source_events')}
   })
+  test('compiles a Claude final text and preserves the separate native usage event', async () => {
+    const source = await f.source()
+    const {inst} = await f.install(source,'retained_history'), install = inst.installation_id
+    const turn = randomUUID()
+    await f.pool.query('UPDATE shared.memory_source_contract SET activation_ready=TRUE')
+    await f.pool.query("SELECT shared.transition_memory_source_mode($1,2,'shared-active')",[install])
+    await f.pool.query('INSERT INTO shared.memory_dialogue_installations VALUES($1,now()) ON CONFLICT DO NOTHING',[install])
+    const {createPostgresExtensionJournalSink} = await import(pathToFileURL(resolve('../relay/dist/extensions/journal.js')).href)
+    const journal = createPostgresExtensionJournalSink({sharedHeaders:true})
+    async function emit(type:string, fields:Record<string,unknown>) {
+      const payload = {type,session_id:source.session,turn_id:turn,actor_scope:'root',...fields}
+      const {rows:[event]} = await f.publisher.query(`INSERT INTO public.events(session_id,user_id,event_type,payload,event_hash,effect_status)
+        VALUES($1,$2,$3,$4,$5,'completed') RETURNING id::text, body_header`,
+        [source.session,source.owner,type,payload,randomUUID().replaceAll('-','')])
+      await journal.appendCanonicalEvent(f.publisher,{sourceEventId:event.id,ownerUserId:source.owner,
+        sessionId:source.session,eventType:type,occurredAt:null,payload})
+      return event
+    }
+    const nativeId = 'msg_'+randomUUID()
+    const nativeUsage = {dialogue_message_id:nativeId,message_phase:'final_answer',usage:{input_tokens:17,output_tokens:4},
+      usage_meta:{version:1,provider:'claude-code',source_usage_id:nativeId,request_id:nativeId,mode:'cumulative'}}
+    const user = await emit('user_text',{text:'我喜欢火车。'})
+    const accounting = await emit('agent_text',nativeUsage)
+    const real = await emit('agent_text',{...nativeUsage,text:'记住了。'})
+    await emit('turn_status',{turn_status:'completed'})
+    expect(accounting.body_header).toMatchObject({dialogue_usage_only:true,usage:nativeUsage.usage})
+    expect(real.body_header).not.toHaveProperty('dialogue_usage_only')
+    await compileDialogue(f.runtime,install,source.session,turn,'off')
+    const {rows:[episode]} = await f.runtime.query('SELECT document FROM work_episodes WHERE installation_id=$1 AND turn_id=$2',[install,turn])
+    expect(episode.document.messages.map((m:any) => [m.role,m.text,m.reference.event]))
+      .toEqual([['user','我喜欢火车。',user.id],['assistant','记住了。',real.id]])
+    expect((await f.publisher.query("SELECT payload->'usage_meta' AS meta FROM public.events WHERE id=$1",[accounting.id])).rows[0].meta)
+      .toEqual(nativeUsage.usage_meta)
+    // This case compiles directly. Do not leave a pending capture for the
+    // neighboring leased-job scenario, which claims the next due job globally.
+    await f.pool.query('DELETE FROM shared.memory_dialogue_pending WHERE installation_id=$1',[install])
+  })
+
   test('bounds gap inspection across worker restarts and reopens only changed input', async () => {
     const source = await f.source()
     const { inst } = await f.install(source, 'retained_history')
@@ -96,13 +135,13 @@ const url = process.env.TURN_DIALOGUE_TEST_DATABASE_URL
         sessionId:source.session,eventType:type,occurredAt:null,payload})
     }
     const jobs = createJobRepository(f.runtime, {nativeSourcesOnly:true})
-    async function runClaim() {
+    async function runClaim(lifecycleMode:'off'|'enabled'='off') {
       const worker = randomUUID()
       const [job] = await jobs.claimJobs({workerId:worker,limit:1,leaseMs:30000})
       expect(job?.payload.turn).toBe(turn)
       const fence = {jobId:job.job_id,claimedBy:worker,claimEpoch:job.claim_epoch}
       try {
-        await withSourceJobExecution(f.runtime,fence,() => createEpisodeRepository(f.runtime)
+        await withSourceJobExecution(f.runtime,fence,() => createEpisodeRepository(f.runtime,{lifecycleMode})
           .handleCompileEpisode(job,new AbortController().signal,{fence}))
       } catch (error) {
         if (!(error instanceof JobDeferredError)) throw error
@@ -179,6 +218,46 @@ const url = process.env.TURN_DIALOGUE_TEST_DATABASE_URL
       expect(await runClaim()).toBe('completed')
       expect(reads).toHaveBeenCalledTimes(1)
       expect(await gap()).toEqual([{reason:'final_message_unconfirmed'}])
+      await f.runtime.query("INSERT INTO memory_curation_policies(installation_id,mode) VALUES($1,'enabled') ON CONFLICT(installation_id) DO UPDATE SET mode='enabled'",[install])
+      const reviewKey = async () => ({
+        installationId:install,session:source.session,turn,
+        generation:(await f.runtime.query('SELECT requested_generation FROM memory_dialogue_turns WHERE (installation_id,session_id,turn_id)=($1,$2,$3)',[install,source.session,turn])).rows[0].requested_generation as string,
+      })
+      expect(await reviewDialogueGap(f.runtime,await reviewKey())).toMatchObject({state:'excluded',reason:'final_message_unconfirmed'})
+      for(const collected of [false,true]) {
+        turn=randomUUID()
+        await emit('user_text',{text:question})
+        await emit('agent_text',{message_phase:'final_answer',text:'可复核的原文'})
+        await emit('turn_status',{turn_status:'completed'})
+        await dispatch()
+        const key=await reviewKey()
+        // Seed the completed result left by a previous compiler revision.
+        const [old]=await jobs.claimJobs({workerId:'historical-compiler',limit:1,leaseMs:30000})
+        expect(old.payload.turn).toBe(turn)
+        await f.runtime.query(`INSERT INTO memory_dialogue_compile_receipts(installation_id,session_id,turn_id,generation,job_id,claim_epoch,status,reason,closed_at)
+          VALUES($1,$2,$3,$4,$5,$6,'input_gap','message_incomplete',now())`,[install,source.session,turn,key.generation,old.job_id,old.claim_epoch])
+        expect(await jobs.completeJob({jobId:old.job_id,claimedBy:'historical-compiler',claimEpoch:old.claim_epoch})).toBe(true)
+        if(collected) await f.runtime.query('DELETE FROM memory_jobs WHERE job_id=$1',[old.job_id])
+        const plan=await reviewDialogueGap(f.runtime,key)
+        if(plan.state!=='verified') throw Error('expected verified plan, got '+plan.state)
+        expect(await reviewDialogueGap(f.runtime,key,'a'.repeat(64))).toEqual({state:'source_changed'})
+        if(!collected){
+          await f.runtime.query("UPDATE memory_jobs SET state='pending' WHERE job_id=$1",[old.job_id])
+          await expect(reviewDialogueGap(f.runtime,key,plan.members)).rejects.toThrow('dialogue_job_changed')
+          expect((await reviewKey()).generation).toBe(key.generation)
+          await f.runtime.query("UPDATE memory_jobs SET state='completed' WHERE job_id=$1",[old.job_id])
+        }
+        const repair=await reviewDialogueGap(f.runtime,key,plan.members)
+        if(repair.state!=='queued') throw Error('expected queued repair, got '+repair.state)
+        expect(repair.generation).not.toBe(key.generation)
+        expect(repair.jobId===old.job_id).toBe(!collected)
+        expect(await reviewDialogueGap(f.runtime,key,plan.members)).toEqual({state:'no_current_gap'})
+        expect(await runClaim('enabled')).toBe('completed')
+        expect(await episode()).toMatchObject([{document:{messages:[{text:question},{text:'可复核的原文'}]}}])
+        const receipts=(await f.runtime.query('SELECT generation,status,reason FROM memory_dialogue_compile_receipts WHERE (installation_id,session_id,turn_id)=($1,$2,$3) ORDER BY generation',[install,source.session,turn])).rows
+        expect(receipts).toEqual([{generation:key.generation,status:'input_gap',reason:'message_incomplete'},{generation:repair.generation,status:'not_admitted',reason:'provenance_unknown'}])
+        expect(await reviewDialogueGap(f.runtime,{...key,generation:repair.generation})).toMatchObject({state:'excluded',reason:'provenance_unknown'})
+      }
     } finally {
       reads.mockRestore()
     }

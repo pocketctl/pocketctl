@@ -3,6 +3,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 
 import { initDB } from '../db.js'
 import { TeamDispatchRepository } from '../team/dispatch-repository.js'
+import { TeamDispatchService } from '../team/dispatch-service.js'
+import { createTeamEventProjector } from '../team/event-projector.js'
 import { TeamContextDeliveryService } from '../team/context-delivery.js'
 import { TeamContextService } from '../team/context-service.js'
 import { TeamRepository } from '../team/repository.js'
@@ -70,7 +72,7 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     await pool.query(
       `INSERT INTO daemons (daemon_id, hostname, agents, status, user_id, collaboration_capabilities)
        VALUES ('dispatch-daemon', 'dispatch-host', $2::jsonb,
-               'online', $1, '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_collaboration_reconcile_v1","team_collaboration_dsh_v1"]'::jsonb)`,
+               'online', $1, '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_collaboration_reconcile_v1","team_collaboration_dsh_v1"]'::jsonb)`,
       [ownerUserId, JSON.stringify([{ type: provider, manageable: true }])],
     )
     const offer = await teams.addAgentOffer({
@@ -117,10 +119,86 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     })).toBe(true)
     expect((await pool.query(`SELECT state FROM collaboration_context_deliveries WHERE call_id = $1`, [first!.callId])).rows[0].state).toBe('accepted')
     expect(await repository.claim(firstMessage.call_ids[0])).toBeNull()
+    const nativeSessionId = 'native-team-session'
+    const queries: string[] = []
+    let connections = 0
+    let removeBindingBeforeLock = false
+    const tracedPool = {
+      query: (sql: string, params: unknown[]) => {
+        queries.push(sql)
+        return pool.query(sql, params)
+      },
+      connect: async () => {
+        connections++
+        if (removeBindingBeforeLock) {
+          await pool.query('UPDATE collaboration_calls SET native_session_id = NULL WHERE call_id = $1', [first!.callId])
+        }
+        const client = await pool.connect()
+        return {
+          release: () => client.release(),
+          query: (sql: string, params?: unknown[]) => {
+            queries.push(sql)
+            return client.query(sql, params)
+          },
+        }
+      },
+    } as unknown as pg.Pool
+    const notifications: unknown[] = []
+    const project = createTeamEventProjector(new TeamDispatchService(tracedPool, { send: () => false }, {
+      event: (_session, _participants, event) => notifications.push(event),
+    }))
+    const progress = (seq: number, userId = ownerUserId, daemonId = 'dispatch-daemon', sessionId = nativeSessionId) => project({
+      inboxId: seq, userId, daemonId, daemonGeneration: 100, sessionId, eventType: 'agent_text',
+      payload: { type: 'agent_text', session_id: sessionId, seq, text: 'Shared progress' },
+    })
+    await progress(6)
+    expect(connections).toBe(0)
+    expect(queries.splice(0)).toEqual([expect.stringMatching(/SELECT EXISTS/i)])
+    expect(notifications).toEqual([])
+
     expect(await repository.bindNativeSession(first!.callId, 'dispatch-daemon', ownerUserId, 'native-team-session')).toBe(true)
+    // The next root event sees the committed binding while the call is dispatched.
+    await progress(7)
+    expect(connections).toBe(1)
+    const hitQueries = queries.splice(0)
+    expect(hitQueries.slice(0, 3)).toEqual([
+      expect.stringMatching(/SELECT EXISTS/i), 'BEGIN', expect.stringMatching(/FOR UPDATE OF call/),
+    ])
+    expect(hitQueries).toContainEqual(expect.stringMatching(/INSERT INTO collaboration_events/))
+    expect(hitQueries.at(-1)).toBe('COMMIT')
+    expect(notifications).toEqual([expect.objectContaining({ kind: 'agent_message', call_id: first!.callId })])
+
+    await progress(8, ownerUserId + 1)
+    await progress(9, ownerUserId, 'other-daemon')
+    await progress(10, ownerUserId, 'other-session')
+    expect(connections).toBe(1)
+    expect(queries.splice(0)).toEqual(Array(3).fill(expect.stringMatching(/SELECT EXISTS/i)))
+
+    // Change committed state between the nonlocking probe and the row lock.
+    removeBindingBeforeLock = true
+    try {
+      await progress(11)
+      expect(connections).toBe(2)
+      expect(queries.splice(0)).toEqual([
+        expect.stringMatching(/SELECT EXISTS/i), 'BEGIN', expect.stringMatching(/FOR UPDATE OF call/), 'COMMIT',
+      ])
+      expect(notifications).toHaveLength(1)
+    } finally {
+      removeBindingBeforeLock = false
+      await repository.bindNativeSession(first!.callId, 'dispatch-daemon', ownerUserId, nativeSessionId)
+    }
+
     expect(await repository.markReceiptTimedOut(first!.callId)).toBe(true)
     expect(await repository.markReceiptTimedOut(first!.callId)).toBe(false)
-    expect(await repository.recordReceipt(first!.callId, 'dispatch-daemon', ownerUserId, 'accepted', null)).toBe(true)
+    await project({
+      inboxId: 12, userId: ownerUserId, daemonId: 'dispatch-daemon', daemonGeneration: 100,
+      sessionId: nativeSessionId, eventType: 'collaboration_dispatch_receipt',
+      payload: {
+        type: 'collaboration_dispatch_receipt', session_id: nativeSessionId, seq: 12,
+        collaboration: first!.authorization, status: 'accepted',
+      },
+    })
+    expect(queries.splice(0)).not.toContainEqual(expect.stringMatching(/SELECT EXISTS/i))
     // The receipt may be processed by a standalone Worker while the sending
     // Relay still owns an in-memory timer. Database state must win.
     expect(await repository.markReceiptTimedOut(first!.callId)).toBe(false)
@@ -158,6 +236,18 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     })
     expect(terminal?.event).toMatchObject({ kind: 'status', content: 'completed' })
     expect((await pool.query(`SELECT state FROM collaboration_calls WHERE call_id = $1`, [first!.callId])).rows[0].state).toBe('completed')
+    if (provider === 'codex') {
+      await pool.query(`UPDATE daemons SET collaboration_capabilities=(collaboration_capabilities - 'team_codex_context_idle_v1') || '["team_codex_context_fresh_v1"]'::jsonb WHERE daemon_id='dispatch-daemon'`)
+      const msg = await sessions.appendMessage({sessionId: shared.id, actorUserId: ownerUserId, requestId:'fresh-team-thread', content:'Continue on the frozen history', targetMode:'all', targetOfferIds:[], referenceEventId:null})
+      const fresh=await repository.claim(msg.call_ids[0])
+      expect(fresh).toMatchObject({nativeSessionId:null,authorization:{operation:'create',codex_fresh_thread:true,previous_native_session_id:'native-team-session'}})
+      expect((await deliveries.prepare(fresh!.callId)).stable_text).toContain('Shared answer')
+      expect(await repository.bindNativeSession(fresh!.callId,'dispatch-daemon',ownerUserId,'fresh-native','wrong-native')).toBe(false)
+      expect(await repository.bindNativeSession(fresh!.callId,'dispatch-daemon',ownerUserId,'fresh-native','native-team-session')).toBe(true)
+      expect(await repository.bindNativeSession(first!.callId,'dispatch-daemon',ownerUserId,'native-team-session')).toBe(true)
+      expect((await pool.query('SELECT native_session_id FROM collaboration_session_agent_bindings WHERE binding_id=$1',[fresh!.authorization.binding_id])).rows[0].native_session_id).toBe('fresh-native')
+      return
+    }
     const continuation = await sessions.appendMessage({
       sessionId: shared.id, actorUserId: ownerUserId, requestId: 'dispatch-after-reconnect', content: 'Continue',
       targetMode: 'all', targetOfferIds: [], referenceEventId: null,

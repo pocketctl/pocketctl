@@ -1,0 +1,49 @@
+import { describe, expect, test } from 'vitest'
+import type { InboxRow } from '../ingress/inbox-repository.js'
+import { followsLiveContinuation, isCanonicalLiveContinuation } from '../ingress/live-continuation.js'
+
+function chunk(seq: number): InboxRow {
+  return {
+    inboxId: seq, dedupKey: 'event-' + seq, occurredAt: null, receivedAt: new Date(0),
+    status: 0, attempts: 0, availableAt: new Date(0), claimedAt: null, claimedBy: null,
+    completedAt: null, materializedEventId: null, lastError: null,
+    seq, userId: 12, daemonId: 'd', daemonGeneration: 1, sessionId: 's', schemaVersion: 1,
+    priorityClass: 1, eventType: 'agent_text', materializationContext: { hostname: 'host' },
+    payload: {
+      type: 'agent_text', session_id: 's', stream_id: 'stream', turn_id: 'turn', text: '猫',
+      seq, event_id: 'event-' + seq, previous_event_id: 'event-' + (seq - 1),
+      streaming: true, revision: seq, chunk_seq: seq, byte_offset: seq * 3,
+    },
+  }
+}
+
+describe('live continuation boundaries', () => {
+  test('accepts contiguous UTF-8 chunks', () => {
+    expect(isCanonicalLiveContinuation(chunk(1))).toBe(true)
+    expect(followsLiveContinuation(chunk(1), chunk(2))).toBe(true)
+  })
+
+  test.each([
+    { final: true }, { replace: true }, { resync: true }, { usage: {} },
+    { content_class: 'telemetry' }, { message_phase: 'commentary' }, { total_bytes: 50 }, { snapshot: 'snapshot' },
+    { tool_call: {} }, { type: 'turn_status' }, { chunk_seq: 0 }, { chunk_seq: 3 },
+    { chunk_seq: 1.5 }, { byte_offset: 4 }, { byte_offset: 0 }, { revision: 4 },
+    { previous_event_id: 'other' }, { stream_id: 'other' }, { session_id: 'other' },
+    { turn_id: 'other' }, { actor_scope: 'subagent' }, { text: '猫'.repeat(86) },
+    { memory_source: { version: 1, event_id: 'other' } },
+  ])('stops at a payload boundary %j', patch => {
+    const next = chunk(2)
+    Object.assign(next.payload, patch)
+    expect(followsLiveContinuation(chunk(1), next)).toBe(false)
+  })
+
+  test.each([
+    { seq: 3 }, { daemonId: 'other' }, { daemonGeneration: 2 }, { userId: 13 },
+    { schemaVersion: 2 }, { priorityClass: 2 }, { eventType: 'tool_call' },
+    { materializationContext: { hostname: 'new' } }, { materializationContext: { admission: {} } },
+  ])('stops at an envelope or context boundary %j', patch => {
+    const next = chunk(2)
+    Object.assign(next, patch)
+    expect(followsLiveContinuation(chunk(1), next)).toBe(false)
+  })
+})

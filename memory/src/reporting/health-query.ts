@@ -4,7 +4,7 @@ export type HealthPool = Pick<pg.Pool,'query'> & Partial<Pick<pg.Pool,'connect'>
 
 /** A bad plan or a long history must fail health polling, not tie up a pool
  * connection indefinitely. Server-side timeout actually cancels the query. */
-export async function queryHealth<Row extends pg.QueryResultRow>(pool: HealthPool, text: string, options:{checkoutTimeoutMs?:number}={}): Promise<pg.QueryResult<Row>> {
+export async function queryHealth<Row extends pg.QueryResultRow>(pool: HealthPool, text: string, options:{checkoutTimeoutMs?:number;disableJit?:boolean}={}): Promise<pg.QueryResult<Row>> {
   // Query-only test adapters do not own a connection on which to set a timeout.
   if (!pool.connect) return pool.query<Row>(text)
   let expired=false,timer:ReturnType<typeof setTimeout>|undefined
@@ -15,6 +15,9 @@ export async function queryHealth<Row extends pg.QueryResultRow>(pool: HealthPoo
   try {
     await client.query('BEGIN READ ONLY')
     await client.query(`SET LOCAL statement_timeout='3s'`)
+    // The bounded lifecycle aggregate has many expressions. Compiling them can
+    // exhaust the probe deadline when ordinary catalog estimates cross the JIT threshold.
+    if(options.disableJit)await client.query('SET LOCAL jit=off')
     const result=await client.query<Row>(text)
     await client.query('COMMIT')
     return result

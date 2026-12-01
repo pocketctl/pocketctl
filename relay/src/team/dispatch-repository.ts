@@ -1,3 +1,5 @@
+import {CODEX_FRESH_TEAM_CONTEXT, supportsProviderContext} from './agent-offers.js'
+import {workspaceReceipt} from './code-workspace-receipt.js'
 import {stableDigest} from './delivery-contract.js'
 import {requireCodeGrant,type CodeStep} from './code-step.js'
 import { createHash } from 'node:crypto'
@@ -16,6 +18,8 @@ export const TEAM_COLLABORATION_PROTOCOL_VERSION = 1
 
 export interface DispatchAuthorization {
   delivery?: { code?:CodeStep & {team_id:string;lease_generation:number}; task_id: string; spec_revision: number; attempt_id?: string }
+  codex_fresh_thread?: true
+  previous_native_session_id?: string
   protocol_version: number
   operation: 'create' | 'message'
   call_id: string
@@ -58,6 +62,8 @@ export function dispatchAuthorizationMatches(
     && accounting.binding_id === authorization.binding_id && accounting.offer_id === authorization.offer_id
     && Number(accounting.binding_revision) === authorization.binding_revision
     && Number(accounting.offer_revision) === authorization.offer_revision
+    && Boolean(accounting.codex_fresh_thread) === Boolean(authorization.codex_fresh_thread)
+    && (accounting.previous_native_session_id ?? null) === (authorization.previous_native_session_id ?? null)
     && (!accounting.code_workspace || (authorization.delivery?.code && stableDigest(accounting.code_workspace)===stableDigest(authorization.delivery.code)))
     && authorization.protocol_version === TEAM_COLLABORATION_PROTOCOL_VERSION
     && (!accounting.config_hash || (authorization.config_hash === accounting.config_hash && authorization.config_revision === Number(accounting.config_revision)))
@@ -83,6 +89,11 @@ function dispatchTerminalStatus(message: Record<string, unknown>): string | null
 function hasCapability(value: unknown, capability: string): boolean {
   return Array.isArray(value) && value.includes(capability)
 }
+
+const activeNativeCall = `
+  FROM collaboration_calls call JOIN team_agent_offers offer ON offer.offer_id = call.offer_id
+  WHERE call.native_session_id = $1 AND offer.daemon_id = $2 AND offer.owner_user_id = $3
+    AND call.state IN ('dispatched', 'accepted')`
 
 export class TeamDispatchRepository {
   constructor(
@@ -162,6 +173,7 @@ export class TeamDispatchRepository {
         || Number(row.binding_owner_user_id) !== Number(row.owner_user_id)
         || !hasCapability(row.collaboration_capabilities, TEAM_DISPATCH_CAPABILITY)
         || !hasCapability(row.collaboration_capabilities, 'team_collaboration_context_v1')
+        || !supportsProviderContext(row.provider, row.collaboration_capabilities)
         || (row.delivery_task_id && !hasCapability(row.collaboration_capabilities, 'team_task_delivery_v1'))
         || (row.delivery_attempt_id && !hasCapability(row.collaboration_capabilities, 'team_task_steps_v1'))
         || (row.provider === 'agentteams' && !hasCapability(row.collaboration_capabilities, 'team_external_agentteams_v1'))
@@ -198,6 +210,11 @@ export class TeamDispatchRepository {
         catch { await client.query("UPDATE collaboration_calls SET state='blocked',outcome='code_grant_changed',finished_at=NOW() WHERE call_id=$1",[callId]);return null }
         row.binding_native_session_id=null
       }
+      const freshCodex = row.provider === 'codex' && hasCapability(row.collaboration_capabilities, CODEX_FRESH_TEAM_CONTEXT)
+      const previousNativeSessionId = freshCodex ? row.binding_native_session_id : null
+      // A fresh native thread needs the full bounded Team history. Keep the previous
+      // binding until the authenticated session_created receipt commits its replacement.
+      if (freshCodex) row.binding_native_session_id = null
       if (frozen && (Number(row.binding_applied_revision) !== frozen.config_revision || !row.binding_applied_config || runtimeConfigHash(row.binding_applied_config)!==frozen.config_hash) && row.binding_native_session_id) {
         await client.query(`UPDATE collaboration_session_agent_bindings SET native_session_id=NULL WHERE binding_id=$1`,[row.binding_id])
         row.binding_native_session_id = null
@@ -206,9 +223,9 @@ export class TeamDispatchRepository {
       const providerRequestId = `team-${callId}`
       await client.query(
         `UPDATE collaboration_calls SET state = 'dispatched', operation = $2, provider_request_id = $3,
-           binding_revision = $4, offer_revision = $5, native_session_id = $6,
+           binding_revision = $4, offer_revision = $5, native_session_id = $6, codex_fresh_thread=$7, previous_native_session_id=$8,
            dispatched_at = NOW(), updated_at = NOW() WHERE call_id = $1`,
-        [callId, operation, providerRequestId, Number(row.current_binding_revision), Number(row.current_offer_revision), row.binding_native_session_id],
+        [callId, operation, providerRequestId, Number(row.current_binding_revision), Number(row.current_offer_revision), row.binding_native_session_id, freshCodex, previousNativeSessionId],
       )
       return {
         callId,
@@ -219,6 +236,8 @@ export class TeamDispatchRepository {
         providerRequestId,
         authorization: {
           ...(row.delivery_task_id ? {delivery: {...(row.code_workspace?{code:row.code_workspace}:{}),task_id: row.delivery_task_id,spec_revision: Number(row.delivery_spec_revision), ...(row.delivery_attempt_id ? {attempt_id: row.delivery_attempt_id} : {})}} : {}),
+          ...(freshCodex ? {codex_fresh_thread: true as const} : {}),
+          ...(previousNativeSessionId ? {previous_native_session_id: previousNativeSessionId} : {}),
           ...(frozen ?? {}),
           ...(row.execution_mode ? {execution_mode:row.execution_mode} : {}),
           protocol_version: TEAM_COLLABORATION_PROTOCOL_VERSION,
@@ -295,19 +314,24 @@ export class TeamDispatchRepository {
     return result.rows[0] ?? null
   }
 
-  async bindNativeSession(callId: string, daemonId: string, ownerUserId: number, nativeSessionId: string): Promise<boolean> {
+  async bindNativeSession(callId: string, daemonId: string, ownerUserId: number, nativeSessionId: string, previousNativeSessionId?: string): Promise<boolean> {
     return this.transaction(async client => {
       const row = (await client.query(
-        `SELECT call.*, offer.daemon_id, offer.owner_user_id, binding.native_session_id AS bound_session
+        `SELECT call.*, offer.provider, offer.daemon_id, offer.owner_user_id, binding.native_session_id AS bound_session
          FROM collaboration_calls call JOIN team_agent_offers offer ON offer.offer_id = call.offer_id
          JOIN collaboration_session_agent_bindings binding ON binding.binding_id = call.binding_id
          WHERE call.call_id = $1 FOR UPDATE OF call, binding`, [callId],
       )).rows[0]
       if (!row || row.daemon_id !== daemonId || Number(row.owner_user_id) !== ownerUserId || row.operation !== 'create'
-        || (row.code_workspace ? row.native_session_id && row.native_session_id !== nativeSessionId : row.bound_session && row.bound_session !== nativeSessionId)) return false
+        || (row.previous_native_session_id ?? null) !== (previousNativeSessionId ?? null)
+        || (previousNativeSessionId && (!row.codex_fresh_thread || row.provider !== 'codex' || row.code_workspace || previousNativeSessionId === nativeSessionId))) return false
+      // A late replay may confirm its own original session but cannot reclaim the current binding.
+      if (row.native_session_id) return row.native_session_id === nativeSessionId
+      if (!['dispatched','accepted','uncertain'].includes(row.state)) return false
+      if (!row.code_workspace && (row.bound_session ?? null) !== (previousNativeSessionId ?? null) && row.bound_session !== nativeSessionId) return false
       if (!row.code_workspace) await client.query(
         `UPDATE collaboration_session_agent_bindings SET native_session_id = $2, updated_at = NOW()
-         WHERE binding_id = $1 AND (native_session_id IS NULL OR native_session_id = $2)`, [row.binding_id, nativeSessionId],
+         WHERE binding_id = $1 AND (native_session_id IS NOT DISTINCT FROM $3 OR native_session_id = $2)`, [row.binding_id, nativeSessionId, previousNativeSessionId ?? null],
       )
       await client.query(`UPDATE collaboration_calls SET native_session_id = $2, updated_at = NOW() WHERE call_id = $1`, [callId, nativeSessionId])
       await client.query(`UPDATE collaboration_context_deliveries SET native_session_id=$2
@@ -328,18 +352,41 @@ export class TeamDispatchRepository {
     })
   }
 
-  async recordReceipt(callId: string, daemonId: string, ownerUserId: number, status: string, reason: string | null): Promise<boolean> {
-    const state = status === 'accepted' ? 'accepted' : (reason === 'duplicate_request' ? 'uncertain' : 'failed')
-    const result = await this.pool.query(
-      `UPDATE collaboration_calls call SET state = $4::varchar, outcome = $5, updated_at = NOW(),
-         accepted_at = CASE WHEN $4::varchar = 'accepted' THEN COALESCE(accepted_at, NOW()) ELSE accepted_at END,
-         finished_at = CASE WHEN $4::varchar = 'failed' THEN NOW() ELSE finished_at END
-       FROM team_agent_offers offer
-       WHERE call.call_id = $1 AND offer.offer_id = call.offer_id AND offer.daemon_id = $2 AND offer.owner_user_id = $3
-         AND call.state IN ('dispatched', 'accepted', 'uncertain') RETURNING call.call_id`,
-      [callId, daemonId, ownerUserId, state, reason],
-    )
-    return Boolean(result.rows[0])
+  async recordReceipt(callId: string, daemonId: string, ownerUserId: number, status: string, reason: string | null, workspace?:unknown): Promise<boolean> {
+    const state = status === 'accepted' ? 'accepted' : (status === 'uncertain' || reason === 'duplicate_request' ? 'uncertain' : 'failed')
+    return this.transaction(async client => {
+      if (workspace!==undefined) {
+        const scope=(await client.query(`SELECT l.attempt_id,l.generation,l.preparation_receipt,c.code_workspace,c.state,
+              a.frozen_inputs FROM collaboration_calls c JOIN team_agent_offers o USING(offer_id)
+            JOIN team_task_step_attempts a ON a.call_id=c.call_id JOIN team_code_workspace_leases l ON l.attempt_id=a.attempt_id AND l.call_id=c.call_id
+            WHERE c.call_id=$1 AND c.operation='create' AND c.code_workspace IS NOT NULL
+              AND o.daemon_id=$2 AND l.daemon_id=$2 AND o.owner_user_id=$3
+              AND c.state IN ('dispatched','accepted','uncertain','completed','failed') FOR UPDATE OF c,l`,[callId,daemonId,ownerUserId])).rows[0]
+        const receipt=scope && workspaceReceipt(workspace,scope,status)
+        if (!receipt) return false
+        if (scope.preparation_receipt) return scope.preparation_receipt.phase===receipt.phase
+        await client.query(`UPDATE team_code_workspace_leases SET preparation_receipt=jsonb_build_object('phase',$2::text,'at',clock_timestamp()),
+          merge_conflict=$3::jsonb WHERE attempt_id=$1`,[scope.attempt_id,receipt.phase,receipt.conflict])
+        // A delayed acceptance proves earlier preparation. It cannot revive a
+        // disconnected or terminal native process or change a slot's owner.
+        if (['completed','failed'].includes(scope.state)) return true
+        if (receipt.conflict) reason='code_merge_conflict'
+      }
+      const result = await client.query(
+        `UPDATE collaboration_calls call SET
+           state = CASE WHEN call.code_workspace IS NOT NULL AND call.state='uncertain' AND call.outcome='daemon_disconnected'
+             AND $4::varchar='accepted' THEN call.state ELSE $4::varchar END,
+           outcome = CASE WHEN call.code_workspace IS NOT NULL AND call.state='uncertain' AND call.outcome='daemon_disconnected'
+             AND $4::varchar='accepted' THEN call.outcome ELSE $5 END, updated_at = NOW(),
+           accepted_at = CASE WHEN $4::varchar = 'accepted' THEN COALESCE(accepted_at, NOW()) ELSE accepted_at END,
+           finished_at = CASE WHEN $4::varchar = 'failed' THEN NOW() ELSE finished_at END
+         FROM team_agent_offers offer
+         WHERE call.call_id = $1 AND offer.offer_id = call.offer_id AND offer.daemon_id = $2 AND offer.owner_user_id = $3
+           AND call.state IN ('dispatched', 'accepted', 'uncertain') RETURNING call.call_id`,
+        [callId, daemonId, ownerUserId, state, reason],
+      )
+      return Boolean(result.rows[0])
+    })
   }
 
   /** Revisit only an already-persisted terminal of this exact external task.
@@ -367,13 +414,18 @@ export class TeamDispatchRepository {
     if (!projectionKind) return null
     const terminal = dispatchTerminalStatus(message) !== null
     const agentText = projectionKind === 'agent_message'
+    const nativeIdentity = [sessionId, daemonId, ownerUserId]
+    if (agentText) {
+      const probe = await this.pool.query<{ found: boolean }>(
+        `SELECT EXISTS (SELECT 1 ${activeNativeCall}) AS found`, nativeIdentity,
+      )
+      if (!probe.rows[0].found) return null
+    }
     return this.transaction(async client => {
       let call = (await client.query(
         `SELECT call.*, offer.owner_user_id, offer.daemon_id, offer.provider
-         FROM collaboration_calls call JOIN team_agent_offers offer ON offer.offer_id = call.offer_id
-         WHERE call.native_session_id = $1 AND offer.daemon_id = $2 AND offer.owner_user_id = $3
-           AND call.state IN ('dispatched', 'accepted')
-         ORDER BY call.dispatched_at DESC LIMIT 1 FOR UPDATE OF call`, [sessionId, daemonId, ownerUserId],
+         ${activeNativeCall}
+         ORDER BY call.dispatched_at DESC LIMIT 1 FOR UPDATE OF call`, nativeIdentity,
       )).rows[0]
       if (!call && terminal && message.type === 'turn_status' && Number.isSafeInteger(daemonGeneration)) {
         // A disconnect is uncertainty about transport, not proof of native
@@ -475,6 +527,10 @@ export class TeamDispatchRepository {
           `UPDATE collaboration_calls SET state = $2, outcome = $3, finished_at = NOW(), updated_at = NOW() WHERE call_id = $1`,
           [call.call_id, completed ? 'completed' : 'failed', content],
         )
+        if (call.code_workspace && message.type === 'turn_status') await client.query(`UPDATE team_code_workspace_leases
+          SET terminal_receipt=jsonb_build_object('phase',$2::text,'at',clock_timestamp())
+          WHERE call_id=$1 AND terminal_receipt IS NULL`,[call.call_id,completed?'completed':'failed'])
+
         await this.memorySources?.projectCompletedCall(
           client,
           call.call_id,

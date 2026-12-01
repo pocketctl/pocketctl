@@ -51,7 +51,7 @@ describeWithDatabase('Team shared events (PostgreSQL)', () => {
 
     await pool.query(
       `INSERT INTO daemons (daemon_id, hostname, agents, status, user_id, collaboration_capabilities) VALUES
-       ('event-daemon-one', 'one', '[{"type":"codex","manageable":true}]'::jsonb, 'online', $1, '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]'::jsonb),
+       ('event-daemon-one', 'one', '[{"type":"codex","manageable":true}]'::jsonb, 'online', $1, '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]'::jsonb),
        ('event-daemon-two', 'two', '[{"type":"claude-code","manageable":true}]'::jsonb, 'online', $2, '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]'::jsonb)`,
       [creatorId, memberId],
     )

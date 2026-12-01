@@ -2,12 +2,13 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { nextTick, reactive, ref } from 'vue'
 import SessionDetail from '../SessionDetail.vue'
+import { getSessionSummary } from '../../services/sessionOrganization'
 
 const websocketMock = vi.hoisted(() => ({
   handlers: new Map<string, (message: any) => void>(),
   send: vi.fn((_payload: any) => true),
 }))
-const routeMock = vi.hoisted(() => ({ current: null as any }))
+const routeMock = vi.hoisted(() => ({ current: null as any, push: vi.fn() }))
 
 // Mounting the session also refreshes its project list and seen marker.
 // Keep these requests local so network failures cannot outlive the test worker.
@@ -24,7 +25,7 @@ vi.mock('../../services/sessionOrganization', async (importOriginal) => ({
 
 vi.mock('vue-router', () => ({
   useRoute: () => routeMock.current,
-  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+  useRouter: () => ({ push: routeMock.push, replace: vi.fn(), resolve: (route: {params:{teamId:string;id:string}}) => ({ href: '/app/team/' + route.params.teamId + '/session/' + route.params.id }) }),
 }))
 
 vi.mock('../../composables/useWebSocket', () => ({
@@ -554,6 +555,78 @@ describe('SessionDetail managed Codex terminal control', () => {
     expect(second).not.toBe(first)
     expect(first).not.toMatch(/^m-u\d+$/)
     expect(second).not.toMatch(/^m-u\d+$/)
+  })
+
+  test('shows the authorized Team conversation in place of personal send and retry controls', async () => {
+    const target = { team_id: 'ctm_history', team_session_id: 'css_origin' }
+    vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id: 'thr_1', team_binding: { state: 'active', target } })
+    const wrapper = mountSession()
+    setTerminalSession({ control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })
+    await flushPromises()
+
+    expect(wrapper.get('.team-bound-notice').text()).toContain('session.team_binding_active')
+    const link = wrapper.get('.team-bound-notice a')
+    expect(link.attributes('href')).toContain('/team/ctm_history/session/css_origin')
+    vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id: 'thr_1', team_binding: { state: 'active', target } })
+    await link.trigger('click')
+    await flushPromises()
+    expect(routeMock.push).toHaveBeenCalledWith({ name: 'team-session', params: { teamId: 'ctm_history', id: 'css_origin' } })
+    routeMock.push.mockClear()
+    expect(wrapper.find('textarea.chat-textarea').exists()).toBe(false)
+    expect(wrapper.find('.status-copy-btn').exists()).toBe(false)
+    setTerminalSession({ control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })
+    await nextTick()
+    expect(wrapper.find('.team-bound-notice').exists()).toBe(true)
+    expect(websocketMock.send.mock.calls.filter(([message]) => message.type === 'user_message')).toHaveLength(0)
+
+    vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id: 'thr_1', team_binding: null })
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(wrapper.find('.team-bound-notice').exists()).toBe(false)
+    expect(wrapper.get('textarea.chat-textarea').attributes('disabled')).toBeUndefined()
+  })
+
+  test('shares a foreground summary check and drops the link if the owner loses group access', async () => {
+    const target = { team_id: 'ctm_history', team_session_id: 'css_origin' }
+    const summary = vi.mocked(getSessionSummary)
+    summary.mockResolvedValueOnce({ session_id: 'thr_1', team_binding: { state: 'active', target } })
+    const wrapper = mountSession()
+    setTerminalSession({ control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })
+    await flushPromises()
+    const before = summary.mock.calls.length
+    summary.mockResolvedValueOnce({ session_id: 'thr_1', team_binding: { state: 'restricted', target: null } })
+    const click = wrapper.get('.team-bound-notice a').trigger('click')
+    window.dispatchEvent(new Event('focus'))
+    await click
+    await flushPromises()
+    expect(summary.mock.calls).toHaveLength(before + 1)
+    expect(wrapper.find('.team-bound-notice a').exists()).toBe(false)
+    expect(wrapper.find('textarea.chat-textarea').exists()).toBe(false)
+    expect(routeMock.push).not.toHaveBeenCalled()
+  })
+
+  test.each(['restricted','paused'])('keeps a %s binding read-only without guessing a target', async state => {
+    vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id: 'thr_1', team_binding: { state, target: null } })
+    const wrapper = mountSession()
+    setTerminalSession({ control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })
+    await flushPromises()
+    expect(wrapper.get('.team-bound-notice').text()).toContain(state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active')
+    expect(wrapper.find('.team-bound-notice a').exists()).toBe(false)
+    expect(wrapper.find('textarea.chat-textarea').exists()).toBe(false)
+  })
+
+  test('explains a Team binding rejection from an older relay and keeps the prompt from retrying', async () => {
+    const wrapper = mountSession()
+    setTerminalSession({ control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })
+    await flushPromises()
+    const id = await sendPrompt(wrapper, 'group-owned prompt')
+    websocketMock.handlers.get('user_message_nack')?.({ msg_id: id, reason: 'collaboration_session_requires_team_dispatch', retryable: false })
+    await flushPromises()
+    expect(deliveryStatus(wrapper, 'group-owned prompt')).toBe('failed')
+    expect(wrapper.text()).toContain('session.team_dispatch_required')
+    expect(wrapper.text()).not.toContain('session.send_failed')
+    expect(wrapper.find('textarea.chat-textarea').exists()).toBe(false)
+    expect(websocketMock.send.mock.calls.filter(([message]) => message.type === 'user_message')).toHaveLength(1)
   })
 
   test('keeps a rejected managed Codex prompt bubble without retrying it', async () => {

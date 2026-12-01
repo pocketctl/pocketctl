@@ -1,17 +1,18 @@
 package teamcode
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"github.com/pocketctl/pocketctl/internal/sessiondocument"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/pocketctl/pocketctl/internal/protocol"
+	"github.com/pocketctl/pocketctl/internal/sessiondocument"
 )
 
 func TestThreeWorkspacesMergeFrozenInputs(t *testing.T) {
@@ -76,6 +77,17 @@ func TestThreeWorkspacesMergeFrozenInputs(t *testing.T) {
 		data, _ := json.Marshal(m)
 		files := map[string][]byte{ManifestID: data, BundleID: b}
 		s := source{Step: a.CallID, Call: a.CallID, Attempt: a.Delivery.AttemptID, Submission: "submission-" + a.CallID, Head: m.Head, Code: a.Delivery.Code}
+		if m.Prepared != "" {
+			inputs, err := frozenSources(dir, ".pocketctl-inputs/"+digest([]byte(a.CallID))+"/", a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, input := range inputs {
+				if input.Code != nil {
+					s.InputHeads = append(s.InputHeads, input.Head)
+				}
+			}
+		}
 		for id, b := range files {
 			s.Artifacts = append(s.Artifacts, protocol.TeamDeliveryArtifact{ID: id, ByteSize: len(b), SHA256: digest(b)})
 		}
@@ -105,6 +117,99 @@ func TestThreeWorkspacesMergeFrozenInputs(t *testing.T) {
 	if e := prepare(t.TempDir(), auth("narrow", "merge", []string{"web"}), branches); e == nil {
 		t.Fatal("import permitted an upstream change outside the receiving grant")
 	}
+	t.Run("dependent developer reads accepted code and publishes only its own changes", func(t *testing.T) {
+		dir := t.TempDir()
+		a := auth("dependent", "develop", []string{"web"})
+		if err := prepare(dir, a, branches[:1]); err != nil {
+			t.Fatal(err)
+		}
+		if got := run(dir, "rev-parse", "HEAD"); got != branches[0].s.Head {
+			t.Fatalf("development started at %s, want frozen commit %s", got, branches[0].s.Head)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "relay/feature")); err != nil || string(b) != "relay" {
+			t.Fatalf("accepted code missing: %q, %v", b, err)
+		}
+		if _, _, err := Export(ctx, dir, a); err == nil {
+			t.Fatal("published upstream code without a development commit")
+		}
+		put(filepath.Join(dir, "web/client"), []byte("client"))
+		run(dir, "add", "web/client")
+		run(dir, "commit", "-qm", "build client against upstream")
+		client := export(dir, a)
+		var manifest Manifest
+		if err := json.Unmarshal(client.files[ManifestID], &manifest); err != nil || manifest.Prepared != branches[0].s.Head || len(manifest.Inputs) != 1 ||
+			manifest.Inputs[0].SubmissionID != branches[0].s.Submission || manifest.Inputs[0].Head != branches[0].s.Head {
+			t.Fatalf("development provenance missing: %+v, %v", manifest, err)
+		}
+		received := t.TempDir()
+		if err := prepare(received, auth("consumer", "merge", all), []output{client}); err != nil {
+			t.Fatal(err)
+		}
+		run(received, "merge-base", "--is-ancestor", branches[0].s.Head, "HEAD")
+		if b, err := os.ReadFile(filepath.Join(received, "relay/feature")); err != nil || string(b) != "relay" {
+			t.Fatalf("upstream lost on re-export: %q, %v", b, err)
+		}
+		put(filepath.Join(dir, ".claude/settings.local.json"), []byte("real uncommitted settings"))
+		if _, _, err := Export(ctx, dir, a); !errors.Is(err, ErrUncommitted) {
+			t.Fatal("export ignored a real untracked settings file")
+		}
+		if err := os.Remove(filepath.Join(dir, ".claude/settings.local.json")); err != nil {
+			t.Fatal(err)
+		}
+		put(filepath.Join(dir, "web/client"), []byte("uncommitted change"))
+		if _, _, err := Export(ctx, dir, a); !errors.Is(err, ErrUncommitted) {
+			t.Fatalf("tracked modification lost: %v", err)
+		}
+		run(dir, "restore", "web/client")
+		local := filepath.Join(dir, ".pocketctl-inputs", digest([]byte(a.CallID)), "inputs.json")
+		original, err := os.ReadFile(local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(local, bytes.ReplaceAll(original, []byte(branches[0].s.Head), []byte(client.s.Head)))
+		if _, _, err := Export(ctx, dir, a); err == nil || !strings.Contains(err.Error(), "hash") {
+			t.Fatalf("export trusted rewritten frozen metadata: %v", err)
+		}
+		put(local, original)
+		put(filepath.Join(dir, "relay/feature"), []byte("changed contract"))
+		run(dir, "add", "relay/feature")
+		run(dir, "commit", "-qm", "alter read-only input")
+		run(dir, "revert", "--no-edit", "HEAD")
+		if _, _, err := Export(ctx, dir, a); !errors.Is(err, ErrOutsideGrant) {
+			t.Fatalf("export allowed a reverted write to an inherited path: %v", err)
+		}
+		legacy := branches[1]
+		legacy.s.InputHeads = []string{branches[0].s.Head}
+		if err := prepare(t.TempDir(), auth("legacy-reader", "develop", all), []output{legacy}); err == nil {
+			t.Fatal("accepted a legacy development bundle missing its frozen parent")
+		}
+	})
+	t.Run("parallel frozen inputs and a document are reproducible on the next machine", func(t *testing.T) {
+		doc := output{s: source{Step: "design", Call: "doc-call", Attempt: "doc-attempt", Submission: "doc-submission"}}
+		ordered := []output{branches[0], doc, branches[1]}
+		dir := t.TempDir()
+		a := auth("mobile-dependent", "develop", []string{"ios"})
+		if err := prepare(dir, a, ordered); err != nil {
+			t.Fatal(err)
+		}
+		prepared := run(dir, "rev-parse", "HEAD")
+		for _, upstream := range []output{branches[0], branches[1]} {
+			run(dir, "merge-base", "--is-ancestor", upstream.s.Head, prepared)
+		}
+		put(filepath.Join(dir, "ios/client"), []byte("mobile"))
+		run(dir, "add", "ios/client")
+		run(dir, "commit", "-qm", "implement mobile")
+		mobile := export(dir, a)
+		receiver := t.TempDir()
+		if err := prepare(receiver, auth("three-inputs", "merge", all), []output{mobile}); err != nil {
+			t.Fatal(err)
+		}
+		run(receiver, "merge-base", "--is-ancestor", prepared, "HEAD")
+		mobile.s.InputHeads[0] = branches[2].s.Head
+		if err := prepare(t.TempDir(), auth("wrong-parent", "merge", all), []output{mobile}); err == nil {
+			t.Fatal("accepted different frozen parent revisions")
+		}
+	})
 	merge := auth("merge", "merge", all)
 	merged := t.TempDir()
 	if e := prepare(merged, merge, branches); e != nil {
@@ -140,8 +245,13 @@ func TestThreeWorkspacesMergeFrozenInputs(t *testing.T) {
 		run(dir, "commit", "-qm", name)
 		competing = append(competing, export(dir, a))
 	}
-	if e := prepare(t.TempDir(), auth("conflict", "merge", all), competing); e == nil || !strings.Contains(e.Error(), "web/shared") {
-		t.Fatalf("expected conflict path, got %v", e)
+	mergeError := prepare(t.TempDir(), auth("conflict", "merge", all), competing)
+	if mergeError == nil || !strings.Contains(mergeError.Error(), "web/shared") {
+		t.Fatalf("expected conflict path, got %v", mergeError)
+	}
+	public, err := json.Marshal(mergeError)
+	if err != nil || !bytes.Contains(public, []byte("web/shared")) || !bytes.Contains(public, []byte(competing[0].s.Submission)) || !bytes.Contains(public, []byte(competing[1].s.Submission)) {
+		t.Fatalf("merge error lost public path or either contributing submission: %s", public)
 	}
 	dir := t.TempDir()
 	a := auth("large", "develop", []string{"web"})

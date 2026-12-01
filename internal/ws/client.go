@@ -786,12 +786,16 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	// Replay any events the relay hasn't acked (lost mid-flight on the previous
 	// connection) before resuming live delivery, so no event is silently dropped
 	// across a reconnect. The relay dedups replayed events by (daemon_id, seq).
+	replayStarted := time.Now()
 	if !c.replayOutbound(ctx, conn, done) {
 		return readPumpError(readErr, "connection closed during durable replay")
 	}
+	pendingStarted := time.Now()
 	if !c.sendPendingEvents(done) {
 		return readPumpError(readErr, "connection closed during pending delivery")
 	}
+	c.logger.Info("durable replay complete", "unacked_replay_ms", pendingStarted.Sub(replayStarted).Milliseconds(),
+		"pending_send_ms", time.Since(pendingStarted).Milliseconds())
 
 	// Re-announce current authoritative session snapshots only after every
 	// durable event from the previous connection has been replayed. Otherwise a

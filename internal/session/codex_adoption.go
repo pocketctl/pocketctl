@@ -546,6 +546,7 @@ func (sm *SessionManager) revokeCodexAdoption(ctx context.Context, c *codexCoord
 	ps.Backend = nil
 	ps.ControlMode = protocol.ControlLegacyReadOnly
 	sm.mu.Unlock()
+	c.revokeDialogueThread(id, generation)
 	event := sm.codexSessionMetadata(protocol.DaemonEvent{Type: "session_meta", SessionID: id, Resync: true})
 	select {
 	case sm.outputCh <- event:

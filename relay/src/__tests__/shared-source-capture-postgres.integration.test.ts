@@ -1,3 +1,4 @@
+import {RELEASED_CAPTURE_FUNCTION} from './released-capture-fixture.js'
 import pg from 'pg'
 import {initDB} from '../db.js'
 import {assertNativeSessionAliasSchema} from '../session-alias/schema.js'
@@ -56,7 +57,9 @@ suite('low-level transactional body-free canonical capture',()=>{
    await assertRelayEventAppendCapture(tx)
    const current=(await tx.query("SELECT pg_get_functiondef('shared.capture_memory_relay_events()'::regprocedure) AS ddl")).rows[0].ddl
    // The preceding release differs only by the statement gate. Both exact bodies must pass.
-   const previous=current.replace('\n   '+SKIP_UNPUBLISHED_STATEMENT,'')
+   await tx.query(RELEASED_CAPTURE_FUNCTION)
+   await assertRelayEventAppendCapture(tx)
+   const previous=RELEASED_CAPTURE_FUNCTION.replace('\n   '+SKIP_UNPUBLISHED_STATEMENT,'')
    expect(previous).not.toBe(current)
    await tx.query(previous)
    await assertRelayEventAppendCapture(tx)
@@ -74,12 +77,12 @@ suite('low-level transactional body-free canonical capture',()=>{
    FROM pg_proc p WHERE p.oid IN ('shared.capture_memory_relay_events()'::regprocedure,'shared.capture_turn_dialogue()'::regprocedure)
    ORDER BY p.proname`)).rows
   const current=await installed()
-  const previous=current.map(row=>row.ddl.replace('\n   '+SKIP_UNPUBLISHED_STATEMENT,''))
+  const previous=current.map((row,i)=>i===0?RELEASED_CAPTURE_FUNCTION:row.ddl.replace('\n   '+SKIP_UNPUBLISHED_STATEMENT,''))
   try{
    await pool.query(previous[0])
    await pool.query("CREATE OR REPLACE FUNCTION shared.capture_turn_dialogue() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,shared AS $$ BEGIN RETURN NULL; END $$")
    await expect(upgradeEventCapture(pool)).rejects.toThrow('unrecognized_event_capture_producer')
-   expect((await installed())[0].ddl).toBe(previous[0])
+   expect((await installed())[0].ddl.split('$function$')[1]).toBe(previous[0].split('$$')[1])
    await pool.query(previous[1])
    await upgradeEventCapture(pool)
    const upgraded=await installed()
@@ -89,6 +92,72 @@ suite('low-level transactional body-free canonical capture',()=>{
    await upgradeEventCapture(pool)
    expect(await installed()).toEqual(upgraded)
   }finally{for(const row of current)await pool.query(row.ddl)}
+ })
+ test('prepares older installations before switching the producer and keeps its private helper replay-safe',async()=>{
+  const {prepareEventCapture}=await import(new URL('../../../memory/src/migrations/shared-db/prepare-event-capture.ts',import.meta.url).href)
+  const {assertRelayEventAppendCapture}=await import(new URL('../../../memory/src/migrations/shared-db/namespace.ts',import.meta.url).href)
+  const signature='shared.mark_memory_source_dirty(text,text,boolean)'
+  const catalog=async()=>(await pool.query(`SELECT p.oid,p.xmin::text,pg_get_functiondef(p.oid) AS ddl,
+   encode(sha256(convert_to(p.prosrc,'UTF8')),'hex') AS hash FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,[signature])).rows[0]
+  const original=await catalog()
+  try{
+   await pool.query(RELEASED_CAPTURE_FUNCTION)
+   await pool.query('DROP FUNCTION '+signature)
+   await assertRelayEventAppendCapture(pool)
+   await expect(upgradeEventCapture(pool)).rejects.toThrow('prepare_memory_event_capture_required')
+   await prepareEventCapture(pool)
+   const prepared=await catalog()
+   expect(prepared.hash).toBe(original.hash)
+   await prepareEventCapture(pool)
+   expect(await catalog()).toEqual(prepared)
+   await assertRelayEventAppendCapture(pool)
+   await pool.query("INSERT INTO public.events(id,user_id,session_id,event_type,payload,effect_status) VALUES(80,1,'s','agent_text','{}','none')")
+   expect(await work()).toMatchObject({revision:'1'})
+   await upgradeEventCapture(pool)
+   await assertRelayEventAppendCapture(pool)
+   await pool.query('GRANT EXECUTE ON FUNCTION '+signature+' TO PUBLIC')
+   await expect(assertRelayEventAppendCapture(pool)).rejects.toThrow('relay_event_append_capture_migration_required')
+   await expect(prepareEventCapture(pool)).rejects.toThrow('unrecognized_append_dirty_contract')
+  }finally{
+   if(!await catalog())await pool.query(original.ddl)
+   await pool.query('REVOKE ALL ON FUNCTION '+signature+' FROM PUBLIC')
+   await upgradeEventCapture(pool)
+  }
+ })
+ test('rejects a STABLE dirty helper during preparation, cutover, and current producer readiness',async()=>{
+  const {prepareEventCapture}=await import(new URL('../../../memory/src/migrations/shared-db/prepare-event-capture.ts',import.meta.url).href)
+  const {assertRelayEventAppendCapture}=await import(new URL('../../../memory/src/migrations/shared-db/namespace.ts',import.meta.url).href)
+  const alter='ALTER FUNCTION shared.mark_memory_source_dirty(text,text,boolean) '
+  try{
+   await pool.query(alter+'STABLE')
+   await expect(assertRelayEventAppendCapture(pool)).rejects.toThrow('relay_event_append_capture_migration_required')
+   await pool.query(RELEASED_CAPTURE_FUNCTION)
+   await assertRelayEventAppendCapture(pool)
+   await expect(prepareEventCapture(pool)).rejects.toThrow('unrecognized_append_dirty_contract')
+   await expect(upgradeEventCapture(pool)).rejects.toThrow('prepare_memory_event_capture_required')
+  }finally{
+   await pool.query(alter+'VOLATILE')
+   await upgradeEventCapture(pool)
+  }
+  await assertRelayEventAppendCapture(pool)
+ })
+ test('completing a batch writes once per distinct root and recomputing retains its append marker',async()=>{
+  const tx=await pool.connect()
+  try{
+   await tx.query('BEGIN')
+   await tx.query(`CREATE TEMP TABLE capture_writes(root_key text,revision bigint,marker bigint);
+    CREATE FUNCTION pg_temp.audit_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+     INSERT INTO pg_temp.capture_writes VALUES(NEW.root_key,NEW.revision,NEW.event_append_revision);RETURN NULL;END $$;
+    CREATE TRIGGER audit_write AFTER INSERT OR UPDATE ON shared.memory_source_work FOR EACH ROW EXECUTE FUNCTION pg_temp.audit_write();
+    INSERT INTO public.events(id,user_id,session_id,event_type,payload,effect_status) VALUES
+     (1,1,'s','agent_text','{}','pending'),(2,1,'s','agent_text','{}','pending'),(3,2,'second','agent_text','{}','pending');
+    UPDATE public.events SET effect_status='completed';
+    UPDATE public.events SET payload=payload WHERE id IN(1,2)`)
+   expect((await tx.query('SELECT root_key,revision::int,marker::int FROM pg_temp.capture_writes ORDER BY root_key,revision')).rows).toEqual([
+    {root_key:'1:s',revision:1,marker:1},{root_key:'1:s',revision:2,marker:1},{root_key:'2:second',revision:1,marker:1},
+   ])
+  }finally{await tx.query('ROLLBACK');tx.release()}
+  expect(await work()).toBeUndefined()
  })
  test('a retained claim overload cannot hide a replaced distribution writer',async()=>{
   const {assertMemorySchedulingContract}=await import(new URL('../../../memory/src/migrations/shared-db/namespace.ts',import.meta.url).href)

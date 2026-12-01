@@ -95,7 +95,7 @@ suite('Team membership durable Memory revocation',()=>{
   const f=await fixture(),sessions=new TeamSessionService(pool,{},new TeamMemorySourceProjector(false)),daemon=randomUUID()
   await pool.query(`INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
    VALUES($1,'reader-agent-fixture','[{"type":"codex","manageable":true}]','online',$2,
-    '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`,[daemon,f.member])
+    '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`,[daemon,f.member])
   const offer=await f.teams.addAgentOffer({teamId:f.team.id,actorUserId:f.member,daemonId:daemon,provider:'codex',runtimeProfileId:null,expectedRevision:1,requestId:'offer'})
   await sessions.changeBinding({sessionId:f.session,actorUserId:f.owner,offerId:offer.id,active:true,expectedRevision:1,requestId:'add-agent'})
   expect((await pool.query('SELECT state,revision::int FROM collaboration_session_participants WHERE team_session_id=$1 AND user_id=$2',[f.session,f.member])).rows[0]).toEqual({state:'active',revision:1})

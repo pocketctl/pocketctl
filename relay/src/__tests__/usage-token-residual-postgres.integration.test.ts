@@ -105,18 +105,29 @@ test('revoked session keeps scalar totals without reintroducing legacy double co
   expect(await readTokenRows(db, scope(), window, { sessionIds: ['residual-session'] })).toEqual([])
 })
 
-// A work budget is stable across machine speeds: the old correlated subqueries
-// touch hundreds of thousands of buffers for just 120k facts / 900 daily rows.
-// This fails if a per-day/per-fact lookup is reintroduced, without asserting a SQL spelling or join algorithm.
+// A large active host alongside many smaller hosts reproduces the production
+// skew. Sparse, single-host fixtures hide plans that probe both indexes per key.
 test('large legacy dashboard stays within a bounded database read-work budget', async () => {
   await db.query(`INSERT INTO token_usage_facts(fact_key,user_id,daemon_id,session_id,model,usage_date,recorded_at,input)
-    SELECT 'bulk-'||i,$1,'residual-a','residual-session','m'||(i%3),DATE '2026-01-01'+((i/3)%300),'2026-11-15',1 FROM generate_series(1,120000) i`, [owner])
+    SELECT 'bulk-'||i,CASE WHEN i<=120000 THEN $1::int ELSE $2::int END,
+      CASE WHEN i<=120000 THEN 'residual-a' ELSE 'smaller-host-'||(i%40) END,
+      'residual-session','m'||(i%3),DATE '2026-01-01'+((i/3)%300),'2026-11-15',1
+    FROM generate_series(1,140000) i`, [owner,other])
   await db.query(`INSERT INTO token_daily_stats(user_id,daemon_id,date,model,input)
     SELECT user_id,daemon_id,usage_date,model,SUM(input) FROM token_usage_facts WHERE user_id=$1 GROUP BY 1,2,3,4`, [owner])
+  // The first 40k active-host facts and all 20k smaller-host facts have
+  // projections. The fixture generator does not depend on planner statistics.
+  const projectedFacts = `SELECT fact,CASE WHEN fact<=40000 THEN $1::int ELSE $2::int END AS owner,
+    CASE WHEN fact<=40000 THEN 'residual-a' ELSE 'smaller-host-'||(fact%40) END AS daemon
+    FROM (SELECT i AS fact FROM generate_series(1,40000) i
+          UNION ALL SELECT i FROM generate_series(120001,140000) i) ids`
   await db.query(`INSERT INTO usage_source_metadata(fact_key,owner_user_id,daemon_id,source_session,logical_usage_id,metadata,received_at)
-    SELECT 'bulk-'||i,$1,'residual-a','residual-session','bulk-'||i,'{}','2026-11-15' FROM generate_series(1,4000) i`, [owner])
+    SELECT 'bulk-'||fact,owner,daemon,'residual-session','bulk-'||fact,'{}','2026-11-15'
+    FROM (${projectedFacts}) source`, [owner,other])
   await db.query(`INSERT INTO usage_token_projection(owner_user_id,daemon_id,source_session,logical_usage_id,source_fact_key,agent_type,model,occurred_at,received_at,time_basis,input,output,cache_read,cache_create,total,quality)
-    SELECT $1,'residual-a','residual-session','bulk-'||i,'bulk-'||i,'fixture','m'||(i%3),(DATE '2026-01-01'+((i/3)%300))::timestamp AT TIME ZONE 'UTC','2026-11-15','source',1,0,0,0,1,'normalized' FROM generate_series(1,4000) i`, [owner])
+    SELECT owner,daemon,'residual-session','bulk-'||fact,'bulk-'||fact,'fixture','m'||(fact%3),
+      (DATE '2026-01-01'+((fact/3)%300))::timestamp AT TIME ZONE 'UTC','2026-11-15','source',1,0,0,0,1,'normalized'
+    FROM (${projectedFacts}) source`, [owner,other])
   for (const table of ['token_usage_facts', 'token_daily_stats', 'usage_source_metadata', 'usage_token_projection', 'sessions']) await db.query(`ANALYZE ${table}`)
   let plan: any
   // Execute the actual repository query with PostgreSQL's work instrumentation.
@@ -143,6 +154,12 @@ test('large legacy dashboard stays within a bounded database read-work budget', 
     const own = node['Relation Name'] === 'token_usage_facts' ? node['Actual Rows'] * node['Actual Loops'] : 0
     return own + (node.Plans ?? []).reduce((sum, child) => sum + factRows(child), 0)
   }
+  // Today has no complete UTC legacy day. Its section requests must skip
+  // the historical fact and metadata join even for a large authorized host.
+  const today = { from: '2026-11-16T00:00:00Z', toExclusive: window.toExclusive, days: 1 }
+  await readTokenRows(measured, scope(), today, { aggregate: true })
+  expect(factRows(plan.Plan)).toBe(0)
+
   let hostPlan: PlanNode | undefined
   const tracedScope = { query: async (sql: string, args: unknown[]) => {
     if (!hostPlan) hostPlan = (await db.query('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ' + sql, args)).rows[0]['QUERY PLAN'][0].Plan

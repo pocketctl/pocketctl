@@ -1,4 +1,4 @@
-import {requireCodeGrant} from './code-step.js'
+import {codeGrants,requireCodeGrant} from './code-step.js'
 import type pg from 'pg'
 import { requireTeamAccess, teamAccountsEnabled } from './access.js'
 import { boundedText, stableDigest } from './delivery-contract.js'
@@ -83,17 +83,23 @@ export class TeamPlanService {
         JOIN users u ON u.id=o.owner_user_id AND u.team_enabled
         WHERE o.team_id=$1 AND o.state='active' ORDER BY o.offer_id`, [task.team_id])).rows
       const sessions = (await client.query(`SELECT s.team_session_id,s.title,s.current_context_version,
-        COALESCE((SELECT jsonb_agg(b.offer_id ORDER BY b.offer_id) FROM collaboration_session_agent_bindings b
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('offer_id',b.offer_id,'provider',o.provider,'agents',d.agents) ORDER BY b.offer_id) FROM collaboration_session_agent_bindings b
           JOIN team_agent_offers o ON o.offer_id=b.offer_id AND o.state='active' AND o.team_id=s.team_id
-          JOIN collaboration_team_memberships m ON m.team_id=o.team_id AND m.user_id=o.owner_user_id AND m.state='active'
+          JOIN collaboration_team_memberships m ON m.team_id=o.team_id AND m.user_id=o.owner_user_id AND m.state='active' AND m.role<>'viewer'
           JOIN users u ON u.id=o.owner_user_id AND u.team_enabled
           JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id AND d.status='online'
           WHERE b.team_session_id=s.team_session_id AND b.state='active'
-            AND d.collaboration_capabilities @> '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]'::jsonb),'[]') AS offer_ids
+            AND d.collaboration_capabilities @> '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]'::jsonb
+            AND (o.provider <> 'codex' OR d.collaboration_capabilities ?| ARRAY['team_codex_context_fresh_v1','team_codex_context_idle_v1'])),'[]') AS eligible_offers
         FROM collaboration_sessions s JOIN collaboration_session_participants p ON p.team_session_id=s.team_session_id
         WHERE s.team_id=$1 AND s.state='active' AND p.user_id=$2 AND p.state='active' AND (s.task_id=$3 OR EXISTS(SELECT 1 FROM collaboration_calls c WHERE c.task_id=$3 AND c.team_session_id=s.team_session_id) OR EXISTS(SELECT 1 FROM team_task_template_sources ts WHERE ts.task_id=$3 AND ts.team_session_id=s.team_session_id) OR EXISTS(SELECT 1 FROM team_session_assignment_items i JOIN team_session_assignments a USING(assignment_id) WHERE i.task_id=$3 AND a.team_session_id=s.team_session_id))
         ORDER BY s.created_at DESC,s.team_session_id`, [task.team_id, actor, taskId])).rows
-        .map(row => ({ ...row, current_context_version: Number(row.current_context_version) }))
+        .map(({eligible_offers, ...row}) => {
+          const eligible = eligible_offers as Array<{offer_id:string; provider:string; agents:unknown}>
+          return {team_session_id:row.team_session_id, title:row.title, current_context_version:Number(row.current_context_version),
+            offer_ids:eligible.map(o => o.offer_id),
+            code_workspaces_by_offer:Object.fromEntries(eligible.map(o => [o.offer_id,codeGrants(o.agents,o.provider,task.team_id,o.offer_id)]))}
+        })
       return { ...base, reviewers, offers, sessions: sessions.filter(row => !runtime || row.team_session_id === runtime.team_session_id) }
     })
   }
@@ -145,10 +151,11 @@ export class TeamPlanService {
         JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id AND d.status='online'
         WHERE o.team_id=$2 AND o.state='active' AND o.offer_id=ANY($3::text[])
           AND d.collaboration_capabilities @> '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]'::jsonb
+          AND (o.provider <> 'codex' OR d.collaboration_capabilities ?| ARRAY['team_codex_context_fresh_v1','team_codex_context_idle_v1'])
         ORDER BY o.offer_id FOR SHARE OF o,b,m,u,d`, [input.team_session_id, task.team_id, offers])).rows
       if (available.length !== offers.length) throw new TeamRepositoryError('agent_unavailable', 'each step needs an active bound Agent with delivery capability')
       for(const step of input.steps){
-        if(!step.code)continue
+        if(!step.code || started.some(s => s.step_id === step.step_id))continue
         const target=available.find(o=>o.offer_id===step.review_policy.primary_offer_id)!
         requireCodeGrant(step.code,target.agents,target.provider,task.team_id,target.offer_id)
       }

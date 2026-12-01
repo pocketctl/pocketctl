@@ -70,6 +70,7 @@ type codexCoordinator struct {
 	dialogueInputs   map[codexDialogueKey]codexDialogueInput // protected by mu
 	sm               *SessionManager
 
+	teamProject         bool
 	startPrivateProject codexRuntimeStarter
 	runtimeCapabilities agentcontrol.CodexCapabilities
 	adoptionBinary      adoptionBinaryIdentity
@@ -156,7 +157,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 	}
 	var restoredThreads []string
 	restoredDetached := c.detachedThreadSnapshot()
-	privateProject := c.projectCwd != "" && capabilities.IdleOnlyContext && c.startPrivateProject != nil
+	privateProject := c.privateProjectSupported(capabilities)
 	if c.runtime != nil {
 		private := c.runtime.PrivateStdio
 		probeErr := errors.New("Codex app-server disconnected")
@@ -303,6 +304,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 					}
 					c.restoreManagedThreads(state.Threads)
 					c.restoreDetachedThreads(state.DetachedThreads)
+					c.restoreDialogueInputsLocked(state)
 					c.startEventPumpLocked()
 					if c.sm != nil {
 						if c.projectCwd == "" {
@@ -322,7 +324,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 		}
 	} else if !os.IsNotExist(stateErr) {
 		return codexRuntimeSnapshot{}, fmt.Errorf("read Codex app-server handoff: %w", stateErr)
-	} else if disconnected || c.projectCwd != "" && c.runtimeCapabilities.IdleOnlyContext && c.startPrivateProject != nil {
+	} else if disconnected || c.privateProjectSupported(c.runtimeCapabilities) {
 		restoredThreads = append(restoredThreads, c.managedThreadSnapshot()...)
 	}
 	if err := ctx.Err(); err != nil {
@@ -358,6 +360,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 	c.version = version
 	c.schemaHash = capabilities.SchemaHash
 	c.generation = generation
+	c.dialogueInputs = nil // a replacement process owns none of its predecessor's ACKs
 	c.setHiddenContextProofLocked(binary, version, capabilities)
 	c.restoreManagedThreads(restoredThreads)
 	c.restoreDetachedThreads(restoredDetached)
@@ -522,6 +525,7 @@ func (c *codexCoordinator) persistOwnerLocked(ownerPID int) error {
 		ProcessExecutable:    c.runtime.ProcessExecutable,
 		RemoteURI:            c.runtime.RemoteURI, PrivateStdio: c.runtime.PrivateStdio, Binary: c.binary, Version: c.version,
 		SchemaHash: c.schemaHash, Generation: c.generation, Leases: leases,
+		Dispatch:        c.dialogueHandoffLocked(threads),
 		Threads:         threads,
 		DetachedThreads: detached,
 		UpdatedAt:       time.Now().UTC(),
@@ -617,6 +621,7 @@ func (c *codexCoordinator) startEventPumpLocked() {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.pumpCancel = cancel
 	projector := newCodexProjection(c.generation)
+	projector.usageHome = c.codexHome
 	c.replaceInteractionsLocked(newCodexInteractions(c.sm, c.generation, c.runtime.Client))
 	interactions := c.interactions
 	client, generation := c.runtime.Client, c.generation
@@ -707,11 +712,14 @@ func (c *codexCoordinator) consumeEventsWithInteractions(ctx context.Context, in
 	for {
 		select {
 		case <-ctx.Done():
+			c.flushPendingUsage(projector, time.Now(), true)
 			return
 		case now := <-ticker.C:
 			c.retryAdmissions(ctx, projector, interactions, now)
+			c.flushPendingUsage(projector, now, false)
 		case message, ok := <-inbound:
 			if !ok {
+				c.flushPendingUsage(projector, time.Now(), true)
 				if ctx.Err() == nil {
 					go c.reconnectClient(projector.generation)
 				}
@@ -783,6 +791,7 @@ func (c *codexCoordinator) reconnectClient(generation uint64) {
 				return
 			}
 			c.runtime = runtime
+			c.restoreDialogueInputsLocked(state)
 			c.startEventPumpLocked()
 			persistErr := c.persistLocked()
 			c.mu.Unlock()
@@ -1044,9 +1053,20 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 	}
 	// Read the terminal inventory before taking the projection lock.
 	var dialogueProof *protocol.MemorySourceProvenance
+	var dialogueAt time.Time
 	if message.Method == "turn/completed" {
-		dialogueProof = c.completedDialogueReceipt(projector.generation, id, message.Params)
+		dialogueProof, dialogueAt = c.completedDialogueReceiptAt(projector.generation, id, message.Params, false, received)
 		if !c.admissionGenerationCurrent(projector.generation) || !c.admissionAllowed(id) {
+			return
+		}
+	}
+	// A cold rollout can be large. Resolve usage before serializing the live
+	// and historical publishers so another thread can keep hydrating.
+	isUsage := message.Method == "thread/tokenUsage/updated"
+	var events []protocol.DaemonEvent
+	if isUsage {
+		events = projector.Project(message)
+		if !c.admissionGenerationCurrent(projector.generation) {
 			return
 		}
 	}
@@ -1061,7 +1081,11 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 	if threadID, status, ok := codexThreadStatusNotification(message); ok {
 		c.reconcileActiveTurnStatus(threadID, status)
 	}
-	events := projector.Project(message)
+	if !isUsage {
+		events = projector.Project(message)
+	} else if len(events) == 1 && c.queueUsage(projector, events[0], received) {
+		return
+	}
 	for i := range events {
 		e := &events[i]
 		if e.Type == "user_text" && message.Method == "item/completed" {
@@ -1069,13 +1093,9 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 		}
 	}
 	if dialogueProof != nil {
-		for i := range events {
-			e := &events[i]
-			if e.Type == protocol.EventTypeTurnStatus && e.TurnStatus == protocol.TurnStateCompleted && e.SessionID == dialogueProof.SessionID && e.TurnID == dialogueProof.TurnID {
-				e.MemorySource = dialogueProof
-			}
-		}
+		events = attachCodexDialogueTerminal(events, projector, message.Params, dialogueProof, dialogueAt)
 	}
+
 	if threadID, status, ok := codexThreadStatusNotification(message); ok && status == "notLoaded" && c.threadDetached(threadID) {
 		for i := range events {
 			if events[i].Type == "session_status" {
@@ -1166,8 +1186,20 @@ func (c *codexCoordinator) projectHistorical(projector *codexProjection, message
 	if !c.admissionGenerationCurrent(projector.generation) || !c.admissionAllowed(id) {
 		return
 	}
+	var proof *protocol.MemorySourceProvenance
+	var at time.Time
+	if message.Method == "turn/completed" {
+		proof, at = c.completedDialogueReceiptAt(projector.generation, id, message.Params, true, time.Now())
+		if !c.admissionGenerationCurrent(projector.generation) || !c.admissionAllowed(id) {
+			return
+		}
+	}
 	c.projectionMu.Lock()
-	c.publishProjected(projector.ProjectHistorical(message))
+	events := projector.ProjectHistorical(message)
+	if proof != nil {
+		events = attachCodexDialogueTerminal(events, projector, message.Params, proof, at)
+	}
+	c.publishProjected(events)
 	c.projectionMu.Unlock()
 }
 

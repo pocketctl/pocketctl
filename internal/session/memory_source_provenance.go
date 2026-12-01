@@ -116,8 +116,8 @@ func (sm *SessionManager) memoryEventProducer(ev *protocol.DaemonEvent) string {
 	return memoryProducer(ps.Agent)
 }
 
-// All state is process-local: restart/replay cannot retroactively confer proof.
-// A command owns one native root and a bounded causal graph. Unknown branches
+// This live causal graph is process-local. A Codex dispatch handoff can
+// recheck an exact completed turn, but never restores this graph. Unknown branches
 // never fall back to the nearest turn or to matching text.
 type memorySourceLedger struct {
 	mu       sync.Mutex

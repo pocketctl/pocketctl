@@ -62,3 +62,14 @@ test('revoked candidate directory clears both current and proposed revisions',as
  api.getDeliveryManagement.mockRejectedValueOnce(new TeamApiError(403,{error:{code:'team_access_denied'}}))
  const w=await render();expect(w.emitted('revoked')).toHaveLength(1);expect(w.findComponent({name:'TeamTaskPlanControls'}).exists()).toBe(false)
 })
+test('renders the receipt from the original machine and both candidate frozen submissions',async()=>{
+ const value=execution()
+ api.getTaskPlanExecution.mockResolvedValue({...value,attempts:[{...value.attempts[0],call_id:'call-original',code_workspace:{
+   daemon_id:'worker-c',lease_generation:'9007199254740997',result_unknown:true,last_receipt:{phase:'prepared',at:'2026-11-30T03:00:00Z'},
+   conflict:{truncated:false,paths:[{path:'api/pins.txt',attribution:'ambiguous',inputs:[
+     {step_id:'left',attempt_id:'attempt-left',submission_id:'left-submission'},
+     {step_id:'right',attempt_id:'attempt-right',submission_id:'right-submission'}]}]}}}]})
+ const w=await render(),receipt=w.get('details.code-receipt')
+ for(const text of ['worker-c','9007199254740997','call-original','2026-11-30T03:00:00Z','结果待核对','api/pins.txt','left-submission','right-submission','多个冻结输入'])expect(receipt.text()).toContain(text)
+ expect(receipt.find('button').exists()).toBe(false)
+})

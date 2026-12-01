@@ -61,7 +61,7 @@ databaseTests('Team account rollout (isolated PostgreSQL)', () => {
     const daemon = `beta-${randomUUID()}`
     await pool.query(`INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
       VALUES($1,'pilot','[{"type":"codex","manageable":true}]','online',$2,
-        '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`, [daemon, owner])
+        '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`, [daemon, owner])
     const offer = await teams.addAgentOffer({ teamId: team.id, actorUserId: owner, daemonId: daemon, provider: 'codex', runtimeProfileId: null, expectedRevision: 3, requestId: randomUUID() })
     const session = await sessions.createSession({ teamId: team.id, actorUserId: initiator, title: 'Pilot', taskId: null, offerIds: [offer.id], requestId: randomUUID() })
     await new TeamContextService(pool).create({ sessionId: session.id, actorUserId: initiator, expectedRevision: 0, requestId: randomUUID(), goal: 'Acceptance', consensus: [], openQuestions: [], references: [] })

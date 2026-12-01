@@ -34,7 +34,7 @@
    <div v-if="confirm==='adopt_revision'"><p>{{ copyText('将生效计划切换到草稿 v{0}，随后仍保持暂停；恢复需要另行确认。已开始步骤、冻结输入和累计预算保留。', [draft.plan.revision]) }}</p><button class="btn" :disabled="!canAdopt" @click="submit">{{ copyText('确认采用修订') }}</button><button class="btn" @click="confirm=null">{{ copyText('取消') }}</button></div>
   </template>
   <template v-if="!pending && execution.can_control && execution.runtime && execution.attempts.some(a=>a.call_id)">
-   <label>{{ copyText('核对原步骤') }} <ActionSelect><select :aria-label="copyText('核对原步骤')" v-model="selectedAttempt" :disabled="operations.blocked.value || !available"><option value="">{{ copyText('选择尝试') }}</option><option v-for="attempt in execution.attempts.filter(a=>a.call_id)" :key="attempt.attempt_id" :value="attempt.attempt_id">{{ copyText('{0} · 第 {1} 次', [attempt.step_id, attempt.attempt_no]) }}</option></select></ActionSelect></label>
+   <label>{{ copyText('核对原步骤') }} <ActionSelect><select ref="attemptPicker" :aria-label="copyText('核对原步骤')" v-model="selectedAttempt" :disabled="operations.blocked.value || !available"><option value="">{{ copyText('选择尝试') }}</option><option v-for="attempt in execution.attempts.filter(a=>a.call_id)" :key="attempt.attempt_id" :value="attempt.attempt_id">{{ copyText('{0} · 第 {1} 次', [attempt.step_id, attempt.attempt_no]) }}</option></select></ActionSelect></label>
    <button class="btn" :disabled="!canReconcile" @click="confirm='reconcile'">{{ copyText('核对原步骤状态') }}</button>
    <button v-if="canRetryTaskAttempt(execution,selectedAttempt)" class="btn" :disabled="!canRetry" @click="confirm='retry'">{{ copyText('重新尝试此步骤') }}</button>
    <section v-if="canCreateTaskStepVersion(execution,selectedAttempt)" class="accepted-version"><h4>{{ copyText('已验收步骤') }} · {{ plan?.plan?.steps.find(step => step.step_id === original?.step_id)?.title || original?.step_id }}</h4>
@@ -67,6 +67,16 @@ const emit=defineEmits<{changed:[failure?:string];revoked:[]}>()
 const confirm=ref<'adopt_revision'|'activate'|'pause'|'resume'|'cancel'|'reconcile'|'retry'|'new_version'|null>(null)
 const operations=useTeamDeliveryOperation(()=>props.taskId,()=>props.currentUserId,failure=>{confirm.value=null;emit('changed',failure)},()=>{confirm.value=null;emit('revoked')})
 const selectedAttempt=ref('')
+const attemptPicker=ref<HTMLSelectElement|null>(null)
+function selectInput(id:string) {
+ if (!props.available || operations.blocked.value || !canCreateTaskStepVersion(props.execution,id)) return
+ selectedAttempt.value=id
+ attemptPicker.value?.closest('label')?.scrollIntoView?.({block:'center'})
+ const choice=attemptPicker.value?.closest('.action-select')?.querySelector<HTMLButtonElement>('button')
+ const focusTarget=choice ?? attemptPicker.value
+ focusTarget?.focus()
+}
+defineExpose({selectInput})
 const versionForm=ref(false),versionReason=ref('')
 const canNewVersion=computed(()=>canReconcile.value&&canCreateTaskStepVersion(props.execution,selectedAttempt.value)&&validNewVersionReason(versionReason.value))
 watch(versionReason,()=>{confirm.value=null})

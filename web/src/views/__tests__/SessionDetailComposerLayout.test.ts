@@ -25,6 +25,11 @@ describe('SessionDetail floating composer layout', () => {
     expect(composerContainer).toContain('background: var(--surface)')
   })
 
+  test('lets the Team return link receive clicks over the personal history', () => {
+    expect(cssRule('.chat-input-area')).toContain('pointer-events: none')
+    expect(cssRule('.team-bound-notice')).toContain('pointer-events: auto')
+  })
+
   test('aligns the message stream and composer to one shared reading column', () => {
     const shared = readFileSync(resolve(process.cwd(), 'src/assets/session-reading-layout.css'), 'utf8')
     const team = readFileSync(resolve(process.cwd(), 'src/views/TeamSessionDetail.vue'), 'utf8')

@@ -216,6 +216,7 @@ export class TeamContextDeliveryService {
     contentHash: string
     payloadHash: string
     accepted: boolean
+    uncertain?: boolean
     outcome: string | null
   }): Promise<boolean> {
     const result = await this.pool.query(
@@ -225,10 +226,10 @@ export class TeamContextDeliveryService {
        WHERE delivery.call_id = $1 AND call.call_id = delivery.call_id AND offer.offer_id = call.offer_id
          AND offer.daemon_id = $2 AND offer.owner_user_id = $3
          AND delivery.context_version = $4 AND delivery.content_hash = $5 AND delivery.payload_hash = $6
-         AND (delivery.state IN ('pending','dispatched') OR (delivery.state='accepted' AND $7='accepted'))
+         AND (delivery.state IN ('pending','dispatched','uncertain') OR (delivery.state='accepted' AND $7='accepted'))
        RETURNING delivery.delivery_id`,
       [input.callId, input.daemonId, input.ownerUserId, input.contextVersion, input.contentHash, input.payloadHash,
-        input.accepted ? 'accepted' : 'failed', input.outcome],
+        input.accepted ? 'accepted' : input.uncertain ? 'uncertain' : 'failed', input.outcome],
     )
     return Boolean(result.rows[0])
   }

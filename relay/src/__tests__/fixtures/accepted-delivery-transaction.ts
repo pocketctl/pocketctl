@@ -18,7 +18,7 @@ export async function acceptedDeliveryTransactionFixture(pool: pg.Pool) {
   const daemon = 'd-' + randomUUID(), offer = 'o-' + randomUUID()
   await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities)
     VALUES($1,'isolated','online',$2,'[{"type":"codex","manageable":true}]',
-    '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]')`, [daemon, f.users[0]])
+    '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_task_delivery_v1"]')`, [daemon, f.users[0]])
   await pool.query("INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')", [offer, f.teamId, f.users[0], daemon])
   const bound = await sessions.changeBinding({ sessionId: f.session.id, actorUserId: f.users[0], offerId: offer,
     active: true, expectedRevision: f.session.revision, requestId: 'bind' })

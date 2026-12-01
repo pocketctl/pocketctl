@@ -3,6 +3,8 @@ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {TeamTaskService} from '../team/task-service.js'
+import { registerTeamTaskRoutes } from '../team/task-routes.js'
+import { resolveTeamCollaborationConfig } from '../team/config.js'
 import { TeamTaskBudgetRepository } from '../team/budget-repository.js'
 import { requireTaskBudgetCapacity, type TaskBudgetPolicy } from '../team/budget-service.js'
 import { randomUUID } from 'node:crypto'
@@ -52,7 +54,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
   async function fixture() {
     const f = await humanTeamFixture(pool), offer = `plan-offer-${randomUUID()}`, daemon = `plan-daemon-${randomUUID()}`
     await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'plan-test','online',$2,
-      '[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]')`, [daemon, f.users[0]])
+      '[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1","team_codex_context_idle_v1"]')`, [daemon, f.users[0]])
     await pool.query("INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')", [offer, f.teamId, f.users[0], daemon])
     const sessions = new TeamSessionService(pool, {}, undefined, undefined, id => id === f.teamId)
     await sessions.changeBinding({ sessionId: f.session.id, actorUserId: f.users[0], offerId: offer, active: true, expectedRevision: f.session.revision, requestId: 'bind' })
@@ -326,6 +328,17 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     await expect(pool.query('UPDATE team_step_delivery_heads SET latest_submission_id=$2 WHERE attempt_id=$1', [attempt, source.submission])).rejects.toMatchObject({ code: '23514' })
     await expect(pool.query('UPDATE team_step_delivery_heads SET spec_revision=2 WHERE attempt_id=$1', [attempt])).rejects.toMatchObject({ code: '23514' })
   })
+  test('isolated code attempt reports export failure against its own native session', async () => {
+    const f = await fixture(), source = await preparedSource(f)
+    const input = { expected_revision: 0, phase: 'blocked', error_code: 'code_changes_uncommitted' }
+    await pool.query("UPDATE collaboration_session_agent_bindings SET native_session_id=NULL WHERE team_session_id=$1 AND offer_id=$2", [f.session.id, f.offer])
+    await expect(source.delivery.reportExportStatus(f.task, f.users[0], f.daemon, source.call, input)).rejects.toMatchObject({ code: 'invalid_state' })
+    await pool.query("UPDATE collaboration_calls SET code_workspace=$2::jsonb WHERE call_id=$1", [source.call, JSON.stringify({ repository: 'team/project', kind: 'develop' })])
+    await expect(source.delivery.reportExportStatus(f.task, f.users[0], 'different-daemon', source.call, input)).rejects.toMatchObject({ code: 'team_not_found' })
+    expect(await source.delivery.reportExportStatus(f.task, f.users[0], f.daemon, source.call, input)).toEqual({ revision: 1, phase: 'blocked' })
+    const history = await source.delivery.executionHistory(f.task, f.users[1])
+    expect(history.executions).toContainEqual(expect.objectContaining({call_id:source.call,export_status:expect.objectContaining({phase:'blocked',error_code:'code_changes_uncommitted'})}))
+  })
   test.each(['cancelled', 'unknown', 'failed'] as const)('%s attempt rejects late delivery writes while preserving receipts, history and revocation', async state => {
     const f = await fixture(), source = await preparedSource(f)
     const { delivery, stage, payload, attempt, bytes } = source
@@ -588,6 +601,45 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
       return scheduler.process(claim!)
     } }
   }
+  test('editing choices expose only public grants and preserve an already-started code definition after rotation', async () => {
+    const f = await fixture()
+    const old = {kind:'develop' as const, repository:'team/project', base_sha:'a'.repeat(40), grant_revision:'b'.repeat(64), paths:['api'],tools:['git']}
+    const publish = async (revision:string) => {
+      const own = {team_id:f.teamId, offer_id:f.offer, repository:old.repository, base_sha:old.base_sha, grant_revision:revision, paths:['api'], tools:['git']}
+      const agents=[{type:'codex',manageable:true,team_config:{code_workspaces:[
+        {...own,directory:'/local/private'}, {...own,offer_id:'other-offer'}, {...own,team_id:'other-team'}]}}]
+      await pool.query('UPDATE daemons SET agents=$2::jsonb WHERE daemon_id=$1',[f.daemon,JSON.stringify(agents)])
+      return own
+    }
+    const first=await publish(old.grant_revision)
+    const options=await f.service.editingOptions(f.task,f.users[0])
+    expect(options.sessions[0].code_workspaces_by_offer).toEqual({[f.offer]:[first]})
+    const steps=f.input.steps.map((s,i)=>i===0?{...s,code:old}:s)
+    await f.save({...f.input,steps})
+    await insertReservedAttempt(f.task)
+    const current=await publish('c'.repeat(64))
+    const next={...f.input,expected_revision:1,request_id:'update',steps:steps.map((s,i)=>i===1?{...s,code:old}:s)}
+    await expect(f.save(next)).rejects.toMatchObject({code:'capability_not_supported'})
+    next.steps[1].code={...old,grant_revision:current.grant_revision}
+    expect((await f.save(next)).revision).toBe(2)
+    expect((await f.service.getPlan(f.task,f.users[0])).plan?.steps[0].code).toEqual(old)
+  })
+  test('Codex plan choices, activation and reservations require managed Context support', async () => {
+    const f = await controlFixture()
+    await pool.query("UPDATE daemons SET collaboration_capabilities=collaboration_capabilities-'team_codex_context_idle_v1' WHERE daemon_id=$1", [f.daemon])
+    const options = await f.service.editingOptions(f.task, f.users[0])
+    expect(options.sessions[0].offer_ids).not.toContain(f.offer)
+    await expect(f.save({ ...f.input, expected_revision: 1, request_id: 'save-without-context' }))
+      .rejects.toMatchObject({ code: 'agent_unavailable' })
+    await expect(f.controls.control(f.task, f.users[0], f.activation)).rejects.toMatchObject({ code: 'capability_not_supported' })
+    await pool.query(`UPDATE daemons SET collaboration_capabilities=collaboration_capabilities||'["team_codex_context_fresh_v1"]'::jsonb WHERE daemon_id=$1`, [f.daemon])
+    await f.controls.control(f.task, f.users[0], f.activation)
+    await pool.query("UPDATE daemons SET collaboration_capabilities=collaboration_capabilities-'team_codex_context_fresh_v1' WHERE daemon_id=$1", [f.daemon])
+    const claim = await new StepWakeupRepository(pool).claim([f.teamId])
+    await expect(new TeamStepScheduler(pool, () => true).process(claim!)).rejects.toMatchObject({ code: 'capability_not_supported' })
+    expect((await f.controls.getExecution(f.task, f.users[0])).invocation_count).toBe(0)
+  })
+
   test('code attempts get a fenced lease, an isolated native session and grant rechecks on input reads', async () => {
     const step = { repository:'team/project', base_sha:'a'.repeat(40), grant_revision:'f'.repeat(64), paths:['web'], tools:['git'],kind:'develop' as const }
     const f=await schedulerFixture(plan=>{plan.steps[0].code=step},undefined,3,async f=>{
@@ -603,8 +655,24 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     expect(await dispatch.bindNativeSession(reserved.call_id!,f.daemon,f.users[0],native)).toBe(true)
     expect((await pool.query('SELECT native_session_id FROM collaboration_session_agent_bindings WHERE offer_id=$1',[f.offer])).rows[0].native_session_id).not.toBe(native)
     expect((await pool.query('SELECT call_id FROM team_code_workspace_leases WHERE attempt_id=$1',[reserved.attempt_id])).rows[0].call_id).toBe(reserved.call_id)
+    const visible = async () => (await new TeamPlanExecutionService(pool, () => true).getExecution(f.task, f.users[1])).attempts[0].code_workspace
+    const scope = { daemon_id:f.daemon, lease_generation:String(command!.authorization.delivery!.code!.lease_generation), result_unknown:false, last_receipt:null, conflict:null }
+    expect(await visible()).toEqual(scope)
+    const receipt={attempt_id:reserved.attempt_id,lease_generation:scope.lease_generation,phase:'prepared'}
+    expect(await dispatch.recordReceipt(reserved.call_id!,f.daemon,f.users[0],'accepted',null,{...receipt,lease_generation:'0'})).toBe(false)
+    expect(await dispatch.recordReceipt(reserved.call_id!,f.daemon,f.users[1],'accepted',null,receipt)).toBe(false)
+    expect(await visible()).toEqual(scope)
+    expect(await dispatch.recordReceipt(reserved.call_id!,f.daemon,f.users[0],'accepted',null,receipt)).toBe(true)
+    const prepared=await visible()
+    expect(prepared).toEqual({...scope,last_receipt:{phase:'prepared',at:expect.any(String)}})
     await pool.query("UPDATE daemons SET agents='[]'::jsonb WHERE daemon_id=$1",[f.daemon])
     await expect(new TeamStepInputService(pool).getManifest(reserved.call_id!,f.daemon,f.users[0])).rejects.toMatchObject({code:'capability_not_supported'})
+    await dispatch.markDaemonUncertain(f.daemon)
+    expect(await dispatch.recordReceipt(reserved.call_id!,f.daemon,f.users[0],'accepted',null,receipt)).toBe(true)
+    expect(await visible()).toEqual({...prepared,result_unknown:true})
+    // Older daemons may replay an accepted dispatch without leased metadata.
+    await dispatch.recordReceipt(reserved.call_id!,f.daemon,f.users[0],'accepted',null)
+    expect(await visible()).toEqual({...prepared,result_unknown:true})
   })
 
   test('code submissions carry real Git bytes and final acceptance follows the latest trusted check for that submission',async()=>{
@@ -614,24 +682,40 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
       git('init','--quiet','--template=');writeFileSync(join(repo,'README'),'base');git('add','README');git('commit','-qm','base')
       const base=git('rev-parse','HEAD').toString().trim()
       const step={repository:'fixture/repository',base_sha:base,grant_revision:'f'.repeat(64),paths:['web'],tools:['git'],kind:'develop' as const}
-      const f=await schedulerFixture(plan=>{plan.steps=plan.steps.slice(0,2);plan.steps[0].code=step;plan.steps[1].code={...step,kind:'merge'}},undefined,3,async f=>{
+      const f=await schedulerFixture(plan=>{plan.steps[0].code=step;plan.steps[1].code=step;plan.steps[2].code={...step,kind:'merge'}},undefined,6,async f=>{
         await pool.query('UPDATE daemons SET agents=$2::jsonb WHERE daemon_id=$1',[f.daemon,JSON.stringify([{type:'codex',manageable:true,team_config:{code_workspaces:[{...step,team_id:f.teamId,offer_id:f.offer}]}}])])
       })
-      for(const kind of ['develop','merge']){
+      let firstInput: {step_id:string;attempt_id:string;submission_id:string;code_revision:string} | undefined
+      for(const kind of ['develop','dependent','merge']){
         writeFileSync(join(repo,'web'),kind);git('add','web');git('commit','-qm',kind)
         const head=git('rev-parse','HEAD').toString().trim(),bundle=git('bundle','create','-','HEAD','^'+base)
         const reserved=await f.next(),dispatcher=new TeamDispatchRepository(pool,undefined,()=>true)
         const claim=await dispatcher.claim(reserved.call_id!)
-        expect(claim?.authorization.delivery?.code?.kind).toBe(kind)
+        expect(claim?.authorization.delivery?.code?.kind).toBe(kind === 'dependent' ? 'develop' : kind)
+        if (kind === 'merge') {
+          const frozen = await new TeamStepInputService(pool).getManifest(reserved.call_id!,f.daemon,f.users[0])
+          expect(frozen.inputs[0].code_input_heads).toEqual([firstInput!.code_revision])
+        }
         await dispatcher.bindNativeSession(reserved.call_id!,f.daemon,f.users[0],'test-native-'+randomUUID())
         await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=NOW() WHERE call_id=$1",[reserved.call_id])
         const spec=claim!.authorization.delivery!.spec_revision,service=new TeamDeliveryService(pool,{writesEnabledForTeam:()=>true,stepWritesEnabledForTeam:()=>true}).forAttempt(reserved.attempt_id!)
-        const manifest=Buffer.from(JSON.stringify({scope:claim!.authorization.delivery!.code,repository:step.repository,base_sha:base,head_sha:head,source_call_id:reserved.call_id,attempt_id:reserved.attempt_id,bundle_sha256:artifactDigest(bundle),bundle_bytes:bundle.length}))
-        const files=[{id:'team-code-bundle',data:bundle,name:'code.bundle',mime_type:'application/x-git-bundle'},{id:'team-code-manifest',data:manifest,name:'code.json',mime_type:'application/json'}]
-        const prepared=await service.prepare(f.task,f.users[0],{request_id:'prepare-'+kind,expected_revision:1,spec_revision:spec,source_call_id:reserved.call_id!,summary:kind,code_revision:head,publish_scope:'team',contribution_ids:[],
-          artifacts:files.map(file=>({id:file.id,name:file.name,mime_type:file.mime_type,byte_size:file.data.length,sha256:artifactDigest(file.data),required:true})),
-          evidence:[{check_id:'unit',result:'passed',source_kind:'agent_claim',artifact_id:'team-code-manifest',code_revision:head}]})
-        for(const file of files)await service.uploadArtifact(f.task,f.users[0],prepared.submission_id,file.id,file.data)
+        const metadata = {scope:claim!.authorization.delivery!.code,repository:step.repository,base_sha:base,head_sha:head,source_call_id:reserved.call_id,attempt_id:reserved.attempt_id,bundle_sha256:artifactDigest(bundle),bundle_bytes:bundle.length}
+        const stage = async (lineage: Record<string,unknown>) => {
+          const manifest = Buffer.from(JSON.stringify({...metadata, ...lineage}))
+          const files=[{id:'team-code-bundle',data:bundle,name:'code.bundle',mime_type:'application/x-git-bundle'},{id:'team-code-manifest',data:manifest,name:'code.json',mime_type:'application/json'}]
+          const prepared=await service.prepare(f.task,f.users[0],{request_id:randomUUID(),expected_revision:1,spec_revision:spec,source_call_id:reserved.call_id!,summary:kind,code_revision:head,publish_scope:'team',contribution_ids:[],
+            artifacts:files.map(file=>({id:file.id,name:file.name,mime_type:file.mime_type,byte_size:file.data.length,sha256:artifactDigest(file.data),required:true})),
+            evidence:[{check_id:'unit',result:'passed',source_kind:'agent_claim',artifact_id:'team-code-manifest',code_revision:head}]})
+          for(const file of files)await service.uploadArtifact(f.task,f.users[0],prepared.submission_id,file.id,file.data)
+          return {prepared,manifest}
+        }
+        if (kind === 'dependent') {
+          for (const invalid of [{}, {prepared_sha: base, code_inputs: [firstInput]}, {prepared_sha: firstInput!.code_revision, code_inputs: [{...firstInput,submission_id:randomUUID()}]}]) {
+            const {prepared} = await stage(invalid)
+            await expect(service.publish(f.task,f.users[0],prepared.submission_id,{request_id:randomUUID(),expected_revision:1})).rejects.toMatchObject({code:'artifact_integrity'})
+          }
+        }
+        const {prepared,manifest} = await stage(kind === 'dependent' ? {prepared_sha: firstInput!.code_revision, code_inputs:[firstInput]} : {})
         await service.publish(f.task,f.users[0],prepared.submission_id,{request_id:'publish-'+kind,expected_revision:1})
         const accept=async()=>{const delivery=await service.getDelivery(f.task,f.users[1]);return service.decide(f.task,f.users[1],{request_id:randomUUID(),expected_revision:delivery.revision,spec_revision:spec,submission_id:prepared.submission_id,decision:'accepted',verified_checks:['unit'],reason:''})}
         if(kind==='merge'){
@@ -647,6 +731,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
           await report(head,'passed')
         }
         await accept()
+        if (kind === 'develop') firstInput = {step_id:'implement',attempt_id:reserved.attempt_id!,submission_id:prepared.submission_id,code_revision:head}
       }
     } finally {rmSync(repo,{recursive:true,force:true})}
   })
@@ -1137,6 +1222,179 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     expect(newInputs[0].submission_id).toBe(next.submission)
     expect(newInputs[0].attempt_id).toBe(successor.recovery.attempt_id)
     expect((await f.controls.getExecution(f.task, f.users[0])).invocation_count).toBe(4)
+  })
+
+  test('completion and recovery follow the accepted versions of every transitive dependency', async ({ onTestFinished }) => {
+    const f = await schedulerFixture(plan => {
+      plan.steps[0].required = false
+      plan.steps[1].required = false
+      plan.steps.push({ ...plan.steps[0], step_id: 'unrelated', required: true })
+    }, undefined, 8)
+    for (let i = 0; i < 4; i++) await acceptScheduled(f, await f.next())
+    const history = await f.controls.getExecution(f.task, f.users[0])
+    const original = (step: string) => history.attempts.find(attempt => attempt.step_id === step)!
+    const nextVersion = (step: string, revision: number) => f.controls.control(f.task, f.users[0], {
+      action: 'new_version', request_id: randomUUID(), reason: 'Update the delivery with current inputs',
+      expected_revision: revision, plan_revision: 2, attempt_id: original(step).attempt_id,
+      expected_delivery_revision: original(step).delivery_revision!,
+    })
+    const frozen = async (id: string) => (await pool.query(
+      'SELECT frozen_inputs FROM team_task_step_attempts WHERE attempt_id=$1', [id],
+    )).rows[0].frozen_inputs
+    const oldMiddle = await frozen(original('review').attempt_id)
+    const oldEnd = await frozen(original('regress').attempt_id)
+    const tasks = new TeamTaskService(pool)
+    const app = Fastify()
+    onTestFinished(() => app.close())
+    registerTeamTaskRoutes(app, { service: tasks, config: resolveTeamCollaborationConfig({ TEAM_COLLABORATION: 'on' }),
+      verifyAccessToken: async () => ({ userId: f.users[0] }) })
+    const finish = async () => app.inject({ method: 'PATCH', url: `/api/team/tasks/${f.task}`, headers: { authorization: 'Bearer fixture' },
+      payload: { state: 'completed', request_id: randomUUID(), expected_revision: (await tasks.getTask(f.task, f.users[0])).revision } })
+    expect(await complete(f.task)).toBe(true)
+
+    const upstream = await nextVersion('implement', 1)
+    expect((await finish()).statusCode).toBe(409)
+    const newUpstream = await acceptScheduled(f, { state: 'reserved', ...upstream.recovery })
+    // Reapplying the schema must also protect plans and attempts already on disk.
+    await initTeamPlanSchema(pool)
+    const rejected = await finish()
+    expect(rejected.statusCode).toBe(409)
+    expect(rejected.json().error.code).toBe('acceptance_required')
+    expect(rejected.json().error.message).toContain('按依赖顺序')
+    await expect(pool.query("UPDATE team_tasks SET state='completed' WHERE task_id=$1", [f.task]))
+      .rejects.toMatchObject({ code: '23514', constraint: 'team_task_acceptance_required' })
+    await expect(nextVersion('regress', 2)).rejects.toMatchObject({ code: 'acceptance_required' })
+
+    const middle = await nextVersion('review', 2)
+    expect(await frozen(middle.recovery.attempt_id)).toMatchObject([
+      { attempt_id: upstream.recovery.attempt_id, submission_id: newUpstream.submission },
+    ])
+    const newMiddle = await acceptScheduled(f, { state: 'reserved', ...middle.recovery })
+    expect((await finish()).statusCode).toBe(409)
+    const end = await nextVersion('regress', 3)
+    expect(await frozen(end.recovery.attempt_id)).toMatchObject([
+      { attempt_id: middle.recovery.attempt_id, submission_id: newMiddle.submission },
+    ])
+    await acceptScheduled(f, { state: 'reserved', ...end.recovery })
+    const completed = await finish()
+    expect(completed.statusCode).toBe(200)
+    expect(completed.json().task.state).toBe('completed')
+    expect(await frozen(original('review').attempt_id)).toEqual(oldMiddle)
+    expect(await frozen(original('regress').attempt_id)).toEqual(oldEnd)
+    const execution = await f.controls.getExecution(f.task, f.users[0])
+    expect(execution.attempts.filter(a => a.step_id === 'unrelated')).toEqual([original('unrelated')])
+    expect(execution.invocation_count).toBe(7)
+  })
+
+  test('an explicit successor repairs a stale historical completion without reopening a valid task', async () => {
+    const f = await schedulerFixture(plan => { plan.steps = plan.steps.slice(0, 2) }, undefined, 4)
+    const first = await f.next()
+    await acceptScheduled(f, first)
+    const second = await f.next()
+    await acceptScheduled(f, second)
+    const newVersion = (attemptId: string, revision: number): PlanControlInput => ({
+      action: 'new_version', request_id: randomUUID(), reason: 'Adopt current dependencies',
+      expected_revision: revision, plan_revision: 2, attempt_id: attemptId, expected_delivery_revision: 3,
+    })
+    const replacement = await f.controls.control(f.task, f.users[0], newVersion(first.attempt_id!, 1))
+    await acceptScheduled(f, { state: 'reserved', ...replacement.recovery })
+
+    // Seed the terminal state an older Relay allowed. Other connections never
+    // observe a disabled trigger, and all recovery below uses the normal API.
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query('ALTER TABLE team_tasks DISABLE TRIGGER guard_team_task_completion')
+      await client.query("UPDATE team_tasks SET state='completed' WHERE task_id=$1", [f.task])
+      await client.query('ALTER TABLE team_tasks ENABLE TRIGGER guard_team_task_completion')
+      await client.query('COMMIT')
+    } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+
+    const tasks = new TeamTaskService(pool)
+    const unrelated = newVersion(replacement.recovery.attempt_id, 2)
+    await expect(f.controls.control(f.task, f.users[0], unrelated)).rejects.toMatchObject({ code: 'invalid_state' })
+    const repair = newVersion(second.attempt_id!, 2)
+    await expect(f.controls.control(f.task, f.users[1], repair)).rejects.toMatchObject({ code: 'creator_required' })
+    expect((await tasks.getTask(f.task, f.users[0])).state).toBe('completed')
+    const result = await f.controls.control(f.task, f.users[0], repair)
+    expect((await tasks.getTask(f.task, f.users[0])).state).toBe('in_progress')
+    expect(await f.controls.control(f.task, f.users[0], repair)).toEqual(result)
+    await acceptScheduled(f, { state: 'reserved', ...result.recovery })
+    const current = await tasks.getTask(f.task, f.users[0])
+    await tasks.updateTask({ taskId: f.task, actorUserId: f.users[0], state: 'completed', expectedRevision: current.revision, requestId: randomUUID() })
+    await expect(f.controls.control(f.task, f.users[0], newVersion(result.recovery.attempt_id, 3))).rejects.toMatchObject({ code: 'invalid_state' })
+    expect((await tasks.getTask(f.task, f.users[0])).state).toBe('completed')
+  })
+
+  test('a stale accepted input cannot start further work and unrelated optional work does not block completion', async () => {
+    const f = await schedulerFixture(plan => {
+      plan.steps.push({ ...plan.steps[2], step_id: 'extra', required: false, depends_on: ['regress'] })
+    }, undefined, 6)
+    const first = await f.next()
+    await acceptScheduled(f, first)
+    const second = await f.next()
+    await acceptScheduled(f, second)
+    const version = (attemptId: string, revision: number) => f.controls.control(f.task, f.users[0], {
+      action: 'new_version', expected_revision: revision, plan_revision: 2, request_id: randomUUID(),
+      attempt_id: attemptId, expected_delivery_revision: 3, reason: 'Update the upstream inputs',
+    })
+    const upstream = await version(first.attempt_id!, 1)
+    await acceptScheduled(f, { state: 'reserved', ...upstream.recovery })
+    const claim = await f.queue.claim([f.teamId])
+    expect(await f.scheduler.process(claim!)).toEqual({ state: 'waiting' })
+    expect((await f.controls.getExecution(f.task, f.users[0])).invocation_count).toBe(3)
+    expect(await f.queue.claim([f.teamId])).toBeNull()
+    const replacement = await version(second.attempt_id!, 2)
+    await acceptScheduled(f, { state: 'reserved', ...replacement.recovery })
+    const required = await f.next()
+    await acceptScheduled(f, required)
+    await f.next() // The optional leaf is now in flight.
+    expect(await complete(f.task)).toBe(true)
+  })
+
+  test('completion and a new upstream reservation serialize on the task', async () => {
+    const f = await schedulerFixture(plan => { plan.steps = plan.steps.slice(0, 2) }, undefined, 3)
+    const first = await f.next()
+    await acceptScheduled(f, first)
+    await acceptScheduled(f, await f.next())
+    const tasks = new TeamTaskService(pool)
+    const task = await tasks.getTask(f.task, f.users[0])
+    const [finish, rework] = await Promise.allSettled([
+      tasks.updateTask({ taskId: f.task, actorUserId: f.users[0], state: 'completed', expectedRevision: task.revision, requestId: randomUUID() }),
+      f.controls.control(f.task, f.users[0], { action: 'new_version', expected_revision: 1, plan_revision: 2,
+        request_id: randomUUID(), attempt_id: first.attempt_id, expected_delivery_revision: 3, reason: 'Update the implementation' }),
+    ])
+    if (finish.status === 'fulfilled') {
+      expect(rework).toMatchObject({ status: 'rejected', reason: { code: 'invalid_state' } })
+      expect(await complete(f.task)).toBe(true)
+    } else {
+      expect(finish.reason).toMatchObject({ code: 'revision_conflict' })
+      expect(rework.status).toBe('fulfilled')
+      expect(await complete(f.task)).toBe(false)
+    }
+  })
+
+  test('legacy frozen snapshots require one exact attempt and submission for each declared input', async () => {
+    const f = await schedulerFixture()
+    const source = await f.next()
+    const submission = await acceptScheduled(f, source)
+    const middle = await f.next()
+    await acceptScheduled(f, middle)
+    await acceptScheduled(f, await f.next())
+    const oldInput = { step_id: 'implement', attempt_id: source.attempt_id, submission_id: submission.submission }
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query('ALTER TABLE team_task_step_attempts DISABLE TRIGGER protect_team_attempt_inputs')
+      for (const [inputs, allowed] of [
+        [[oldInput], true], [[], false], [[oldInput, oldInput], false],
+        [[{ ...oldInput, attempt_id: randomUUID() }], false], [[{ ...oldInput, submission_id: randomUUID() }], false],
+      ] as const) {
+        await client.query('UPDATE team_task_step_attempts SET frozen_inputs=$2::jsonb,input_hash=$3 WHERE attempt_id=$1',
+          [middle.attempt_id, JSON.stringify(inputs), stableDigest(inputs)])
+        expect((await client.query('SELECT team_task_delivery_complete($1) allowed', [f.task])).rows[0].allowed).toBe(allowed)
+      }
+    } finally { await client.query('ROLLBACK'); client.release() }
   })
 
   test('changes-requested retry closes superseded writes while preserving delivery receipts and revocation', async () => {

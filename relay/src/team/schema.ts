@@ -359,6 +359,11 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS run_step INT;
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS run_role VARCHAR(16);
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS operation VARCHAR(16);
+    ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS codex_fresh_thread BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS previous_native_session_id TEXT;
+    CREATE INDEX IF NOT EXISTS idx_collaboration_calls_fresh_handoff
+      ON collaboration_calls(binding_id,previous_native_session_id)
+      WHERE codex_fresh_thread AND native_session_id IS NOT NULL;
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS binding_revision BIGINT;
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS offer_revision BIGINT;
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS quota_reservation_id UUID;
@@ -524,6 +529,10 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
   await initTeamDeliveryMemorySchema(db)
   await initTeamPlanSchema(db)
   await initGroupAssignmentSchema(db)
+  await db.query(`CREATE INDEX IF NOT EXISTS idx_team_binding_active_native
+    ON collaboration_session_agent_bindings(native_session_id,owner_user_id) WHERE state='active' AND native_session_id IS NOT NULL`)
+  await db.query(`CREATE INDEX IF NOT EXISTS idx_team_code_call_native
+    ON collaboration_calls(native_session_id) WHERE code_workspace IS NOT NULL AND native_session_id IS NOT NULL`)
   await initTeamTemplateSchema(db)
   await initTeamEvidenceSchema(db)
   await initTeamTaskReadinessSchema(db)

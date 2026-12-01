@@ -23,7 +23,7 @@ export function createHealthSnapshot(options:{load:()=>Promise<BusinessSnapshot>
    const state=stale?'stale':failed?'unavailable':sampledAt===undefined?'pending':'fresh'
    const metadata={state,sampled_at:sampledAt===undefined?null:new Date(sampledAt).toISOString(),last_success_at:lastSuccess===undefined?null:new Date(lastSuccess).toISOString(),max_age_ms:maxAge}
    if(state!=='fresh')return {status:'unknown',operational:{status:'unknown',reasons:[`health_snapshot_${state}`]},
-    lifecycle:{execution:{status:'unknown'},coverage:{status:'unknown'}},budget_uncertainty:{status:'unknown'},health_snapshot:metadata}
+    lifecycle:{execution:{status:'unknown'},coverage:{status:'unknown'},processing_accountability:{status:'unknown'}},budget_uncertainty:{status:'unknown'},health_snapshot:metadata}
    return {...value,health_snapshot:metadata}
   },
   start(intervalMs=30_000){if(timer)return;void refresh();timer=setInterval(()=>{void refresh()},intervalMs);timer.unref?.()},

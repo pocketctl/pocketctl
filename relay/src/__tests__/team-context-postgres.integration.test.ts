@@ -55,9 +55,9 @@ describeWithDatabase('Team Context version restoration (PostgreSQL)', () => {
       action: 'accepted', expectedRevision: 1, requestId: 'accept-invite' })
     await pool.query(`INSERT INTO daemons (daemon_id, hostname, agents, status, user_id, collaboration_capabilities)
       VALUES ('f21-one', 'one', '[{"type":"codex","manageable":true}]', 'online', $1,
-        '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]'),
+        '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]'),
       ('f21-two', 'two', '[{"type":"codex","manageable":true}]', 'online', $2,
-        '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`, [owner, member])
+        '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`, [owner, member])
     const first = await teams.addAgentOffer({ teamId: team.id, actorUserId: owner, daemonId: 'f21-one',
       provider: 'codex', runtimeProfileId: null, expectedRevision: 3, requestId: 'offer-one' })
     const second = await teams.addAgentOffer({ teamId: team.id, actorUserId: member, daemonId: 'f21-two',
