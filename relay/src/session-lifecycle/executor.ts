@@ -1,7 +1,7 @@
 import {assertNoSourceProcessingPins,SourceProcessingPurgeBlocked} from '../shared-source/processing-pins.js'
 import { randomUUID } from 'node:crypto'
 import type pg from 'pg'
-import { lockSessionMaterializationFence,nativeSessionFenceSet,deleteSessionInTransaction } from '../db.js'
+import { lockSessionMaterializationFence,deleteSessionInTransaction } from '../db.js'
 import { AttentionNotificationRepository } from '../attention-inbox/notification-repository.js'
 import { archiveObjectKey,readArchiveObject,type ArchiveStorage } from '../session-archive/storage.js'
 import { encodeArchiveChunk,decodeArchiveChunk } from '../session-archive/codec.js'
@@ -11,6 +11,8 @@ import { inspectLifecycleEligibility,type LifecycleEligibility } from './eligibi
 import { LifecycleJobRepository,type LifecycleJob } from './repository.js'
 import type { SessionLifecycleConfig } from './types.js'
 import { sessionLifecycleReadiness } from './readiness.js'
+import { closeExpiredLifecycleGrants } from './expired-grants.js'
+import { isPurgeStatementTimeout, PurgePageFailure } from './purge-pages.js'
 
 class Superseded extends Error {}
 interface StagedChunk {manifest:ArchiveChunkManifest;events?:ArchiveEventBody[];document?:Record<string,any>}
@@ -36,18 +38,25 @@ export class SessionLifecycleExecutor {
     await db.query('SELECT pg_advisory_xact_lock($1)',[lease.userId])
     await db.query('SELECT id FROM users WHERE id=$1 FOR KEY SHARE',[lease.userId])
     await db.query('SELECT daemon_id FROM daemons WHERE daemon_id=ANY($1::varchar[]) ORDER BY daemon_id FOR SHARE',[preliminary.members.map(row=>row.daemon_id)])
-    const aliasSet=[...new Set((await Promise.all(preliminary.sessionIds.map(id=>nativeSessionFenceSet(db,[id])))).flat())].sort()
+    // A bucket-only SDK may be discovered as an independent session. Fence
+    // its native ID as well as its host before checking the closure again.
+    const fenceSeeds=[...preliminary.sessionIds,...preliminary.sdkChildIds]
+    const readFenceSet=async()=>(await db.query<{id:string}>(`
+      SELECT DISTINCT alias.id COLLATE "C" AS id FROM unnest($1::text[]) seed(id)
+      CROSS JOIN LATERAL unnest(public.native_session_alias_set(ARRAY[seed.id])) alias(id) ORDER BY 1`,[fenceSeeds])).rows.map(r=>r.id)
+    const aliasSet=await readFenceSet()
     for(const id of aliasSet)await lockSessionMaterializationFence(db,id)
-    const currentAliasSet=[...new Set((await Promise.all(preliminary.sessionIds.map(id=>nativeSessionFenceSet(db,[id])))).flat())].sort()
+    const currentAliasSet=await readFenceSet()
     if(JSON.stringify(aliasSet)!==JSON.stringify(currentAliasSet))throw new Superseded()
     await db.query('SELECT session_id FROM sessions WHERE session_id=ANY($1::varchar[]) ORDER BY session_id FOR UPDATE',[preliminary.sessionIds])
     const valid=(await db.query(`SELECT 1 FROM session_lifecycle_jobs WHERE operation_id=$1 AND state='running'
       AND lease_token=$2 AND attempt=$3 AND lease_owner=$4 AND lease_until>NOW() FOR UPDATE`,[lease.operationId,lease.leaseToken,lease.attempt,lease.leaseOwner])).rows[0]
     if(!valid)throw new Superseded()
     const marker=(await db.query('SELECT cooling_operation_id FROM sessions WHERE session_id=$1',[lease.sessionId])).rows[0]?.cooling_operation_id
-    const current=await inspectLifecycleEligibility(db,lease.sessionId,this.config,{ownCoolingEpochs:marker===lease.operationId?new Map([[lease.sessionId,lease.activityEpoch]]):undefined})
+    const current=await inspectLifecycleEligibility(db,lease.sessionId,this.config,{ownCoolingEpochs:marker===lease.operationId?new Map([[lease.sessionId,lease.activityEpoch]]):undefined,lockGrants:lease.action==='purge'})
     if(!current.root||current.root.user_id!==lease.userId||current.root.epoch!==lease.activityEpoch
       ||JSON.stringify(current.sessionIds)!==JSON.stringify(preliminary.sessionIds)
+      ||JSON.stringify(current.sdkChildIds)!==JSON.stringify(preliminary.sdkChildIds)
       ||(expected&&current.members.some(row=>expected.members.find(old=>old.session_id===row.session_id)?.epoch!==row.epoch)))throw new Superseded()
     if(current.prediction.blockedReasons.length)throw new Superseded()
     const action=current.prediction.action
@@ -225,6 +234,7 @@ export class SessionLifecycleExecutor {
         const current=await this.fenced(db,lease),notificationId=randomUUID(),operations:LifecycleJob[]=[]
         await assertNoSourceProcessingPins(db,lease.userId,current.sessionIds)
         await this.settleStale(db,lease,current)
+        await closeExpiredLifecycleGrants(db,current.expiredGrants)
         // One component transaction: removing a parent cannot strand children
         // behind an unknown-ancestor guard. Adopt only unclaimed sibling jobs.
         for(const member of current.members){
@@ -235,7 +245,7 @@ export class SessionLifecycleExecutor {
         }
         for(let index=0;index<current.members.length;index++){
           const member=current.members[index],operation=operations[index]
-          await deleteSessionInTransaction(db,member.session_id,options)
+          await deleteSessionInTransaction(db,member.session_id,{...options,pagedPurge:lease.attempt>1})
           await db.query('UPDATE session_lifecycle_deletions SET operation_id=$2 WHERE session_id=$1',[member.session_id,operation.operationId])
           const stages={database:'succeeded',objects:'pending',memory:'pending'} as const
           await this.record(db,operation,{...current,root:member},'partial','archived_3_days',stages,notificationId)
@@ -251,7 +261,17 @@ export class SessionLifecycleExecutor {
       // A temporary lease must remain claimable after its bounded delay.
       // Genuine supersession stays terminal; pins never reopen cancelled jobs.
       const state=error instanceof Superseded?'cancelled':'partial'
-      await this.jobs.finish(lease,state,{reason:error instanceof SourceProcessingPurgeBlocked?'source_processing_pin_active':state==='cancelled'?'superseded':'database_purge_failed'})
+      const reason=error instanceof SourceProcessingPurgeBlocked?'source_processing_pin_active':state==='cancelled'?'superseded':'database_purge_failed'
+      const code=(error as {code?:unknown}|null)?.code
+      const details=reason==='database_purge_failed'?{
+        strategy:lease.attempt>1?'paged':'bulk',
+        sqlstate:typeof code==='string'&&/^[0-9A-Z]{5}$/.test(code)?code:undefined,
+        ...(error instanceof PurgePageFailure?{stage:error.stage,page_size:error.pageSize}:{}),
+      }:{}
+      // A bulk timeout gets one immediate paged attempt in this maintenance
+      // window. Other failures retain the normal bounded retry schedule.
+      const retryMs=lease.attempt===1&&isPurgeStatementTimeout(error)?0:60_000
+      await this.jobs.finish(lease,state,{reason,...details},retryMs)
       return state
     }
   }

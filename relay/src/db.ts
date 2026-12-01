@@ -30,6 +30,7 @@ import { initAttentionNotificationSchema } from './attention-inbox/notification-
 import { initLifecycleResumeSchema } from './session-lifecycle/resume-schema.js';
 import { initLifecycleDeletionSchema } from './session-lifecycle/deletion-schema.js';
 import { initLifecycleDependencyFenceSchema } from './session-lifecycle/dependency-fence-schema.js';
+import { deleteSessionEvents, revokeSessionUsageFacts } from './session-lifecycle/purge-pages.js';
 import { initTeamSchema } from './team/schema.js';
 import { extensionModeFromEnv } from './extensions/config.js';
 import type { ExtensionMode } from './extensions/types.js';
@@ -3366,7 +3367,7 @@ export async function reconcileSubagent(pool: pg.Pool, relation: SubagentRelatio
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    if (relation.kind === 'codex_subagent') {
+    if (relation.kind === 'codex_subagent' || relation.kind === 'sdk_session') {
       const ids = await nativeSessionFenceSet(client, [relation.parentSessionId, relation.agentId]);
       for (const id of ids) await lockSessionMaterializationFence(client, id);
     }
@@ -4013,7 +4014,7 @@ export async function deleteSession(
 export async function deleteSessionInTransaction(
   client: pg.PoolClient,
   sessionId: string,
-  options: NonNullable<Parameters<typeof deleteSession>[2]> = {},
+  options: NonNullable<Parameters<typeof deleteSession>[2]> & { pagedPurge?: boolean } = {},
 ): Promise<void> {
     const aliasIds=await nativeSessionFenceSet(client,[sessionId]);
     for(const id of aliasIds) await lockSessionMaterializationFence(client,id);
@@ -4076,13 +4077,9 @@ export async function deleteSessionInTransaction(
         AND inbox.user_id IS NOT NULL AND inbox.payload ? 'usage'
       ON CONFLICT DO NOTHING
     `, routeParams);
-    if (options.writeUsageFacts) await client.query(
-      `UPDATE token_usage_facts
-       SET session_attribution_revoked = true
-       WHERE (session_id = $1 OR (session_id = ANY($2::varchar[]) AND user_id = $3))
-         AND session_attribution_revoked = false`,
-      routeParams,
-    );
+    if (options.writeUsageFacts) {
+      await revokeSessionUsageFacts(client,sessionId,historicalIds,session?.user_id??null,options.pagedPurge===true);
+    }
     // Compensate: roll this session's TODAY usage into token_daily_stats before
     // deleting events. Past days are already captured in stats by cron/backfill
     // (independent of events, so deleting them is safe); only today (not yet rolled
@@ -4131,7 +4128,7 @@ export async function deleteSessionInTransaction(
     await client.query(`DELETE FROM session_document_uploads WHERE session_id = $1`, [sessionId]);
     await client.query(`DELETE FROM session_document_versions WHERE session_id = $1`, [sessionId]);
     await client.query(`DELETE FROM session_documents WHERE session_id = $1`, [sessionId]);
-    await client.query(`DELETE FROM events WHERE session_id = $1`, [sessionId]);
+    await deleteSessionEvents(client,sessionId,options.pagedPurge===true);
     await client.query(`DELETE FROM attention_items
       WHERE session_id = $1 OR (session_id = ANY($2::varchar[]) AND user_id = $3)`, routeParams);
     await client.query(`DELETE FROM subagents

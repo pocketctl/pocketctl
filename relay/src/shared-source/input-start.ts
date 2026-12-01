@@ -137,7 +137,7 @@ export async function installNativeInputStart(db:Pick<pg.Pool,'query'>):Promise<
   RETURN NEW;
  END $$;
  CREATE OR REPLACE FUNCTION public.capture_native_event_publication() RETURNS trigger
- LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ DECLARE old_eligible boolean;BEGIN
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ DECLARE old_eligible boolean;already_retired boolean;BEGIN
   -- An eligible historical row may be updated, cooled or enter pending again.
   -- Its first observed update freezes UNKNOWN, never a new publication XID.
   IF TG_OP IN('UPDATE','DELETE') THEN
@@ -151,8 +151,15 @@ export async function installNativeInputStart(db:Pick<pg.Pool,'query'>):Promise<
    INSERT INTO public.native_source_publications(source_kind,source_key,owner_key,source_session_id) VALUES('relay_event',NEW.id::text,NEW.user_id::text,NEW.logical_source_session_id) ON CONFLICT DO NOTHING;
   END IF;
   IF TG_OP='DELETE' OR(TG_OP='UPDATE' AND NEW.owner_retired) THEN
-   UPDATE public.native_source_publications SET retired=TRUE,owner_key=NULL,source_session_id=NULL,publication_xid=NULL,publication_order=NULL
-    WHERE source_kind='relay_event' AND source_key=OLD.id::text AND NOT retired;
+   -- Lock this event's identity by its complete primary key. Filtering by
+   -- retirement in the lookup can scan the partial owner index once per event
+   -- when the estimated fraction of live publications is very small.
+   SELECT retired INTO already_retired FROM public.native_source_publications
+    WHERE source_kind='relay_event' AND source_key=OLD.id::text FOR UPDATE;
+   IF already_retired IS FALSE THEN
+    UPDATE public.native_source_publications SET retired=TRUE,owner_key=NULL,source_session_id=NULL,publication_xid=NULL,publication_order=NULL
+     WHERE source_kind='relay_event' AND source_key=OLD.id::text;
+   END IF;
    IF TG_OP='DELETE' THEN RETURN OLD;ELSE RETURN NEW;END IF;
   END IF;
   IF NEW.effect_status IN('none','completed') AND NEW.user_id IS NOT NULL AND NOT NEW.owner_retired

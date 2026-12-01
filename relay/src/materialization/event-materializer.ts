@@ -1305,8 +1305,10 @@ export class EventMaterializer {
     let relatedSessionId: string | null | undefined
     if (recoveredInput.eventType === 'session_id_changed') {
       relatedSessionId = normalizeSessionId(recoveredInput.payload.old_session_id)
-    } else if (recoveredInput.eventType === 'subagent_discovered' && recoveredInput.payload.agent === 'codex') {
-      // The relation and an old daemon's top-level discovery can reach different workers.
+    } else if (recoveredInput.eventType === 'subagent_discovered' &&
+      (recoveredInput.payload.agent === 'codex' || recoveredInput.payload.subagent_kind === 'sdk_session')) {
+      // A top-level discovery, a competing SDK host and a host purge can
+      // reach different workers. Serialize the relation on both identities.
       relatedSessionId = normalizeSessionId(recoveredInput.payload.agent_id)
     }
     return db.withSessionMaterializationFence(
