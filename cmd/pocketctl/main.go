@@ -255,6 +255,8 @@ func cmdDaemon(args []string) {
 	}
 
 	switch args[0] {
+	case "help", "--help", "-h":
+		printUsage()
 	case "start":
 		cmdDaemonStart(args[1:])
 	case "stop":

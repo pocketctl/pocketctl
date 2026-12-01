@@ -17,8 +17,8 @@ import (
 const zcodeQuotaHelp = "pocketctl agent zcode quota <bind|status|unbind>"
 
 func runZcodeQuotaCommand(args []string, stdin *os.File, stdout, stderr io.Writer) error {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help")) {
-		fmt.Fprintln(stdout, zcodeQuotaHelp)
+	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
+		fmt.Fprintln(stdout, i18n.T("agent.zcode_quota_help"))
 		return nil
 	}
 	if len(args) != 1 {

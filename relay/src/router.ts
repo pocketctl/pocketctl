@@ -2452,6 +2452,7 @@ export class Router {
             ? { type: 'invocation_result', daemon_id: daemonId, request_id: pending.requestId,
                 ...(msg.error ? {error: ['quota_unavailable','quota_credentials_unavailable','quota_authentication_required','quota_account_changed','busy','invalid_request','request_id_conflict','quota_reset_unavailable','quota_reset_unknown','quota_reset_unsupported'].includes(msg.error) ? msg.error : 'quota_unavailable'} : {
                   invocation: pending.hostQuotaKind === 'reset' ? sanitizeQuotaReset(msg.invocation) : pending.hostQuotaKind === 'codex' ? sanitizeCodexQuota(msg.invocation) : { kind: msg.invocation?.kind, scope_id: msg.invocation?.scope_id,
+                    ...(msg.invocation?.status === 'unsupported' && msg.invocation?.binding_required === true ? {binding_required:true} : {}),
                     observed_at: msg.invocation?.observed_at, status: msg.invocation?.status, level: msg.invocation?.level, reset_supported:msg.invocation?.reset_supported===true,reset_cards:sanitizeZcodeResetCards(msg.invocation?.reset_cards),
                     windows: Array.isArray(msg.invocation?.windows) ? msg.invocation.windows.slice(0,2).map((w:any)=>({id:w.id,remaining_percent:w.remaining_percent,resets_at:w.resets_at})) : [] },
                 }) }

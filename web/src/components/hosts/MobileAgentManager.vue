@@ -34,6 +34,7 @@
           </button>
           <span v-else class="mobile-agent-current">✓ {{ t('settings.installed') }}</span>
           <ZcodeQuota v-if="agent.raw==='zcode'" :daemon-id="daemon.daemon_id" :hostname="displayName" :daemon-online="daemon.daemon_online" variant="agent" style="flex-basis:100%" />
+          <ZcodeQuotaGuide v-else-if="agent.raw === 'zcode-managed' && !hasZcodeDesktop" show-sync-setup />
           <CodexQuota v-if="agent.raw==='codex'" :daemon-id="daemon.daemon_id" :hostname="displayName" :daemon-online="daemon.daemon_online" variant="agent" style="flex-basis:100%" />
         </article>
       </div>
@@ -48,6 +49,7 @@ import { useLocale } from '../../composables/useLocale'
 import { agentDisplayName, agentShortLabel } from '../../utils/agentDisplay'
 import { isReadOnlyObserverAgent } from '../../utils/observerSession'
 import CodexQuota from '../session/CodexQuota.vue'
+import ZcodeQuotaGuide from '../session/ZcodeQuotaGuide.vue'
 import ZcodeQuota from '../session/ZcodeQuota.vue'
 
 const props = defineProps<{
@@ -77,6 +79,7 @@ const agents = computed(() => (Array.isArray(props.daemon.agents) ? props.daemon
     manageable: !isObserver && (typeof agent !== 'object' || agent.manageable !== false),
   }
 }))
+const hasZcodeDesktop = computed(() => agents.value.some((agent: { raw: string }) => agent.raw === 'zcode'))
 </script>
 
 <style scoped>
@@ -106,6 +109,7 @@ const agents = computed(() => (Array.isArray(props.daemon.agents) ? props.daemon
   .mobile-agent-list { display: grid; gap: 10px; margin-top: 12px; }
   .mobile-agent-card { min-height: 70px; display: grid; grid-template-columns: 38px minmax(0, 1fr) auto; align-items: center; gap: 11px; padding: 12px 14px; border: 1px solid var(--border-light); border-radius: var(--radius-lg); background: var(--surface); }
   .mobile-agent-mark { width: 38px; height: 38px; display: grid; place-items: center; border-radius: var(--radius-md); color: var(--accent); background: var(--accent-muted); font-size: 12px; font-weight: 700; }
+  .mobile-agent-card > .zcode-quota-guide, .mobile-agent-card > .zcode-quota { grid-column: 1 / -1; }
   .mobile-agent-info { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .mobile-agent-info strong { overflow: hidden; color: var(--fg); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
   .mobile-agent-info span { color: var(--fg-tertiary); font: 11px var(--font-mono); }

@@ -44,5 +44,13 @@ test('distinguishes a protected login awaiting a key from other unsupported plan
   reply(pending)
   await nextTick()
   expect(wrapper.text()).toContain('pocketctl agent zcode quota bind')
+  await wrapper.get('.zcode-quota-entry').trigger('click')
+  reply(pending)
+  await nextTick()
+  const guide = document.querySelector<HTMLDetailsElement>('[role="dialog"] .zcode-quota-guide')!
+  expect(guide.open).toBe(true)
+  expect(guide.textContent).toContain('pocketctl agent zcode quota status')
+  expect(guide.textContent).toContain('重置卡')
+  expect(guide.querySelector('input')).toBeNull()
   expect(parseZcodeQuota({...pending, binding_required:false})?.binding_required).toBe(false)
 })
