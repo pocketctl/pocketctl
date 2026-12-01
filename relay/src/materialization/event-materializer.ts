@@ -403,8 +403,8 @@ export class EventMaterializer {
     const capabilities = observer
       ? ['history_sync']
       : Array.isArray(payload.capabilities) ? payload.capabilities as string[] : undefined
-    await db.upsertSession(
-      this.effectPool, sessionId, input.daemonId,
+    const upsert = (pool: pg.Pool) => db.upsertSession(
+      pool, sessionId, input.daemonId,
       agentType,
       typeof payload.cwd === 'string' ? payload.cwd : '',
       typeof payload.status === 'string' ? payload.status : 'busy',
@@ -418,6 +418,12 @@ export class EventMaterializer {
       typeof payload.session_started_at === 'string' && Number.isFinite(Date.parse(payload.session_started_at))
         ? payload.session_started_at : undefined,
     )
+    if (agentType === 'codex' && !this.options.transactionClient) {
+      // Legacy ordered effects run after the original discovery fence has been released.
+      await db.withSessionMaterializationFence(this.effectPool, sessionId, client => upsert(client as unknown as pg.Pool))
+    } else {
+      await upsert(this.effectPool)
+    }
     if (agentType === 'codex-desktop' && input.userId !== null) {
       await db.reclassifyCodexDesktopTokenUsageFacts(
         this.effectPool, sessionId, input.userId,
@@ -1171,6 +1177,23 @@ export class EventMaterializer {
     return result
   }
 
+  private async refreshCodexSessionList(input: MaterializationInput, result: MaterializationResult): Promise<void> {
+    const event = result.deliveries[0]
+    if (!event?.sessionId || !event.daemonId || event.type === 'session_organization_changed') return
+    let parentId = event.sessionId
+    if (event.type === 'session_discovered') {
+      // Older daemons may still publish a child as a top-level discovery.
+      // Only announce the parent after the persisted classification is visible.
+      const parent = await db.getCodexSubagentParent(this.options.pool, event.sessionId, event.daemonId, event.userId)
+      if (!parent) return
+      parentId = parent
+    }
+    const notification = this.delivery({ ...input, sessionId: parentId }, event.eventId, 'user', {
+      type: 'session_organization_changed', session_id: parentId, daemon_id: event.daemonId,
+    })
+    result.deliveries = event.type === 'subagent_discovered' ? [event, notification] : [notification]
+  }
+
   async materialize(input: MaterializationInput, effect?: MaterializationEffect, options: MaterializationRunOptions = {}): Promise<MaterializationResult> {
     // Sparse legacy status packets must not replace a known terminal state
     // with "unknown" or clear an active turn. Reject before persistence.
@@ -1184,19 +1207,23 @@ export class EventMaterializer {
       try {
         const result = await this.materializeAttempt(input, effect, options)
         const project = this.options.teamEventProjector
-        if (!project) return result
-        // Run outside the canonical session fence: Team owns its own
-        // transaction. A completed canonical event is not proof that this
-        // projection committed; the inbox (or legacy sequence ACK) owns retry.
-        const projectTeam = async () => {
+        const delivery = result.deliveries[0]
+        const refreshList = delivery?.payload.agent === 'codex'
+          && (delivery.type === 'session_discovered' || delivery.type === 'subagent_discovered')
+        if (!project && !refreshList) return result
+        // Both the inline path and the ordered legacy path publish only after
+        // business effects commit. Replays reconstruct the same list notification.
+        const afterEffects = async () => {
           await options.assertClaim?.()
-          await project(result.canonicalInput ?? input, result.eventId)
+          if (refreshList) await this.refreshCodexSessionList(result.canonicalInput ?? input, result)
+          await project?.(result.canonicalInput ?? input, result.eventId)
         }
         if (options.deferEffects) {
           const apply = result.applyEffects
-          return { ...result, applyEffects: async () => { await apply?.(); await projectTeam() } }
+          result.applyEffects = async () => { await apply?.(); await afterEffects() }
+        } else {
+          await afterEffects()
         }
-        await projectTeam()
         return result
       }
       catch (error) { if (!(error instanceof AdmissionSessionMovedError) || attempt === 2) throw error }
@@ -1275,6 +1302,13 @@ export class EventMaterializer {
     // insert cannot be separated by a cross-tenant race. The fence rides the
     // canonical-persistence pool (options.pool); business effects keep their
     // dedicated effect pool for the post-commit deferred phase.
+    let relatedSessionId: string | null | undefined
+    if (recoveredInput.eventType === 'session_id_changed') {
+      relatedSessionId = normalizeSessionId(recoveredInput.payload.old_session_id)
+    } else if (recoveredInput.eventType === 'subagent_discovered' && recoveredInput.payload.agent === 'codex') {
+      // The relation and an old daemon's top-level discovery can reach different workers.
+      relatedSessionId = normalizeSessionId(recoveredInput.payload.agent_id)
+    }
     return db.withSessionMaterializationFence(
       this.options.pool,
       fenceSessionId,
@@ -1298,7 +1332,7 @@ export class EventMaterializer {
         })
         return scoped.materializeUnlocked(recoveredInput, effect, options)
       },
-      recoveredInput.eventType==='session_id_changed' && normalizeSessionId(recoveredInput.payload.old_session_id) ? [normalizeSessionId(recoveredInput.payload.old_session_id)!] : [],
+      relatedSessionId ? [relatedSessionId] : [],
     )
   }
 }

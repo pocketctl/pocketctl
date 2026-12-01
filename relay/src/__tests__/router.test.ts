@@ -120,7 +120,8 @@ function expireAuthLease(router: any, daemonId = 'daemon-1'): void {
 function createMockWs(): any {
   const sent: any[] = []
   return {
-    readyState: 1, // OPEN
+    OPEN: 1,
+    readyState: 1,
     send: vi.fn((data: string) => { sent.push(JSON.parse(data)) }),
     close: vi.fn(),
     terminate: vi.fn(),
@@ -158,6 +159,20 @@ test('external executor capabilities survive registration and inventory refresh 
     return originalQuery(sql, params)
   }))
   expect(await router.refreshDaemonAgents(ws, message, 1)).toBe(true)
+})
+
+test('answers a registered daemon immediately when the Context grant broker is disabled', async () => {
+  const router = new Router(createMockPool())
+  const ws = createMockWs()
+  expect(await router.registerDaemon(ws, {
+    type: 'register', daemon_id: 'context-host', hostname: 'fixture', agents: [], started_at: 17,
+  }, 1)).toBe(true)
+  router.handleDaemonMessage('context-host', {
+    type: 'memory_context_grant', session_id: 'session', request_id: 'ctx-request',
+  }, ws, 17)
+  expect(ws._sent).toContainEqual({
+    type: 'memory_context_grant_error', code: 'feature_disabled', request_id: 'ctx-request',
+  })
 })
 
 test.each([false, true])('session adoption handshake acknowledges only advertised support (%s)', async supported => {

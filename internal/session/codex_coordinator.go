@@ -115,7 +115,7 @@ type codexCoordinator struct {
 	admissionPending    map[string]*codexAdmissionPending
 	admissionIgnored    map[string]time.Time
 	admissionBytes      int
-	admitted            map[string]bool
+	admissionByID       map[string]codexAdmissionClass
 	admissionDisabled   bool
 	admissionProbe      func(string) bool // deterministic persistence seam for tests
 }
@@ -651,7 +651,7 @@ func (c *codexCoordinator) startEventPumpLocked() {
 // Persisted threads with current origin proof retain native history ownership
 // while their backend and paginated history are being restored asynchronously.
 func (c *codexCoordinator) reserveRecoveredThread(threadID string) {
-	if c.sm == nil || !c.admissionAllowed(threadID) || c.isCodexDesktopOrigin(threadID) {
+	if c.sm == nil || !c.admissionAllowed(threadID) || c.isCodexObserverOrSubagent(threadID) {
 		return
 	}
 	if !c.sm.EnsureSessionLoaded(threadID) {
@@ -1223,7 +1223,7 @@ func (c *codexCoordinator) maybeSubscribeTerminalThread(parent context.Context, 
 	if !c.admissionAllowed(params.ThreadID) {
 		return
 	}
-	if c.rejectCodexDesktopManagedThread(params.ThreadID) {
+	if c.rejectCodexObserverOrSubagent(params.ThreadID) {
 		return
 	}
 	c.sm.mu.RLock()
@@ -1310,16 +1310,15 @@ func (c *codexCoordinator) restoreManagedThreads(threadIDs []string) {
 	c.subscribing = make(map[string]struct{})
 	c.managedThreads = make(map[string]struct{}, len(threadIDs))
 	for _, threadID := range threadIDs {
-		if threadID != "" && !c.isCodexDesktopOrigin(threadID) {
+		if threadID != "" && !c.isCodexObserverOrSubagent(threadID) {
 			c.managedThreads[threadID] = struct{}{}
 		}
 	}
 }
 
-// isCodexDesktopOrigin treats the rollout's immutable creation metadata as
-// authoritative. App-server visibility or a successful thread/resume does not
-// transfer ownership of a thread created by Codex Desktop to PocketCtl.
-func (c *codexCoordinator) isCodexDesktopOrigin(threadID string) bool {
+// Native subscriptions and registry recovery must respect the rollout's
+// original owner. Desktop threads are observed and subagents use their parent.
+func (c *codexCoordinator) isCodexObserverOrSubagent(threadID string) bool {
 	if threadID == "" {
 		return false
 	}
@@ -1332,20 +1331,12 @@ func (c *codexCoordinator) isCodexDesktopOrigin(threadID string) bool {
 			return true
 		}
 	}
-	path, err := adapter.ResolveJSONLPathFor(adapter.AgentCodex, threadID, "")
-	if err != nil {
-		return false
-	}
-	meta, ok := adapter.ReadCodexRolloutMetadata(path)
-	if !ok || meta.ID != threadID || meta.IsSubagent {
-		return false
-	}
-	classification := adapter.ClassifyCodexOrigin(meta)
-	return classification.Classified && classification.AgentType == adapter.AgentCodexDesktop
+	meta, ok := codexThreadMetadata(threadID)
+	return ok && (meta.ThreadSource == "subagent" || adapter.ClassifyCodexOrigin(meta).AgentType == adapter.AgentCodexDesktop)
 }
 
-func (c *codexCoordinator) rejectCodexDesktopManagedThread(threadID string) bool {
-	if !c.isCodexDesktopOrigin(threadID) {
+func (c *codexCoordinator) rejectCodexObserverOrSubagent(threadID string) bool {
+	if !c.isCodexObserverOrSubagent(threadID) {
 		return false
 	}
 	c.subscribeMu.Lock()
@@ -1361,7 +1352,7 @@ func (c *codexCoordinator) rejectCodexDesktopManagedThread(threadID string) bool
 	c.subscribeMu.Unlock()
 	if persisted && c.sm != nil {
 		if err := c.persist(); err != nil {
-			slog.Default().Warn("remove Codex Desktop observer from managed registry", "thread", threadID, "error", err)
+			slog.Default().Warn("remove non-user Codex thread from managed registry", "thread", threadID, "error", err)
 		}
 	}
 	return true
@@ -1401,7 +1392,7 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 		c.finishSubscription(threadID, false, client, generation)
 		return
 	}
-	if c.rejectCodexDesktopManagedThread(threadID) {
+	if c.rejectCodexObserverOrSubagent(threadID) {
 		return
 	}
 	c.sm.EnsureSessionLoaded(threadID)
@@ -1438,7 +1429,7 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 	if !current() {
 		return
 	}
-	if c.rejectCodexDesktopManagedThread(threadID) {
+	if c.rejectCodexObserverOrSubagent(threadID) {
 		return
 	}
 	c.projectionMu.Lock()
@@ -1482,7 +1473,7 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 	visitedCursors := map[string]struct{}{"": {}}
 	hydrationComplete := false
 	for {
-		if c.rejectCodexDesktopManagedThread(threadID) {
+		if c.rejectCodexObserverOrSubagent(threadID) {
 			return
 		}
 		var page struct {
@@ -1532,7 +1523,7 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 	// A reconnect can replace the daemon client while an old resume/hydration
 	// call is still completing. Never attach a backend that writes through the
 	// stale connection or mutate the new connection's subscription bookkeeping.
-	if c.rejectCodexDesktopManagedThread(threadID) {
+	if c.rejectCodexObserverOrSubagent(threadID) {
 		return
 	}
 	daemonOwned := c.durableDaemonProjectThread(threadID)

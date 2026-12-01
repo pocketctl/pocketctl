@@ -2003,8 +2003,9 @@ const sidebarEntries = computed<any[]>(() => {
   if (archivedView.value) return [...archivedSessions.value.filter(s => !!s.archived_at && matchesSessionSearch(s)).map(s => ({ ...s, kind: 'session' })),...(archivedCursor.value ? [{kind:'loadMore',id:'archived'}] : [])]
   const out: any[] = []
   const live = new Map(allSessions.value.map((s:any) => [s.session_id,s]))
-  const enriched = (rows: any[]) => rows.filter(s => !s.archived_at && matchesSessionSearch(s)).map(s => ({ ...s, status:live.get(s.session_id)?.status || s.status,
-    children:live.get(s.session_id)?.children || s.children, kind:'session' }))
+  const enriched = (rows: any[]) => rows.filter(s => !s.archived_at && matchesSessionSearch(s)).map(s => ({
+    ...s, status: live.get(s.session_id)?.status || s.status, kind: 'session',
+  }))
   for (const project of projects.value) {
     const members = organizationLoaded.value ? (sidebarBuckets.value[project.id] || []) : sortBucket(visibleSessions.value.filter((s:any) => s.project_id === project.id),project.order_mode).slice(0,5)
     const filtered = selectedAgentType.value === 'all' ? members : members.filter((s:any) => normalizedAgentType(s) === selectedAgentType.value)

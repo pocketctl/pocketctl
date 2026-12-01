@@ -1,3 +1,4 @@
+import {DIALOGUE_GENERATIONS,UNSCHEDULED_TIMEOUT_PREDICATE} from './dialogue-generations.js'
 import {DIALOGUE_SOURCE_READERS} from './dialogue-source-contract.js'
 import {SHARED_GRANT_FUNCTIONS} from './grant-contract.js'
 import {SHARED_SOURCE_PROCESSING_PIN_FUNCTIONS} from './processing-pin-contract.js'
@@ -186,14 +187,15 @@ export async function assertRelayEventAppendCapture(db:Pick<pg.PoolClient,'query
  if(row?.ready!==true)throw Error('relay_event_append_capture_migration_required')
 }
 
-const distributionSignatures=[
- 'shared.step_memory_source_distribution(text,text,uuid,text,bigint,uuid,text,integer)',
- 'shared.dispatch_memory_source_distribution(text,text,uuid,text,bigint,uuid,text,integer)',
-]
-const distributionBodies=distributionSignatures.map(signature=>{
+const schedulingFunctions=[
+ ['shared.step_memory_source_distribution(text,text,uuid,text,bigint,uuid,text,integer)', SHARED_SOURCE_DISTRIBUTION_FUNCTIONS],
+ ['shared.dispatch_memory_source_distribution(text,text,uuid,text,bigint,uuid,text,integer)', SHARED_SOURCE_DISTRIBUTION_FUNCTIONS],
+ ['shared.dispatch_turn_dialogues()', DIALOGUE_GENERATIONS],
+] as const
+const schedulingBodies=schedulingFunctions.map(([signature,definitions])=>{
  const name=signature.split('(')[0]
- const ddl=SHARED_SOURCE_DISTRIBUTION_FUNCTIONS.find(sql=>sql.startsWith('CREATE OR REPLACE FUNCTION '+name+'('))
- if(!ddl)throw Error('source_distribution_definition_missing')
+ const ddl=definitions.find(sql=>sql.startsWith('CREATE OR REPLACE FUNCTION '+name+'('))
+ if(!ddl)throw Error('source_scheduling_definition_missing')
  return ddl.split('AS $$')[1].slice(0,-2)
 })
 export async function assertMemorySchedulingContract(db:Pick<pg.PoolClient,'query'>):Promise<void>{
@@ -202,8 +204,13 @@ export async function assertMemorySchedulingContract(db:Pick<pg.PoolClient,'quer
   const capacityReady=(await db.query(`SELECT COALESCE(has_function_privilege(current_user,
    to_regprocedure('shared.claim_memory_source_work(text,integer,integer,boolean)'),'EXECUTE'),FALSE)
    AND NOT EXISTS(SELECT 1 FROM unnest($1::text[],$2::text[]) e(signature,body)
-    WHERE NOT EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure(e.signature) AND p.prosrc=e.body)) AS ready`,
-   [distributionSignatures,distributionBodies])).rows[0]
+    WHERE NOT EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure(e.signature) AND p.prosrc=e.body))
+   AND EXISTS(SELECT 1 FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid JOIN pg_am am ON am.oid=idx.relam
+    WHERE i.indexrelid=to_regclass('memory.dialogue_compile_unscheduled_timeouts')
+     AND i.indrelid=to_regclass('memory.memory_dialogue_compile_receipts') AND i.indisvalid AND i.indisready
+     AND am.amname='btree' AND i.indnatts=2 AND pg_get_indexdef(idx.oid,1,TRUE)='updated_at'
+     AND pg_get_indexdef(idx.oid,2,TRUE)='job_id' AND pg_get_expr(i.indpred,i.indrelid)=$3) AS ready`,
+   [schedulingFunctions.map(([signature])=>signature),schedulingBodies,UNSCHEDULED_TIMEOUT_PREDICATE])).rows[0]
   if(capacityReady?.ready!==true)throw Error('shared_source_scheduling_migration_required')
 }
 const snapshotReaders=[

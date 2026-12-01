@@ -510,6 +510,11 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
     ON subagents(parent_session_id, created_at)
   `);
 
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_subagents_codex_child
+    ON subagents(agent_id, parent_session_id) WHERE kind = 'codex_subagent'
+  `);
+
   // C2: Token cost tracking — per-session cumulative cost (USD) from result events
   await pool.query(`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION DEFAULT 0`);
 
@@ -883,6 +888,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   // The lifecycle fence trigger targets collaboration_session_agent_bindings,
   // so it must run after the team schema has created that table.
   await initLifecycleDependencyFenceSchema(pool);
+  await linkCodexSubagentSessions(pool);
   await initPreferenceSchema(pool);
   await installNativeInputStart(pool);
 }
@@ -3071,6 +3077,9 @@ export async function upsertSession(pool: pg.Pool, sessionId: string, daemonId: 
   if ((result.rowCount ?? 0) === 0 && !result.rows[0]) {
     throw new SessionOwnershipViolationError();
   }
+  if (agentType === 'codex' || agentType === 'codex-desktop') {
+    await linkCodexSubagentSessions(pool, sessionId);
+  }
 }
 
 /**
@@ -3266,6 +3275,44 @@ export interface SubagentRelation {
   title?: string;
 }
 
+export async function getCodexSubagentParent(
+  db: Pick<pg.Pool, 'query'>, childId: string, daemonId: string, userId: number | null,
+): Promise<string | null> {
+  const result = await db.query(
+    `SELECT parent.session_id FROM sessions child JOIN sessions parent ON parent.session_id = child.parent_session_id
+      WHERE child.session_id = $1 AND child.is_subagent AND child.daemon_id = $2
+        AND child.user_id IS NOT DISTINCT FROM $3::int
+        AND parent.daemon_id = child.daemon_id AND parent.user_id IS NOT DISTINCT FROM child.user_id`,
+    [childId, daemonId, userId],
+  );
+  return result.rows[0]?.session_id ?? null;
+}
+
+// Codex discovery stores children under the root conversation in subagents.
+// Reconcile either endpoint as it arrives. Omitting the ID repairs already
+// persisted duplicate rows during migration, without replaying history or usage.
+async function linkCodexSubagentSessions(db: Pick<pg.Pool, 'query'>, sessionId?: string): Promise<void> {
+  await db.query(
+    `UPDATE sessions AS child
+        SET is_subagent = true, parent_session_id = parent.session_id,
+            root_session_id = COALESCE(parent.root_session_id, parent.session_id)
+       FROM subagents AS link
+       JOIN sessions AS parent ON parent.session_id = link.parent_session_id
+      WHERE link.kind = 'codex_subagent' AND link.agent_id = child.session_id
+        AND child.session_id <> parent.session_id AND child.agent_type = 'codex'
+        AND parent.agent_type IN ('codex', 'codex-desktop')
+        AND child.daemon_id = parent.daemon_id AND child.user_id IS NOT DISTINCT FROM parent.user_id
+        AND (child.parent_session_id IS NULL OR child.parent_session_id = parent.session_id)
+        AND (child.is_subagent, child.parent_session_id, child.root_session_id) IS DISTINCT FROM
+            (true, parent.session_id, COALESCE(parent.root_session_id, parent.session_id))
+        AND NOT EXISTS (SELECT 1 FROM subagents AS other
+                         WHERE other.kind = 'codex_subagent' AND other.agent_id = link.agent_id
+                           AND other.parent_session_id <> link.parent_session_id)
+        ${sessionId === undefined ? '' : 'AND (link.agent_id = $1 OR link.parent_session_id = $1)'}`,
+    sessionId === undefined ? [] : [sessionId],
+  );
+}
+
 /** Apply one subagent relation on the caller's existing transaction. */
 export async function reconcileSubagentInTransaction(
   client: Pick<pg.PoolClient, 'query'>,
@@ -3283,13 +3330,8 @@ export async function reconcileSubagentInTransaction(
     [relation.parentSessionId, relation.agentId, relation.kind,
       relation.toolUseId ?? null, relation.agentType ?? null, relation.title ?? null]
   );
-  await client.query(
-    `UPDATE sessions
-     SET is_subagent = true, parent_session_id = $1, root_session_id = $2, updated_at = NOW()
-     WHERE session_id = $3`,
-    [relation.parentSessionId, relation.rootSessionId, relation.agentId]
-  );
   if (relation.kind === 'codex_subagent') {
+    await linkCodexSubagentSessions(client, relation.agentId);
     // Remove only pre-event_id Codex history written by older daemons. New
     // stable events are protected even if they arrive while this transaction
     // is running; Claude history is outside this migration.
@@ -3299,6 +3341,13 @@ export async function reconcileSubagentInTransaction(
          AND ${subagentEventFilter(2)}
          AND COALESCE(COALESCE(payload,body_header)->>'event_id', '') = ''`,
       [relation.parentSessionId, relation.agentId]
+    );
+  } else {
+    await client.query(
+      `UPDATE sessions
+       SET is_subagent = true, parent_session_id = $1, root_session_id = $2, updated_at = NOW()
+       WHERE session_id = $3`,
+      [relation.parentSessionId, relation.rootSessionId, relation.agentId]
     );
   }
   await client.query(
@@ -3317,6 +3366,10 @@ export async function reconcileSubagent(pool: pg.Pool, relation: SubagentRelatio
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (relation.kind === 'codex_subagent') {
+      const ids = await nativeSessionFenceSet(client, [relation.parentSessionId, relation.agentId]);
+      for (const id of ids) await lockSessionMaterializationFence(client, id);
+    }
     await reconcileSubagentInTransaction(client, relation);
     await client.query('COMMIT');
   } catch (error) {

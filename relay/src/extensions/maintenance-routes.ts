@@ -1,7 +1,7 @@
 import type {FastifyInstance} from 'fastify'
 import type pg from 'pg'
 import {verifyProviderExtensionToken} from './provider-auth.js'
-import {maintenanceCounts} from '../session-lifecycle/maintenance-summary.js'
+import {isMaintenanceCounter} from '../session-lifecycle/maintenance-summary.js'
 
 /** Closed numeric reporting contract. Provider identity can only report its
  * own personal installation; no session titles, content or global counters. */
@@ -17,7 +17,7 @@ export function registerMaintenanceRoutes(app:FastifyInstance,deps:{pool:pg.Pool
   if(!b||Object.keys(b).some(k=>!allowed.includes(k))||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(b.installation_id??'')
    ||!Number.isSafeInteger(b.revision)||b.revision<1||!['running','completed'].includes(b.state)
    ||!b.counts||typeof b.counts!=='object'||Array.isArray(b.counts)
-   ||Object.entries(b.counts).some(([k,v])=>!(maintenanceCounts as readonly string[]).includes(k)||!Number.isSafeInteger(v)||Number(v)<0)
+   ||Object.entries(b.counts).some(([k,v])=>!isMaintenanceCounter(k)||!Number.isSafeInteger(v)||Number(v)<0)
    ||(b.last_error_code!=null&&!/^[a-zA-Z0-9_]{1,64}$/.test(b.last_error_code)))return fail(400,'invalid_request')
   if(typeof b.scheduled_at!=='string'||typeof b.started_at!=='string'||(b.completed_at!=null&&typeof b.completed_at!=='string'))return fail(400,'invalid_request')
   const slot=new Date(b.scheduled_at),started=new Date(b.started_at),completed=b.completed_at?new Date(b.completed_at):null

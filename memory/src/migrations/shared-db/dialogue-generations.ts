@@ -2,6 +2,13 @@
 // pending row is a coalesced dispatch obligation; deleting it never deletes the
 // input identity, completion receipt or coverage gap.
 export const DIALOGUE_PROCESSOR_REVISION='dialogue-compile-v2'
+// A delayed probe is consumed even if its authority or lock checks fail.
+const timeoutProbeMinutes = [1, 5, 15, 60] as const
+const timeoutProbeLimit = timeoutProbeMinutes.length
+// PostgreSQL's non-pretty pg_get_expr form, shared by DDL and startup verification.
+export const UNSCHEDULED_TIMEOUT_PREDICATE = `((next_probe_at IS NULL) AND (status = 'failed'::text) AND (reason = 'source_store_timeout'::text) AND (last_step = 'prepare'::text) AND (probes < ${timeoutProbeLimit}))`
+export const dialogueTimeoutProbeDelay = (probes: string) =>
+  `(ARRAY[${timeoutProbeMinutes.join(',')}])[${probes}+1] * interval '1 minute'`
 export const DIALOGUE_GENERATIONS = [
   `ALTER TABLE memory.work_episodes ADD COLUMN IF NOT EXISTS dialogue_generation BIGINT`,
   `CREATE SEQUENCE IF NOT EXISTS memory.memory_dialogue_generation_seq AS bigint`,
@@ -21,6 +28,10 @@ export const DIALOGUE_GENERATIONS = [
     FOREIGN KEY(installation_id,session_id,turn_id) REFERENCES memory.memory_dialogue_turns ON DELETE CASCADE)`,
   `CREATE INDEX IF NOT EXISTS dialogue_compile_probes ON memory.memory_dialogue_compile_receipts(next_probe_at,job_id)
     WHERE next_probe_at IS NOT NULL`,
+  // Earlier workers closed prepare timeouts without a probe date. Keep this
+  // lookup bounded and available during upgrades while an older claim settles.
+  `CREATE INDEX IF NOT EXISTS dialogue_compile_unscheduled_timeouts ON memory.memory_dialogue_compile_receipts(updated_at,job_id)
+    WHERE ${UNSCHEDULED_TIMEOUT_PREDICATE}`,
   `CREATE TABLE IF NOT EXISTS memory.memory_dialogue_legacy_failures (
     job_id UUID,claim_epoch BIGINT,installation_id UUID NOT NULL,session_id TEXT NOT NULL,turn_id TEXT NOT NULL,
     generation BIGINT NOT NULL,dead_at TIMESTAMPTZ NOT NULL,payload_hash BYTEA NOT NULL,attempts INT NOT NULL,error_code TEXT NOT NULL,
@@ -87,7 +98,7 @@ export const DIALOGUE_GENERATIONS = [
   `REVOKE ALL ON FUNCTION shared.memory_dialogue_version(JSONB,TEXT,TEXT) FROM PUBLIC`,
   `CREATE OR REPLACE FUNCTION shared.dispatch_turn_dialogues() RETURNS INT LANGUAGE plpgsql
     SECURITY DEFINER SET search_path=pg_catalog,memory,shared SET lock_timeout='250ms' AS $$
-    DECLARE dispatched INT:=0; recovered INT:=0; r RECORD; ctx JSONB; BEGIN
+    DECLARE dispatched INT:=0; recovered INT:=0; r RECORD; ctx JSONB; next_probe TIMESTAMPTZ; BEGIN
      FOR r IN SELECT p.* FROM shared.memory_dialogue_pending p WHERE p.next_dispatch_at<=clock_timestamp()
        ORDER BY p.enqueued_at,p.installation_id,p.session_id,p.turn_id LIMIT 64 FOR UPDATE SKIP LOCKED LOOP
       BEGIN
@@ -109,22 +120,31 @@ export const DIALOGUE_GENERATIONS = [
         WHERE (installation_id,session_id,turn_id)=(r.installation_id,r.session_id,r.turn_id);
       END;
      END LOOP;
-     -- Fresh work gets a separate batch. Every probe takes the job first and
-     -- uses only NOWAIT/try fences; a contended object cannot stop the batch.
-     FOR r IN SELECT j.job_id,c.installation_id,c.session_id,c.turn_id,c.generation,c.probes
+     -- Lock both the job and receipt. A denied probe only updates the receipt;
+     -- concurrent dispatchers must observe its newly scheduled backoff.
+     FOR r IN SELECT j.job_id,c.installation_id,c.session_id,c.turn_id,c.generation,c.probes,c.reason
        FROM memory.memory_dialogue_compile_receipts c JOIN memory.memory_jobs j USING(job_id)
        JOIN memory.memory_dialogue_turns g ON (g.installation_id,g.session_id,g.turn_id)=(c.installation_id,c.session_id,c.turn_id)
-       WHERE c.next_probe_at<=clock_timestamp() AND c.status='failed' AND
-        (c.reason IN('lock_conflict','source_reference_unavailable','changed','revoked') OR c.processor_revision<>'${DIALOGUE_PROCESSOR_REVISION}')
+       WHERE c.status='failed' AND (
+         (c.reason='source_store_timeout' AND c.last_step='prepare' AND c.probes<${timeoutProbeLimit}
+          AND (c.next_probe_at<=statement_timestamp() OR (c.next_probe_at IS NULL
+           AND c.updated_at+${dialogueTimeoutProbeDelay('c.probes')}<=statement_timestamp()))
+          AND j.job_type='compile_episode' AND j.installation_id=c.installation_id AND j.claim_epoch=c.claim_epoch
+          AND j.payload->>'dialogue_session'=c.session_id AND j.payload->>'turn'=c.turn_id
+          AND j.idempotency_key='dialogue:'||encode(sha256(convert_to(jsonb_build_array(c.session_id,c.turn_id)::text,'UTF8')),'hex'))
+         OR (c.reason IS DISTINCT FROM 'source_store_timeout' AND c.next_probe_at<=statement_timestamp()
+          AND (c.reason IN('lock_conflict','source_reference_unavailable','changed','revoked') OR c.processor_revision<>'${DIALOGUE_PROCESSOR_REVISION}')))
         AND j.state='completed' AND g.requested_generation=c.generation
         AND j.payload->>'dialogue_generation'=c.generation::text
-       ORDER BY c.next_probe_at,c.job_id LIMIT 4 FOR UPDATE OF j SKIP LOCKED LOOP
+       ORDER BY COALESCE(c.next_probe_at,c.updated_at+${dialogueTimeoutProbeDelay('c.probes')}),c.job_id
+       LIMIT 4 FOR UPDATE OF j,c SKIP LOCKED LOOP
       BEGIN
-       UPDATE memory.memory_dialogue_compile_receipts SET probes=probes+1,
-        next_probe_at=clock_timestamp()+interval '1 minute'*LEAST(60,r.probes+1)
-        WHERE job_id=r.job_id AND generation=r.generation AND status='failed';
+       next_probe=CASE WHEN r.reason='source_store_timeout' THEN clock_timestamp()+${dialogueTimeoutProbeDelay('r.probes+1')}
+        ELSE clock_timestamp()+interval '1 minute'*LEAST(60,r.probes+1) END;
+       UPDATE memory.memory_dialogue_compile_receipts SET probes=probes+1,next_probe_at=next_probe
+        WHERE (installation_id,session_id,turn_id,generation)=(r.installation_id,r.session_id,r.turn_id,r.generation) AND status='failed';
        ctx=shared.memory_dialogue_context(r.installation_id,r.session_id);
-       IF ctx IS NULL OR NOT shared.lock_memory_personal_source_commit(ctx->'scope','relay_event',ctx->>'root',ctx->'version',FALSE)
+       IF ctx IS NULL OR shared.lock_memory_personal_source_commit(ctx->'scope','relay_event',ctx->>'root',ctx->'version',FALSE) IS NOT TRUE
         OR NOT pg_try_advisory_xact_lock(hashtextextended('processing-pin:installation:'||r.installation_id::text,0))
         OR NOT pg_try_advisory_xact_lock(hashtextextended('processing-pin:root:'||(ctx->>'root'),0))
         OR NOT pg_try_advisory_xact_lock(hashtextextended('turn-dialogue:'||r.installation_id::text||':'||r.session_id||':'||r.turn_id,0))
@@ -132,11 +152,12 @@ export const DIALOGUE_GENERATIONS = [
        UPDATE memory.memory_jobs SET state='pending',available_at=clock_timestamp(),completed_at=NULL,priority=81,payload=payload||'{"failure_recovery":true}'::jsonb,
         claimed_by=NULL,claim_expires_at=NULL,last_error_code=NULL WHERE job_id=r.job_id;
        UPDATE memory.memory_dialogue_compile_receipts SET next_probe_at=NULL,status='retrying',updated_at=clock_timestamp()
-        WHERE job_id=r.job_id AND generation=r.generation;
+        WHERE (installation_id,session_id,turn_id,generation)=(r.installation_id,r.session_id,r.turn_id,r.generation);
        recovered=recovered+1;
       EXCEPTION WHEN OTHERS THEN
-       UPDATE memory.memory_dialogue_compile_receipts SET probes=probes+1,next_probe_at=clock_timestamp()+interval '5 minutes'
-        WHERE job_id=r.job_id AND generation=r.generation AND status='failed';
+       UPDATE memory.memory_dialogue_compile_receipts SET probes=probes+1,next_probe_at=CASE
+        WHEN r.reason='source_store_timeout' THEN next_probe ELSE clock_timestamp()+interval '5 minutes' END
+        WHERE (installation_id,session_id,turn_id,generation)=(r.installation_id,r.session_id,r.turn_id,r.generation) AND status='failed';
       END;
      END LOOP;
      RETURN dispatched+recovered;
@@ -156,7 +177,7 @@ export const DIALOGUE_GENERATIONS = [
     END IF; RETURN NULL;
    END $$`,
   `UPDATE memory.memory_dialogue_compile_receipts SET next_probe_at=clock_timestamp()
-    WHERE status='failed' AND processor_revision<>'${DIALOGUE_PROCESSOR_REVISION}' AND next_probe_at IS NULL`,
+    WHERE status='failed' AND reason IS DISTINCT FROM 'source_store_timeout' AND processor_revision<>'${DIALOGUE_PROCESSOR_REVISION}' AND next_probe_at IS NULL`,
   `CREATE OR REPLACE FUNCTION shared.clear_purged_dialogue_turns() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER
     SET search_path=pg_catalog,shared AS $$ BEGIN
      DELETE FROM shared.memory_dialogue_pending WHERE installation_id=NEW.installation_id;

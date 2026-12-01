@@ -46,32 +46,53 @@ func codexAdmissionIdentity(message codexapp.Inbound) (string, bool) {
 	return params.Thread.ID, message.Method == "thread/started" && params.Thread.Ephemeral
 }
 
-// Content, turn activity, successful resume and old managed caches are not
-// ownership evidence. A durable rollout must identify the exact thread.
-func (c *codexCoordinator) admissionProof(id string) bool {
+type codexAdmissionClass uint8
+
+const (
+	codexAdmissionUnknown codexAdmissionClass = iota
+	codexAdmissionUserThread
+	codexAdmissionSubagent
+)
+
+// A durable subagent rollout belongs to the parent's watcher, even if the
+// app-server also publishes status notifications addressed to the child ID.
+func (c *codexCoordinator) classifyAdmission(id string) codexAdmissionClass {
 	if c.admissionProbe != nil {
-		return c.admissionProbe(id)
+		if c.admissionProbe(id) {
+			return codexAdmissionUserThread
+		}
+		return codexAdmissionUnknown
 	}
 	if c.sm == nil {
-		return false
+		return codexAdmissionUnknown
 	}
 	c.sm.mu.RLock()
 	ps := c.sm.sessions[id]
 	owned := ps != nil && ps.Source == "daemon" && ps.Agent == adapter.AgentCodex && ps.Backend != nil
 	observer := ps != nil && ps.Source == "observer"
 	c.sm.mu.RUnlock()
-	if observer {
-		return false
+	if meta, ok := codexThreadMetadata(id); ok {
+		if meta.ThreadSource == "subagent" {
+			return codexAdmissionSubagent
+		}
+		if !observer && adapter.ClassifyCodexOrigin(meta).AgentType != adapter.AgentCodexDesktop {
+			return codexAdmissionUserThread
+		}
+		return codexAdmissionUnknown
 	}
 	if owned {
-		return true
+		return codexAdmissionUserThread
 	}
+	return codexAdmissionUnknown
+}
+
+func codexThreadMetadata(id string) (adapter.CodexRolloutMetadata, bool) {
 	path, err := adapter.ResolveJSONLPathFor(adapter.AgentCodex, id, "")
 	if err != nil {
-		return false
+		return adapter.CodexRolloutMetadata{}, false
 	}
 	meta, ok := adapter.ReadCodexRolloutMetadata(path)
-	return ok && meta.ID == id && adapter.ClassifyCodexOrigin(meta).AgentType != adapter.AgentCodexDesktop
+	return meta, ok && meta.ID == id
 }
 
 func (c *codexCoordinator) admissionAllowed(id string) bool {
@@ -88,20 +109,27 @@ func (c *codexCoordinator) admissionAllowed(id string) bool {
 	}
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
-	if c.admitted[id] {
-		return true
+	if class := c.admissionByID[id]; class != codexAdmissionUnknown {
+		return class == codexAdmissionUserThread
 	}
 	if until := c.admissionIgnored[id]; time.Now().Before(until) {
 		return false
 	}
-	if !c.admissionDisabled && !c.admissionProof(id) {
+	class := c.classifyAdmission(id)
+	if class == codexAdmissionUnknown {
+		// The rollback switch permits unverified threads. Do not cache this
+		// decision: the rollout can still establish that it belongs to a child.
+		return c.admissionDisabled
+	}
+	if c.admissionByID == nil {
+		c.admissionByID = make(map[string]codexAdmissionClass)
+	}
+	c.admissionByID[id] = class
+	if class == codexAdmissionSubagent {
+		c.dropAdmissionLocked(id, "subagent")
 		return false
 	}
-	if c.admitted == nil {
-		c.admitted = make(map[string]bool)
-	}
-	c.admitted[id] = true
-	slog.Debug("Codex persistent thread admitted", "thread", id, "admission_disabled", c.admissionDisabled)
+	slog.Debug("Codex persistent user thread admitted", "thread", id)
 	return true
 }
 
@@ -144,7 +172,7 @@ func (c *codexCoordinator) handleAdmissionMessage(ctx context.Context, message c
 		c.admissionGeneration = p.generation
 		c.admissionPending = make(map[string]*codexAdmissionPending)
 		c.admissionBytes = 0
-		c.admitted = make(map[string]bool)
+		c.admissionByID = make(map[string]codexAdmissionClass)
 	}
 	if c.admissionPending == nil {
 		c.admissionPending = make(map[string]*codexAdmissionPending)
@@ -157,7 +185,7 @@ func (c *codexCoordinator) handleAdmissionMessage(ctx context.Context, message c
 			delete(c.admissionIgnored, key)
 		}
 	}
-	if ephemeral && !c.admitted[id] && !c.admissionProof(id) {
+	if ephemeral && c.admissionByID[id] == codexAdmissionUnknown && c.classifyAdmission(id) != codexAdmissionUserThread {
 		if len(c.admissionIgnored) >= codexAdmissionMaxThreads {
 			for key := range c.admissionIgnored {
 				delete(c.admissionIgnored, key)
@@ -168,7 +196,7 @@ func (c *codexCoordinator) handleAdmissionMessage(ctx context.Context, message c
 		c.dropAdmissionLocked(id, "explicit_ephemeral")
 	}
 	ignored := now.Before(c.admissionIgnored[id])
-	known := c.admitted[id]
+	known := c.admissionByID[id] == codexAdmissionUserThread
 	q := c.admissionPending[id]
 	probe := q == nil || now.Sub(q.checked) >= time.Second || message.ID != nil
 	if q != nil && probe {
@@ -195,6 +223,9 @@ func (c *codexCoordinator) handleAdmissionMessage(ctx context.Context, message c
 	}
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
+	if c.admissionByID[id] == codexAdmissionSubagent {
+		return
+	}
 	if q == nil {
 		if len(c.admissionPending) >= codexAdmissionMaxThreads {
 			var oldest string

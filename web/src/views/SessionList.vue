@@ -440,7 +440,7 @@ const mobileFilterSessions = computed(() => {
   const live = new Map(sessions.value.map(item => [item.session_id, item]))
   return [...new Map(rows.map(item => {
     const current = live.get(item.session_id)
-    return [item.session_id, current ? { ...item, status: current.status, title: current.title || item.title, pinned: current.pinned, children: current.children?.length ? current.children : item.children, model: current.model || item.model } : item]
+    return [item.session_id, current ? { ...item, status: current.status, title: current.title || item.title, pinned: current.pinned, model: current.model || item.model } : item]
   })).values()].filter(item => !hostId.value || item.daemon_id === hostId.value)
 })
 const mobileAgentOptions = computed(() => [
@@ -543,9 +543,7 @@ async function handleMobileDrop(moving: any, target: HTMLElement) {
 async function loadBucket(bucket: string, cursor?: string, generation = organizationGeneration) {
     const page = await listOrganizedSessions({ bucket, daemonId:hostId.value || undefined, cursor, limit:bucket === 'ungrouped' ? 30 : 5 })
     if (generation !== organizationGeneration) return
-    const live = new Map(sessions.value.map(s => [s.session_id,s]))
-    const rows = page.sessions.filter(s => !s.archived_at).map(s => ({ ...s, agent:s.agent_type, children:live.get(s.session_id)?.children || s.children || [],
-      subagent_count:live.get(s.session_id)?.subagent_count || s.subagent_count || 0 }))
+    const rows = page.sessions.filter(s => !s.archived_at).map(s => ({ ...s, agent: s.agent_type }))
     bucketSessions.value[bucket] = cursor ? [...(bucketSessions.value[bucket] || []), ...rows.filter(s => !(bucketSessions.value[bucket] || []).some(old => old.session_id === s.session_id))] : rows
     bucketCursors.value[bucket] = page.next_cursor
 }
@@ -645,12 +643,14 @@ async function dropOnSession(target: any) {
     await refreshOrganization()
   } catch (error) { lastError.value = String(error) }
 }
+let searchGeneration = 0
 async function loadSearch(cursor?: string) {
+  const generation = ++searchGeneration
   const query = searchQuery.value
   const searchHost = hostId.value
   try {
     const page = await listOrganizedSessions({ view:'active', q:query, daemonId:hostId.value || undefined, limit:100, cursor })
-    if (searchQuery.value !== query || hostId.value !== searchHost) return
+    if (generation !== searchGeneration || searchQuery.value !== query || hostId.value !== searchHost) return
     serverSearchResults.value = cursor ? [...serverSearchResults.value,...page.sessions.filter(s => !serverSearchResults.value.some(old => old.session_id === s.session_id))] : page.sessions
     serverSearchCursor.value = page.next_cursor
   } catch (error) { lastError.value = String(error) }
@@ -906,6 +906,9 @@ onMounted(() => {
 
   unsubscribeEvents = onEvent((evt: DaemonEvent) => {
     if (['session_organization_changed','session_created','session_discovered'].includes((evt as any).type)) { void refreshOrganization() }
+    if (evt.type === 'session_organization_changed' && organizationReady.value && hasSearchQuery.value && !archivedView.value) {
+      void loadSearch()
+    }
     if (evt.type === 'error') {
       lastError.value = evt.error || 'Unknown error'
       isLoadingPage.value = false

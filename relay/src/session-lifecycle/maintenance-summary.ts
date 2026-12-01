@@ -1,12 +1,24 @@
 import {randomUUID} from 'node:crypto'
 import type pg from 'pg'
 
-export const maintenanceCounts = [
- 'candidates_expired','inbox_body','inbox_metadata','inbox_metadata_blocked',
- 'inbox_skipped_retired','inbox_skipped_snapshot','inbox_skipped_inactive','inbox_skipped_unacknowledged',
- 'source_events','source_artifacts','source_snapshots','source_candidates','source_episodes',
- 'source_skipped','source_migration_protected',
-] as const
+import {maintenanceCounterRules, type MaintenanceCounter} from './maintenance-contract.js'
+
+export const maintenanceCounts:readonly MaintenanceCounter[]=Object.keys(maintenanceCounterRules) as MaintenanceCounter[]
+
+export function isMaintenanceCounter(key:string):key is MaintenanceCounter {
+ return Object.hasOwn(maintenanceCounterRules,key)
+}
+
+// A report is a cumulative snapshot for one installation. Counts add across
+// installations, while the oldest age and latest review timestamp use maxima.
+export function mergeMaintenanceCounts(totals:Record<string,number>,counts:Record<string,number>) {
+ for(const [key,value] of Object.entries(counts)){
+  if(!isMaintenanceCounter(key))continue
+  const current=totals[key]??0
+  totals[key]=maintenanceCounterRules[key]==='maximum'?Math.max(current,value):current+value
+ }
+}
+
 export interface MaintenanceSummary {
  scheduled_at:string;state:'completed'|'partial';duration_seconds:number;counts:Record<string,number>
  pending_installations:number;failed_installations:number
@@ -59,8 +71,8 @@ export async function publishMaintenanceSummaries(pool:pg.Pool,policyVersion:str
    const deadline=critical||now.getTime()>=scheduledAt.getTime()+2*3_600_000
    if((!lifecycleDone||pending>0||failed>0)&&!deadline){await db.query('ROLLBACK');continue}
    const counts:Record<string,number>={}
-   for(const row of providers)for(const [k,v] of Object.entries(row.counts??{}))counts[k]=(counts[k]??0)+Number(v)
-   const meaningful=Object.entries(counts).some(([k,v])=>v>0&&!k.includes('protected')&&!k.includes('blocked')&&!k.includes('skipped'))||failed>0
+   for(const row of providers)mergeMaintenanceCounts(counts,row.counts??{})
+   const meaningful=Object.entries(counts).some(([k,v])=>v>0&&isMaintenanceCounter(k)&&maintenanceCounterRules[k]==='work')||failed>0
    let notice=(await db.query(`SELECT * FROM attention_notifications WHERE user_id=$1 AND maintenance_day=$2 FOR UPDATE`,[user.user_id,day])).rows[0]
    if(!notice&&!meaningful){await db.query('ROLLBACK');continue}
    if(!notice)notice=(await db.query(`INSERT INTO attention_notifications(notification_id,user_id,maintenance_day,published_at,expires_at)

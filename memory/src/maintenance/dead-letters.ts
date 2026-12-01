@@ -1,5 +1,10 @@
 import {createHash} from 'node:crypto'
 import type pg from 'pg'
+import type {MaintenanceCounter} from './report-contract.js'
+
+type FailureReason<K = MaintenanceCounter> = K extends `failure_${infer Reason}` ? Reason : never
+// Make every SQL classification and cleanup outcome part of the wire contract.
+const sqlReason = (reason:FailureReason) => `'${reason}'`
 
 export interface FailureRetentionSettings {
   mode: 'preview' | 'enabled'
@@ -82,19 +87,19 @@ function evidenceQuery(native: boolean, global: boolean) {
   ), classified AS (
     SELECT *,
       CASE
-        WHEN job_type='project_shared_source' THEN 'historical_projection'
-        WHEN job_type IN('consolidate_task','curate_conclusions','report_usage','extract_skill_candidate','extract_candidates') THEN 'provider_or_accounting'
-        WHEN job_type<>'compile_episode' THEN 'no_disposition_contract'
-        WHEN ambiguous_legacy OR (origin<>'worker' AND NOT verified_legacy) OR failed_epoch IS NULL THEN 'unmatched'
-        WHEN active_replay OR job_state IN('pending','running') THEN 'active_job'
-        WHEN job_state IS NOT NULL AND same_key IS DISTINCT FROM true THEN 'identity_changed'
-        WHEN job_state='dead' AND job_epoch<>failed_epoch THEN 'new_failure'
-        WHEN closed_at IS NULL OR next_probe_at IS NOT NULL THEN 'unresolved'
-        WHEN NOT (verified_legacy AND key_hash IS NULL) AND key_hash IS DISTINCT FROM expected_key THEN 'identity_changed'
-        WHEN status='superseded' AND successor_generation IS NULL THEN 'successor_unproven'
-        WHEN status NOT IN('published','not_admitted','input_gap','superseded') THEN 'unresolved'
-        WHEN resolved_at + $3::integer*INTERVAL '1 day'>CURRENT_TIMESTAMP THEN 'retention'
-        ELSE 'eligible' END AS classification
+        WHEN job_type='project_shared_source' THEN ${sqlReason('historical_projection')}
+        WHEN job_type IN('consolidate_task','curate_conclusions','report_usage','extract_skill_candidate','extract_candidates') THEN ${sqlReason('provider_or_accounting')}
+        WHEN job_type<>'compile_episode' THEN ${sqlReason('no_disposition_contract')}
+        WHEN ambiguous_legacy OR (origin<>'worker' AND NOT verified_legacy) OR failed_epoch IS NULL THEN ${sqlReason('unmatched')}
+        WHEN active_replay OR job_state IN('pending','running') THEN ${sqlReason('active_job')}
+        WHEN job_state IS NOT NULL AND same_key IS DISTINCT FROM true THEN ${sqlReason('identity_changed')}
+        WHEN job_state='dead' AND job_epoch<>failed_epoch THEN ${sqlReason('new_failure')}
+        WHEN closed_at IS NULL OR next_probe_at IS NOT NULL THEN ${sqlReason('unresolved')}
+        WHEN NOT (verified_legacy AND key_hash IS NULL) AND key_hash IS DISTINCT FROM expected_key THEN ${sqlReason('identity_changed')}
+        WHEN status='superseded' AND successor_generation IS NULL THEN ${sqlReason('successor_unproven')}
+        WHEN status NOT IN('published','not_admitted','input_gap','superseded') THEN ${sqlReason('unresolved')}
+        WHEN resolved_at + $3::integer*INTERVAL '1 day'>CURRENT_TIMESTAMP THEN ${sqlReason('retention')}
+        ELSE ${sqlReason('eligible')} END AS classification
     FROM evidence)
     SELECT *,COALESCE(key_hash,expected_key) AS dedupe_hash,resolved_at::text AS resolved_timestamp,review_at::text AS cursor_at,
       GREATEST(0,floor(extract(epoch FROM CURRENT_TIMESTAMP-resolved_at)))::bigint AS age_seconds FROM classified
@@ -102,7 +107,7 @@ function evidenceQuery(native: boolean, global: boolean) {
 }
 
 type Review = {
-  failure_id:string;job_id:string;installation_id:string|null;job_type:string;classification:string;cursor_at:string;
+  failure_id:string;job_id:string;installation_id:string|null;job_type:string;classification:FailureReason;cursor_at:string;
   dedupe_hash:Buffer;resolved_timestamp:string;receipt_epoch:string;session_id:string;turn_id:string;failed_epoch:string;generation:string;successor_generation:string|null;
   status:string;closed_at:Date;resolved_at:Date;job_state:string|null;job_epoch:string|null;job_generation:string|null;
   matching_summary:boolean|null;age_seconds:string
@@ -144,7 +149,7 @@ export async function previewFailureRetention(db:Db,installation:string|null,set
     nextCursor:{at:r.cursor_at,id:r.failure_id},ageSeconds:Number(r.age_seconds)}))
 }
 
-async function cleanFailure(db:Db,row:Review,sql:string,settings:FailureRetentionSettings):Promise<string> {
+async function cleanFailure(db:Db,row:Review,sql:string,settings:FailureRetentionSettings):Promise<FailureReason> {
   const {installation_id:install,session_id:session,turn_id:turn,job_id:job}=row
   // Acquire the same fences as input dispatch, source deletion and compilation.
   // Roll back this item's savepoint on contention, leaving every other item free.
@@ -196,7 +201,7 @@ export async function retainFailureBatch(db:Db,installation:string|null,settings
   const sql=evidenceQuery(await hasNativeReceipts(db),installation===null)
   const enabled=settings.mode==='enabled' && settings.scopes.includes(installation??'global')
   const page=(await readPage(db,sql,installation,settings,cursor,undefined,enabled)).rows
-  const counts:Record<string,number>={}
+  const counts:Partial<Record<MaintenanceCounter,number>>={}
   const reviewed:{id:string;reason:string;closed:string|null}[]=[]
   let oldest=0,handled=0,after=cursor
   const started=performance.now()
@@ -218,7 +223,8 @@ export async function retainFailureBatch(db:Db,installation:string|null,settings
       }
     }
     if(enabled && reason!=='cleaned' && reason!=='already_handled') reviewed.push({id:row.failure_id,reason,closed:row.resolved_timestamp})
-    counts['failure_'+reason]=(counts['failure_'+reason]??0)+1
+    const counter=`failure_${reason}` as const
+    counts[counter]=(counts[counter]??0)+1
     handled++
     after={at:row.cursor_at,id:row.failure_id}
     if(performance.now()-started>=1500) break

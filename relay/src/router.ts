@@ -2334,7 +2334,7 @@ export class Router {
     if (msg.type === 'memory_context_grant') {
       const daemon = originDaemon ?? this.daemons.get(daemonId);
       const broker = this.memoryContextGrantBroker;
-      if (!daemon || !broker || !originWs) return;
+      if (!daemon || !originWs) return;
       void handleMemoryContextGrantMessage(
         broker, daemon, msg, (payload) => { if (originWs.readyState === originWs.OPEN) originWs.send(payload) },
       ).catch(() => undefined);

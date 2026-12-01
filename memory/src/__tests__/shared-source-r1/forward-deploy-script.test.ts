@@ -3,7 +3,7 @@ import {join,resolve} from 'node:path'
 import {tmpdir} from 'node:os'
 import {spawnSync} from 'node:child_process'
 import {expect,test} from 'vitest'
-async function fixture(failHealth:boolean,policy:string|undefined='forward-only',failDrain=false){
+async function fixture(failHealth:boolean,policy:string|undefined='forward-only',failDrain=false,staleRelease=false,failPostflight=false){
  const source=await readFile(resolve('../.claude/skills/deploy-mem-online/scripts/deploy-mem-online.sh'),'utf8')
  const body=source.match(/<<'REMOTE_APPLY'\n([\s\S]*?)\nREMOTE_APPLY/)?.[1]
  if(!body)throw Error('remote_apply_script_not_found')
@@ -12,9 +12,13 @@ async function fixture(failHealth:boolean,policy:string|undefined='forward-only'
  if(!helpers)throw Error('remote_apply_helpers_not_found')
  const root=await mkdtemp(join(tmpdir(),'memory-forward-deploy-')),bin=join(root,'bin'),log=join(root,'commands.log'),staged=join(root,'staged.env'),script=join(root,'apply.sh')
  await mkdir(bin);await mkdir(join(root,'memory'));await mkdir(join(root,'relay'));await mkdir(join(root,'deploy/systemd'),{recursive:true})
+ const sha='1'.padStart(40,'0'),prepared=join(root,'.git/pocketctl-memory-release/ready')
+ await mkdir(join(prepared,'dist'),{recursive:true});await mkdir(join(prepared,'node_modules'))
+ await writeFile(join(prepared,'release'),(staleRelease?'0'.repeat(40):sha)+' '+process.version+'\n');await writeFile(join(prepared,'dist/worker-main.js'),'target-worker')
+ await mkdir(join(root,'memory/dist'));await writeFile(join(root,'memory/dist/worker-main.js'),'live-worker')
  await writeFile(join(root,'relay/.env'),'PLATFORM_STATS_ENABLED=false\n')
  await writeFile(staged,'MEMORY_DATABASE_URL=postgres://synthetic-only/new_authority\n');await writeFile(join(root,'memory/.env'),'MEMORY_DATABASE_URL=postgres://synthetic-only/old_authority\n')
- await writeFile(join(root,'deploy/systemd/pocketctl-memory-api.service'),'fixture');await writeFile(join(root,'deploy/systemd/pocketctl-memory-worker.service'),'fixture');await writeFile(script,[helpers,body].join('\n'))
+ await writeFile(join(root,'deploy/systemd/pocketctl-memory-api.service'),'fixture');await writeFile(join(root,'deploy/systemd/pocketctl-memory-worker.service'),'fixture');await writeFile(script,[helpers,"verify_deployed_memory() { [[ $TEST_FAIL_POSTFLIGHT == 0 ]]; }",body].join('\n'))
  const stub=`#!/bin/sh
 name=\${0##*/}
 printf '%s %s\\n' "$name" "$*" >> "$TEST_LOG"
@@ -29,18 +33,19 @@ case "$name" in
   case "$*" in *metrics*) printf '403';; *ready*) printf '{"readiness":"ready"}';; *) printf '{"status":"ok"}';; esac;;
  systemctl) case "$*" in *LoadState*) printf 'loaded';; *ActiveState*) if [ "$TEST_FAIL_DRAIN" = 1 ]; then printf 'active'; else printf 'inactive'; fi;; *MainPID*|*NRestarts*) printf '0';; esac;;
  node)
-  if [ "$1" = --input-type=module ]; then exec "$TEST_NODE" "$@"; fi
+  if [ "$1" = --input-type=module ] || [ "$1" = --version ]; then exec "$TEST_NODE" "$@"; fi
   case "$*" in *cleanup-production-backups*) exit 78;; esac
   [ -z "$BACKUP_FILE" ] || exit 79;;
 esac
 exit 0
 `
- for(const name of ['install','git','npm','systemd-analyze','systemctl','nginx','node','curl','sleep','journalctl','pg_dump','pg_restore']){const path=join(bin,name);await writeFile(path,stub);await chmod(path,0o700)}
- const run=spawnSync('/bin/bash',[script,root,staged,...(policy?[policy]:[])],{env:{...process.env,PATH:bin+':'+process.env.PATH,TEST_ROOT:root,TEST_NODE:process.execPath,TEST_LOG:log,TEST_STAGED:staged,TEST_FAIL_HEALTH:failHealth?'1':'0',TEST_FAIL_DRAIN:failDrain?'1':'0'},encoding:'utf8'})
- return {run,commands:await readFile(log,'utf8'),env:await readFile(join(root,'memory/.env'),'utf8')}
+ for(const name of ['install','git','flock','npm','systemd-analyze','systemctl','nginx','node','curl','sleep','journalctl','pg_dump','pg_restore']){const path=join(bin,name);await writeFile(path,stub);await chmod(path,0o700)}
+ const run=spawnSync('/bin/bash',[script,root,staged,policy||'',sha],{env:{...process.env,PATH:bin+':'+process.env.PATH,TEST_ROOT:root,TEST_NODE:process.execPath,TEST_LOG:log,TEST_STAGED:staged,TEST_FAIL_HEALTH:failHealth?'1':'0',TEST_FAIL_DRAIN:failDrain?'1':'0',TEST_FAIL_POSTFLIGHT:failPostflight?'1':'0'},encoding:'utf8'})
+ return {run,worker:await readFile(join(root,'memory/dist/worker-main.js'),'utf8'),commands:await readFile(log,'utf8'),env:await readFile(join(root,'memory/.env'),'utf8')}
 }
 test('forward-only deployment performs no data/config backup, backup cleanup or rollback',async()=>{
- const {run,commands,env}=await fixture(false)
+ const {run,commands,env,worker}=await fixture(false)
+ expect(worker).toBe('target-worker');expect(commands).not.toMatch(/^npm /m)
  expect(run.status,run.stderr).toBe(0)
  expect(run.stdout).toContain('policy=forward-only runtime_backup=none rollback=disabled')
  expect(commands).not.toMatch(/pg_dump|pg_restore|cleanup-production-backups|\/var\/backups/)
@@ -48,8 +53,16 @@ test('forward-only deployment performs no data/config backup, backup cleanup or 
  expect(env).toContain('new_authority')
  expect(commands.indexOf('systemctl stop pocketctl-memory-api.service')).toBeLessThan(commands.indexOf('install -o root -g pocketctl -m 0640'))
 })
+test('a changed prepared release fails before either running unit is stopped',async()=>{
+ const {run,commands,env,worker}=await fixture(false,'forward-only',false,true)
+ expect(run.status).not.toBe(0)
+ expect(run.stderr).toContain('pinned Memory build or checkout changed')
+ expect(commands).not.toContain('systemctl stop')
+ expect(worker).toBe('live-worker');expect(env).toContain('old_authority')
+})
 test('an API or Worker that did not drain stops before installing the new authority',async()=>{
- const {run,commands,env}=await fixture(false,'forward-only',true)
+ const {run,commands,env,worker}=await fixture(false,'forward-only',true)
+ expect(worker).toBe('live-worker')
  expect(run.status).not.toBe(0)
  expect(env).toContain('old_authority');expect(env).not.toContain('new_authority')
  expect(commands).not.toContain('install -o root -g pocketctl -m 0640')
@@ -74,16 +87,11 @@ test('forward-only failed health keeps latest configuration and stops Memory ins
  expect(commands).not.toMatch(/pg_dump|pg_restore|cleanup-production-backups|\/var\/backups/)
 })
 test('failed postflight stops both deployed services without restoring old configuration',async()=>{
- const source=await readFile(resolve('../.claude/skills/deploy-mem-online/scripts/deploy-mem-online.sh'),'utf8')
- const verify=source.match(/verify_deployed_memory\(\) \{[\s\S]*?\n\}/)?.[0]
- expect(verify,'postflight must have its own failure handler').toBeDefined()
- const root=await mkdtemp(join(tmpdir(),'memory-postflight-')),script=join(root,'postflight.sh')
- await writeFile(script,`set -eu\n${verify}\nremote_bash() { printf 'postflight failed\\n'; return 1; }\nsshpass() { printf '%s\\n' "$*"; }\ndie() { printf '%s\\n' "$*" >&2; exit 1; }\nssh_options=(-o BatchMode=yes)\nremote_host=unit.invalid\npreflight_script=fixture\nremote_root=fixture\ndeployment_policy=forward-only\nverify_deployed_memory\n`)
- const run=spawnSync('/bin/bash',[script],{encoding:'utf8'})
+ const {run,commands,env}=await fixture(false,'forward-only',false,false,true)
  expect(run.status).not.toBe(0)
- expect(run.stdout).toContain('systemctl stop pocketctl-memory-worker.service pocketctl-memory-api.service')
  expect(run.stderr).toContain('postflight failed')
- expect(run.stdout+run.stderr).not.toMatch(/pg_restore|old_authority|backup/)
+ expect(commands).toContain('systemctl stop pocketctl-memory-worker.service pocketctl-memory-api.service')
+ expect(env).toContain('new_authority');expect(env).not.toContain('old_authority')
 })
 test('SSH wrapper preserves empty/spaced arguments without evaluating literal shell syntax',async()=>{
  const source=await readFile(resolve('../.claude/skills/deploy-mem-online/scripts/deploy-mem-online.sh'),'utf8'),wrapper=source.match(/remote_bash\(\) \{[\s\S]*?\n\}/)?.[0]

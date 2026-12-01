@@ -158,7 +158,7 @@ func (c *codexCoordinator) persistDialogueResolutionLocked() {
 }
 
 func (c *codexCoordinator) recoveredDialogueThread(id string) bool {
-	if c.sm == nil || c.isCodexDesktopOrigin(id) || !c.admissionAllowed(id) || !c.admissionProof(id) {
+	if c.sm == nil || c.isCodexObserverOrSubagent(id) || !c.admissionAllowed(id) || c.classifyAdmission(id) != codexAdmissionUserThread {
 		return false
 	}
 	if _, ok := c.adoptedThreads.Load(id); ok {

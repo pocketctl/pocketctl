@@ -216,3 +216,45 @@ func TestCodexAdmissionManagedCacheIsNotOwnershipAndRollbackIsExplicit(t *testin
 		t.Fatal("explicit rollback did not restore legacy admission")
 	}
 }
+
+func TestCodexSubagentNeverBecomesManagedSession(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("POCKETCTL_CODEX_HOMES", "")
+	dir := adapter.CodexSessionsDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const id = "01900000-0000-7000-8000-000000000002"
+	const parent = "01900000-0000-7000-8000-000000000001"
+	header := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"thread_source":"subagent","session_id":%q,"parent_thread_id":%q,"originator":"pocketctl","cwd":"/repo"}}`, id, parent, parent)
+	if err := os.WriteFile(filepath.Join(dir, "rollout-test-"+id+".jsonl"), []byte(header+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"on", "off"} {
+		t.Run("status_"+mode, func(t *testing.T) {
+			t.Setenv("POCKETCTL_CODEX_ADMISSION", mode)
+			sm := NewSessionManager(make(chan protocol.DaemonEvent, 32))
+			c := newCodexCoordinator(sm)
+			msg := codexNotification("thread/status/changed", fmt.Sprintf(`{"threadId":%q,"status":{"type":"active"}}`, id))
+			c.handleAdmissionMessage(context.Background(), msg, newCodexProjection(1), nil, time.Now())
+			if sm.sessions[id] != nil || len(sm.outputCh) != 0 || c.admissionPending[id] != nil {
+				t.Fatal("child status registered a top-level session or entered the pending user-session queue")
+			}
+		})
+	}
+	t.Run("restore", func(t *testing.T) {
+		sm := NewSessionManager(make(chan protocol.DaemonEvent, 8))
+		c := newCodexCoordinator(sm)
+		c.restoreManagedThreads([]string{parent, id})
+		if got := c.managedThreadSnapshot(); len(got) != 1 || got[0] != parent {
+			t.Fatalf("restored top-level threads = %v", got)
+		}
+	})
+	t.Run("history", func(t *testing.T) {
+		sm := NewSessionManager(make(chan protocol.DaemonEvent, 8))
+		if sm.EnsureSessionLoaded(id) || sm.sessions[id] != nil {
+			t.Fatal("historical lookup registered the child as a main session")
+		}
+	})
+}

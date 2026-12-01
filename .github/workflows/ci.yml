@@ -20,6 +20,8 @@ jobs:
         run: bash scripts/secret-scan.sh
       - name: Verify Memory usage protocol
         run: node scripts/generate-memory-usage-contract.mjs --check
+      - name: Verify Memory maintenance protocol
+        run: node scripts/generate-maintenance-contract.mjs --check
       - name: Verify public mirror dependencies
         run: node scripts/tests/github-mirror-contract.test.mjs
 
