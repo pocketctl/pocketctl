@@ -110,7 +110,30 @@ func RemoveUserHook() error {
 // and writes it back. Shared by the per-project and user-global installers.
 func mergeHookEntry(settingsPath, pocketctlPath string) error {
 	settings := loadSettings(settingsPath)
+	mergeManagedHook(settings, pocketctlPath)
+	return saveSettings(settingsPath, settings)
+}
 
+// WithProcessHook adds the approval hook to a daemon-owned Claude print
+// invocation. Task-tools can already have supplied inline settings for this
+// process. Keep both in the same CLI layer without touching project files.
+func WithProcessHook(args []string, pocketctlPath string) ([]string, error) {
+	settings := map[string]any{}
+	if len(args) > 0 && args[0] == "--settings" {
+		if len(args) < 2 || json.Unmarshal([]byte(args[1]), &settings) != nil || settings == nil {
+			return nil, fmt.Errorf("invalid inline Claude process settings")
+		}
+		args = args[2:]
+	}
+	mergeManagedHook(settings, pocketctlPath)
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return nil, err
+	}
+	return append([]string{"--settings", string(data)}, args...), nil
+}
+
+func mergeManagedHook(settings map[string]any, pocketctlPath string) {
 	// Claude Code's hook "command" is a single shell command STRING, not an argv
 	// array. Passing an array makes Claude reject the whole settings file
 	// ("hooks.PreToolUse.0.hooks.0.command: Expected string, but received array")
@@ -145,7 +168,6 @@ func mergeHookEntry(settingsPath, pocketctlPath string) error {
 	hooks["PreToolUse"] = filtered
 	settings["hooks"] = hooks
 
-	return saveSettings(settingsPath, settings)
 }
 
 // stripHookEntry removes every pocketctl-managed PreToolUse entry from the

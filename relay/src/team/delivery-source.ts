@@ -2,6 +2,28 @@ import {requireCodeGrant} from './code-step.js'
 import type pg from 'pg'
 import { TeamRepositoryError } from './repository.js'
 
+// These queries join the source Call (c), its binding (b), and its offer (o).
+// A fresh Codex claim starts with a NULL native ID. Only its authenticated
+// registration fills in the successor. Check every hop up to the live binding
+// so an incomplete rotation or unrelated replacement cannot authorize bytes.
+export const deliveryNativeBindingMatches = `(
+  b.native_session_id = c.native_session_id OR (
+    o.provider = 'codex' AND c.native_session_id IS NOT NULL AND b.native_session_id IS NOT NULL AND EXISTS (
+      WITH RECURSIVE handoff(native_session_id, dispatched_at) AS (
+        SELECT c.native_session_id, COALESCE(c.dispatched_at,c.created_at)
+        UNION
+        SELECT next.native_session_id,next.dispatched_at
+        FROM handoff h JOIN collaboration_calls next ON next.previous_native_session_id = h.native_session_id
+        WHERE next.binding_id = c.binding_id AND next.binding_revision = c.binding_revision
+          AND next.offer_id = c.offer_id AND next.offer_revision = c.offer_revision AND next.team_session_id = c.team_session_id
+          AND next.codex_fresh_thread AND next.operation = 'create' AND next.code_workspace IS NULL
+          AND next.native_session_id IS NOT NULL AND next.native_session_id <> h.native_session_id
+          AND next.dispatched_at >= h.dispatched_at
+      ) SELECT 1 FROM handoff WHERE native_session_id = b.native_session_id
+    )
+  )
+)`
+
 /** Freeze publication authority for this transaction, not just at job polling.
  * Published Team copies have their own lifetime; this gate applies to new bytes
  * and new publication only. Read/receipt APIs never resurrect the private source. */
@@ -9,7 +31,7 @@ export async function requireDeliverySource(db: Pick<pg.PoolClient, 'query'>, ta
   let source
   try {
     source = (await db.query(`SELECT c.*,d.agents,o.provider,o.owner_user_id,o.daemon_id,o.state AS offer_state,o.revision AS current_offer_revision,
-        b.state AS binding_state,b.revision AS current_binding_revision,b.native_session_id AS bound_native_session_id,
+        b.state AS binding_state,b.revision AS current_binding_revision,${deliveryNativeBindingMatches} AS native_binding_matches,
         s.state AS session_state
       FROM collaboration_calls c
       JOIN team_agent_offers o ON o.offer_id=c.offer_id AND o.team_id=$2
@@ -27,7 +49,7 @@ export async function requireDeliverySource(db: Pick<pg.PoolClient, 'query'>, ta
   }
   if (!source || Number(source.owner_user_id) !== actor) throw new TeamRepositoryError('offer_owner_required', 'only the source Agent owner can publish its delivery')
   if (source.state !== 'completed' || source.session_state !== 'active' || source.offer_state !== 'active' || source.binding_state !== 'active'
-      || !['create','message'].includes(source.operation) || !source.native_session_id || (!source.code_workspace && source.native_session_id !== source.bound_native_session_id)
+      || !['create','message'].includes(source.operation) || !source.native_session_id || (!source.code_workspace && !source.native_binding_matches)
       || Number(source.offer_revision) !== Number(source.current_offer_revision) || Number(source.binding_revision) !== Number(source.current_binding_revision)) {
     throw new TeamRepositoryError('invalid_state', 'delivery source is no longer authorized')
   }

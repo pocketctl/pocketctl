@@ -20,6 +20,7 @@ type CodexRuntimeProvider struct {
 	quotaCache map[string]codexHostQuotaCache
 
 	recovering         atomic.Int32
+	sharedTeamWriters  sync.Map // binary/version/schema tuples proven to allow a second native writer
 	projectsMu         sync.Mutex
 	projects           map[string]*codexCoordinator
 	homesMu            sync.Mutex

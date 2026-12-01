@@ -45,6 +45,14 @@ export function installedAgent(
   return agentRecords(agents).find(agent => agent.type === provider) ?? null
 }
 
+export const CODEX_FRESH_TEAM_CONTEXT = 'team_codex_context_fresh_v1'
+export const CODEX_IDLE_TEAM_CONTEXT = 'team_codex_context_idle_v1'
+
+export function supportsProviderContext(provider: string, capabilities: unknown): boolean {
+  return provider !== 'codex' || (Array.isArray(capabilities)
+    && (capabilities.includes(CODEX_FRESH_TEAM_CONTEXT) || capabilities.includes(CODEX_IDLE_TEAM_CONTEXT)))
+}
+
 export function candidateForProvider(
   daemon: DaemonAgentEvidence,
   provider: TeamProvider,
@@ -60,6 +68,7 @@ export function candidateForProvider(
   const dispatchSupported = Array.isArray(daemon.collaboration_capabilities)
     && daemon.collaboration_capabilities.includes('team_collaboration_dispatch_v1')
     && daemon.collaboration_capabilities.includes('team_collaboration_context_v1')
+    && supportsProviderContext(provider, daemon.collaboration_capabilities)
     && (provider !== 'agentteams' || (externalEnabled && daemon.collaboration_capabilities.includes('team_external_agentteams_v1')))
     && (provider !== 'dsh' || daemon.collaboration_capabilities.includes('team_collaboration_dsh_v1'))
   const managedCallable = Boolean(installed && online && manageable && dispatchSupported && !occupied)

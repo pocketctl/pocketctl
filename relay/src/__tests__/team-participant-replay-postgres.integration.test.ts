@@ -37,7 +37,7 @@ databaseTests('Participant receipt and Context admission boundaries (PostgreSQL)
       const daemon = randomUUID()
       await pool.query(`INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
         VALUES($1,'participant-test','[{"type":"codex","manageable":true}]','online',$2,
-          '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`, [daemon, user])
+          '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`, [daemon, user])
       team = await teams.getTeam(team.id, owner)
       offers.push(await teams.addAgentOffer({ teamId: team.id, actorUserId: user, daemonId: daemon, provider: 'codex', runtimeProfileId: null, expectedRevision: team.revision, requestId: daemon }))
     }

@@ -626,6 +626,10 @@ func (sm *SessionManager) ObserveTurnStatusEvent(ev protocol.DaemonEvent) bool {
 			if _, err := sm.turns.Terminalize(key, ev.TurnID, ev.TurnStatus, ev.TurnReason, ev.TurnConfidence); err != nil {
 				return false // illegal/contradictory transition — do not publish
 			}
+		} else if ev.Resync && ev.TurnStatus == protocol.TurnStateCompleted && ev.MemorySource != nil && ev.MemorySource.SourcePath == "managed_dispatch" &&
+			ev.MemorySource.Producer == "codex" && ev.MemorySource.SessionID == ev.SessionID && ev.SourceTurnID != "" && ev.TurnID == logicalCodexTurnID(ev.SessionID, ev.SourceTurnID) && ev.MemorySource.TurnID == ev.TurnID {
+			// An exact recovered native terminal cannot close its running successor.
+			return sm.turns.ClaimEmission(ev.TurnID, ev.TurnStatus)
 		} else if active.State == protocol.TurnStateRunning && active.SourceTurnID != "" &&
 			ev.SourceTurnID == active.SourceTurnID && turn.CanTransition(protocol.TurnStateRunning, ev.TurnStatus) {
 			// Merge only after explicit source binding. An uncorrelated late

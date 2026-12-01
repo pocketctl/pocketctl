@@ -47,6 +47,19 @@ export async function initSessionHistoryBodySchema(db: Pick<pg.Pool, 'query'>): 
       SELECT COALESCE((SELECT jsonb_object_agg(key,value) FROM jsonb_each(CASE WHEN jsonb_typeof(input)='object' THEN input ELSE '{}'::jsonb END)
         WHERE key=ANY(ARRAY['agent','agent_id','event_id','message_id','part_id','revision','streaming','model','effort','turn_id','actor_scope','dialogue_message_id','message_phase','turn_status','stream_id','chunk_seq','byte_offset','final','total_bytes','content_hash'])
           AND jsonb_typeof(value) IN ('string','number','boolean') AND pg_column_size(value)<=1024),'{}'::jsonb)
+        -- Claude emits an independent accounting frame when a native record
+        -- carries usage without a text block. Preserve usage and final identity
+        -- so other blocks of that same native message remain discoverable.
+        || CASE WHEN input->>'type'='agent_text' AND input->>'dialogue_message_id'<>''
+          AND input#>'{usage_meta,version}'='1'::jsonb AND input#>>'{usage_meta,provider}'='claude-code'
+          AND input#>>'{usage_meta,source_usage_id}'=input->>'dialogue_message_id'
+          AND input#>>'{usage_meta,request_id}'=input->>'dialogue_message_id'
+          AND input#>>'{usage_meta,mode}'='cumulative' AND jsonb_typeof(input->'usage')='object'
+          AND CASE WHEN input ?| ARRAY['text','snapshot','stream_id','part_id'] THEN FALSE
+            ELSE (input - ARRAY['type','session_id','turn_id','source_turn_id','turn_origin','turn_confidence',
+            'actor_scope','flow_scope','content_class','classifier_version','dialogue_message_id','message_phase',
+            'event_id','seq','memory_source','model','usage','usage_meta'])='{}'::jsonb END
+          THEN '{"dialogue_usage_only":true}'::jsonb ELSE '{}'::jsonb END
         -- Keep only the operation category in the header. Commands, tool
         -- arguments, MCP server names and results stay in the original body.
         || CASE WHEN input->>'type' IN ('tool_call','tool_result') THEN

@@ -45,7 +45,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     for (const owner of multi ? [f.users[0], f.users[2]] : [f.users[0]]) {
       const daemon = `delivery-d-${randomUUID()}`, offer = `delivery-o-${randomUUID()}`
       await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'delivery-test','online',$2,
-        '[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]')`, [daemon, owner])
+        '[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_task_delivery_v1"]')`, [daemon, owner])
       await pool.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')`, [offer, f.teamId, owner, daemon])
       const session = await service.getSession(f.session.id, f.users[0])
       await service.changeBinding({ sessionId: f.session.id, actorUserId: f.users[0], offerId: offer, active: true, expectedRevision: session.revision, requestId: `bind-${offer}` })
@@ -144,7 +144,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     await f.delivery.publish(f.taskId,f.users[2],contribution.submission_id,{request_id:'contribution-publish',expected_revision:2})
     const privateDraft=await f.stage('unpublished',3,f.users[2],source)
     const daemon=(await pool.query('SELECT daemon_id FROM team_agent_offers WHERE offer_id=$1',[f.offers[1]])).rows[0].daemon_id
-    await pool.query("INSERT INTO sessions(session_id,daemon_id,user_id) VALUES('private-contributor-session',$1,$2)",[daemon,f.users[2]])
+    await pool.query('INSERT INTO sessions(session_id,daemon_id,user_id) VALUES($1,$2,$3)', [`private-contributor-${randomUUID()}`,daemon,f.users[2]])
     expect(await deleteUserAccount(pool,f.users[2])).toBe(true)
     expect((await pool.query('SELECT 1 FROM team_task_submissions WHERE submission_id=$1',[privateDraft.submission_id])).rows).toEqual([])
     expect((await pool.query('SELECT 1 FROM daemons WHERE daemon_id=$1',[daemon])).rows).toEqual([])
@@ -446,13 +446,68 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     expect(history.executions[0].deliveries).toEqual([])
   })
 
+  test.each(['legacy','fresh'])('a completed %s Codex call needs the full registered native handoff for late publication', async format => {
+    const f = await fixture(false,false)
+    const first = f.calls[0].call_id, owner = f.users[0]
+    const daemon = (await pool.query('SELECT daemon_id FROM team_agent_offers WHERE offer_id=$1',[f.offers[0]])).rows[0].daemon_id
+    const enableFresh = () => pool.query(`UPDATE daemons SET collaboration_capabilities=(collaboration_capabilities - 'team_codex_context_idle_v1') || '["team_codex_context_fresh_v1"]'::jsonb WHERE daemon_id=$1`,[daemon])
+    if (format === 'fresh') await enableFresh()
+    const dispatcher = new TeamDispatchRepository(pool)
+    await pool.query("UPDATE collaboration_calls SET state='pending',finished_at=NULL WHERE call_id=$1",[first])
+    const a=await dispatcher.claim(first)
+    expect(Boolean(a?.authorization.codex_fresh_thread)).toBe(format === 'fresh')
+    expect(await dispatcher.bindNativeSession(first,daemon,owner,'first-native')).toBe(true)
+    await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=NOW() WHERE call_id=$1",[first])
+    const draft = await f.stage('before-rotation')
+    const diagnostic = {expected_revision:0,phase:'waiting_for_files',error_code:'manifest_unavailable'}
+    const jobs = async () => (await f.delivery.exportJobs(daemon,owner)).jobs.map(j=>j.call_id)
+    const bindPointer = (id:string) => pool.query('UPDATE collaboration_session_agent_bindings SET native_session_id=$2 WHERE binding_id=$1',[a!.authorization.binding_id,id])
+    const reject = async () => {
+      expect(await jobs()).not.toContain(first)
+      await expect(f.delivery.reportExportStatus(f.taskId,owner,daemon,first,diagnostic)).rejects.toMatchObject({code:'invalid_state'})
+      await expect(f.delivery.prepare(f.taskId,owner,f.payload(randomUUID()))).rejects.toMatchObject({code:'invalid_state'})
+      await expect(f.delivery.uploadArtifact(f.taskId,owner,draft.submission_id,'proof',f.bytes)).rejects.toMatchObject({code:'invalid_state'})
+      await expect(f.delivery.publish(f.taskId,owner,draft.submission_id,{request_id:randomUUID(),expected_revision:1})).rejects.toMatchObject({code:'invalid_state'})
+    }
+    const follow = async (key:string) => {
+      const msg = await f.service.appendMessage({sessionId:f.session.id,actorUserId:owner,requestId:key,content:'Follow-up',targetMode:'all',targetOfferIds:[],referenceEventId:null})
+      return (await dispatcher.claim(msg.call_ids[0]))!
+    }
+    if (format === 'legacy') await enableFresh()
+    const b = await follow('second')
+    expect(b?.authorization.previous_native_session_id).toBe('first-native')
+    // A claimed replacement and a changed binding pointer do not prove an acknowledgement.
+    await bindPointer('second-native')
+    await reject()
+    await bindPointer('first-native')
+    expect(await dispatcher.bindNativeSession(b.callId,daemon,owner,'second-native','first-native')).toBe(true)
+    await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=NOW() WHERE call_id=$1",[b.callId])
+    const c = await follow('third')
+    expect(await dispatcher.bindNativeSession(c.callId,daemon,owner,'third-native','second-native')).toBe(true)
+    expect(await jobs()).toContain(first)
+    // Even a valid first handoff cannot vouch for an unrelated current thread.
+    await bindPointer('different-native')
+    await reject()
+    await bindPointer('third-native')
+    // The whole chain stays bound to the exact original offer revision.
+    await pool.query('UPDATE collaboration_calls SET offer_revision=offer_revision+1 WHERE call_id=$1',[b.callId])
+    await reject()
+    await pool.query('UPDATE collaboration_calls SET offer_revision=offer_revision-1 WHERE call_id=$1',[b.callId])
+    await pool.query('UPDATE team_agent_offers SET revision=revision+1 WHERE offer_id=$1',[f.offers[0]])
+    await reject()
+    await pool.query('UPDATE team_agent_offers SET revision=revision-1 WHERE offer_id=$1',[f.offers[0]])
+    expect(await f.delivery.reportExportStatus(f.taskId,owner,daemon,first,diagnostic)).toEqual({revision:1,phase:'waiting_for_files'})
+    const published = await f.delivery.publish(f.taskId,owner,draft.submission_id,{request_id:'publish',expected_revision:1})
+    expect(published.submission_id).toBe(draft.submission_id)
+  })
+
   test('reviewed tasks block old daemons; export authority follows binding, membership and frozen specification', async () => {
     const f = await fixture(false,false)
     const call = f.calls[0].call_id
     const daemon = (await pool.query('SELECT daemon_id FROM team_agent_offers WHERE offer_id=$1', [f.offers[0]])).rows[0].daemon_id
     const dispatch = new TeamDispatchRepository(pool)
     await pool.query("UPDATE collaboration_calls SET state='pending',finished_at=NULL WHERE call_id=$1", [call])
-    await pool.query(`UPDATE daemons SET collaboration_capabilities='["team_collaboration_dispatch_v1","team_collaboration_context_v1"]' WHERE daemon_id=$1`, [daemon])
+    await pool.query(`UPDATE daemons SET collaboration_capabilities='["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]' WHERE daemon_id=$1`, [daemon])
     expect(await dispatch.claim(call)).toBeNull()
     expect((await pool.query('SELECT state FROM collaboration_calls WHERE call_id=$1', [call])).rows[0].state).toBe('blocked')
     await pool.query(`UPDATE daemons SET collaboration_capabilities=collaboration_capabilities || '["team_task_delivery_v1"]'::jsonb WHERE daemon_id=$1`, [daemon])
@@ -675,7 +730,8 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
         expect(result.statusCode).toBe(200)
         const over = await app.inject({ method: 'PUT', url, headers: { authorization: 'Bearer owner' }, payload: { content_base64: Buffer.alloc(DELIVERY_LIMITS.artifactBytes + 1, 'X').toString('base64') } })
         expect(over.statusCode).toBe(400)
-        expect((await pool.query('SELECT content_bytes FROM team_submission_artifacts WHERE submission_id=$1', [draft.submission_id])).rows[0].content_bytes).toEqual(bytes)
+        const stored = (await pool.query<{ content_bytes: Buffer }>('SELECT content_bytes FROM team_submission_artifacts WHERE submission_id=$1', [draft.submission_id])).rows[0]
+        expect(stored.content_bytes.equals(bytes)).toBe(true)
       }
     } finally { await app.close() }
   })

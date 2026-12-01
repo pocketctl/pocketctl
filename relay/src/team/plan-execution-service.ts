@@ -51,9 +51,15 @@ export class TeamPlanExecutionService {
       const runtime = (await client.query('SELECT plan_revision,revision,state,initiator_user_id,invocation_limit,updated_at FROM team_task_plan_runtime WHERE task_id=$1', [taskId])).rows[0]
       const attempts = (await client.query(`SELECT a.attempt_id,a.plan_revision,a.step_id,a.attempt_no,a.state,a.call_id,a.accepted_submission_id,a.input_hash,a.created_at,a.updated_at,
         c.state AS call_state,
+        CASE WHEN lease.generation IS NOT NULL THEN jsonb_build_object(
+          'daemon_id',lease.daemon_id,'lease_generation',lease.generation::text,'result_unknown',c.state='uncertain',
+          'last_receipt',CASE WHEN lease.preparation_receipt->>'phase'='prepared'
+            THEN COALESCE(lease.terminal_receipt,lease.preparation_receipt) ELSE lease.preparation_receipt END,
+          'conflict',lease.merge_conflict) END AS code_workspace,
         jsonb_array_length(a.frozen_inputs) AS input_source_count,
         h.spec_revision,h.revision AS delivery_revision,h.latest_submission_id,d.decision AS latest_decision
         FROM team_task_step_attempts a LEFT JOIN collaboration_calls c ON c.call_id=a.call_id
+        LEFT JOIN team_code_workspace_leases lease ON lease.attempt_id=a.attempt_id AND lease.call_id=c.call_id
         LEFT JOIN team_step_delivery_heads h ON h.attempt_id=a.attempt_id
         LEFT JOIN team_acceptance_decisions d ON d.submission_id=h.latest_submission_id
         WHERE a.task_id=$1 ORDER BY a.created_at,a.attempt_id`, [taskId])).rows
@@ -131,7 +137,7 @@ export class TeamPlanExecutionService {
       if (stepAction) {
         if (input.action === 'retry' || input.action === 'new_version') {
           if (!this.enabledForTeam(identity.team_id)) throw new TeamRepositoryError('team_feature_disabled', 'plan execution disabled')
-          if (runtime.state !== 'active' || !['open','in_progress'].includes(task.state) || session.state !== 'active') throw new TeamRepositoryError('invalid_state', 'retry requires active task, session and plan')
+          if (runtime.state !== 'active' || session.state !== 'active') throw new TeamRepositoryError('invalid_state', 'retry requires an active session and plan')
           const scheduler = new TeamStepScheduler(this.pool, this.enabledForTeam)
           const reserved = input.action === 'new_version'
             ? await scheduler.reserveNewVersion(client, taskId, actor, input.attempt_id!, input.expected_delivery_revision!, input.reason!)
@@ -182,10 +188,11 @@ export class TeamPlanExecutionService {
           JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id AND d.status='online'
           WHERE o.team_id=$2 AND o.state='active' AND o.offer_id=ANY($3::text[])
             AND d.collaboration_capabilities @> '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1","team_task_steps_v1"]'::jsonb
+            AND (o.provider <> 'codex' OR d.collaboration_capabilities ?| ARRAY['team_codex_context_fresh_v1','team_codex_context_idle_v1'])
           ORDER BY o.offer_id FOR SHARE OF o,b,m,u,d`, [plan.team_session_id, identity.team_id, offers])).rows
         if (available.length !== offers.length) throw new TeamRepositoryError('capability_not_supported', 'each selected Agent must support step execution')
       for(const step of steps){
-        if(!step.code)continue
+        if(!step.code || started.some(s => s.step_id === step.step_id))continue
         const target=available.find(o=>o.offer_id===step.review_policy.primary_offer_id)!
         requireCodeGrant(step.code,target.agents,target.provider,identity.team_id,target.offer_id)
       }

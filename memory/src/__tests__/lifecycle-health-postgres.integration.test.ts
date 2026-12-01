@@ -1,3 +1,6 @@
+import {allLifecycleCandidatesSettled} from '../curation/task-repository.js'
+import Fastify from 'fastify'
+import {createHealthSnapshot,registerReadiness} from '../reporting/readiness.js'
 import pg from 'pg'
 import {beforeAll,beforeEach,afterAll,describe,test,expect} from 'vitest'
 import {bindSourcePool} from '../sources/pool-context.js'
@@ -46,20 +49,30 @@ suite('bounded lifecycle health PostgreSQL',()=>{
   await receipt(3,'no_durable_conclusion',true,'0 seconds')
   expect((await loadLifecycleHealth(pool,'enabled'))[0]).toMatchObject({receipt_turns:1,complete_turns:1,missing_receipt_turns:1})
  })
- test('native health follows current input, blocked intake and retained completion independently',async()=>{
+ async function withNativeHealth(work:(client:pg.PoolClient,report:()=>Promise<ReturnType<typeof summarizeLifecycleHealth>>)=>Promise<void>){
   const client=await pool.connect()
   const db={query:client.query.bind(client)}
   bindSourcePool(db,{namespace:'memory'})
   try{
    await client.query('BEGIN')
    // The native columns also exist after the projection relations have been retired.
-   await client.query(`CREATE TEMP TABLE memory_dialogue_turns(installation_id uuid,session_id text,turn_id text,requested_generation bigint,requested_at timestamptz) ON COMMIT DROP;
-    CREATE TEMP TABLE memory_dialogue_compile_receipts(installation_id uuid,session_id text,turn_id text,generation bigint,status text,reason text) ON COMMIT DROP;
+   await client.query(`CREATE TEMP TABLE memory_dialogue_turns(installation_id uuid,session_id text,turn_id text,requested_generation bigint,requested_at timestamptz,
+     PRIMARY KEY(installation_id,session_id,turn_id)) ON COMMIT DROP;
+    CREATE INDEX ON memory_dialogue_turns(installation_id,requested_at DESC);
+    CREATE TEMP TABLE memory_dialogue_compile_receipts(installation_id uuid,session_id text,turn_id text,generation bigint,status text,reason text,input_digest text,PRIMARY KEY(installation_id,session_id,turn_id,generation)) ON COMMIT DROP;
     CREATE TEMP TABLE work_episodes (LIKE public.work_episodes INCLUDING ALL) ON COMMIT DROP;
     ALTER TABLE work_episodes ADD COLUMN dialogue_completion jsonb, ADD COLUMN dialogue_generation bigint;
+    CREATE INDEX ON work_episodes(installation_id,compiled_at DESC,turn_id,session_id)
+     WHERE compiler_version='relay-turn-v1' AND terminal_at IS NOT NULL AND state='ready';
     CREATE TEMP TABLE memory_task_bundles (LIKE public.memory_task_bundles INCLUDING ALL) ON COMMIT DROP;
     ALTER TABLE memory_task_bundles ADD COLUMN dialogue_members jsonb;
     CREATE TEMP TABLE memory_curation_runs (LIKE public.memory_curation_runs INCLUDING ALL) ON COMMIT DROP`)
+   await client.query("SET LOCAL statement_timeout='3s'; SET LOCAL jit=off")
+   await work(client,async()=>summarizeLifecycleHealth(await loadLifecycleHealth(db,'enabled'),'enabled'))
+  }finally{await client.query('ROLLBACK');client.release()}
+ }
+ test('native health follows current input, blocked intake and retained completion independently',async()=>{
+  await withNativeHealth(async(client,report)=>{
    const turn='turn-000001', source='bb'.repeat(32), old='aa'.repeat(32), episode='cc'.repeat(32)
    await client.query(`INSERT INTO work_episodes(installation_id,episode_id,session_id,turn_id,state,terminal_at,event_count,
     compiler_version,compiled_at,source_digest,evidence_manifest,dialogue_completion)
@@ -75,7 +88,6 @@ suite('bounded lifecycle health PostgreSQL',()=>{
    }
    await writeReceipt(old,LIFECYCLE_SOURCE_POLICY,'provenance_unknown',false)
    await writeReceipt(source,'obsolete-admission-policy','no_durable_conclusion',true)
-   const report=async()=>summarizeLifecycleHealth(await loadLifecycleHealth(db,'enabled'),'enabled')
    expect(await report()).toMatchObject({input_coverage:{trusted_turns:1,unknown_turns:0},
     coverage:{turns:1,receipt_turns:0,missing_receipt_turns:1,complete_turns:0,blocked_turns:1},decisions:{committed:0}})
 
@@ -98,6 +110,21 @@ suite('bounded lifecycle health PostgreSQL',()=>{
     SELECT installation_id,bundle_id,revision,source_digest,1,repeat('a',64),repeat('b',64),'enabled','completed' FROM memory_task_bundles`)
    await writeReceipt(source,LIFECYCLE_SOURCE_POLICY,'provenance_unknown',false)
    expect((await report()).coverage).toMatchObject({complete_turns:0,receipt_turns:1,provenance_unknown_turns:1})
+   expect((await report()).processing_accountability.policy_window).toMatchObject({provenance_unknown:1,unfinished:0})
+   await client.query(`CREATE TEMP TABLE memory_candidates ON COMMIT DROP AS TABLE public.memory_candidates WITH NO DATA;
+    CREATE TEMP TABLE memory_curation_decisions ON COMMIT DROP AS TABLE public.memory_curation_decisions WITH NO DATA`)
+   const child=(await client.query(`INSERT INTO memory_task_bundles(installation_id,session_id,task_key,
+    source_digest,watermark,bundle_kind,parent_bundle_id,parent_revision)
+    SELECT installation_id,session_id,'child',source_digest,1,'task',bundle_id,revision FROM memory_task_bundles RETURNING bundle_id`)).rows[0].bundle_id
+   const childRun=(await client.query(`INSERT INTO memory_candidates(installation_id,bundle_id,bundle_revision,candidate_id,curation_run_id)
+    VALUES($1,$2,1,$2,gen_random_uuid()) RETURNING curation_run_id`,[id,child])).rows[0].curation_run_id
+   await client.query(`INSERT INTO memory_curation_decisions(installation_id,decision_id,candidate_id,run_id,action,state)
+     VALUES($1,gen_random_uuid(),$2,$3,'defer','skipped')`,[id,child,childRun])
+   expect((await report()).processing_accountability.policy_window).toMatchObject({provenance_unknown:0,unfinished:1})
+   await client.query("UPDATE memory_curation_decisions SET action='skip',run_id=gen_random_uuid()")
+   expect((await report()).processing_accountability.policy_window.unfinished).toBe(1)
+   await client.query('UPDATE memory_curation_decisions SET run_id=$1',[childRun])
+   expect((await report()).processing_accountability.policy_window).toMatchObject({provenance_unknown:1,unfinished:0})
    await client.query(`UPDATE memory_source_processing_receipts SET complete=true,disposition='no_durable_conclusion'
     WHERE source_digest=decode($1,'hex') AND policy_version=$2`,[source,LIFECYCLE_SOURCE_POLICY])
    await marker({})
@@ -137,8 +164,113 @@ suite('bounded lifecycle health PostgreSQL',()=>{
     compiler_version,compiled_at,source_digest) SELECT $1,gen_random_uuid(),'session','other-'||n,'ready',now(),
     'relay-turn-v1',now(),decode(repeat('00',32),'hex') FROM generate_series(1,1001)n`,[id])
    expect((await report()).coverage).toMatchObject({turns:1000,counts_capped:true,complete_turns:0})
-  }finally{await client.query('ROLLBACK');client.release()}
- })
+  })
+ },45000)
+ test('ready partitions current turn evidence and keeps old terminal gaps outside the recent cohort',async()=>{
+  await withNativeHealth(async(client,report)=>{
+   await client.query("UPDATE memory_curation_policies SET updated_at=now()-interval '2 days'")
+   await client.query(`INSERT INTO memory_dialogue_turns SELECT $1,'session',name,2,
+     now()-age::interval FROM (VALUES ('trusted','2 minutes'),('unknown','3 hours'),('skip','1 minute'),
+      ('gap','2 hours'),('external','3 hours'),('waiting','20 minutes'),('fresh','1 minute'),
+      ('compile-failure','1 minute')) sample(name,age)`,[id])
+   await client.query(`INSERT INTO memory_dialogue_compile_receipts
+    (installation_id,session_id,turn_id,generation,status,reason,input_digest)
+    SELECT $1,'session',name,generation,status,reason,repeat('cc',32) FROM (VALUES
+      ('trusted',2,'published',NULL),('unknown',2,'not_admitted','provenance_unknown'),
+      ('skip',2,'not_admitted','operational_turn'),('gap',2,'input_gap','message_incomplete'),
+      ('external',2,'published',NULL),('waiting',1,'input_gap','message_incomplete'),
+      ('fresh',2,'published',NULL),('compile-failure',2,'failed','source_reference_unavailable')) sample(name,generation,status,reason)`,[id])
+   // 'fresh' has a matching compile receipt, but its episode still belongs to generation 1.
+   await client.query(`INSERT INTO work_episodes(installation_id,episode_id,session_id,turn_id,state,terminal_at,event_count,
+      compiler_version,compiled_at,source_digest,dialogue_generation,evidence_manifest,dialogue_completion)
+    SELECT $1,gen_random_uuid(),'session',name,'ready',now(),2,'relay-turn-v1',now(),decode(repeat('cc',32),'hex'),gen,
+     jsonb_build_object('lifecycle_admission',jsonb_build_object('episode_digest',repeat('cc',32),'digest',repeat('bb',32),
+      'source_policy',$2::text,'provenance',provenance,'allowed_count',allowed,'excluded_count',2-allowed)),
+     CASE WHEN name='external' THEN NULL WHEN name='unknown'
+       THEN jsonb_build_object('policy',1,'digest',repeat('bb',32),'disposition','provenance_unknown')
+       ELSE jsonb_build_object('policy',1,'digest',repeat('bb',32)) END
+    FROM (VALUES ('trusted',2,'trusted',2),('unknown',2,'unknown',0),('external',2,'trusted',2),
+     ('fresh',1,'trusted',2)) sample(name,gen,provenance,allowed)`,[id,LIFECYCLE_SOURCE_POLICY])
+   await client.query(`INSERT INTO memory_task_bundles(installation_id,bundle_id,session_id,task_key,revision,source_digest,
+      watermark,state,reason_code,dialogue_members)
+     VALUES($1,$1,'session','dialogue:external',2,decode(repeat('bb',32),'hex'),1,'failed','external_result_unconfirmed','[]')`,[id])
+   await client.query(`INSERT INTO memory_curation_runs(installation_id,bundle_id,bundle_revision,source_digest,policy_revision,
+     policy_hash,model_config_hash,mode,state,reconciliation_code,started_at)
+    VALUES($1,$1,2,decode(repeat('bb',32),'hex'),1,repeat('a',64),repeat('b',64),'enabled','blocked','external_result_unconfirmed',now()-interval '2 hours')`,[id])
+   const snapshot=createHealthSnapshot({load:async()=>({lifecycle:await report()})})
+   const app=Fastify()
+   try{
+    registerReadiness(app,{probe:()=>client.query('SELECT 1'),health:snapshot,compatibility:{}})
+    await snapshot.refresh()
+    const response=await app.inject({method:'GET',url:'/ready'})
+    expect(response.statusCode).toBe(200)
+    const {lifecycle,readiness}=response.json()
+    expect(readiness).toBe('ready')
+    expect(lifecycle.processing_accountability).toEqual({basis:'current_native_input',unfinished_deadline_seconds:600,
+     policy_window:{turns:8,trusted_complete:1,policy_skipped:1,provenance_unknown:1,input_gap:1,
+      external_result_unconfirmed:1,compile_failed:1,shadow_processed:0,unfinished:2,overdue_unfinished:1,counts_capped:false},
+     recent:{window_seconds:3600,turns:5,trusted_complete:1,policy_skipped:1,provenance_unknown:0,input_gap:0,
+      external_result_unconfirmed:0,compile_failed:1,shadow_processed:0,unfinished:2,overdue_unfinished:1,counts_capped:false}})
+    expect(lifecycle.coverage.missing_receipt_turns).toBe(4)
+   }finally{await app.close();await snapshot.stop()}
+
+   const external=async(expected:number)=>{
+    expect((await report()).processing_accountability.policy_window.external_result_unconfirmed).toBe(expected)
+   }
+   // Bundle reason alone has no authority. Each mismatched run must be rejected.
+   for(const [column,stale,current] of [
+    ['policy_revision','8','1'],['authorization_epoch','9','1'],['bundle_revision','1','2'],
+    ['source_digest',"decode(repeat('aa',32),'hex')","decode(repeat('bb',32),'hex')"],
+    ['mode',"'shadow'","'enabled'"]] as const){
+    await client.query(`UPDATE memory_curation_runs SET ${column}=${stale}`)
+    await external(0)
+    await client.query(`UPDATE memory_curation_runs SET ${column}=${current}`)
+   }
+   await external(1)
+   await client.query(`INSERT INTO memory_curation_runs(installation_id,bundle_id,bundle_revision,source_digest,policy_revision,
+    policy_hash,model_config_hash,mode,state) SELECT installation_id,bundle_id,bundle_revision,source_digest,policy_revision,
+     policy_hash,repeat('c',64),mode,'running' FROM memory_curation_runs`)
+   await external(0)
+   await client.query("UPDATE memory_dialogue_turns SET requested_generation=3 WHERE turn_id='gap'")
+   expect((await report()).processing_accountability.policy_window).toMatchObject({input_gap:0,unfinished:4,overdue_unfinished:3})
+  })
+ },45000)
+ test('recent native requests and legacy episodes survive a full policy sample of old recompiled turns',async()=>{
+  await withNativeHealth(async(client,report)=>{
+   await client.query("UPDATE memory_curation_policies SET updated_at=now()-interval '1 day'")
+   await client.query(`INSERT INTO memory_dialogue_turns
+    SELECT $1,'session','backlog-'||n,1,now()-interval '2 hours' FROM generate_series(1,1001) n`,[id])
+   await client.query(`INSERT INTO work_episodes(installation_id,episode_id,session_id,turn_id,state,terminal_at,
+    compiler_version,compiled_at,source_digest,dialogue_generation)
+    SELECT installation_id,gen_random_uuid(),session_id,turn_id,'ready',requested_at,'relay-turn-v1',now(),
+     decode(repeat('aa',32),'hex'),1 FROM memory_dialogue_turns`)
+   await client.query("INSERT INTO memory_dialogue_turns VALUES($1,'session','recent-gap',1,now()-interval '15 minutes')",[id])
+   await client.query("INSERT INTO memory_dialogue_compile_receipts VALUES($1,'session','recent-gap',1,'input_gap','message_incomplete',NULL)",[id])
+   await client.query(`INSERT INTO work_episodes(installation_id,episode_id,session_id,turn_id,state,terminal_at,
+    compiler_version,compiled_at,source_digest) VALUES($1,gen_random_uuid(),'session','recent-legacy','ready',now(),
+    'relay-turn-v1',now()-interval '16 minutes',decode(repeat('aa',32),'hex'))`,[id])
+   await client.query('ANALYZE work_episodes; ANALYZE memory_dialogue_turns; ANALYZE memory_dialogue_compile_receipts')
+   expect((await report()).processing_accountability).toMatchObject({
+    policy_window:{turns:1000,input_gap:0,counts_capped:true},
+    recent:{turns:2,input_gap:1,overdue_unfinished:1,counts_capped:false}})
+   await client.query(`UPDATE memory_dialogue_turns SET requested_at=now()-interval '30 minutes'
+    WHERE turn_id IN (SELECT 'backlog-'||n FROM generate_series(1,998)n)`)
+   expect((await report()).processing_accountability.recent).toMatchObject({turns:1000,input_gap:1,counts_capped:false})
+   await client.query("UPDATE memory_dialogue_turns SET requested_at=now()-interval '30 minutes' WHERE turn_id='backlog-999'")
+   expect((await report()).processing_accountability.recent).toMatchObject({turns:1000,input_gap:1,counts_capped:true})
+  })
+ },45000)
+ test('projected recent sentinel depends only on the number of recent inputs',async()=>{
+  await pool.query("UPDATE memory_curation_policies SET updated_at=now()-interval '1 day'")
+  await turns(1002)
+  await pool.query("UPDATE source_turns SET updated_at=now()-interval '2 hours'")
+  const outcomes=async()=>summarizeLifecycleHealth(await loadLifecycleHealth(pool,'enabled'),'enabled').processing_accountability
+  expect(await outcomes()).toMatchObject({policy_window:{turns:1000,counts_capped:true},recent:{turns:0,counts_capped:false}})
+  await pool.query("UPDATE source_turns SET updated_at=now() WHERE turn_id<='turn-001000'")
+  expect((await outcomes()).recent).toMatchObject({turns:1000,counts_capped:false})
+  await pool.query("UPDATE source_turns SET updated_at=now() WHERE turn_id='turn-001001'")
+  expect((await outcomes()).recent).toMatchObject({turns:1000,counts_capped:true})
+ },45000)
  test('pre-policy historical and running turns do not create coverage alarms',async()=>{
   await turns(3)
   await pool.query("UPDATE source_turns SET updated_at=NOW()-interval '1 day' WHERE turn_id='turn-000001'")
@@ -166,6 +298,13 @@ suite('bounded lifecycle health PostgreSQL',()=>{
   expect(rows[0].consolidation_failed).toBe(1)
   expect(summarizeLifecycleHealth(rows,'off').execution.status).toBe('disabled')
  })
+ test('accounts for terminal shadow observation without asserting trusted completion',async()=>{
+  await turns(1);await completedProjection(1,'shadow');await receipt(1,'no_durable_conclusion',false,'0 seconds')
+  const report=summarizeLifecycleHealth(await loadLifecycleHealth(pool,'shadow'),'shadow')
+  expect(report.processing_accountability.policy_window).toMatchObject({turns:1,shadow_processed:1,
+   trusted_complete:0,unfinished:0})
+  expect(report.coverage.complete_turns).toBe(0)
+ })
  test('metrics distinguish shadow coverage from execution and clear disabled alerts',async()=>{
   await turns(1);await completedProjection(1,'shadow');await receipt(1,'provenance_unknown',false,'0 seconds')
   const metrics=createMemoryMetrics()
@@ -176,10 +315,12 @@ suite('bounded lifecycle health PostgreSQL',()=>{
   expect(text).toContain('pocketctl_memory_lifecycle_coverage{kind="provenance_unknown_turns"} 1')
   expect(text).toContain('pocketctl_memory_lifecycle_coverage{kind="input_unknown_turns"} 1')
   expect(text).toContain('pocketctl_memory_lifecycle_modes{stage="curation",mode="shadow"} 1')
+  expect(text).toContain('pocketctl_memory_lifecycle_turn_outcomes{cohort="recent",kind="provenance_unknown"} 1')
   await updateBusinessHealthGauges(pool,metrics,true,'off')
   text=await metrics.registry.metrics()
   expect(text).toContain('pocketctl_memory_lifecycle_alerts{reason="source_provenance_unknown"} 0')
   expect(text).toContain('pocketctl_memory_lifecycle_execution{state="disabled"} 1')
+  expect(text).toContain('pocketctl_memory_lifecycle_turn_outcomes{cohort="recent",kind="provenance_unknown"} 0')
   expect(text).not.toContain(id)
  })
  test('indexed metadata access avoids sorting terminal-turn and latest receipt histories',async()=>{
@@ -200,6 +341,19 @@ suite('bounded lifecycle health PostgreSQL',()=>{
    expect(JSON.stringify(turnsPlan)).not.toContain('"Node Type":"Sort"')
    expect(JSON.stringify(receiptPlan)).not.toContain('"Node Type":"Sort"')
   }finally{await client.query('ROLLBACK');client.release()}
+ })
+ test('settlement probes use all three lifecycle indexes on PostgreSQL',async()=>{
+  await completedProjection(1,'enabled')
+  const c=await pool.connect()
+  try{
+   await c.query('BEGIN READ ONLY')
+   await c.query('SET LOCAL enable_seqscan=off; SET LOCAL enable_bitmapscan=off; SET LOCAL enable_hashjoin=off; SET LOCAL enable_mergejoin=off')
+   const result=await c.query(`EXPLAIN(ANALYZE, FORMAT JSON) SELECT ${allLifecycleCandidatesSettled('b')}
+    FROM memory_task_bundles b WHERE b.installation_id=$1 AND b.bundle_id=$1`,[id])
+   const plan=JSON.stringify(result.rows[0]['QUERY PLAN'])
+   for(const index of ['memory_children_by_parent_revision','memory_candidates_by_bundle_revision','memory_decisions_by_candidate_run'])
+    expect(plan).toContain(index)
+  }finally{await c.query('ROLLBACK');c.release()}
  })
  test('metadata sample caps without reading source bodies or claiming full coverage',async()=>{
   await turns(1002)

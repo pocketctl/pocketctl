@@ -70,7 +70,8 @@ export class TeamStepScheduler {
     const runtime = (await client.query('SELECT * FROM team_task_plan_runtime WHERE task_id=$1', [claim.task_id])).rows[0]
     if (!team || !member || member.role === 'viewer' || (member.role !== 'admin' && Number(task.creator_user_id) !== actor)) throw new TeamRepositoryError('creator_required', 'plan initiator is no longer authorized')
     if (!retry && Number(runtime.initiator_user_id) !== actor) throw new TeamRepositoryError('revision_conflict', 'plan controller changed; re-read before advancing')
-    if (!['open','in_progress'].includes(task.state) || session.state !== 'active') return { state: 'inactive' }
+    const repairCompleted = retry && task.state === 'completed'
+    if ((!['open','in_progress'].includes(task.state) && !repairCompleted) || session.state !== 'active') return { state: 'inactive' }
     if (!(await client.query("SELECT 1 FROM collaboration_session_participants WHERE team_session_id=$1 AND user_id=$2 AND state='active' FOR SHARE", [identity.team_session_id, actor])).rows[0]) throw new TeamRepositoryError('participant_required', 'plan initiator left the session')
 
     // Lock all existing Calls before any attempt/outbox update signals the queue.
@@ -98,6 +99,16 @@ export class TeamStepScheduler {
     if (retry) {
       retryAttempt = attempts.find(a => a.attempt_id === retry.attemptId)
       if (!retryAttempt || latest.get(retryAttempt.step_id)?.attempt_id !== retry.attemptId) throw new TeamRepositoryError('revision_conflict', 'retry requires the latest step attempt')
+      if (repairCompleted) {
+        // Older Relays could close a task with stale inputs. Reopen it only
+        // when the requested repair is reserved, under the same Task lock.
+        const { rows } = await client.query<{ repairable: boolean }>(
+          `SELECT NOT team_task_delivery_complete($1)
+            AND NOT team_plan_steps_accepted($1,$2,ARRAY[$3]::text[]) AS repairable`,
+          [claim.task_id, runtime.plan_revision, retryAttempt.step_id],
+        )
+        if (!rows[0].repairable) throw new TeamRepositoryError('invalid_state', '该步骤没有需要修复的已完成交付。')
+      }
       const call = calls.find(c => c.call_id === retryAttempt.call_id)
       const head = (await client.query('SELECT revision,latest_submission_id FROM team_step_delivery_heads WHERE attempt_id=$1', [retry.attemptId])).rows[0]
       if (Number(head?.revision) !== retry.deliveryRevision) throw new TeamRepositoryError('revision_conflict', 'step delivery changed before retry')
@@ -140,6 +151,7 @@ export class TeamStepScheduler {
           JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id AND d.status='online'
           WHERE o.team_id=$2 AND o.state='active' AND o.offer_id=$3
             AND d.collaboration_capabilities @> '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1","team_task_steps_v1"]'::jsonb
+            AND (o.provider <> 'codex' OR d.collaboration_capabilities ?| ARRAY['team_codex_context_fresh_v1','team_codex_context_idle_v1'])
           FOR SHARE OF o,b,m,u,d NOWAIT`, [identity.team_session_id, identity.team_id, step.review_policy.primary_offer_id])).rows[0]
         if (!offer) throw new TeamRepositoryError('capability_not_supported', 'selected Agent cannot execute steps')
         if (step.code) {
@@ -157,6 +169,13 @@ export class TeamStepScheduler {
         if ((await client.query("SELECT 1 FROM collaboration_calls WHERE binding_id=$1 AND state IN ('pending','dispatched','accepted','uncertain') LIMIT 1", [offer.binding_id])).rows[0]) throw new TeamRepositoryError('agent_unavailable', 'selected native session is busy; retry the same wakeup')
         const selections: PlanInputSelection[] = step.depends_on.map(id => ({ step_id: id, attempt_id: latest.get(id).attempt_id, submission_id: latest.get(id).accepted_submission_id }))
         const inputs = await freezeAcceptedPlanInputs(client, claim.task_id, Number(runtime.plan_revision), step.step_id, selections)
+        if (inputs.length) {
+          const { rows } = await client.query<{ accepted: boolean }>(
+            'SELECT team_plan_steps_accepted($1,$2,$3) AS accepted', [claim.task_id, runtime.plan_revision, step.depends_on],
+          )
+          if (!rows[0].accepted) throw new TeamRepositoryError('acceptance_required',
+            '上游步骤使用了过期或无效的交付。请先按依赖顺序生成新版本并验收。')
+        }
         requireBoundedStepInputs(inputs)
         const attemptId = randomUUID()
         const message = await this.sessions.appendMessage({ sessionId: identity.team_session_id, actorUserId: actor, requestId: `step-${attemptId}`,
@@ -169,11 +188,16 @@ export class TeamStepScheduler {
       } catch (error) {
         await client.query('ROLLBACK TO SAVEPOINT step_candidate')
         await client.query('RELEASE SAVEPOINT step_candidate')
-        if (!['55P03','reviewer_required','capability_not_supported','agent_unavailable','artifact_unavailable','acceptance_required','evidence_required','revision_conflict','team_feature_disabled','offer_owner_required','no_callable_agent','input_limit_exceeded'].includes((error as {code:string}).code)) throw error
-        lastBlocked = error
+        const code = (error as { code: string }).code
+        if (!['55P03','reviewer_required','capability_not_supported','agent_unavailable','artifact_unavailable','acceptance_required','evidence_required','revision_conflict','team_feature_disabled','offer_owner_required','no_callable_agent','input_limit_exceeded'].includes(code)) throw error
+        // A decision or successor signals the scheduler when acceptance changes.
+        if (retry || code !== 'acceptance_required') lastBlocked = error
       }
     }
-    if (!selected) throw lastBlocked
+    if (!selected) {
+      if (lastBlocked) throw lastBlocked
+      return { state: 'waiting' }
+    }
     const { step, offer, inputs, attemptId, message } = selected
     const reviewer = step.review_policy.reviewer_user_id
     const specRevision = Number((await client.query('SELECT COALESCE(MAX(revision),0)+1 AS revision FROM team_task_specs WHERE task_id=$1', [claim.task_id])).rows[0].revision)

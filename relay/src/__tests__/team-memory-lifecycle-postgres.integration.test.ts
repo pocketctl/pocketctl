@@ -132,7 +132,7 @@ databaseTests('Memory binding and Session lifecycle boundaries (PostgreSQL)', ()
     const f = await fixture(), sessions = new TeamSessionService(pool), daemon = randomUUID()
     await pool.query(`INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
       VALUES($1,'lifecycle-fixture','[{"type":"codex","manageable":true}]','online',$2,
-        '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`, [daemon, f.owner])
+        '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`, [daemon, f.owner])
     const offer = await f.teams.addAgentOffer({ teamId: f.team.id, actorUserId: f.owner, daemonId: daemon, provider: 'codex', runtimeProfileId: null, expectedRevision: f.team.revision, requestId: 'offer' })
     const session = await sessions.createSession({ teamId: f.team.id, actorUserId: f.owner, title: 'Run state boundary', taskId: null, offerIds: [offer.id], requestId: 'session' })
     await new TeamContextService(pool).create({ sessionId: session.id, actorUserId: f.owner, goal: 'Run state boundary', consensus: [], openQuestions: [], references: [], expectedRevision: 0, requestId: 'context' })

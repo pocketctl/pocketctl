@@ -224,12 +224,16 @@ func deliveryWorkspaceFromRecord(data []byte, job protocol.TeamDeliveryJob, poli
 		return "", ErrCollaborationBinding
 	}
 	b := record.Binding
+	if auth.CodexFreshThread != (b.FreshCallID != "") ||
+		(auth.CodexFreshThread && (job.Provider != adapter.AgentCodex || auth.Operation != "create" || b.FreshCallID != job.CallID)) {
+		return "", ErrCollaborationBinding
+	}
 	if b.NativeSessionID != job.NativeSessionID || b.Agent != job.Provider || b.TeamSessionID != auth.TeamSessionID ||
 		b.CodeAttempt != codeAttempt(auth) || b.BindingID != auth.BindingID || b.BindingRevision != auth.BindingRevision || b.OfferID != auth.OfferID ||
 		b.OfferRevision != auth.OfferRevision || b.OwnerUserID != auth.OwnerUserID || b.DaemonID != auth.DaemonID {
 		return "", ErrCollaborationBinding
 	}
-	expected := collaborationWorkspace(policy.Roots()[0], workspaceKey(auth))
+	expected := collaborationWorkspace(policy.Roots()[0], b.directoryKey())
 	canonical, err := filepath.EvalSymlinks(record.Cwd)
 	if err != nil || record.Cwd != expected || canonical != expected || policy.Allows(canonical) != nil {
 		return "", ErrCollaborationBinding

@@ -2,6 +2,9 @@ import {currentIndexOutput} from './index-output-proof.js'
 import {createHash} from 'node:crypto'
 import type pg from 'pg'
 import {canonicalJsonString} from '@pocketctl/session-source'
+import {allLifecycleCandidatesSettled} from '../curation/task-repository.js'
+import {readCurationPolicy} from '../curation/policy.js'
+import {LIFECYCLE_SOURCE_POLICY} from '../episodes/source-admission.js'
 import {currentClaimVersionSql} from '../claims/version-selection.js'
 import type {JobType} from './types.js'
 
@@ -10,7 +13,7 @@ const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[a-f\d]{8}(?:-[a-f\d]
 const digest=(x:unknown)=>createHash('sha256').update(canonicalJsonString(x)).digest('hex')
 type Db=Pick<pg.Pool,'query'>
 type Job={job_id:string;claim_epoch:string|number;installation_id:string;job_type:JobType;payload:Record<string,unknown>;idempotency_key:string}
-type Observation={known:boolean;eligible:boolean;resolved:boolean;digest:string;session?:string;runId?:string;runEpoch?:string;reason?:string}
+type Observation={known:boolean;eligible:boolean;resolved:boolean;digest:string;session?:string;runId?:string;runEpoch?:string;reason?:string;stopProbing?:boolean}
 const observation=(values:object,eligible=false,resolved=false,extra:Partial<Observation>={}):Observation=>({
  known:true,eligible,resolved,digest:digest(values),...extra,
 })
@@ -49,19 +52,31 @@ async function observe(db:Db,j:Job):Promise<Observation>{
      r.run_id,r.claimed_by,r.claim_epoch::text AS run_epoch,r.state AS run_state,r.checkpoint_protocol,r.reconciliation_code,r.result IS NOT NULL AS has_result,
      EXISTS(SELECT 1 FROM memory_curation_calls k WHERE k.installation_id=b.installation_id AND k.run_id=r.run_id
        AND k.state IN('possible','unknown','conflict','withdrawn')) AS external_unknown,
-     EXISTS(SELECT 1 FROM memory_source_processing_receipts receipt WHERE receipt.installation_id=b.installation_id
-      AND receipt.session_id=b.session_id AND receipt.source_digest=b.source_digest
-      AND receipt.turn_id=substr(b.task_key,10) AND b.task_key LIKE 'dialogue:%' AND receipt.complete) AS receipt
+     r.policy_revision,r.authorization_epoch::text,r.mode,
+     r.source_digest=b.source_digest AND b.state='failed' AND b.reason_code='external_result_unconfirmed'
+       AND r.reconciliation_code='external_result_unconfirmed' AND r.checkpoint_protocol IS NULL
+       AND r.result IS NULL AND r.state IN('failed','provider_result_unknown','blocked') AS terminal_external,
+     CASE WHEN b.state IN ('completed','skipped_unresolved') AND b.bundle_kind='intake' AND r.state='completed'
+       AND r.source_digest=b.source_digest AND r.parent_run_id IS NULL AND b.task_key LIKE 'dialogue:%'
+       THEN EXISTS(SELECT FROM memory_source_processing_receipts receipt WHERE receipt.installation_id=b.installation_id
+        AND receipt.session_id=b.session_id AND receipt.source_digest=b.source_digest AND receipt.turn_id=substr(b.task_key,10)
+        AND receipt.policy_version=$4 AND receipt.created_at>=r.started_at
+        AND (receipt.complete OR (b.state='completed' AND receipt.disposition='provenance_unknown'
+          AND receipt.allowed_count>0 AND receipt.excluded_count>0 AND ${allLifecycleCandidatesSettled('b')})))
+       ELSE false END AS receipt
     FROM memory_task_bundles b LEFT JOIN LATERAL(SELECT r.* FROM memory_curation_runs r
       WHERE r.installation_id=b.installation_id AND r.bundle_id=b.bundle_id AND r.bundle_revision=$3
       ORDER BY r.started_at DESC,r.run_id DESC LIMIT 1) r ON true
-    WHERE b.installation_id=$1 AND b.bundle_id=$2`,[i,p.bundle_id,p.bundle_revision])
+    WHERE b.installation_id=$1 AND b.bundle_id=$2`,[i,p.bundle_id,p.bundle_revision,LIFECYCLE_SOURCE_POLICY])
   if(!r)return noInput()
   if(r.run_id&&r.claimed_by!==j.job_id)return observation([r.run_id,r.run_state],false,false,{session:r.session_id,reason:'original_run_unproven'})
   const live=r.body_state==='present'&&r.revision===String(p.bundle_revision)
+  const policy=live && r.receipt ? await readCurationPolicy(db,i,'enabled') : null
+  const accounted=policy && policy!=='source_denied' && policy.mode==='enabled' && r.mode===policy.mode
+    && r.policy_revision===String(policy.revision) && r.authorization_epoch===policy.authorizationEpoch
   return observation([r.revision,r.state,r.run_id,r.run_state,r.reconciliation_code,r.external_unknown,Buffer.from(r.source_digest).toString('hex')],live,
-   live&&r.run_state==='completed'&&r.receipt,{session:r.session_id,runId:r.run_id??undefined,runEpoch:r.run_epoch??undefined,
-    reason:r.external_unknown||r.run_id&&!r.checkpoint_protocol&&!r.has_result?'external_result_unconfirmed':undefined})
+   Boolean(accounted),{session:r.session_id,runId:r.run_id??undefined,runEpoch:r.run_epoch??undefined,
+    stopProbing:live&&r.terminal_external,reason:r.external_unknown||r.run_id&&!r.checkpoint_protocol&&!r.has_result?'external_result_unconfirmed':undefined})
  }
  const grantLock=(await db.query('SELECT shared.lock_memory_grant_authority(ARRAY[$1::uuid],ARRAY[]::uuid[]) AS held',[i])).rows[0]?.held===true
  const privacy=(await db.query("SELECT pg_try_advisory_xact_lock_shared(hashtextextended('purge:installation:'||$1::text,0)) AS held",[i])).rows[0]?.held===true
@@ -150,12 +165,12 @@ export async function settleNativeStage(db:Db,j:Job,errorCode:string,terminal=fa
  await db.query(`INSERT INTO memory_stage_dispositions(job_id,claim_epoch,installation_id,job_type,object_key,input_digest,session_id,
     status,reason,attempts,dependency_digest,processor_revision,closed_at,next_probe_at)
    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CASE WHEN $8<>'retrying' THEN clock_timestamp() END,
-     CASE WHEN $8='isolated' THEN clock_timestamp()+interval '1 minute' END)
+     CASE WHEN $8='isolated' AND NOT $13 THEN clock_timestamp()+interval '1 minute' END)
    ON CONFLICT(job_id) DO UPDATE SET claim_epoch=excluded.claim_epoch,object_key=excluded.object_key,input_digest=excluded.input_digest,
     status=excluded.status,reason=excluded.reason,attempts=excluded.attempts,dependency_digest=excluded.dependency_digest,
     processor_revision=excluded.processor_revision,updated_at=clock_timestamp(),closed_at=excluded.closed_at,next_probe_at=excluded.next_probe_at`,
-    [j.job_id,j.claim_epoch,j.installation_id,j.job_type,key,input,check.session??null,status,reason,attempts,check.digest,processor])
- if(j.job_type==='consolidate_task'&&check.runId&&!retry&&!check.resolved){
+    [j.job_id,j.claim_epoch,j.installation_id,j.job_type,key,input,check.session??null,status,reason,attempts,check.digest,processor,check.stopProbing===true])
+ if(j.job_type==='consolidate_task'&&check.runId&&!retry&&!check.resolved&&!check.stopProbing){
   // The curation reconciler alone decides whether any local continuation is
   // allowed. It checks original paid usage and every window before requeue.
   await db.query(`UPDATE memory_curation_runs SET recovery_at=COALESCE(recovery_at,clock_timestamp()+interval '1 minute'),
@@ -204,6 +219,13 @@ export async function recoverDueStageJobs(pool:pg.Pool){
     if(check.resolved){
      await c.query("UPDATE memory_stage_dispositions SET status='resolved',reason='business_receipt',closed_at=clock_timestamp(),next_probe_at=NULL,updated_at=clock_timestamp() WHERE job_id=$1",[id])
      await c.query('COMMIT');resolved++;continue
+    }
+    if(check.stopProbing){
+     // Legacy paid calls have no response checkpoint that can arrive later.
+     // Keep the negative disposition for coverage, without scheduling a sweep.
+     await c.query(`UPDATE memory_stage_dispositions SET reason='external_result_unconfirmed',status='isolated',
+       dependency_digest=$2,next_probe_at=NULL,updated_at=clock_timestamp() WHERE job_id=$1`,[id,check.digest])
+     await c.query('COMMIT');continue
     }
     if(j.job_type==='consolidate_task'&&check.runId){
      // Changes to saved/uncertain windows only wake the original run. The

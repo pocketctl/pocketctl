@@ -39,7 +39,7 @@ describeWithDatabase('Task and offer receipt authorization (PostgreSQL)', () => 
     // Synthetic daemon capability evidence; no host daemon or native process is involved.
     await pool.query(`INSERT INTO daemons (daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
       VALUES ($1,'receipt-fixture','[{"type":"codex","manageable":true}]','online',$2,
-      '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`, [key, member])
+      '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`, [key, member])
     const offerInput = { teamId: team.id, actorUserId: member, daemonId: key, provider: 'codex' as const, runtimeProfileId: null, expectedRevision: 3, requestId: key }
     const offer = await teams.addAgentOffer(offerInput)
     const sessionInput = { teamId: team.id, actorUserId: member, title: 'Receipt session', taskId: null as string | null, offerIds: [offer.id], requestId: key }

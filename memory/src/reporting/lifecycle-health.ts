@@ -1,3 +1,4 @@
+import {processingOutcomeSql,accountabilityCountsSql,sumAccountability,PROCESSING_DEADLINE_SECONDS,RECENT_WINDOW_SECONDS,type TurnAccountability} from './lifecycle-accountability.js'
 import {curationProgressSql,stageAvailability,summarizeStage,type StageProgress} from './stage-progress.js'
 import {nativeTurnCoverage,projectedTurnCoverage} from './lifecycle-turn-coverage.js'
 import {sourcePoolContext} from '../sources/pool-context.js'
@@ -6,6 +7,7 @@ import {queryHealth,type HealthPool} from './health-query.js'
 export type LifecycleMode='off'|'shadow'|'enabled'
 export interface LifecycleHealthRow {
  uncertain_calls?:number; unpriced_calls?:number; recorded_uncertain_cost_micros?:string; uncertain_calls_capped?:boolean
+ policy_window_outcomes:TurnAccountability;recent_outcomes:TurnAccountability
  curation_progress?:StageProgress
  installation_id:string;relay_status:string;local_status:string;owner_scope_kind:string;owner_state:string;policy_mode:string
  consume_mode:string;cold_mode:string;reclaim_mode:string;turns:number;receipt_turns:number;complete_turns:number
@@ -54,6 +56,9 @@ export function summarizeLifecycleHealth(rows:LifecycleHealthRow[],configuredMod
   input_coverage:{with_trusted_input_turns:sum('with_trusted_input_turns'),partially_trusted_turns:sum('partially_trusted_turns'),
    trusted_turns:sum('trusted_input_turns'),unknown_turns:sum('unknown_input_turns'),
    policy_skipped_turns:sum('policy_skipped_input_turns'),unverified_turns:sum('turns')-sum('trusted_input_turns')-sum('unknown_input_turns')-sum('policy_skipped_input_turns')},
+  processing_accountability:{basis:rows[0]?.coverage_basis??null,unfinished_deadline_seconds:PROCESSING_DEADLINE_SECONDS,
+   policy_window:sumAccountability(active.map(row=>row.policy_window_outcomes),installationCapped),
+   recent:{window_seconds:RECENT_WINDOW_SECONDS,...sumAccountability(active.map(row=>row.recent_outcomes),installationCapped)}},
   coverage:{status:(installationCapped&&active.length>0)||health.some(item=>item.coverage==='limited')?'limited':health.some(item=>item.coverage==='complete')?'complete':active.length?'idle':'disabled',
    basis:rows[0]?.coverage_basis??null,observation_window_basis:'per_installation_policy_updated_at',observation_window_start:windowStarts[0]??null,observation_window_latest_start:windowStarts.at(-1)??null,sample_limit_per_installation:1000,installation_limit:100,
    blocked_turns:sum('blocked_turns'),counts_capped:installationCapped||active.some(row=>row.counts_capped),turns:sum('turns'),receipt_turns:sum('receipt_turns'),complete_turns:sum('complete_turns'),provenance_unknown_turns:sum('provenance_unknown_turns'),missing_receipt_turns:sum('missing_receipt_turns')},
@@ -80,7 +85,7 @@ export async function loadLifecycleHealth(pool:HealthPool,configuredMode:Lifecyc
   SELECT i.installation_id,i.relay_status,i.local_status,COALESCE(s.owner_scope_kind,'unknown') owner_scope_kind,
    COALESCE(s.state,'unknown') owner_state,COALESCE(p.mode,'off') policy_mode,
    COALESCE(p.consume_mode,'off') consume_mode,COALESCE(p.cold_mode,'off') cold_mode,COALESCE(p.reclaim_mode,'off') reclaim_mode,
-   p.revision policy_revision,p.updated_at observation_window_start,
+   s.authorization_epoch,p.revision policy_revision,p.updated_at observation_window_start,
    CASE WHEN '${mode}'='shadow' OR p.mode='shadow' THEN 'shadow' ELSE 'enabled' END effective_mode,
    '${mode}'<>'off' AND p.mode IN('enabled','shadow') AND s.owner_scope_kind='personal' AND s.state='active'
     AND i.relay_status IN('pending','active') AND i.local_status NOT IN('purging','purged') AS active
@@ -89,7 +94,7 @@ export async function loadLifecycleHealth(pool:HealthPool,configuredMode:Lifecyc
   WHERE i.relay_status IN('pending','active','paused') ORDER BY i.installation_id LIMIT 101
  )
  SELECT i.*,uncertain.*,recent.progress curation_progress,t.turns,t.receipt_turns,t.complete_turns,t.provenance_unknown_turns,t.missing_receipt_turns,t.blocked_turns,
-  t.recorded_projection_turns,t.recorded_projection_complete_turns,t.recorded_projection_unknown_turns,
+  t.policy_window_outcomes,t.recent_outcomes,t.recorded_projection_turns,t.recorded_projection_complete_turns,t.recorded_projection_unknown_turns,
   t.trusted_input_turns,t.unknown_input_turns,t.policy_skipped_input_turns,t.with_trusted_input_turns,t.partially_trusted_turns,
   '${native?'current_native_input':'current_projection_intake'}'::text AS coverage_basis,
   b.consolidation_completed,b.consolidation_failed,b.consolidation_stalled,d.committed_decisions,d.proposed_decisions,
@@ -97,7 +102,12 @@ export async function loadLifecycleHealth(pool:HealthPool,configuredMode:Lifecyc
  FROM installations i
  CROSS JOIN LATERAL (${curationProgressSql}) recent
  CROSS JOIN LATERAL (
-  SELECT count(*) FILTER(WHERE n<=1000)::int turns,
+  WITH turns AS MATERIALIZED (
+   SELECT evidence.*,${processingOutcomeSql} AS outcome
+   FROM (${native?nativeTurnCoverage:projectedTurnCoverage}) evidence
+  )
+  SELECT ${accountabilityCountsSql(false)} AS policy_window_outcomes,${accountabilityCountsSql(true)} AS recent_outcomes,
+   count(*) FILTER(WHERE n<=1000)::int turns,
    count(disposition) FILTER(WHERE n<=1000)::int receipt_turns,
    count(*) FILTER(WHERE n<=1000 AND complete)::int complete_turns,
    count(*) FILTER(WHERE n<=1000 AND disposition='provenance_unknown')::int provenance_unknown_turns,
@@ -112,7 +122,7 @@ export async function loadLifecycleHealth(pool:HealthPool,configuredMode:Lifecyc
    count(*) FILTER(WHERE n<=1000 AND input_provenance='unknown')::int unknown_input_turns,
    count(*) FILTER(WHERE n<=1000 AND input_provenance='skipped_policy')::int policy_skipped_input_turns,
    COALESCE(bool_or(n>1000),false) capped
-  FROM (${native?nativeTurnCoverage:projectedTurnCoverage}) turns
+  FROM turns
  ) t
  CROSS JOIN LATERAL (
   SELECT count(*)::int uncertain_calls,count(*) FILTER(WHERE cost IS NULL)::int unpriced_calls,
@@ -162,6 +172,6 @@ export async function loadLifecycleHealth(pool:HealthPool,configuredMode:Lifecyc
    (SELECT mode FROM memory_context_settings WHERE installation_id=i.installation_id AND i.active
     ORDER BY scope_kind,scope_key,agent LIMIT 1001) sample) settings
  ) m
- `)
+ `,{disableJit:true})
  return result.rows
 }

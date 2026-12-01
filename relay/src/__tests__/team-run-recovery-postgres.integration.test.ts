@@ -52,7 +52,7 @@ describeWithDatabase('Team run recovery (PostgreSQL)', () => {
     await pool.query(
       `INSERT INTO daemons (daemon_id, hostname, agents, status, user_id, collaboration_capabilities)
        VALUES ('run-daemon', 'run-host', '[{"type":"codex","manageable":true}]'::jsonb,
-               'online', $1, '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_collaboration_reconcile_v1"]'::jsonb)`,
+               'online', $1, '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_collaboration_reconcile_v1"]'::jsonb)`,
       [ownerUserId],
     )
     const offer = await teams.addAgentOffer({

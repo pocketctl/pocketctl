@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
+	"github.com/pocketctl/pocketctl/internal/approval"
 	appconfig "github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 	"github.com/pocketctl/pocketctl/internal/ptyscan"
@@ -394,7 +395,7 @@ func (sm *SessionManager) dispatchUserMessageWithContextReceipt(ctx context.Cont
 		spec.Env = printEnv
 	}
 	if agentType == adapter.AgentClaude {
-		spec.Env, err = sm.claudeResumeEnv(sessionID, cwd, resumeConfig.Permission, spec.Env)
+		spec.Env, err = sm.claudeResumeEnv(sessionID, cwd, resumeConfig.Permission, spec.Env, !claudePrint)
 		if err != nil {
 			cancel()
 			sm.finishOwnedResume(entry, err)
@@ -402,6 +403,9 @@ func (sm *SessionManager) dispatchUserMessageWithContextReceipt(ctx context.Cont
 		}
 	}
 	spec.Args, spec.Env, err = appconfig.ApplyTaskTools(agentType, spec.Args, spec.Env)
+	if err == nil && claudePrint && sm.approvalEnabled && sm.approvals != nil {
+		spec.Args, err = approval.WithProcessHook(spec.Args, sm.pocketctlPath)
+	}
 	if err != nil {
 		cancel()
 		sm.finishOwnedResume(entry, err)
@@ -527,7 +531,7 @@ func (sm *SessionManager) sendToIdleTerminal(ctx context.Context, ps *ProcessSta
 	// D1: capture stdout stream-json + adapter (unified command feedback path, like daemon sessions).
 	spec := resumeLaunchSpec{Path: cliPath, Args: args, Dir: ps.Cwd}
 	if agentType == adapter.AgentClaude {
-		spec.Env, err = sm.claudeResumeEnv(ps.SessionID, ps.Cwd, ps.Permission, nil)
+		spec.Env, err = sm.claudeResumeEnv(ps.SessionID, ps.Cwd, ps.Permission, nil, true)
 		if err != nil {
 			cancel()
 			sm.finishOwnedResume(entry, err)

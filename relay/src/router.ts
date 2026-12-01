@@ -88,7 +88,7 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
     }));
 
     const collaborationCapabilities = Array.isArray(msg.capabilities)
-      ? [...new Set(msg.capabilities.filter((capability: unknown) => capability === 'team_collaboration_dispatch_v1' || capability === 'team_collaboration_context_v1' || capability === 'team_collaboration_reconcile_v1' || capability === 'team_collaboration_dsh_v1' || capability === 'team_collaboration_config_v2' || capability === 'team_private_interactions_v2' || capability === 'team_task_delivery_v1' || capability === 'team_task_steps_v1' || capability === 'team_external_agentteams_v1' || capability === 'team_external_agentteams_steps_v1'))] as string[]
+      ? [...new Set(msg.capabilities.filter((capability: unknown) => capability === 'team_collaboration_dispatch_v1' || capability === 'team_collaboration_context_v1' || capability === 'team_collaboration_reconcile_v1' || capability === 'team_collaboration_dsh_v1' || capability === 'team_codex_context_fresh_v1' || capability === 'team_codex_context_idle_v1' || capability === 'team_collaboration_config_v2' || capability === 'team_private_interactions_v2' || capability === 'team_task_delivery_v1' || capability === 'team_task_steps_v1' || capability === 'team_external_agentteams_v1' || capability === 'team_external_agentteams_steps_v1'))] as string[]
       : [];
     return { agents, collaborationCapabilities };
 }

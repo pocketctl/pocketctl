@@ -57,7 +57,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.26"
+var version = "0.5.27"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -1373,6 +1373,7 @@ func cmdDaemonStart(args []string) {
 	// Create session manager
 	sm := session.NewSessionManagerWithTrustedActionPolicy(outputCh, effectiveTrustedActionPolicyValue)
 	sm.SetCodexAdoptionOwner(accountID, id)
+	sm.SetMemoryDispatchOwner(url, accountID, id)
 	// Turn lifecycle journal (stage 2): persists only active-turn identity
 	// (no content). Corruption is logged and startup continues (fail-open).
 	if journalDir, err := config.ConfigDir(); err == nil {

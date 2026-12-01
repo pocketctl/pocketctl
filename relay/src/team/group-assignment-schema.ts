@@ -32,6 +32,8 @@ export async function initGroupAssignmentSchema(db: Pick<pg.Pool, 'query'>) {
     CREATE INDEX IF NOT EXISTS idx_team_assignment_task ON team_session_assignment_items(task_id) WHERE task_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_team_assignment_event ON team_session_assignment_items(event_id) WHERE event_id IS NOT NULL;
     ALTER TABLE team_session_assignments ADD COLUMN IF NOT EXISTS source_binding_revision BIGINT, ADD COLUMN IF NOT EXISTS source_offer_revision BIGINT;
+    ALTER TABLE team_session_assignments ADD COLUMN IF NOT EXISTS reviewed_through_seq BIGINT;
+    CREATE INDEX IF NOT EXISTS idx_team_event_reply ON collaboration_events(team_session_id,reference_event_id) WHERE reference_event_id IS NOT NULL;
     ALTER TABLE team_session_assignment_items ADD COLUMN IF NOT EXISTS code JSONB;
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS code_workspace JSONB;
     CREATE TABLE IF NOT EXISTS team_code_workspace_leases (
@@ -41,6 +43,8 @@ export async function initGroupAssignmentSchema(db: Pick<pg.Pool, 'query'>) {
       daemon_id TEXT NOT NULL, grant_revision TEXT NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE team_code_workspace_leases ADD COLUMN IF NOT EXISTS preparation_receipt JSONB,
+      ADD COLUMN IF NOT EXISTS terminal_receipt JSONB, ADD COLUMN IF NOT EXISTS merge_conflict JSONB;
     CREATE INDEX IF NOT EXISTS idx_team_code_leases_daemon ON team_code_workspace_leases(daemon_id,generation);
     ALTER TABLE collaboration_context_deliveries ADD COLUMN IF NOT EXISTS native_session_id TEXT,
       ADD COLUMN IF NOT EXISTS binding_revision BIGINT, ADD COLUMN IF NOT EXISTS included_event_seqs JSONB,

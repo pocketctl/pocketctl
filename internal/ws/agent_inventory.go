@@ -151,6 +151,9 @@ func (c *Client) refreshRegistration(ctx context.Context, conn *websocket.Conn, 
 		register := c.agentRegisterMessage()
 		if len(configs) > 0 {
 			register.TeamAgentConfigs = configs
+			if codex := configs["codex"]; codex != nil && (codex.CodexContextCapability == protocol.CapabilityTeamCodexFresh || codex.CodexContextCapability == protocol.CapabilityTeamCodexIdle) {
+				register.Capabilities = append(register.Capabilities, codex.CodexContextCapability)
+			}
 			register.Capabilities = append(register.Capabilities, protocol.CapabilityTeamConfigV2)
 		}
 		if reflect.DeepEqual(register, last) {

@@ -58,3 +58,20 @@ func containsStr(h, n string) bool {
 	}
 	return false
 }
+
+func TestCodexTeamFragmentTagsArePrivateOnlyForDeveloperItems(t *testing.T) {
+	for _, tc := range []struct {
+		role, tag string
+		private   bool
+	}{
+		{"developer", CodexTeamFragmentTagPrefix + "000007", true},
+		{"user", CodexTeamFragmentTagPrefix + "000007", false},
+		{"developer", CodexTeamFragmentTagPrefix + "000000", false},
+		{"developer", CodexTeamFragmentTagPrefix + "abc001", false},
+	} {
+		raw, _ := json.Marshal(map[string]string{"type": "text", "role": tc.role, "tag": tc.tag})
+		if IsCodexContextItem(raw) != tc.private {
+			t.Fatalf("incorrect native history projection for %s %s", tc.role, tc.tag)
+		}
+	}
+}

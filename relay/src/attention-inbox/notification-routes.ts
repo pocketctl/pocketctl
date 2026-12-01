@@ -1,3 +1,4 @@
+import { personalTeamBindingSQL } from '../team/personal-session-binding.js'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type pg from 'pg'
 import { AttentionNotificationRepository } from './notification-repository.js'
@@ -99,7 +100,8 @@ export function registerAttentionNotificationRoutes(
     if (!sessionId || sessionId.length > 64) return error(reply, 404, 'session_not_found')
     const result = await deps.pool.query(`SELECT s.session_id,s.daemon_id,s.agent_type,s.cwd,s.title,s.source,s.status,
       s.created_at,s.updated_at,s.last_activity_at,s.model,s.pinned,s.archived_at,s.control_mode,s.capabilities,
-      s.codex_home_id,s.codex_home_label,s.parent_session_id,s.root_session_id,s.is_subagent
+      s.codex_home_id,s.codex_home_label,s.parent_session_id,s.root_session_id,s.is_subagent,
+      ${personalTeamBindingSQL} AS team_binding
       FROM sessions s JOIN daemons d ON d.daemon_id=s.daemon_id
       WHERE s.session_id=$1 AND s.user_id=$2 AND d.user_id=$2
         AND s.content_state NOT IN ('deleting','deleted')

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
+	"github.com/pocketctl/pocketctl/internal/approval"
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 )
 
@@ -26,6 +28,12 @@ func TestCollaborationClaudeRegistersBeforePrintAndPreservesHiddenContext(t *tes
 		t.Fatal(err)
 	}
 	sm.SetCwdPolicy(policy)
+	sm.SetApprovalServer(approval.NewServer(filepath.Join(t.TempDir(), "approval.sock"), nil), "/fixture/pocketctl")
+	enabled := true
+	if err := config.SaveTaskTools(adapter.AgentClaude, &enabled); err != nil {
+		t.Fatal(err)
+	}
+	const userSettings = "{ \"env\": {\"PROJECT_FLAG\": \"user\"} }\n"
 	starter := newRecordingResumeStarter()
 	sm.setResumeStarter(starter.call)
 	defer starter.finishAll()
@@ -41,6 +49,16 @@ func TestCollaborationClaudeRegistersBeforePrintAndPreservesHiddenContext(t *tes
 			}
 			if sm.sessions[id].PTY != nil {
 				t.Fatal("Team receiver opened an interactive startup terminal")
+			}
+			dir := filepath.Join(sm.sessions[id].Cwd, ".claude")
+			if _, err := os.Stat(filepath.Join(dir, "settings.local.json")); !os.IsNotExist(err) {
+				t.Error("creating the Team session wrote project settings")
+			}
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "settings.local.json"), []byte(userSettings), 0600); err != nil {
+				t.Fatal(err)
 			}
 			registered = true
 			return nil
@@ -91,6 +109,12 @@ func TestCollaborationClaudeRegistersBeforePrintAndPreservesHiddenContext(t *tes
 		t.Fatal("continuation must carry only the current Call's frozen context")
 	}
 	for _, spec := range specs {
+		if len(spec.Args) < 2 || spec.Args[0] != "--settings" || !strings.Contains(spec.Args[1], approval.HookMarker) || !strings.Contains(spec.Args[1], "CLAUDE_CODE_ENABLE_TODO_TOOLS") {
+			t.Errorf("per-process approval hook or task-tools setting missing")
+		}
+		if data, err := os.ReadFile(filepath.Join(spec.Dir, ".claude/settings.local.json")); err != nil || string(data) != userSettings {
+			t.Errorf("print session changed project settings: %q, %v", data, err)
+		}
 		if !strings.Contains(strings.Join(spec.Args, " "), "--system-prompt-snapshot off") {
 			t.Fatal("Team Call must refresh frozen context on both first launch and resume")
 		}

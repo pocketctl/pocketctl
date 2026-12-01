@@ -320,7 +320,7 @@ suite('independent durable ingress retention', () => {
     const daemonId = `gc-team-daemon-${user}`
     const nativeSessionId = `gc-native-${user}`
     await pool.query(`INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
-      VALUES($2,'local','[{"type":"codex","manageable":true}]','online',$1,'["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`,[user,daemonId])
+      VALUES($2,'local','[{"type":"codex","manageable":true}]','online',$1,'["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`,[user,daemonId])
     const offer=await teams.addAgentOffer({teamId:team.team.id,actorUserId:user,daemonId,provider:'codex',runtimeProfileId:null,expectedRevision:1,requestId:'gc-offer'})
     const sessions=new TeamSessionService(pool)
     const shared=await sessions.createSession({teamId:team.team.id,actorUserId:user,title:'GC session',taskId:null,offerIds:[offer.id],requestId:'gc-session'})

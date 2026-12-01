@@ -4,6 +4,7 @@ import type { FastifyInstance } from 'fastify'
 
 import type { TeamCollaborationConfig } from './config.js'
 import { TeamRepositoryError } from './repository.js'
+import { TeamAssignmentMaterialError } from './memory-context-bridge.js'
 import type { TeamSessionService } from './session-service.js'
 import type { TeamContextService } from './context-service.js'
 import type { TeamContextReference, TeamMessageTargetMode, TeamProvider, TeamSessionState } from './types.js'
@@ -24,6 +25,12 @@ function fail(reply: Reply, status: number, code: string, message: string, retry
   return { error: { code, message, retryable, ...(currentRevision === undefined ? {} : { current_revision: currentRevision }) } }
 }
 function mapError(error: unknown, reply: Reply) {
+  if (error instanceof TeamAssignmentMaterialError) {
+    const retryable = error.reason === 'verification_unavailable'
+    reply.code(retryable ? 503 : 409)
+    return {error: {code: error.code, message: error.message, retryable, reason: error.reason,
+      affected_item_ids: error.affectedItemIds, affected_materials: error.affectedMaterials}}
+  }
   if (!(error instanceof TeamRepositoryError)) throw error
   const status = error.code === 'invalid_request' ? 400 : error.code === 'team_feature_disabled' ? 503 : error.code === 'reviewer_required' ? 403 : error.code === 'team_access_denied' ? 403
     : error.code === 'team_not_found' ? 404

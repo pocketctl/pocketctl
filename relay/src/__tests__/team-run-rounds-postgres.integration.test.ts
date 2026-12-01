@@ -15,7 +15,7 @@ import {teamV2DatabaseEnabled,teamV2Pool,humanTeamFixture} from './fixtures/team
   for(let n=0;n<2;n++){
    const daemon=`round-d-${f.key}-${n}`,offer=`round-o-${f.key}-${n}`;offers.push(offer)
    const cap={schema_version:2,revision:'round-cap',models:[{id:'model',reasoning_efforts:[]}],permission_profiles:['request_approval','read_only'],default_config:{model:'model',reasoning_effort:null,permission_profile:'request_approval'},runtime_switch:'recreate',read_only:true}
-   await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'round','online',$2,$3::jsonb,'["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_collaboration_config_v2"]')`,[daemon,f.users[n],JSON.stringify([{type:'codex',manageable:true,team_config:cap}])])
+   await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'round','online',$2,$3::jsonb,'["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_collaboration_config_v2"]')`,[daemon,f.users[n],JSON.stringify([{type:'codex',manageable:true,team_config:cap}])])
    await pool.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')`,[offer,f.teamId,f.users[n],daemon])
    await f.service.changeBinding({sessionId:f.session.id,actorUserId:f.users[0],offerId:offer,active:true,expectedRevision:n+1,requestId:`bind-${n}`})
   }

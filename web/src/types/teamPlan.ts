@@ -18,7 +18,15 @@ export interface TaskPlanSnapshot {
  task_id:string;revision:number;state:string;writes_enabled:boolean;
  plan:{revision:number;team_session_id?:string;context_version:number;spec_revision:number;steps:TaskPlanStep[]}|null
 }
+export interface CodeAttemptWorkspace {
+ daemon_id:string
+ lease_generation:string
+ result_unknown:boolean
+ last_receipt:null|{phase:'prepared'|'prepare_failed'|'completed'|'failed';at:string}
+ conflict:null|{paths:Array<{path:string;attribution:'single'|'ambiguous'|'unknown';inputs:Array<{step_id:string;attempt_id:string;submission_id:string}>}>;truncated:boolean}
+}
 export interface TaskStepAttempt {
+ code_workspace?:CodeAttemptWorkspace|null
  attempt_id:string;step_id:string;plan_revision:number;attempt_no:number;state:string;call_id:string|null;call_state:string|null;
  input_source_count:number;input_hash:string;spec_revision:number|null;delivery_revision:number|null;latest_submission_id:string|null;latest_decision?:string|null
 }
@@ -91,5 +99,5 @@ export function validTaskPlanDraft(value:unknown):value is TaskPlanDraft {
 export interface TaskPlanEditingOptions {
  task_id:string;can_edit:boolean;revision:number;spec_revision:number;started_step_ids:string[];locked_session_id:string|null;
  reviewers:Array<{user_id:number}>;offers:Array<{offer_id:string;provider:string;owner_user_id:number}>;
- sessions:Array<{team_session_id:string;title:string;current_context_version:number;offer_ids:string[]}>
+ sessions:Array<{team_session_id:string;title:string;current_context_version:number;offer_ids:string[];code_workspaces_by_offer?:Record<string,import('./team').TeamCodeScope[]>}>
 }

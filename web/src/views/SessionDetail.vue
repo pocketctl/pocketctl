@@ -266,7 +266,7 @@
           </button>
           <div v-if="(currentPlan || fileChangeMessages.length) && !focusedSubAgentId" class="toolbar-overflow-separator"></div>
           <button type="button" class="toolbar-overflow-item" data-toolbar-action="copy-id" role="menuitem" @click="copySessionId"><span>{{ copied ? t('common.copied') : t('session.actions.copy_id') }}</span><code>{{ sessionId?.slice(0, 8) }}</code></button>
-          <button v-if="!archivedView && !currentSession?.archived_at && !focusedSubAgentId && !isReadOnlyObserverSession" type="button" class="toolbar-overflow-item" data-toolbar-action="resume" role="menuitem" @click="copyResumeCmd"><span>{{ resumeCopied ? t('session.actions.resume_toast') : t('session.actions.resume') }}</span><code>resume</code></button>
+          <button v-if="!archivedView && !currentSession?.archived_at && !focusedSubAgentId && !isReadOnlyObserverSession && !personalTeamBinding" type="button" class="toolbar-overflow-item" data-toolbar-action="resume" role="menuitem" @click="copyResumeCmd"><span>{{ resumeCopied ? t('session.actions.resume_toast') : t('session.actions.resume') }}</span><code>resume</code></button>
         </div>
       </div>
 
@@ -289,14 +289,14 @@
         @touchstart.passive="onHistoryTouchStart"
         @touchend.passive="onHistoryTouchEnd"
       >
-        <button v-if="returnTeamSessionID && returnTeamID" type="button" class="banner banner-info team-return-banner" @click="returnToTeamSession"> {{ t('workspace.return_shared_session') }} </button>
+        <button v-if="returnTeamSessionID && returnTeamID && !personalTeamBinding" type="button" class="banner banner-info team-return-banner" @click="returnToTeamSession"> {{ t('workspace.return_shared_session') }} </button>
         <div v-if="!isComposerVisible" class="messages-bottom-spacer" aria-hidden="true"></div>
         <!-- Exit Banner -->
         <div v-if="status === 'exited'" class="banner banner-info" style="flex-shrink:0;">
           <svg class="banner-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
           <span>{{ t('session.exited_banner') }}</span>
           <span v-if="exitReason" style="margin-left:4px;">· {{ exitReasonLabel(exitReason) }}</span>
-          <button v-if="isDaemonOnline && !isReadOnlyObserverSession" class="btn btn-accent" style="margin-left:auto;padding:4px 12px;font-size:12px;" @click="focusResumeInput">Resume</button>
+          <button v-if="isDaemonOnline && !isReadOnlyObserverSession && !personalTeamBinding" class="btn btn-accent" style="margin-left:auto;padding:4px 12px;font-size:12px;" @click="focusResumeInput">Resume</button>
         </div>
 
         <!-- Disconnected Banner -->
@@ -308,7 +308,7 @@
         <div v-if="sendError || interruptPendingDraft" class="banner banner-warning" style="flex-shrink:0;">
           <svg class="banner-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
           <span>{{ sendFailureKey ? t(sendFailureKey) : t('session.send_failed') }}</span>
-          <button v-if="interruptPendingDraft" type="button" class="interrupt-pending-retry" @click="restoreInterruptPendingDraft">{{ t('common.retry') }}</button>
+          <button v-if="interruptPendingDraft && !personalTeamBinding" type="button" class="interrupt-pending-retry" @click="restoreInterruptPendingDraft">{{ t('common.retry') }}</button>
         </div>
 
         <div v-if="Object.keys(recoveredReceipts).length" class="mobile-history-feedback" role="status">
@@ -588,7 +588,11 @@
         <InvocationDialog :value="invocationDialog" @close="invocationDialog=null" @choose="chooseInvocation" />
         <div v-if="invocationError" class="invocation-hint" role="status">{{ invocationError }} <button v-if="invocationErrorCode !== 'invocations_unsupported'" @click="requestInvocations"> {{ t('memory.git.refresh') }} </button></div>
         <div v-if="invocationSelection" class="invocation-hint">/{{ invocationSelection.name }} · {{ invocationSelection.display_path || invocationSelection.source }} <button :aria-label="t('workspace.clear_selection')" @click="invocationSelection=null">×</button></div>
-        <template v-if="isComposerVisible">
+        <div v-if="personalTeamBinding && !focusedSubAgentId" class="team-bound-notice">
+          <span role="status">{{ t(personalTeamBinding.state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active') }}</span>
+          <a v-if="boundTeamRoute" :href="router.resolve(boundTeamRoute).href" @click.prevent="openBoundTeam">{{ t('session.open_team_conversation') }}</a>
+        </div>
+        <template v-else-if="isComposerVisible">
           <div class="chat-input-container" :class="{ focused: isInputFocused, 'composer-pending': composerAccess === 'pending' }" @transitionend.self="handleComposerTransitionEnd">
             <!-- Slash command popover -->
             <CommandPopover
@@ -921,6 +925,53 @@ function returnToTeamSession(): void {
   void router.push({ name: 'team-session', params: { teamId: returnTeamID.value, id: returnTeamSessionID.value }, query: { from_native: '1' } })
 }
 const sessionScope = computed<SessionScope>(() => ({ type: 'personal' }))
+type PersonalTeamBinding = {
+  state: 'active' | 'paused' | 'restricted'
+  target: { team_id: string; team_session_id: string } | null
+}
+const personalTeamBinding = ref<PersonalTeamBinding | null>(null)
+const boundTeamRoute = computed(() => {
+  const binding = personalTeamBinding.value
+  if (!binding?.target || binding.state === 'restricted') return null
+  return { name: 'team-session', params: { teamId: binding.target.team_id, id: binding.target.team_session_id } }
+})
+let bindingGeneration = 0
+let pendingSummary: { id: string; generation: number; promise: ReturnType<typeof getSessionSummary> } | null = null
+function readPersonalSessionSummary(id: string) {
+  if (pendingSummary?.id === id && pendingSummary.generation === bindingGeneration) return pendingSummary.promise
+  const promise = getSessionSummary(id).finally(() => {
+    if (pendingSummary?.promise === promise) pendingSummary = null
+  })
+  pendingSummary = { id, generation: bindingGeneration, promise }
+  return promise
+}
+async function refreshTeamBinding(): Promise<boolean> {
+  const id = sessionId.value
+  if (id === 'default' || id.startsWith('pending-')) return false
+  const generation = bindingGeneration
+  try {
+    const summary = await readPersonalSessionSummary(id)
+    if (generation !== bindingGeneration || sessionId.value !== id || summary?.session_id !== id) return false
+    // Legacy summaries and WebSocket history are not evidence of an unbind.
+    if (!Object.prototype.hasOwnProperty.call(summary, 'team_binding')) return false
+    personalTeamBinding.value = summary.team_binding
+    return true
+  } catch {
+    if (generation === bindingGeneration && personalTeamBinding.value) personalTeamBinding.value = { state: 'restricted', target: null }
+    return false
+  }
+}
+function handleTeamBindingRejection() {
+  bindingGeneration++
+  personalTeamBinding.value = { state: 'restricted', target: null }
+  void refreshTeamBinding()
+}
+async function openBoundTeam() {
+  const route = boundTeamRoute.value
+  if (!route || !await refreshTeamBinding()) return
+  const current = boundTeamRoute.value
+  if (current?.params.teamId === route.params.teamId && current.params.id === route.params.id) void router.push(current)
+}
 const browseScope = ref<SessionScope>({type:'personal'})
 const browseTeams = ref<TeamSummary[]>([])
 const teamAccess = useTeamAccess()
@@ -1101,6 +1152,7 @@ const freshSessionIds = ref(new Set<string>())
 const freshHostIds = ref(new Set<string>())
 let controlGeneration = 0
 function invalidateConnectionFacts() {
+  bindingGeneration++
   pendingControl.value.clear()
   controlGeneration++
   freshSessionIds.value = new Set()
@@ -2322,7 +2374,7 @@ watch(
   { immediate: true },
 )
 const composerAccess = computed(() => {
-  if (accessDenied.value || cachePrivacyBlocked.value || focusedSubAgentId.value) return 'readonly'
+  if (personalTeamBinding.value || accessDenied.value || cachePrivacyBlocked.value || focusedSubAgentId.value) return 'readonly'
   const access = sessionComposerAccess(currentSession.value)
   if (access !== 'pending') return access
   const early = pendingControl.value.get(sessionId.value)
@@ -3546,6 +3598,7 @@ function showSendFailure(key = '') {
 
 function userMessageFailureKey(reason: string) {
   if (reason === 'session_identity_unavailable') return 'session.recovery_failed'
+  if (reason === 'collaboration_session_requires_team_dispatch') return 'session.team_dispatch_required'
   if (reason === 'observer_read_only') return 'session.control_restricted'
   if (reason === 'execution_failed') return 'session.execution_failed'
   return ''
@@ -3605,7 +3658,10 @@ function rejectLocalSend(local: LocalSend, reason: string, showFeedback: boolean
   forgetStoredReceipt(message.__msg_id)
   message.deliveryStatus = 'failed'
   message.deliveryReason = reason
-  if (showFeedback && local.session === sessionId.value) showSendFailure(userMessageFailureKey(reason))
+  if (showFeedback && local.session === sessionId.value) {
+    if (reason === 'collaboration_session_requires_team_dispatch') handleTeamBindingRejection()
+    showSendFailure(userMessageFailureKey(reason))
+  }
 }
 
 function applySendReceipt(event: any, historical = false) {
@@ -4790,6 +4846,8 @@ onMounted(() => {
 	if (archivedView.value) void openArchived()
 	void refreshProjects()
   void hydrateNavigationPreview()
+  window.addEventListener('focus', refreshTeamBinding)
+  cleanups.push(() => window.removeEventListener('focus', refreshTeamBinding))
   document.addEventListener('visibilitychange', saveReadingPositionOnHide)
   cleanups.push(() => document.removeEventListener('visibilitychange', saveReadingPositionOnHide))
   cleanups.push(personalReadCache.onInvalidate(() => {
@@ -4822,6 +4880,7 @@ onMounted(() => {
 	cleanups.push(onEvent('session_created', () => { void refreshProjects() }))
 	cleanups.push(onEvent('connection_restored', () => {
     invalidateConnectionFacts()
+    void refreshTeamBinding()
     rememberRecentView()
 		void refreshProjects()
 		send({ type: 'list_sessions' })
@@ -4858,7 +4917,7 @@ onMounted(() => {
     void personalReadCache.write('sessions', navigationSessions(allSessions.value))
     if (!accessDenied.value && sessionId.value !== 'default' && !allSessions.value.some((s:any) => s.session_id === sessionId.value)) {
       const requested = sessionId.value, generation = controlGeneration, context = loadKey.value
-      void getSessionSummary(requested).then(summary => {
+      void readPersonalSessionSummary(requested).then(summary => {
         if (context !== loadKey.value || generation !== controlGeneration || accessDenied.value || cachePrivacyBlocked.value) return
         if (sessionId.value === summary.session_id && !allSessions.value.some((s:any) => s.session_id === summary.session_id)) {
           allSessions.value.push(mergePendingControl(summary))
@@ -5188,7 +5247,7 @@ onMounted(() => {
     if (id && finishNativeCommand(id, msg.reason || '调用被拒绝')) return
     const local = localSendForEvent(msg)
     if (!local) return
-    if (msg.reason === 'timeout' || !msg.msg_id) markSendUnconfirmed(local.message.__msg_id)
+    if (msg.reason === 'timeout' || (!msg.msg_id && msg.reason !== 'collaboration_session_requires_team_dispatch')) markSendUnconfirmed(local.message.__msg_id)
     else rejectLocalSend(local, msg.reason || '', true)
   }))
   cleanups.push(onEvent('user_message_receipt', (msg: any) => {
@@ -5391,6 +5450,10 @@ onMounted(() => {
   }))
 
   cleanups.push(onEvent('error', (msg: any) => {
+    if (msg.session_id === sessionId.value && msg.code === 'collaboration_session_requires_team_dispatch') {
+      handleTeamBindingRejection()
+      showSendFailure('session.team_dispatch_required')
+    }
     if (msg.session_id && msg.session_id !== sessionId.value) return
     if (cacheReadDenied(msg.code || msg.error)) {
       if (msg.session_id === sessionId.value && (!msg.operation || ['replay', 'get_session_meta'].includes(msg.operation))) denySessionAccess()
@@ -5515,8 +5578,11 @@ onMounted(() => {
   void refreshSessionDocuments()
 })
 
-watch(sessionId, id => {
+watch([sessionId, () => user.value?.id], ([id]) => {
+  bindingGeneration++
+  personalTeamBinding.value = null
   if (id && id !== 'default' && !id.startsWith('pending-')) {
+    void refreshTeamBinding()
     void markSessionSeen(id).then(() => {
       const session = allSessions.value.find((s:any) => s.session_id === id)
       if (session) session.new_badge_pending = false
@@ -5532,6 +5598,8 @@ function onPinned(sessionId: string, pinned: boolean) {
 }
 
 function denySessionAccess() {
+  bindingGeneration++
+  personalTeamBinding.value = null
   deniedSessions.value.add(sessionId.value)
   allSessions.value = allSessions.value.filter(row => row.session_id !== sessionId.value)
   cachedSessions.value = cachedSessions.value.filter(row => row.session_id !== sessionId.value)
@@ -5552,6 +5620,7 @@ function denySessionAccess() {
 
 function saveReadingPositionOnHide() {
   if (document.visibilityState === 'hidden') saveHistoryPreview()
+  else void refreshTeamBinding()
 }
 onBeforeUnmount(() => rememberRecentView())
 onUnmounted(() => {
@@ -6264,6 +6333,8 @@ onMounted(() => {
 </style>
 
 <style scoped>
+.team-bound-notice { pointer-events: auto; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border: 1px solid var(--border); border-radius: 12px; color: var(--fg); background: var(--surface); }
+.team-bound-notice a { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent); text-decoration: underline; }
 .message-delivery { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; text-align: end; }
 
 .session-timeline-entry { display: contents; }

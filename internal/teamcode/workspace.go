@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -24,15 +25,24 @@ const ManifestID = "team-code-manifest"
 const BundleMIME = "application/x-git-bundle"
 const maxBundle = 2 << 20
 
+var ErrUncommitted = errors.New("commit all code changes before publishing")
+var ErrOutsideGrant = errors.New("code path outside grant")
+
 type Manifest struct {
 	Scope      *protocol.TeamCodeStep `json:"scope"`
 	Repository string                 `json:"repository"`
 	Base       string                 `json:"base_sha"`
+	Prepared   string                 `json:"prepared_sha,omitempty"`
+	Inputs     []frozenRevision       `json:"code_inputs,omitempty"`
 	Head       string                 `json:"head_sha"`
 	Call       string                 `json:"source_call_id"`
 	Attempt    string                 `json:"attempt_id"`
 	SHA256     string                 `json:"bundle_sha256"`
 	Bytes      int                    `json:"bundle_bytes"`
+}
+type frozenRevision struct {
+	protocol.TeamCodeDependency
+	Head string `json:"code_revision"`
 }
 type source struct {
 	Step       string                          `json:"step_id"`
@@ -41,6 +51,7 @@ type source struct {
 	Submission string                          `json:"submission_id"`
 	Head       string                          `json:"code_revision"`
 	Code       *protocol.TeamCodeStep          `json:"code"`
+	InputHeads []string                        `json:"code_input_heads,omitempty"`
 	Artifacts  []protocol.TeamDeliveryArtifact `json:"artifacts"`
 }
 
@@ -85,8 +96,8 @@ func checkHistory(ctx context.Context, dir, base, head string, paths []string) e
 		for i := 0; i+1 < len(entries); i += 2 {
 			fields := strings.Fields(string(entries[i]))
 			name := string(entries[i+1])
-			if len(fields) != 5 || !safeTreePath(name) || !covered(paths, name) {
-				return fmt.Errorf("code path outside grant: %q", name)
+			if len(fields) != 5 || !safeTreePath(name) || paths != nil && !covered(paths, name) {
+				return fmt.Errorf("%w: %q", ErrOutsideGrant, name)
 			}
 			for _, mode := range []string{strings.TrimPrefix(fields[0], ":"), fields[1]} {
 				if mode != "000000" && mode != "100644" && mode != "100755" {
@@ -165,35 +176,91 @@ func CheckPrepared(ctx context.Context, dir, prepared, kind string) error {
 	_, e = git(ctx, dir, "merge-base", "--is-ancestor", prepared, head)
 	return e
 }
+
+// Recheck the canonical input bytes when reopening a workspace for export.
+// Files in the attempt's working tree can have been edited by the Agent.
+func frozenSources(dir, prefix string, a *protocol.CollaborationAuthorization) ([]source, error) {
+	raw, err := sessiondocument.ReadExplicitArtifact(dir, prefix+"inputs.json", 512<<10)
+	if err != nil {
+		return nil, err
+	}
+	var local struct {
+		InputHash string          `json:"input_hash"`
+		Call      string          `json:"call_id"`
+		Attempt   string          `json:"attempt_id"`
+		Inputs    json.RawMessage `json:"inputs"`
+	}
+	var sources []source
+	if json.Unmarshal(raw, &local) != nil || local.Call != a.CallID || local.Attempt != a.Delivery.AttemptID || json.Unmarshal(local.Inputs, &sources) != nil || sources == nil {
+		return nil, fmt.Errorf("code input identity mismatch")
+	}
+	c := a.Delivery.Code
+	if c.InputHash != "" {
+		if c.InputHash != local.InputHash || c.InputHash != digest(local.Inputs) || len(c.Upstream) != len(sources) {
+			return nil, fmt.Errorf("code input hash or count differs from reservation")
+		}
+		for i, ref := range c.Upstream {
+			up := sources[i]
+			if ref.StepID != up.Step || ref.AttemptID != up.Attempt || ref.SubmissionID != up.Submission {
+				return nil, fmt.Errorf("code input selection differs from reservation")
+			}
+		}
+	}
+	return sources, nil
+}
+
+// The same frozen SHAs, in plan order, yield the same integration commit on
+// the developer and on every consumer. No Agent-provided commit can become
+// the boundary that exempts inherited paths from the developer's write grant.
+func developmentBase(ctx context.Context, dir, base string, inputs []string) (string, error) {
+	head := base
+	for _, next := range inputs {
+		if !sha.MatchString(next) {
+			return "", fmt.Errorf("invalid frozen code revision")
+		}
+		if _, err := git(ctx, dir, "merge-base", "--is-ancestor", base, next); err != nil {
+			return "", fmt.Errorf("frozen input does not descend from the repository baseline")
+		}
+		if _, err := git(ctx, dir, "merge-base", "--is-ancestor", head, next); err == nil {
+			head = next
+			continue
+		}
+		if _, err := git(ctx, dir, "merge-base", "--is-ancestor", next, head); err == nil {
+			continue
+		}
+		tree, err := gitCommand(ctx, dir, "merge-tree", "--write-tree", "--name-only", head, next).Output()
+		if err != nil {
+			return "", fmt.Errorf("integrating frozen commit %s: %w: %.1024s", next, err, tree)
+		}
+		date, err := git(ctx, dir, "show", "-s", "--no-notes", "--format=%cI", next)
+		if err != nil {
+			return "", err
+		}
+		// commit-tree needs a stable timestamp and does not move HEAD.
+		stamp := strings.TrimSpace(string(date))
+		cmd := gitCommand(ctx, dir, "commit-tree", strings.TrimSpace(string(tree)), "-p", head, "-p", next, "-m", "Integrate frozen Team development inputs")
+		cmd.Env = append(cmd.Env, "GIT_AUTHOR_DATE="+stamp, "GIT_COMMITTER_DATE="+stamp)
+		merged, err := cmd.Output()
+		if err != nil {
+			return "", fmt.Errorf("creating frozen integration commit: %w", err)
+		}
+		head = strings.TrimSpace(string(merged))
+	}
+	return head, nil
+}
+
 func Prepare(ctx context.Context, dir, repo string, a *protocol.CollaborationAuthorization) error {
 	c := a.Delivery.Code
+	if len(c.Paths) == 0 {
+		return fmt.Errorf("missing code write grant")
+	}
 	if rel, e := filepath.Rel(repo, dir); e != nil || !filepath.IsAbs(dir) || rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("configure a daemon workspace root outside the granted repository")
 	}
 	prefix := ".pocketctl-inputs/" + digest([]byte(a.CallID)) + "/"
-	raw, err := sessiondocument.ReadExplicitArtifact(dir, prefix+"inputs.json", 512<<10)
+	sources, err := frozenSources(dir, prefix, a)
 	if err != nil {
 		return err
-	}
-	var local struct {
-		InputHash string   `json:"input_hash"`
-		Call      string   `json:"call_id"`
-		Attempt   string   `json:"attempt_id"`
-		Sources   []source `json:"inputs"`
-	}
-	if json.Unmarshal(raw, &local) != nil || local.Call != a.CallID || local.Attempt != a.Delivery.AttemptID || local.Sources == nil {
-		return fmt.Errorf("code input identity mismatch")
-	}
-	if c.InputHash != "" {
-		if c.InputHash != local.InputHash || len(c.Upstream) != len(local.Sources) {
-			return fmt.Errorf("code input hash or count differs from reservation")
-		}
-		for i, ref := range c.Upstream {
-			up := local.Sources[i]
-			if ref.StepID != up.Step || ref.AttemptID != up.Attempt || ref.SubmissionID != up.Submission {
-				return fmt.Errorf("code input selection differs from reservation")
-			}
-		}
 	}
 	if _, e := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(e, os.ErrNotExist) {
 		return fmt.Errorf("code attempt already initialized")
@@ -207,10 +274,10 @@ func Prepare(ctx context.Context, dir, repo string, a *protocol.CollaborationAut
 	if _, err = git(ctx, dir, "checkout", "--detach", c.BaseSHA); err != nil {
 		return err
 	}
-	if c.Kind == "develop" {
+	if c.Kind == "develop" && len(sources) == 0 {
 		return nil
 	}
-	if len(local.Sources) == 0 || c.Kind == "verify" && len(local.Sources) != 1 {
+	if len(sources) == 0 || c.Kind == "verify" && len(sources) != 1 {
 		return fmt.Errorf("code step input count invalid")
 	}
 	temp, err := os.MkdirTemp("", "pocketctl-code-import-")
@@ -218,8 +285,12 @@ func Prepare(ctx context.Context, dir, repo string, a *protocol.CollaborationAut
 		return err
 	}
 	defer os.RemoveAll(temp)
-	for _, s := range local.Sources {
-		if s.Code == nil || s.Code.Repository != c.Repository || s.Code.BaseSHA != c.BaseSHA || !sha.MatchString(s.Head) {
+	var inputHeads []string
+	for index, s := range sources {
+		if c.Kind == "develop" && s.Code == nil {
+			continue // Non-code dependencies remain available as materialized files.
+		}
+		if s.Code == nil || s.Code.Repository != c.Repository || s.Code.BaseSHA != c.BaseSHA || len(s.Code.Paths) == 0 || !sha.MatchString(s.Head) {
 			return fmt.Errorf("upstream repository or baseline mismatch")
 		}
 		read := func(id string) ([]byte, error) {
@@ -244,7 +315,7 @@ func Prepare(ctx context.Context, dir, repo string, a *protocol.CollaborationAut
 			return e
 		}
 		var m Manifest
-		if json.Unmarshal(info, &m) != nil || m.Scope == nil || m.Scope.GrantRevision != s.Code.GrantRevision || m.Scope.Repository != s.Code.Repository || m.Repository != c.Repository || m.Base != c.BaseSHA || m.Head != s.Head || m.Attempt != s.Attempt || m.Call != s.Call || m.Bytes != len(bundle) || m.SHA256 != digest(bundle) {
+		if json.Unmarshal(info, &m) != nil || m.Scope == nil || m.Scope.GrantRevision != s.Code.GrantRevision || m.Scope.Repository != s.Code.Repository || m.Scope.BaseSHA != s.Code.BaseSHA || m.Scope.Kind != s.Code.Kind || !slices.Equal(m.Scope.Paths, s.Code.Paths) || !slices.Equal(m.Scope.Tools, s.Code.Tools) || m.Repository != c.Repository || m.Base != c.BaseSHA || m.Head != s.Head || m.Attempt != s.Attempt || m.Call != s.Call || m.Bytes != len(bundle) || m.SHA256 != digest(bundle) {
 			return fmt.Errorf("invalid upstream Git manifest")
 		}
 		file := filepath.Join(temp, "upstream.bundle")
@@ -261,8 +332,45 @@ func Prepare(ctx context.Context, dir, repo string, a *protocol.CollaborationAut
 		if _, e = git(ctx, dir, "fetch", "--no-tags", "--no-recurse-submodules", file, "HEAD"); e != nil {
 			return e
 		}
-		if e = checkHistory(ctx, dir, c.BaseSHA, s.Head, s.Code.Paths); e != nil {
+		writeBase := c.BaseSHA
+		if len(s.InputHeads) > 0 {
+			if s.Code.Kind != "develop" {
+				return fmt.Errorf("invalid inherited development revisions")
+			}
+			for _, parent := range s.InputHeads {
+				if !sha.MatchString(parent) {
+					return fmt.Errorf("invalid frozen parent revision")
+				}
+				if _, e = git(ctx, dir, "merge-base", "--is-ancestor", parent, s.Head); e != nil {
+					return fmt.Errorf("upstream submission is missing frozen commit %s", parent)
+				}
+			}
+		}
+		if m.Prepared != "" {
+			if len(s.InputHeads) == 0 || len(m.Inputs) != len(s.InputHeads) {
+				return fmt.Errorf("upstream development inputs differ from frozen inputs")
+			}
+			for i, input := range m.Inputs {
+				if input.Head != s.InputHeads[i] {
+					return fmt.Errorf("upstream development input revision differs from reservation")
+				}
+			}
+			writeBase, e = developmentBase(ctx, dir, c.BaseSHA, s.InputHeads)
+			if e != nil || writeBase != m.Prepared || writeBase == s.Head {
+				return fmt.Errorf("upstream development base does not match frozen inputs")
+			}
+			// Inherited paths may be read across write grants, but every
+			// introduced tree entry must still be safe to check out.
+			if e = checkHistory(ctx, dir, c.BaseSHA, writeBase, nil); e != nil {
+				return e
+			}
+		}
+		if e = checkHistory(ctx, dir, writeBase, s.Head, s.Code.Paths); e != nil {
 			return e
+		}
+		if c.Kind == "develop" {
+			inputHeads = append(inputHeads, s.Head)
+			continue
 		}
 		if e = checkHistory(ctx, dir, c.BaseSHA, s.Head, c.Paths); e != nil {
 			return fmt.Errorf("upstream changes exceed this machine's grant: %w", e)
@@ -273,9 +381,21 @@ func Prepare(ctx context.Context, dir, repo string, a *protocol.CollaborationAut
 			_, e = git(ctx, dir, "merge", "--no-ff", "--no-edit", s.Head)
 		}
 		if e != nil {
-			paths, _ := git(ctx, dir, "diff", "--name-only", "--diff-filter=U")
-			return fmt.Errorf("integrating submission %s: %w; conflicts: %.1024s", s.Submission, e, paths)
+			if c.Kind == "merge" {
+				if conflict := readMergeConflict(ctx, dir, c, sources[:index+1]); conflict != nil {
+					return conflict
+				}
+			}
+			return fmt.Errorf("integrating submission %s: %w", s.Submission, e)
 		}
+	}
+	if c.Kind == "develop" && len(inputHeads) > 0 {
+		prepared, err := developmentBase(ctx, dir, c.BaseSHA, inputHeads)
+		if err != nil {
+			return err
+		}
+		_, err = git(ctx, dir, "checkout", "--detach", prepared)
+		return err
 	}
 	return nil
 }
@@ -285,19 +405,46 @@ func Export(ctx context.Context, dir string, a *protocol.CollaborationAuthorizat
 		return m, nil, e
 	}
 	c := a.Delivery.Code
+	if len(c.Paths) == 0 {
+		return m, nil, fmt.Errorf("missing code write grant")
+	}
 	state, e := git(ctx, dir, "status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude).pocketctl-inputs", ":(exclude).pocketctl-deliveries")
-	if e != nil || len(state) != 0 {
-		return m, nil, fmt.Errorf("commit all code changes before publishing")
+	if e != nil {
+		return m, nil, e
+	}
+	if len(state) != 0 {
+		return m, nil, ErrUncommitted
 	}
 	head, e := git(ctx, dir, "rev-parse", "HEAD")
 	if e != nil {
 		return m, nil, e
 	}
 	rev := strings.TrimSpace(string(head))
-	if e = checkHistory(ctx, dir, c.BaseSHA, rev, c.Paths); e != nil {
+	writeBase := c.BaseSHA
+	var codeInputs []frozenRevision
+	if c.Kind == "develop" && len(c.Upstream) > 0 {
+		sources, err := frozenSources(dir, ".pocketctl-inputs/"+digest([]byte(a.CallID))+"/", a)
+		if err != nil {
+			return m, nil, err
+		}
+		var heads []string
+		for _, s := range sources {
+			if s.Code != nil {
+				heads = append(heads, s.Head)
+				codeInputs = append(codeInputs, frozenRevision{protocol.TeamCodeDependency{StepID: s.Step, AttemptID: s.Attempt, SubmissionID: s.Submission}, s.Head})
+			}
+		}
+		if len(heads) > 0 {
+			writeBase, err = developmentBase(ctx, dir, c.BaseSHA, heads)
+			if err != nil {
+				return m, nil, err
+			}
+		}
+	}
+	if e = checkHistory(ctx, dir, writeBase, rev, c.Paths); e != nil {
 		return m, nil, e
 	}
-	if rev == c.BaseSHA {
+	if rev == writeBase {
 		return m, nil, fmt.Errorf("code attempt has no changes to deliver")
 	}
 	tmp, e := os.MkdirTemp("", "pocketctl-code-export-")
@@ -337,5 +484,8 @@ func Export(ctx context.Context, dir string, a *protocol.CollaborationAuthorizat
 		return m, nil, fmt.Errorf("code head changed during export")
 	}
 	m = Manifest{Scope: c, Repository: c.Repository, Base: c.BaseSHA, Head: rev, Call: a.CallID, Attempt: a.Delivery.AttemptID, SHA256: digest(b), Bytes: len(b)}
+	if len(codeInputs) > 0 {
+		m.Prepared, m.Inputs = writeBase, codeInputs
+	}
 	return m, b, nil
 }

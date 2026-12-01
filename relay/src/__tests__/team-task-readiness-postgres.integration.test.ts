@@ -24,7 +24,7 @@ const enabled=process.env.RUN_POSTGRES_INTEGRATION==='1'&&Boolean(process.env.TE
   const sessions=new TeamSessionService(pool,{},undefined,undefined,id=>id===f.teamId)
   const daemon=`readiness-d-${randomUUID()}`,offer=`readiness-o-${randomUUID()}`
   await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'readiness-test','online',$2,
-    '[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1"]')`,[daemon,actor])
+    '[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_task_delivery_v1"]')`,[daemon,actor])
   await pool.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')`,[offer,f.teamId,actor,daemon])
   const session=await sessions.getSession(f.session.id,actor)
   await sessions.changeBinding({sessionId:session.id,actorUserId:actor,offerId:offer,active:true,expectedRevision:session.revision,requestId:'bind'})

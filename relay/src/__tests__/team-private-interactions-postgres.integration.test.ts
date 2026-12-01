@@ -23,7 +23,7 @@ import {teamV2DatabaseEnabled,teamV2Pool,humanTeamFixture} from './fixtures/team
  })
  test('links the same native request, excludes nonowners and closes Team access after removal',async()=>{
   const f=await humanTeamFixture(pool),owner=f.users[1],daemon=`d-${f.key}`,offer=`o-${f.key}`,item=randomUUID(),native=`n-${f.key}`
-  await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'private','online',$2,'[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`,[daemon,owner])
+  await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'private','online',$2,'[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`,[daemon,owner])
   await pool.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')`,[offer,f.teamId,owner,daemon])
   const session=await f.service.changeBinding({sessionId:f.session.id,actorUserId:f.users[0],offerId:offer,active:true,expectedRevision:1,requestId:'bind'})
   const message=await f.service.appendMessage({sessionId:session.id,actorUserId:f.users[0],requestId:'dispatch',content:'public request',targetMode:'offers',targetOfferIds:[offer],referenceEventId:null})

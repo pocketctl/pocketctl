@@ -1,3 +1,4 @@
+import {supportsProviderContext} from './agent-offers.js'
 import { createHash } from 'node:crypto'
 import type pg from 'pg'
 import { requireTeamAccess } from './access.js'
@@ -45,6 +46,7 @@ export function readOnlyQuestionsEnabled(): boolean {
 }
 
 export function supportsReadOnlyQuestion(binding: {agents: unknown; provider: string; collaboration_capabilities: unknown}): boolean {
+  if (!supportsProviderContext(binding.provider, binding.collaboration_capabilities)) return false
   try {
     const cap = configCapabilities(binding.agents, binding.provider, binding.collaboration_capabilities, null)
     return cap.read_only && cap.permission_profiles.some(profile => profile === 'read_only' || profile === 'read-only')
@@ -130,6 +132,7 @@ export class TeamAgentConfigService {
   }
   async freeze(db:DB,sessionId:string,offerId:string,actor:number,mode?:import('./types.js').TeamRunMode) {
     let row=await this.binding(db,sessionId,offerId,actor,true)
+    if (!supportsProviderContext(row.provider,row.collaboration_capabilities)) throw new TeamRepositoryError('agent_unavailable','Agent cannot accept the required Team Context')
     if(process.env.TEAM_AGENT_CONFIG_V2!=='on'){if(row.requested_config || mode === 'discussion' || mode === 'review')throw new TeamRepositoryError('team_feature_disabled','Team configuration is disabled');return null}
     if (!row.requested_config && !supportsConfig(row)) {
       if (mode === 'discussion' || mode === 'review') throw new TeamRepositoryError('capability_not_supported','Agent cannot enforce read-only discussion')

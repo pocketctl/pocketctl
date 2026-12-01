@@ -2,7 +2,7 @@ import type pg from 'pg'
 
 import type { V2GrantMintResult } from '../extensions/v2-grant-service.js'
 import { TeamRepositoryError } from './repository.js'
-import type { TeamContextReference } from './types.js'
+import type { TeamContextReference, TeamErrorCode } from './types.js'
 
 export interface TeamMemoryContextSelection {
   schema_version: 1
@@ -17,7 +17,34 @@ export interface TeamMemoryContextGrantService {
     installationIds: string[]
     callerType: 'web' | 'daemon'
     services?: string[]
-  }): Promise<V2GrantMintResult>
+  }, database?: Pick<pg.PoolClient, 'query'>): Promise<V2GrantMintResult>
+}
+
+type Queryable = Pick<pg.PoolClient, 'query'>
+type AssignmentItem = { item_id: string; owner_user_id: number }
+type MaterialReason = 'source_unavailable' | 'read_access_changed' | 'verification_unavailable'
+type VerifiedGrant = Extract<V2GrantMintResult, { ok: true }>
+type MaterialStatus = 'available' | MaterialReason
+
+const messages: Record<MaterialReason, string> = {
+  source_unavailable: '部分共享材料已撤回或版本不可用，请更新材料并重新核对分工。',
+  read_access_changed: '共享材料的读取权限已变更，请核对相关分工和权限。',
+  verification_unavailable: '暂时无法验证共享材料，草稿已保留，请稍后重试。',
+}
+
+export class TeamAssignmentMaterialError extends Error {
+  readonly code = 'assignment_material_unavailable'
+  readonly affectedItemIds: string[]
+  readonly affectedMaterials: Array<{ reference_index: number; source_kind: TeamContextReference['source_kind'] }>
+
+  constructor(readonly reason: MaterialReason, items: AssignmentItem[], references: TeamContextReference[], affected: TeamContextReference[]) {
+    super(messages[reason])
+    this.affectedItemIds = items.map(item => item.item_id)
+    const affectedSet = new Set(affected)
+    this.affectedMaterials = references.flatMap((ref, reference_index) => affectedSet.has(ref)
+      && ['memory_claim','memory_evidence','wiki_section'].includes(ref.source_kind)
+      ? [{reference_index, source_kind: ref.source_kind}] : [])
+  }
 }
 
 interface SessionScopeRow {
@@ -83,7 +110,7 @@ export class TeamMemoryContextBridge {
       row.team_session_id,
       Number(row.created_by_user_id),
       Array.isArray(row.context_references) ? row.context_references : [],
-      input.receiverUserId,
+      [input.receiverUserId],
     )
   }
 
@@ -102,57 +129,92 @@ export class TeamMemoryContextBridge {
     `, [input.sessionId])
     const references = result.rows[0]?.context_references
     if (!Array.isArray(references) || memoryReferences(references).length === 0) return
-    await this.validate(input.sessionId, input.actorUserId, references, input.participantUserId)
+    await this.validate(input.sessionId, input.actorUserId, references, [input.participantUserId])
+  }
+
+  async validateAssignment(db: Queryable, input: {
+    sessionId: string
+    actorUserId: number
+    references: TeamContextReference[]
+    items: AssignmentItem[]
+    contextAuthorUserId: number
+  }): Promise<void> {
+    await this.validate(input.sessionId, input.actorUserId, input.references,
+      input.items.map(item => Number(item.owner_user_id)), {db, items: input.items, contextAuthorUserId: input.contextAuthorUserId})
   }
 
   private async validate(
     sessionId: string,
     actorUserId: number,
     references: TeamContextReference[],
-    receiverUserId?: number,
+    receivers: number[] = [],
+    assignment?: {db: Queryable; items: AssignmentItem[]; contextAuthorUserId: number},
   ): Promise<TeamMemoryContextSelection | null> {
     const selected = memoryReferences(references)
     if (selected.length === 0) return null
-    if (!this.options.enabled) {
-      throw new TeamRepositoryError('team_feature_disabled', 'Team Memory bridge is disabled')
+    const sourceVerifier = assignment?.contextAuthorUserId ?? actorUserId
+    const fail = (reason: MaterialReason, code: TeamErrorCode, message: string,
+      affected = selected, deniedUsers: number[] = []): never => {
+      if (!assignment) throw new TeamRepositoryError(code, message)
+      // A shared participant without read access blocks everyone. When only
+      // executors lost access, identify each row owned by those executors.
+      const affectedItems = deniedUsers.length && deniedUsers.every(user => user !== actorUserId && user !== sourceVerifier && receivers.includes(user))
+        ? assignment.items.filter(item => deniedUsers.includes(Number(item.owner_user_id))) : assignment.items
+      throw new TeamAssignmentMaterialError(reason, affectedItems, references, affected)
     }
-    if (selected.some(reference => !exactReference(reference))) {
-      throw new TeamRepositoryError('invalid_state', 'Memory Context references must identify an exact published version')
-    }
+    if (!this.options.enabled) return fail('verification_unavailable', 'team_feature_disabled', 'Team Memory bridge is disabled')
+    const invalid = selected.filter(reference => !exactReference(reference))
+    if (invalid.length) return fail('source_unavailable', 'invalid_state', 'Memory Context references must identify an exact published version', invalid)
 
-    const scope = await this.sessionScope(sessionId)
+    const scope = await this.sessionScope(sessionId, assignment?.db)
     if (!scope.installation_id || !scope.owner_scope_id || scope.owner_scope_kind === 'personal') {
-      throw new TeamRepositoryError('memory_grant_required', 'The Team session has no shared Memory scope')
+      return fail('read_access_changed', 'memory_grant_required', 'The Team session has no shared Memory scope')
     }
-    if (selected.some(reference => reference.installation_id !== scope.installation_id
-      || reference.owner_scope_id !== scope.owner_scope_id)) {
-      throw new TeamRepositoryError('memory_grant_required', 'Private or foreign Memory knowledge cannot enter shared Context')
-    }
+    const foreign = selected.filter(reference => reference.installation_id !== scope.installation_id
+      || reference.owner_scope_id !== scope.owner_scope_id)
+    if (foreign.length) return fail('read_access_changed', 'memory_grant_required', 'Private or foreign Memory knowledge cannot enter shared Context', foreign)
 
-    const users = new Set(scope.participant_user_ids.map(Number))
-    users.add(actorUserId)
-    if (receiverUserId !== undefined) users.add(receiverUserId)
-    let verificationGrant: Extract<V2GrantMintResult, { ok: true }> | null = null
+    const users = new Set([...scope.participant_user_ids.map(Number), actorUserId, sourceVerifier, ...receivers])
+    let verificationGrant: VerifiedGrant | undefined
+    const denied: number[] = []
     for (const userId of users) {
-      const grant = await this.grants.mint({
-        userId,
-        installationIds: [scope.installation_id],
-        // Selection checks read permission; it is not native delivery. The
-        // daemon broker separately signs its owned Session at dispatch.
-        callerType: 'web',
-        services: ['memory.context'],
-      })
-      const binding = grant.ok ? grant.bindings.find(item => item.installation_id === scope.installation_id) : null
-      if (!grant.ok || !binding?.permissions.includes('read')
-        || binding.owner_scope_id !== scope.owner_scope_id) {
-        throw new TeamRepositoryError('memory_grant_required', 'Every active participant and execution receiver must retain read access')
+      const input = {userId, installationIds: [scope.installation_id], callerType: 'web' as const, services: ['memory.context']}
+      const grant = assignment ? await this.grants.mint(input, assignment.db) : await this.grants.mint(input)
+      if (assignment && !grant.ok && grant.code === 'feature_disabled') {
+        return fail('verification_unavailable', 'memory_grant_required', 'Memory grant service unavailable')
       }
-      if (userId === actorUserId) verificationGrant = grant
+      const binding = grant.ok ? grant.bindings.find(item => item.installation_id === scope.installation_id) : null
+      if (!grant.ok || !binding?.permissions.includes('read') || binding.owner_scope_id !== scope.owner_scope_id) {
+        denied.push(userId)
+        if (!assignment) break
+      } else if (userId === sourceVerifier) verificationGrant = grant
     }
-    if (!verificationGrant) {
-      throw new TeamRepositoryError('memory_grant_required', 'Memory reference verification grant unavailable')
+    if (denied.length) return fail('read_access_changed', 'memory_grant_required', 'Every active participant and execution receiver must retain read access', selected, denied)
+    if (!verificationGrant?.providerPublicOrigin) return fail('verification_unavailable', 'memory_grant_required', 'Memory verification grant or provider unavailable')
+
+    // Bound all source checks, including diagnosis of a mixed batch, under
+    // one deadline while confirming the locked assignment revision.
+    const deadline = AbortSignal.timeout(2_000)
+    const verify = (refs: TeamContextReference[]) => this.sourceStatus(verificationGrant, scope.installation_id!, refs, deadline, Boolean(assignment))
+    let status = await verify(selected)
+    let affected = selected
+    if (assignment && status === 'source_unavailable' && selected.length > 1) {
+      // The provider returns one 404 for any missing source in a batch. Do
+      // not attribute it to current sources or send an unbounded fan-out.
+      const missing: TeamContextReference[] = []
+      for (let start = 0; start < selected.length; start += 4) {
+        const chunk = selected.slice(start, start + 4)
+        const results = await Promise.all(chunk.map(ref => verify([ref])))
+        if (results.includes('verification_unavailable')) return fail('verification_unavailable', 'invalid_state', 'Memory references could not be verified')
+        if (results.includes('read_access_changed')) return fail('read_access_changed', 'invalid_state', 'Memory references are not readable in the shared scope')
+        missing.push(...chunk.filter((_, i) => results[i] === 'source_unavailable'))
+      }
+      affected = missing
+      status = missing.length ? 'source_unavailable' : 'available'
     }
-    await this.verifyPublishedSources(verificationGrant, scope.installation_id, selected)
+    if (status === 'source_unavailable') return fail(status, 'invalid_state', 'Memory reference source is missing or no longer published', affected)
+    if (status === 'read_access_changed') return fail(status, 'invalid_state', 'Memory references are not readable in the shared scope')
+    if (status !== 'available') return fail(status, 'invalid_state', 'Memory references could not be verified')
     return {
       schema_version: 1,
       installation_id: scope.installation_id,
@@ -161,8 +223,8 @@ export class TeamMemoryContextBridge {
     }
   }
 
-  private async sessionScope(sessionId: string): Promise<SessionScopeRow> {
-    const result = await this.pool.query<SessionScopeRow>(`
+  private async sessionScope(sessionId: string, db: Queryable = this.pool): Promise<SessionScopeRow> {
+    const result = await db.query<SessionScopeRow>(`
       SELECT session.team_id,
              ARRAY(SELECT participant.user_id
                    FROM collaboration_session_participants participant
@@ -183,29 +245,34 @@ export class TeamMemoryContextBridge {
     return row
   }
 
-  private async verifyPublishedSources(
-    grant: Extract<V2GrantMintResult, { ok: true }>,
-    installationId: string,
-    references: TeamContextReference[],
-  ): Promise<void> {
-    const origin = grant.providerPublicOrigin
-    if (!origin) throw new TeamRepositoryError('memory_grant_required', 'Memory provider origin unavailable')
-    const fetchImpl = this.options.fetchImpl ?? fetch
-    let response: Response
+  private async sourceStatus(
+    grant: VerifiedGrant, installationId: string, references: TeamContextReference[], signal: AbortSignal, requireProof: boolean,
+  ): Promise<MaterialStatus> {
     try {
-      response = await fetchImpl(`${origin}/api/v1/memory/context/references/validate`, {
+      const response = await (this.options.fetchImpl ?? fetch)(`${grant.providerPublicOrigin}/api/v1/memory/context/references/validate`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ installation_id: installationId, references }),
-        signal: AbortSignal.timeout(2_000),
+        signal,
       })
+      if (response.status === 404) {
+        if (!requireProof) return 'source_unavailable'
+        const failure = await response.json() as {error?: {code?: string}}
+        return failure.error?.code === 'missing_source' ? 'source_unavailable' : 'verification_unavailable'
+      }
+      if (response.status === 403) return 'read_access_changed'
+      if (!response.ok) return 'verification_unavailable'
+      if (requireProof) {
+        const {valid, references: verified} = await response.json() as {valid?: boolean; references?: TeamContextReference[]}
+        if (valid !== true || !Array.isArray(verified) || verified.length !== references.length
+          || !references.every((ref, index) => verified[index]?.source_kind === ref.source_kind
+            && verified[index].source_id === ref.source_id && verified[index].source_version === ref.source_version)) {
+          return 'verification_unavailable'
+        }
+      }
+      return 'available'
     } catch {
-      throw new TeamRepositoryError('invalid_state', 'Memory references could not be verified')
-    }
-    if (!response.ok) {
-      throw new TeamRepositoryError('invalid_state', response.status === 404
-        ? 'Memory reference source is missing or no longer published'
-        : 'Memory references are not readable in the shared scope')
+      return 'verification_unavailable'
     }
   }
 }

@@ -30,16 +30,24 @@ type TeamConfigModel struct {
 	DefaultReasoningEffort *string  `json:"default_reasoning_effort,omitempty"`
 	ReasoningEfforts       []string `json:"reasoning_efforts"`
 }
+
+const (
+	CapabilityTeamCodexFresh = "team_codex_context_fresh_v1"
+	CapabilityTeamCodexIdle  = "team_codex_context_idle_v1"
+)
+
 type TeamConfigCapabilities struct {
-	CodeWorkspaces     []TeamCodeGrant   `json:"code_workspaces,omitempty"`
-	SchemaVersion      int               `json:"schema_version"`
-	Revision           string            `json:"revision"`
-	Models             []TeamConfigModel `json:"models"`
-	PermissionProfiles []string          `json:"permission_profiles"`
-	DefaultConfig      TeamRuntimeConfig `json:"default_config"`
-	DefaultSource      string            `json:"default_source"`
-	ReadOnly           bool              `json:"read_only"`
-	RuntimeSwitch      string            `json:"runtime_switch"`
+	// Registration publishes this provider-specific result after live schema discovery.
+	CodexContextCapability string            `json:"-"`
+	CodeWorkspaces         []TeamCodeGrant   `json:"code_workspaces,omitempty"`
+	SchemaVersion          int               `json:"schema_version"`
+	Revision               string            `json:"revision"`
+	Models                 []TeamConfigModel `json:"models"`
+	PermissionProfiles     []string          `json:"permission_profiles"`
+	DefaultConfig          TeamRuntimeConfig `json:"default_config"`
+	DefaultSource          string            `json:"default_source"`
+	ReadOnly               bool              `json:"read_only"`
+	RuntimeSwitch          string            `json:"runtime_switch"`
 }
 
 type TeamCodeScope struct {
@@ -58,6 +66,22 @@ type TeamCodeDependency struct {
 	StepID       string `json:"step_id"`
 	AttemptID    string `json:"attempt_id"`
 	SubmissionID string `json:"submission_id"`
+}
+
+// TeamCodeWorkspaceReceipt is emitted only after attempting this exact leased workspace.
+type TeamCodeWorkspaceReceipt struct {
+	AttemptID       string            `json:"attempt_id"`
+	LeaseGeneration int64             `json:"lease_generation,string"`
+	Phase           string            `json:"phase"`
+	Conflict        *TeamCodeConflict `json:"conflict,omitempty"`
+}
+type TeamCodeConflict struct {
+	Paths     []TeamCodeConflictPath `json:"paths"`
+	Truncated bool                   `json:"truncated"`
+}
+type TeamCodeConflictPath struct {
+	Path          string   `json:"path"`
+	SubmissionIDs []string `json:"submission_ids"`
 }
 type TeamCodeStep struct {
 	InputHash       string               `json:"input_hash,omitempty"`

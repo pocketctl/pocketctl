@@ -37,7 +37,7 @@ withDatabase('Context operation and Run replay acceptance (PostgreSQL)', () => {
     // Account/capability fixture; native execution is verified separately in Docker.
     await pool.query(`INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
       VALUES($1,'replay-host','[{"type":"codex","manageable":true}]','online',$2,
-        '["team_collaboration_dispatch_v1","team_collaboration_context_v1"]')`, [key, owner])
+        '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`, [key, owner])
     const offer = await teams.addAgentOffer({ teamId: team.id, actorUserId: owner, daemonId: key, provider: 'codex', runtimeProfileId: null, expectedRevision: 3, requestId: key })
     const newSession = () => sessions.createSession({ teamId: team.id, actorUserId: owner, title: 'Replay boundary', taskId: null, offerIds: [offer.id], requestId: randomUUID() })
     const session = await newSession(), contexts = new TeamContextService(pool)

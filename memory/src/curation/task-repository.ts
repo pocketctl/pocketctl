@@ -80,6 +80,19 @@ export async function loadCurrentLifecycleSources(client:Pick<pg.PoolClient,'que
  return {events,admitted:admission.events,turnId,unknown:admission.receipts.some(r=>!r.admission.allowed&&r.admission.reason==='provenance_unknown')}
 }
 
+const candidateHasFinalDecision = `EXISTS(SELECT 1 FROM memory_curation_decisions d
+  WHERE d.installation_id=c.installation_id AND d.candidate_id=c.candidate_id AND d.run_id=c.curation_run_id
+   AND d.state IN('committed','skipped') AND d.action<>'defer')`
+
+// The receipt writer, health query, and stage recovery must agree on whether
+// a current child still owns work, even when the input has mixed provenance.
+export function allLifecycleCandidatesSettled(parent:'b'|'intake') {
+ return `NOT EXISTS(SELECT 1 FROM memory_task_bundles child
+   JOIN memory_candidates c ON c.installation_id=child.installation_id AND c.bundle_id=child.bundle_id AND c.bundle_revision=child.revision
+   WHERE child.installation_id=${parent}.installation_id AND child.parent_bundle_id=${parent}.bundle_id
+    AND child.parent_revision=${parent}.revision AND NOT ${candidateHasFinalDecision})`
+}
+
 /** Called after consolidation and after each child decision in the same
  * transaction. An audit row is not success until every current candidate has
  * a terminal decision; operational/semantic work stays protected. */
@@ -88,7 +101,7 @@ export async function refreshLifecycleProcessingReceipt(client:Pick<pg.PoolClien
  if(!parent||parent.bundle_kind!=='intake'||parent.body_state!=='present')return
  const source=await loadCurrentLifecycleSources(client,input.installationId,parent)
  const state=(await client.query(`SELECT count(*)::int AS candidates,
-  count(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM memory_curation_decisions d WHERE d.installation_id=c.installation_id AND d.candidate_id=c.candidate_id AND d.state IN('committed','skipped') AND d.action<>'defer'))::int AS unresolved
+  count(*) FILTER(WHERE NOT ${candidateHasFinalDecision})::int AS unresolved
   FROM memory_candidates c JOIN memory_task_bundles b USING(installation_id,bundle_id)
   WHERE b.installation_id=$1 AND b.parent_bundle_id=$2 AND b.parent_revision=$3 AND c.bundle_revision=b.revision`,[input.installationId,input.parentBundleId,parent.revision])).rows[0]
  const enabled=(await client.query(`SELECT r.checkpoint_protocol FROM memory_curation_runs r JOIN memory_curation_policies p USING(installation_id)

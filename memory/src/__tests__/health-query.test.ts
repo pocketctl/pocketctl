@@ -8,3 +8,11 @@ test('bounds pool checkout and returns a late connection without leaking it',asy
  resolve({release,query});await new Promise(r=>setTimeout(r,0))
  expect(release).toHaveBeenCalledTimes(1);expect(query).not.toHaveBeenCalled()
 })
+
+test('lifecycle probes disable expression compilation only inside their bounded read transaction',async()=>{
+ const query=vi.fn(async()=>({rows:[]})),release=vi.fn()
+ const pool={query,connect:async()=>({query,release})}
+ await queryHealth(pool as never,'SELECT 1',{disableJit:true})
+ expect(query.mock.calls).toEqual([['BEGIN READ ONLY'],["SET LOCAL statement_timeout='3s'"],['SET LOCAL jit=off'],['SELECT 1'],['COMMIT']])
+ expect(release).toHaveBeenCalledOnce()
+})

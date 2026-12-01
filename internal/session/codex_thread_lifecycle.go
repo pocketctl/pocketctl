@@ -160,7 +160,7 @@ func (b *CodexAppServerBackend) beginThreadOperation(ctx context.Context, id str
 	current := *b
 	b.coord.mu.Lock()
 	stopped := b.coord.shuttingDown
-	privateProject := b.coord.projectCwd != "" && b.coord.startPrivateProject != nil && b.coord.runtimeCapabilities.IdleOnlyContext
+	privateProject := b.coord.privateProjectSupported(b.coord.runtimeCapabilities)
 	if !stopped && privateProject && b.coord.runtime == nil {
 		if _, err := b.coord.ensureStartedLocked(ctx, b.coord.binary, b.coord.version, b.coord.runtimeCapabilities, false); err != nil {
 			b.coord.mu.Unlock()

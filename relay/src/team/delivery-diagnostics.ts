@@ -5,7 +5,7 @@ const inputCodes = new Set([
  'input_limit_exceeded','revision_conflict',
 ])
 const localCodes = new Set([
- 'context_budget_exceeded', 'context_snapshot_unavailable',
+ 'code_merge_conflict','context_budget_exceeded', 'context_snapshot_unavailable',
  'step_input_transport_unavailable','step_input_response_invalid','step_input_manifest_invalid',
  'step_input_authorization_invalid','step_input_manifest_binding_invalid','step_task_context_binding_invalid',
  'step_input_snapshot_invalid','step_input_source_invalid','step_input_artifact_invalid',

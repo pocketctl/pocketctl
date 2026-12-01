@@ -10,7 +10,7 @@ describe('readiness independent from business aggregation',()=>{
   const app=Fastify();registerReadiness(app,{probe:async()=>{},health,compatibility:{}})
   const response=await app.inject('/ready')
   expect(response.statusCode).toBe(200)
-  expect(response.json()).toMatchObject({readiness:'ready',operational:{status:'unknown'},health_snapshot:{state:'unavailable'}})
+  expect(response.json()).toMatchObject({readiness:'ready',operational:{status:'unknown'},lifecycle:{processing_accountability:{status:'unknown'}},health_snapshot:{state:'unavailable'}})
   expect(response.body).not.toContain('private database detail')
   expect(load).toHaveBeenCalledTimes(1)
   await app.close()

@@ -70,7 +70,7 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     await pool.query(
       `INSERT INTO daemons (daemon_id, hostname, agents, status, user_id, collaboration_capabilities)
        VALUES ('dispatch-daemon', 'dispatch-host', $2::jsonb,
-               'online', $1, '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_collaboration_reconcile_v1","team_collaboration_dsh_v1"]'::jsonb)`,
+               'online', $1, '["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_collaboration_reconcile_v1","team_collaboration_dsh_v1"]'::jsonb)`,
       [ownerUserId, JSON.stringify([{ type: provider, manageable: true }])],
     )
     const offer = await teams.addAgentOffer({
@@ -158,6 +158,18 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     })
     expect(terminal?.event).toMatchObject({ kind: 'status', content: 'completed' })
     expect((await pool.query(`SELECT state FROM collaboration_calls WHERE call_id = $1`, [first!.callId])).rows[0].state).toBe('completed')
+    if (provider === 'codex') {
+      await pool.query(`UPDATE daemons SET collaboration_capabilities=(collaboration_capabilities - 'team_codex_context_idle_v1') || '["team_codex_context_fresh_v1"]'::jsonb WHERE daemon_id='dispatch-daemon'`)
+      const msg = await sessions.appendMessage({sessionId: shared.id, actorUserId: ownerUserId, requestId:'fresh-team-thread', content:'Continue on the frozen history', targetMode:'all', targetOfferIds:[], referenceEventId:null})
+      const fresh=await repository.claim(msg.call_ids[0])
+      expect(fresh).toMatchObject({nativeSessionId:null,authorization:{operation:'create',codex_fresh_thread:true,previous_native_session_id:'native-team-session'}})
+      expect((await deliveries.prepare(fresh!.callId)).stable_text).toContain('Shared answer')
+      expect(await repository.bindNativeSession(fresh!.callId,'dispatch-daemon',ownerUserId,'fresh-native','wrong-native')).toBe(false)
+      expect(await repository.bindNativeSession(fresh!.callId,'dispatch-daemon',ownerUserId,'fresh-native','native-team-session')).toBe(true)
+      expect(await repository.bindNativeSession(first!.callId,'dispatch-daemon',ownerUserId,'native-team-session')).toBe(true)
+      expect((await pool.query('SELECT native_session_id FROM collaboration_session_agent_bindings WHERE binding_id=$1',[fresh!.authorization.binding_id])).rows[0].native_session_id).toBe('fresh-native')
+      return
+    }
     const continuation = await sessions.appendMessage({
       sessionId: shared.id, actorUserId: ownerUserId, requestId: 'dispatch-after-reconnect', content: 'Continue',
       targetMode: 'all', targetOfferIds: [], referenceEventId: null,

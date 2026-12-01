@@ -6,6 +6,7 @@ import type {
   TeamAgentCandidate,
   TeamAgentOffer,
   TeamApiErrorBody,
+  AssignmentMaterialFailure,
   TeamCapabilities,
   TeamCallSummary,
   TeamContextSnapshot,
@@ -31,6 +32,7 @@ import type {
 export class TeamApiError extends Error {
   readonly status: number
   readonly code: string
+  readonly material?: AssignmentMaterialFailure
   readonly retryable: boolean
 
   constructor(status: number, body: TeamApiErrorBody) {
@@ -40,6 +42,9 @@ export class TeamApiError extends Error {
     this.status = status
     this.code = error.code || 'request_failed'
     this.retryable = error.retryable === true
+    if (error.code === 'assignment_material_unavailable') this.material = {
+      reason:error.reason, affected_item_ids:error.affected_item_ids, affected_materials:error.affected_materials,
+    }
   }
 }
 

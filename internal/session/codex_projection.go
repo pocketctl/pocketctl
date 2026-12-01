@@ -597,7 +597,7 @@ func (p *codexProjection) convertItem(method, threadID, turnID string, item code
 				// Phase 2 no-recursive-capture: the synthetic developer
 				// context item is dropped by explicit tag, never by matching
 				// user text (plan 11.4).
-				if content.Role == "developer" && content.Tag == memorycontext.CodexDeveloperItemTag {
+				if content.Role == "developer" && memorycontext.IsCodexContextTag(content.Tag) {
 					continue
 				}
 				texts = append(texts, content.Text)

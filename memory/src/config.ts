@@ -468,9 +468,15 @@ function parseTombstoneHmacKeys(raw: string | undefined): TombstoneHmacKey[] {
   return keys
 }
 
+export function loadSourceArchiveConfig(env:Record<string,string|undefined>=process.env):MemoryConfig['sourceArchive']{
+  const directory=env.MEMORY_SHARED_ARCHIVE_DIRECTORY?.trim(),namespace=env.MEMORY_SHARED_ARCHIVE_NAMESPACE?.trim()
+  if(Boolean(directory)!==Boolean(namespace)||directory&&!isAbsolute(directory)||namespace&&namespace.length>512)
+    throw Error('source_archive_configuration_invalid')
+  return directory&&namespace?{directory,namespace}:undefined
+}
+
 export function loadMemoryConfig(env: Record<string, string | undefined> = process.env): MemoryConfig {
-  const archiveDirectory=env.MEMORY_SHARED_ARCHIVE_DIRECTORY?.trim(),archiveNamespace=env.MEMORY_SHARED_ARCHIVE_NAMESPACE?.trim()
-  if(Boolean(archiveDirectory)!==Boolean(archiveNamespace)||archiveDirectory&&!isAbsolute(archiveDirectory)||archiveNamespace&&archiveNamespace.length>512)throw Error('source_archive_configuration_invalid')
+  const sourceArchive=loadSourceArchiveConfig(env)
   const isProduction = env.NODE_ENV === 'production'
   const skill = loadSkillConfig(env)
 
@@ -605,7 +611,7 @@ export function loadMemoryConfig(env: Record<string, string | undefined> = proce
   return {
     maintenanceSchedule: dailyMaintenanceSchedule,
     failureRetention: failureRetentionSettings(env),
-    sourceArchive:archiveDirectory&&archiveNamespace?{directory:archiveDirectory,namespace:archiveNamespace}:undefined,
+    sourceArchive,
     databaseNamespace,
     sharedSourceProfile,
     schemaStartup:parseEnum('MEMORY_SCHEMA_STARTUP',env.MEMORY_SCHEMA_STARTUP,['auto','verify','legacy-migrate'] as const,'auto'),

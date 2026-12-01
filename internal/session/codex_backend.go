@@ -30,6 +30,10 @@ const codexEmptySessionInitializer = "Pocketctl initialized this session."
 
 var errNativeSessionCreateUncertain = errors.New("native_session_create_uncertain")
 
+func IsNativeSessionCreateUncertain(err error) bool {
+	return errors.Is(err, errNativeSessionCreateUncertain)
+}
+
 // Only JSON-RPC's request/method/parameter rejection proves that a creation
 // request did not execute. Transport failures and server errors are uncertain.
 func codexCreateRejected(err error) bool {
@@ -67,6 +71,7 @@ func (b *CodexAppServerBackend) cleanupFailedStart(id string, newlyCreated bool)
 	delete(b.coord.idleThreads, id)
 	b.coord.threadStateVersion++
 	b.coord.subscribeMu.Unlock()
+	b.coord.revokeDialogueThread(id, b.generation)
 	return b.coord.persist()
 }
 
@@ -91,7 +96,15 @@ func (b *CodexAppServerBackend) memoryContextNativeSupported(ctx context.Context
 // tryCreateManagedCodexSession selects app-server only after enablement and a
 // fresh capability probe. Returning handled=false is the compatibility gate:
 // CreateSession then executes the unchanged codex exec --json backend.
-func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, config protocol.SessionConfig, cliPath, cwd, model, worktreePath, worktreeBranch string) (string, bool, error) {
+func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, config protocol.SessionConfig, cliPath, cwd, model, worktreePath, worktreeBranch string) (id string, handled bool, createErr error) {
+	if _, required := ctx.Value(codexTeamFirstTurnKey{}).(*codexTeamFirstTurn); required {
+		defer func() {
+			if !handled {
+				handled = true
+				createErr = ErrCollaborationBinding
+			}
+		}()
+	}
 	cfg, err := agentcontrol.LoadConfig()
 	if err != nil || cfg.Codex.State != agentcontrol.StateEnabled {
 		_ = agentcontrol.RecordCodexFallback(agentcontrol.CodexFallbackDisabled)
@@ -138,6 +151,10 @@ func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, conf
 	managedConfig.Model = model
 	if config.DeferInitialPrompt {
 		managedConfig.Prompt = ""
+	}
+	_, freshTeam := ctx.Value(codexTeamFirstTurnKey{}).(*codexTeamFirstTurn)
+	if freshTeam != backend.freshTeamRuntime() {
+		return "", true, ErrCollaborationBinding
 	}
 	sessionID, err := backend.Start(ctx, managedConfig)
 	if err != nil {
@@ -274,6 +291,12 @@ func (b *CodexAppServerBackend) Start(ctx context.Context, config protocol.Sessi
 	// thread can be resumed after daemon or host restart. Codex omits injected
 	// items from thread/turns/list and thread/items/list, keeping remote history
 	// visually empty until the user sends the first message.
+	if ticket, ok := ctx.Value(codexTeamFirstTurnKey{}).(*codexTeamFirstTurn); ok {
+		if method != "thread/start" || !newlyCreated || config.Prompt != "" || normalizeCwd(config.Cwd) != normalizeCwd(ticket.cwd) || !b.freshTeamRuntime() {
+			return failKnownCreate(ErrCollaborationBinding)
+		}
+		ticket.threadID, ticket.client, ticket.generation = response.Thread.ID, b.client, b.generation
+	}
 	if method == "thread/start" {
 		items := []any{map[string]any{
 			"type": "message", "role": "developer",
@@ -415,6 +438,9 @@ func (b *CodexAppServerBackend) Send(ctx context.Context, sessionID, content str
 }
 
 func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content string) error {
+	if b.freshTeamRuntime() {
+		return ErrCollaborationBinding
+	}
 	if b.coord.projectCwd != "" && strings.HasPrefix(strings.TrimSpace(content), "/") && b.coord.currentTurn(sessionID) != "" {
 		return fmt.Errorf("本轮结束后可调用命令或技能")
 	}
@@ -430,6 +456,9 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 		}
 		// A second writer can reach Core before the RPC reply. The original
 		// input can no longer independently authenticate subsequent output.
+		if err := b.fenceDialogueSteer(sessionID, turnID); err != nil {
+			return fmt.Errorf("persist Codex steer invalidation: %w", err)
+		}
 		b.fenceSteeredOutput(sessionID, turnID)
 		var result struct {
 			TurnID string `json:"turnId"`
@@ -525,13 +554,25 @@ func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, 
 	}
 	call := b.client.Call
 	evidenceSent := false
+	ticket, freshTeam := ctx.Value(codexTeamFirstTurnKey{}).(*codexTeamFirstTurn)
+	if freshTeam || b.freshTeamRuntime() {
+		if !freshTeam || !b.freshTeamRuntime() || !correlation.RequireContext || correlation.InputMode != protocol.InputModeNewTurn || hidden == nil || hidden.StableText == "" || hidden.PackID != "" || hidden.DynamicText != "" || ticket.client != b.client || ticket.generation != b.generation || ticket.threadID != threadID || normalizeCwd(ticket.cwd) != normalizeCwd(config.Cwd) {
+			return false, ErrCollaborationBinding
+		}
+		// sendWithContextResult holds the thread operation lock. A ticket belongs only
+		// to this thread/start on this private pipe. It never survives a reconnect or retry.
+		ticket.threadID = ""
+		if err := b.checkTeamThreadIdle(ctx, threadID, true); err != nil {
+			return false, err
+		}
+	}
 	if hidden != nil && (hidden.StableText != "" || hidden.DynamicText != "") {
 		deadline := hidden.HandoffDeadline
 		if !hidden.ExpiresAt.IsZero() && (deadline.IsZero() || hidden.ExpiresAt.Before(deadline)) {
 			deadline = hidden.ExpiresAt
 		}
 		switch {
-		case !b.memoryContextNativeSupported(ctx):
+		case !freshTeam && !b.memoryContextNativeSupported(ctx):
 			if correlation.RequireContext {
 				return false, fmt.Errorf("Codex idle-only Context admission is unavailable for this runtime")
 			}
@@ -540,10 +581,10 @@ func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, 
 				return false, fmt.Errorf("Codex Memory Context handoff expired")
 			}
 		default:
-			turnMethod = idleTurnMethod
-			params["additionalContext"] = map[string]any{
-				memorycontext.CodexDeveloperItemTag: map[string]string{"kind": "application", "value": memorycontext.RenderCodexEnvelope(hidden)},
+			if !freshTeam {
+				turnMethod = idleTurnMethod
 			}
+			params["additionalContext"] = codexAdditionalContext(memorycontext.RenderCodexEnvelope(hidden), freshTeam)
 			if writer, ok := b.client.(interface {
 				CallWithWriteContext(context.Context, context.Context, string, any, any) error
 			}); ok && !deadline.IsZero() {
@@ -623,6 +664,7 @@ func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, thre
 			key := codexDialogueKey{thread: threadID, turn: nativeTurn}
 			if entry, ok := b.coord.dialogueInputs[key]; ok && entry.generation == b.generation {
 				entry.ambiguous = true
+				entry.uncertain = false
 				b.coord.dialogueInputs[key] = entry
 			}
 		} else {
@@ -630,6 +672,9 @@ func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, thre
 				causalRoot = nativeTurn
 			}
 			b.coord.rememberDialogueInputLocked(input, nativeTurn, turnID, content)
+		}
+		if err := b.coord.persistDialogueLocked(); err != nil {
+			slog.Warn("Codex accepted dispatch handoff unavailable", "session_id", threadID, "error", err)
 		}
 	}
 	b.coord.mu.Unlock()
@@ -643,6 +688,22 @@ func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, thre
 		MemorySource: proof, TurnID: turnID, SourceTurnID: nativeTurn,
 		RetryOfTurnID: correlation.RetryOfTurnID, EventID: "native-input:" + correlation.MsgID,
 	}
+}
+
+// The native client can accept a steer and lose the RPC reply. Fence the
+// original ACK on disk before a second writer can change that turn.
+func (b *CodexAppServerBackend) fenceDialogueSteer(thread, nativeTurn string) error {
+	c := b.coord
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := codexDialogueKey{thread, nativeTurn}
+	in, ok := c.dialogueInputs[key]
+	if !ok || in.generation != b.generation || c.runtime == nil || c.runtime.Client != b.client {
+		return nil
+	}
+	in.uncertain = true
+	c.dialogueInputs[key] = in
+	return c.persistDialogueLocked()
 }
 
 func (b *CodexAppServerBackend) fenceSteeredOutput(thread, nativeTurn string) {

@@ -27,7 +27,7 @@ const enabled=process.env.RUN_POSTGRES_INTEGRATION==='1'&&!!process.env.TEST_DAT
  afterAll(async()=>{await pool?.end()})
  async function fixture(){
   const f=await humanTeamFixture(pool),offer='template-offer-'+randomUUID(),daemon='template-daemon-'+randomUUID()
-  await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'template-test','online',$2,'[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1","team_task_steps_v1"]')`,[daemon,f.users[0]])
+  await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'template-test','online',$2,'[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1","team_task_steps_v1","team_codex_context_fresh_v1"]')`,[daemon,f.users[0]])
   await pool.query("INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')",[offer,f.teamId,f.users[0],daemon])
   await new TeamSessionService(pool,{},undefined,undefined,()=>true).changeBinding({sessionId:f.session.id,actorUserId:f.users[0],offerId:offer,active:true,expectedRevision:f.session.revision,requestId:'bind'})
   const service=new TeamTemplateService(pool,team=>team===f.teamId),definition=templateFixture()

@@ -2,6 +2,7 @@ import type { TeamApiError } from './teamClient'
 
 export function deliveryOperationError(error: TeamApiError): string {
  if(['revision_conflict','context_revision_conflict'].includes(error.code))return '交付、规格或共享材料版本已变化，请重新核对。'
+ if(error.code==='capability_not_supported' && error.message==='执行机器的仓库授权、起点或必需工具已变化')return '仓库授权已变化，请打开计划草稿，为未开始的步骤重新选择执行工作区授权。'
  if(error.code==='budget_exhausted') {
   const budgets:Record<string,string>={
    'plan invocation limit exhausted':'调用次数已达到上限，不能再开始新步骤。',
