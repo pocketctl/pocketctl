@@ -155,7 +155,7 @@ func (c *dshCoordinator) runHost(client *dshapp.Client) error {
 		}
 		c.mu.Unlock()
 		for _, id := range disconnected {
-			c.sm.SetSessionStatus(id, protocol.StatusDisconnected)
+			c.publishStatus(id, protocol.StatusDisconnected, time.Time{}, true)
 		}
 	}()
 	ctx, cancel := context.WithCancel(c.ctx)
@@ -243,6 +243,10 @@ func (c *dshCoordinator) attach(s dshSummary, source string) {
 	}
 	c.mu.Unlock()
 	now := time.Now()
+	activity := dshNativeTime(s.UpdatedAt)
+	if source == "daemon" && activity.IsZero() {
+		activity = now // This daemon has just completed session/create.
+	}
 	c.sm.mu.Lock()
 	if c.sm.retiredCollaborationSessionLocked(s.SessionID, adapter.AgentDSH, s.Cwd) {
 		c.sm.mu.Unlock()
@@ -254,16 +258,28 @@ func (c *dshCoordinator) attach(s dshSummary, source string) {
 		return
 	}
 	if !exists {
-		ps = &ProcessState{SessionID: s.SessionID, Agent: adapter.AgentDSH, Cwd: s.Cwd, Source: source, Status: protocol.StatusIdle, ControlMode: protocol.ControlManaged, StartedAt: now, LastActivityAt: now, Backend: &dshBackend{coord: c}}
+		ps = &ProcessState{SessionID: s.SessionID, Agent: adapter.AgentDSH, Cwd: s.Cwd, Source: source, Status: protocol.StatusIdle, ControlMode: protocol.ControlManaged, StartedAt: now, Backend: &dshBackend{coord: c}}
 		if s.Running {
 			ps.Status = protocol.StatusRunning
 		}
 		c.sm.sessions[s.SessionID] = ps
 	}
+	// Native list ordering reflects creation / the last prompt. A later reply
+	// may already have advanced the local clock while this poll was in flight.
+	if activity.After(ps.LastActivityAt) {
+		ps.LastActivityAt = activity
+	}
+	status := ps.Status
+	activity = ps.LastActivityAt
 	c.sm.mu.Unlock()
 	if !exists {
 		c.sm.registerCwd(s.SessionID, s.Cwd)
-		c.sm.outputCh <- protocol.DaemonEvent{Type: "session_discovered", SessionID: s.SessionID, Agent: adapter.AgentDSH, Cwd: s.Cwd, Source: source, Status: ps.Status, ControlMode: protocol.ControlManaged, Capabilities: c.sm.SessionCapabilities(s.SessionID), SessionStartedAt: now.UTC().Format(time.RFC3339Nano)}
+		c.sm.outputCh <- protocol.DaemonEvent{
+			Type: "session_discovered", SessionID: s.SessionID, Agent: adapter.AgentDSH,
+			Cwd: s.Cwd, Source: source, Status: status, ControlMode: protocol.ControlManaged,
+			Capabilities: c.sm.SessionCapabilities(s.SessionID), SessionStartedAt: now.UTC().Format(time.RFC3339Nano),
+			LastActivityAt: dshWireTime(activity), Resync: source == "terminal" && activity.IsZero(),
+		}
 	}
 	if s.Projections.Values.Title != "" {
 		c.updateTitle(s.SessionID, s.Projections.Values.Title)
@@ -539,8 +555,59 @@ func (c *dshCoordinator) modelsWithContext(ctx context.Context) ([]protocol.Mode
 type dshEvent struct {
 	Type string          `json:"type"`
 	Seq  int64           `json:"seq"`
+	Time int64           `json:"time"` // native journal time in Unix milliseconds
 	Data json.RawMessage `json:"data"`
 }
+
+func dshNativeTime(ms int64) time.Time {
+	if ms <= 0 || ms > time.Now().UnixMilli() {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+func dshWireTime(at time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	return at.UTC().Format(time.RFC3339Nano)
+}
+
+func (c *dshCoordinator) recordActivity(id string, at time.Time) {
+	c.sm.mu.Lock()
+	defer c.sm.mu.Unlock()
+	if ps := c.sm.sessions[id]; ps != nil && at.After(ps.LastActivityAt) {
+		ps.LastActivityAt = at
+	}
+}
+
+// The same DSH status can arrive live, on transport failure or when a Host
+// reissues an outstanding request. An empty status republishes the current
+// state with the latest activity from the native journal.
+func (c *dshCoordinator) publishStatus(id, status string, turnStartedAt time.Time, history bool) {
+	c.sm.mu.Lock()
+	ps := c.sm.sessions[id]
+	if ps == nil {
+		c.sm.mu.Unlock()
+		return
+	}
+	if status == "" {
+		status = ps.Status
+	} else {
+		ps.Status = status
+	}
+	if status == protocol.StatusIdle || !turnStartedAt.IsZero() {
+		ps.TurnStartedAt = turnStartedAt
+	}
+	if status != protocol.StatusDisconnected {
+		turnStartedAt = ps.TurnStartedAt
+	}
+	activity := ps.LastActivityAt
+	c.sm.mu.Unlock()
+	c.sm.outputCh <- protocol.DaemonEvent{Type: "session_status", SessionID: id, Status: status,
+		Resync: history || activity.IsZero(), LastActivityAt: dshWireTime(activity), TurnStartedAt: dshWireTime(turnStartedAt)}
+}
+
 type dshRecord struct {
 	Type  string   `json:"type"`
 	Event dshEvent `json:"event"`
@@ -588,7 +655,7 @@ func (c *dshCoordinator) follow(ctx context.Context, id string) {
 			return
 		}
 		if err != nil {
-			c.sm.SetSessionStatus(id, protocol.StatusDisconnected)
+			c.publishStatus(id, protocol.StatusDisconnected, time.Time{}, true)
 		}
 		select {
 		case <-ctx.Done():
@@ -656,19 +723,21 @@ func (c *dshCoordinator) followOnce(ctx context.Context, id string) error {
 				v.HasMore = page.HasMore
 			}
 			active := false
+			var turnStartedAt time.Time
 			for _, r := range records {
 				c.durable(id, r.Event, true, &currentTurn)
 				if r.Event.Type == "turn/start" {
 					active = true
+					turnStartedAt = dshNativeTime(r.Event.Time)
 				}
 				if r.Event.Type == "turn/end" {
 					active = false
 				}
 			}
 			if active {
-				c.startTurn(id, currentTurn)
+				c.startTurn(id, currentTurn, true, turnStartedAt)
 			} else {
-				c.sm.SetSessionStatus(id, protocol.StatusIdle)
+				c.publishStatus(id, protocol.StatusIdle, time.Time{}, true)
 			}
 			c.publishSettings(id)
 			if attempt := v.AssistantStream.ActiveAttempt; attempt != nil {
@@ -676,7 +745,7 @@ func (c *dshCoordinator) followOnce(ctx context.Context, id string) error {
 				index := 0
 				for _, record := range attempt.Stream {
 					if record.Type == "chunk" {
-						c.streamChunk(id, attempt.AttemptID, currentTurn, step, index, record.Chunk)
+						c.streamChunk(id, attempt.AttemptID, currentTurn, step, index, record.Chunk, true)
 						index++
 						continue
 					}
@@ -689,7 +758,7 @@ func (c *dshCoordinator) followOnce(ctx context.Context, id string) error {
 						kind = "reasoning-delta"
 					}
 					for _, text := range record.Texts {
-						c.streamChunk(id, attempt.AttemptID, currentTurn, step, index, dshChunk{Type: kind, Index: record.Index, Text: text})
+						c.streamChunk(id, attempt.AttemptID, currentTurn, step, index, dshChunk{Type: kind, Index: record.Index, Text: text}, true)
 						index++
 					}
 				}
@@ -702,7 +771,7 @@ func (c *dshCoordinator) followOnce(ctx context.Context, id string) error {
 				currentTurn, step = f.Turn, f.Step
 			}
 			if f.Type == "chunk" && step > 0 {
-				c.streamChunk(id, f.AttemptID, currentTurn, step, f.Index, f.Chunk)
+				c.streamChunk(id, f.AttemptID, currentTurn, step, f.Index, f.Chunk, false)
 			}
 		}
 	}
@@ -718,18 +787,21 @@ func dshTurnID(id string, t int) string {
 	return turn.LogicalTurnID(adapter.AgentDSH, id, "", "native", strconv.Itoa(t))
 }
 
-func (c *dshCoordinator) startTurn(id string, t int) {
+func (c *dshCoordinator) startTurn(id string, t int, history bool, startedAt time.Time) {
 	if c.sm.turnEnabled() {
 		if rec, err := c.sm.turns.Start(turn.StartInput{Actor: turn.ActorKey{SessionID: id}, Identity: turn.Identity{Agent: adapter.AgentDSH, SourceTurnID: strconv.Itoa(t)}}); err == nil {
-			c.sm.emitTurnStatus(rec, protocol.TurnStateRunning, "")
+			event := turn.StatusEvent(rec, protocol.TurnStateRunning, "")
+			event.Resync = history
+			c.sm.outputCh <- event
 		}
 	}
-	c.setStatusFromPending(id, protocol.StatusRunning)
+	status := c.statusFromPending(id, protocol.StatusRunning)
+	c.publishStatus(id, status, startedAt, history)
 }
 
 // Global interactions and per-session snapshots arrive on separate streams.
 // Restoring an active turn must not overwrite an already restored waiting card.
-func (c *dshCoordinator) setStatusFromPending(id, fallback string) {
+func (c *dshCoordinator) statusFromPending(id, fallback string) string {
 	c.mu.Lock()
 	status := fallback
 	for _, pending := range c.pending {
@@ -742,7 +814,7 @@ func (c *dshCoordinator) setStatusFromPending(id, fallback string) {
 		}
 	}
 	c.mu.Unlock()
-	c.sm.SetSessionStatus(id, status)
+	return status
 }
 
 type dshMessage struct {
@@ -805,7 +877,15 @@ func (c *dshCoordinator) durable(id string, e dshEvent, history bool, currentTur
 	if !history && (e.Type == "model/selection" || e.Type == "permission/preset" || e.Type == "sandbox/mode" || e.Type == "approval/policy") {
 		c.publishSettings(id)
 	}
-	base := protocol.DaemonEvent{SessionID: id, EventID: fmt.Sprintf("dsh:%s:%d", id, e.Seq), TurnID: dshTurnID(id, *currentTurn)}
+	base := protocol.DaemonEvent{SessionID: id, EventID: fmt.Sprintf("dsh:%s:%d", id, e.Seq), TurnID: dshTurnID(id, *currentTurn), Resync: history}
+	at := dshNativeTime(e.Time)
+	if at.IsZero() && !history {
+		at = time.Now()
+	}
+	emitContent := func(event protocol.DaemonEvent) {
+		c.recordActivity(id, at)
+		c.sm.outputCh <- event
+	}
 	if *currentTurn > 0 {
 		base.SourceTurnID = strconv.Itoa(*currentTurn)
 		base.TurnOrigin = protocol.TurnOriginNative
@@ -829,16 +909,17 @@ func (c *dshCoordinator) durable(id string, e dshEvent, history bool, currentTur
 		if len(base.Plan) == 0 {
 			base.Status = "cleared"
 		}
-		c.sm.outputCh <- base
+		emitContent(base)
 	case "turn/start":
 		cleared := base
 		cleared.Type, cleared.PartID, cleared.Status = "agent_plan", "plan:"+id, "cleared"
 		cleared.Revision = int(e.Seq + 1)
-		c.sm.outputCh <- cleared
+		emitContent(cleared)
 		if !history {
-			c.startTurn(id, data.Turn)
+			c.startTurn(id, data.Turn, false, at)
 		}
 	case "turn/end":
+		c.recordActivity(id, at)
 		if !history {
 			defer c.publishSettings(id)
 		}
@@ -846,18 +927,20 @@ func (c *dshCoordinator) durable(id string, e dshEvent, history bool, currentTur
 			Kind string `json:"kind"`
 		}
 		_ = json.Unmarshal(data.Reason, &reason)
+		state := protocol.TurnStateCompleted
+		if reason.Kind == "aborted" {
+			state = protocol.TurnStateInterrupted
+		} else if reason.Kind != "completed" {
+			state = protocol.TurnStateFailed
+		}
+		key := turn.ActorKey{SessionID: id}
+		rec, active := c.sm.turns.Active(key)
+		matchesNativeTurn := data.Turn > 0 && rec.SourceTurnID == strconv.Itoa(data.Turn)
+		if active && (!history || matchesNativeTurn) {
+			c.sm.terminalizeObservedTurn(key, rec, state, "dsh_"+reason.Kind, protocol.TurnConfidenceNative, history)
+		}
 		if !history {
-			state := protocol.TurnStateCompleted
-			if reason.Kind == "aborted" {
-				state = protocol.TurnStateInterrupted
-			} else if reason.Kind != "completed" {
-				state = protocol.TurnStateFailed
-			}
-			key := turn.ActorKey{SessionID: id}
-			if rec, ok := c.sm.turns.Active(key); ok {
-				c.sm.terminalizeTurn(key, rec, state, "dsh_"+reason.Kind, protocol.TurnConfidenceNative)
-			}
-			c.sm.SetSessionStatus(id, protocol.StatusIdle)
+			c.publishStatus(id, protocol.StatusIdle, time.Time{}, false)
 		}
 	case "user/message":
 		var msg dshMessage
@@ -877,7 +960,7 @@ func (c *dshCoordinator) durable(id string, e dshEvent, history bool, currentTur
 		c.mu.Unlock()
 		base.RequestID, base.MsgID = corr.RequestID, corr.MsgID
 		base.RetryOfTurnID = corr.RetryOfTurnID
-		c.sm.outputCh <- base
+		emitContent(base)
 	case "assistant/message":
 		if data.Usage != nil {
 			usage := base
@@ -904,7 +987,7 @@ func (c *dshCoordinator) durable(id string, e dshEvent, history bool, currentTur
 			ev.Streaming = true
 			ev.TotalBytes = len([]byte(block.Text))
 			ev.ContentHash = digest([]byte(block.Text))
-			c.sm.outputCh <- ev
+			emitContent(ev)
 		}
 	case "assistant/attempt":
 		// Cancellation/failure may settle only a partial compact stream.
@@ -937,7 +1020,7 @@ func (c *dshCoordinator) durable(id string, e dshEvent, history bool, currentTur
 			ev.Final = true
 			ev.TotalBytes = len([]byte(block.Text))
 			ev.ContentHash = digest([]byte(block.Text))
-			c.sm.outputCh <- ev
+			emitContent(ev)
 		}
 	case "tool/call":
 		base.Type = "tool_call"
@@ -949,23 +1032,28 @@ func (c *dshCoordinator) durable(id string, e dshEvent, history bool, currentTur
 		if json.Valid([]byte(data.Arguments)) {
 			base.Input = json.RawMessage(data.Arguments)
 		}
-		c.sm.outputCh <- base
+		emitContent(base)
 	case "approval/asked":
+		c.recordActivity(id, at)
+		if !history {
+			c.publishStatus(id, "", time.Time{}, false)
+		}
 		c.mu.Lock()
 		c.approvalCalls[id+":"+data.ID] = data.CallID
 		c.mu.Unlock()
 	case "approval/decided":
+		c.recordActivity(id, at)
 		c.mu.Lock()
 		callID := c.approvalCalls[id+":"+data.ID]
 		delete(c.approvalCalls, id+":"+data.ID)
 		c.mu.Unlock()
-		c.settleInteraction(id, "approval/request", callID, data.Outcome)
+		c.settleInteraction(id, "approval/request", callID, data.Outcome, history)
 	case "tool/result":
 		questionOutcome := "answered"
 		if data.Message.IsError {
 			questionOutcome = "rejected"
 		}
-		c.settleInteraction(id, "user-questions/request", data.Message.ToolCallID, questionOutcome)
+		c.settleInteraction(id, "user-questions/request", data.Message.ToolCallID, questionOutcome, history)
 		base.Type = "tool_result"
 		base.CallID = data.Message.ToolCallID
 		for _, block := range data.Message.Content {
@@ -978,7 +1066,7 @@ func (c *dshCoordinator) durable(id string, e dshEvent, history bool, currentTur
 		events := []protocol.DaemonEvent{base}
 		usageanalytics.Enrich(events, "dsh", "", "", base.Model, "unknown", int64(e.Seq), true)
 		base = events[0]
-		c.sm.outputCh <- base
+		emitContent(base)
 	case "session/title":
 		c.updateTitle(id, data.Title)
 	case "request/header":
@@ -1008,7 +1096,7 @@ func (c *dshCoordinator) updateTitle(id, title string) {
 	}
 }
 
-func (c *dshCoordinator) streamChunk(id, attempt string, t, step, index int, chunk dshChunk) {
+func (c *dshCoordinator) streamChunk(id, attempt string, t, step, index int, chunk dshChunk, history bool) {
 	c.mu.Lock()
 	prev, seen := c.seenChunks[attempt]
 	if !seen || index > prev {
@@ -1025,5 +1113,8 @@ func (c *dshCoordinator) streamChunk(id, attempt string, t, step, index int, chu
 	if chunk.Type == "reasoning-delta" {
 		kind = "agent_reasoning"
 	}
-	c.sm.outputCh <- protocol.DaemonEvent{Type: kind, SessionID: id, Text: chunk.Text, Streaming: true, StreamID: dshStreamID(id, t, step, chunk.Index), EventID: fmt.Sprintf("dsh:%s:chunk:%s:%d", id, attempt, index), TurnID: dshTurnID(id, t), SourceTurnID: strconv.Itoa(t), TurnOrigin: protocol.TurnOriginNative, TurnConfidence: protocol.TurnConfidenceNative}
+	if !history {
+		c.recordActivity(id, time.Now())
+	}
+	c.sm.outputCh <- protocol.DaemonEvent{Type: kind, SessionID: id, Text: chunk.Text, Streaming: true, StreamID: dshStreamID(id, t, step, chunk.Index), EventID: fmt.Sprintf("dsh:%s:chunk:%s:%d", id, attempt, index), TurnID: dshTurnID(id, t), SourceTurnID: strconv.Itoa(t), TurnOrigin: protocol.TurnOriginNative, TurnConfidence: protocol.TurnConfidenceNative, Resync: history}
 }

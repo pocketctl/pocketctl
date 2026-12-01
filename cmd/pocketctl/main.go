@@ -1762,15 +1762,22 @@ func cmdDaemonStart(args []string) {
 		stateDirty.Store(true)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	// Re-sync sessions after (re)connection
 	client.OnReconnected = func() {
+		prepareStarted := time.Now()
 		sessions := sm.ListSessions()
 		count := len(sessions)
 		logger.Info(fmt.Sprintf("resyncing %d sessions after reconnect", count))
-		reconnectEvents := reconnectSessionEvents(sessions, sm.PendingClaudeApprovals)
+		reconnectEvents, directories := reconnectSessionEvents(ctx, sessions, sm.PendingClaudeApprovals, repositoryidentity.Resolve)
+		preparation := time.Since(prepareStarted)
+		sendStarted := time.Now()
 		for _, evt := range reconnectEvents {
 			client.SendMsg(evt)
 		}
+		snapshotSend := time.Since(sendStarted)
 		_ = agentcontrol.RecordClaudeReplay(len(reconnectEvents) - len(sessions))
 		if len(recoveredClaudeApprovals) > 0 {
 			recoveredClaudeApprovalMu.Lock()
@@ -1795,7 +1802,8 @@ func cmdDaemonStart(args []string) {
 			}
 			recoveredClaudeApprovalMu.Unlock()
 		}
-		logger.Info("resync done")
+		logger.Info("resync done", "sessions", count, "repository_lookups", directories,
+			"prepare_ms", preparation.Milliseconds(), "snapshot_send_ms", snapshotSend.Milliseconds())
 		// Ask the isolated ZCode observer to re-emit its resync metadata through
 		// the low-priority gate (ordered before new content). It does NOT burst
 		// all history here, and does NOT enter SessionManager resync.
@@ -1882,11 +1890,8 @@ func cmdDaemonStart(args []string) {
 	// Route content-free resume lifecycle counters into telemetry.
 	wireResumeCleanupTelemetry(sm)
 
-	// Context with signal handling
-	ctx, cancel := context.WithCancel(context.Background())
 	go sm.RunTitleMaintenance(ctx)
 	go openSpecTasks.Run(ctx, outputCh)
-	defer cancel()
 	if err := startTeamDelivery(ctx, url, id, client, sm, logger); err != nil {
 		logger.Warn("team delivery unavailable", "code", teamdelivery.DiagnosticCode(err))
 	}
@@ -2408,7 +2413,6 @@ func reconnectDiscoveryEvent(s session.SessionInfo) protocol.DaemonEvent {
 	if !s.LastActivityAt.IsZero() {
 		event.LastActivityAt = s.LastActivityAt.UTC().Format(time.RFC3339Nano)
 	}
-	enrichRepositoryFacts(context.Background(), &event)
 	return event
 }
 
@@ -2421,6 +2425,10 @@ func enrichRepositoryFacts(ctx context.Context, event *protocol.DaemonEvent) {
 	if !ok {
 		return
 	}
+	applyRepositoryFacts(event, observation)
+}
+
+func applyRepositoryFacts(event *protocol.DaemonEvent, observation repositoryidentity.Observation) {
 	event.RepositoryID = observation.RepositoryID
 	event.Branch = observation.Branch
 	event.CommitSHA = observation.CommitSHA
@@ -2436,18 +2444,34 @@ func observeJSONLLifecycle(sm *session.SessionManager, event protocol.DaemonEven
 // reconnectSessionEvents keeps the existing discovery stream intact and then
 // appends only Claude Hook approvals that are still answerable by this daemon.
 // Codex and OpenCode retain their own reconnect/reconciliation authorities.
-func reconnectSessionEvents(sessions []session.SessionInfo, pendingClaude func(string) []protocol.DaemonEvent) []protocol.DaemonEvent {
+func reconnectSessionEvents(ctx context.Context, sessions []session.SessionInfo, pendingClaude func(string) []protocol.DaemonEvent,
+	resolve func(context.Context, string) (repositoryidentity.Observation, bool),
+) ([]protocol.DaemonEvent, int) {
+	// A branch and HEAD belong to a worktree. Reuse the observation (including an
+	// unknown origin) only for this snapshot pass and for this exact directory.
+	repositories := make(map[string]repositoryidentity.Observation)
 	events := make([]protocol.DaemonEvent, 0, len(sessions))
 	for _, info := range sessions {
-		events = append(events, reconnectDiscoveryEvent(info))
+		event := reconnectDiscoveryEvent(info)
+		if info.Cwd != "" {
+			facts, seen := repositories[info.Cwd]
+			if !seen {
+				if observed, ok := resolve(ctx, info.Cwd); ok {
+					facts = observed
+				}
+				repositories[info.Cwd] = facts
+			}
+			applyRepositoryFacts(&event, facts)
+		}
+		events = append(events, event)
 	}
 	if pendingClaude == nil {
-		return events
+		return events, len(repositories)
 	}
 	for _, info := range sessions {
 		events = append(events, pendingClaude(info.SessionID)...)
 	}
-	return events
+	return events, len(repositories)
 }
 
 func recoverClaudeApprovalEvents(state *daemon.ClaudeApprovalState) []protocol.DaemonEvent {

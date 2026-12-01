@@ -145,6 +145,13 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: make build-release VERSION="$VERSION" RELEASE_OUTPUT="pocketctl_${{ matrix.os }}_${{ matrix.arch }}${{ matrix.ext }}"
 
+      - name: Verify native macOS artifact
+        if: matrix.os == 'darwin'
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          EXPECTED_SHA: ${{ inputs.candidate_sha }}
+        run: bash scripts/verify-darwin-release.sh "pocketctl_darwin_$TARGET_ARCH" "$TARGET_ARCH" "$EXPECTED_SHA"
+
       - uses: actions/upload-artifact@v4
         with:
           name: pocketctl_${{ matrix.os }}_${{ matrix.arch }}${{ matrix.ext }}

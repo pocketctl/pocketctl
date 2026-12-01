@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/pocketctl/pocketctl/internal/protocol"
 )
@@ -71,7 +72,10 @@ func (c *dshCoordinator) hostEvent(raw json.RawMessage) {
 		c.mu.Lock()
 		c.pending[event.EventID] = pending
 		c.mu.Unlock()
-		ev := protocol.DaemonEvent{Type: "approval_request", SessionID: event.AgentID, RequestID: event.EventID, Tool: event.Request.ToolName, CallID: event.Request.CallID, Text: event.Request.Reason, AvailableDecisions: []string{"accept", "decline"}}
+		// The Host sends exactly the same frame for a new request and an
+		// outstanding one on reconnect. Project the card in both cases. The
+		// native approval/asked or tool/call journal entry carries its time.
+		ev := protocol.DaemonEvent{Type: "approval_request", SessionID: event.AgentID, RequestID: event.EventID, Tool: event.Request.ToolName, CallID: event.Request.CallID, Text: event.Request.Reason, AvailableDecisions: []string{"accept", "decline"}, Resync: true}
 		security := approvalSecurityContext("high", true, []string{protocol.RiskReasonRequestsPermissions}, []string{"once", "reject"})
 		ev.SecurityContext = securityContextForPublication(c.sm.trustedActionPolicy, &security)
 		ev.Input, _ = json.Marshal(map[string]any{"reason": event.Request.Reason})
@@ -85,7 +89,7 @@ func (c *dshCoordinator) hostEvent(raw json.RawMessage) {
 		if ev.Type == "question_request" {
 			status = protocol.StatusWaitingQuestion
 		}
-		c.sm.SetSessionStatus(event.AgentID, status)
+		c.publishStatus(event.AgentID, status, time.Time{}, false)
 		c.sm.outputCh <- ev
 	case "cancel":
 		c.mu.Lock()
@@ -98,7 +102,7 @@ func (c *dshCoordinator) hostEvent(raw json.RawMessage) {
 				kind = "question_resolved"
 			}
 			c.sm.outputCh <- protocol.DaemonEvent{Type: kind, SessionID: pending.SessionID, RequestID: event.EventID, Reason: "resolved_elsewhere"}
-			c.sm.SetSessionStatus(pending.SessionID, protocol.StatusRunning)
+			c.publishStatus(pending.SessionID, protocol.StatusRunning, time.Time{}, false)
 		}
 	}
 }
@@ -191,7 +195,7 @@ func (b *dshBackend) resolveOutcome(ctx context.Context, id, requestID, kind str
 
 // The winning client receives no $events cancel. Confirm its result from
 // durable native evidence instead; an HTTP ACK alone can also mean a late reply.
-func (c *dshCoordinator) settleInteraction(id, kind, callID, outcome string) {
+func (c *dshCoordinator) settleInteraction(id, kind, callID, outcome string, history bool) {
 	c.mu.Lock()
 	var resolved []string
 	for requestID, p := range c.pending {
@@ -202,7 +206,7 @@ func (c *dshCoordinator) settleInteraction(id, kind, callID, outcome string) {
 	}
 	c.mu.Unlock()
 	for _, requestID := range resolved {
-		event := protocol.DaemonEvent{Type: "approval_resolved", SessionID: id, RequestID: requestID}
+		event := protocol.DaemonEvent{Type: "approval_resolved", SessionID: id, RequestID: requestID, Resync: history}
 		if kind == "user-questions/request" {
 			event.Type = "question_resolved"
 			event.Rejected = outcome == "rejected"
@@ -214,6 +218,6 @@ func (c *dshCoordinator) settleInteraction(id, kind, callID, outcome string) {
 			}
 		}
 		c.sm.outputCh <- event
-		c.sm.SetSessionStatus(id, protocol.StatusRunning)
+		c.publishStatus(id, protocol.StatusRunning, time.Time{}, history)
 	}
 }

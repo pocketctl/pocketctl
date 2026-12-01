@@ -62,6 +62,19 @@ for (const workflowName of ['release.yml', 'release-candidate.yml']) {
     /\bmake build-release\b/,
     `${workflowName} must use the centralized release build profile`,
   )
+  const build = releaseWorkflow.indexOf('make build-release')
+  const verify = releaseWorkflow.indexOf('bash scripts/verify-darwin-release.sh', build)
+  const upload = releaseWorkflow.indexOf('uses: actions/upload-artifact', build)
+  assert.ok(
+    verify > build && upload > verify,
+    `${workflowName} must verify the built Darwin binary before upload`,
+  )
+  const verification = releaseWorkflow.slice(releaseWorkflow.lastIndexOf('      - name:', verify), upload)
+  const revision = workflowName === 'release.yml' ? 'github.sha' : 'inputs.candidate_sha'
+  assert.match(verification, /if: matrix\.os == 'darwin'/)
+  assert.ok(verification.includes('TARGET_ARCH: ${{ matrix.arch }}'))
+  assert.ok(verification.includes('EXPECTED_SHA: ${{ ' + revision + ' }}'))
+  assert.ok(verification.includes('verify-darwin-release.sh "pocketctl_darwin_$TARGET_ARCH" "$TARGET_ARCH" "$EXPECTED_SHA"'))
   assert.doesNotMatch(
     releaseWorkflow,
     /\bgo build\s+-ldflags/,

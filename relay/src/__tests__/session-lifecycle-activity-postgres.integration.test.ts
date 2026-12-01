@@ -19,6 +19,8 @@ import {
 import { admitSessionMessage } from '../session-message-admissions.js'
 import { persistEventWithEffect } from '../db.js'
 import { EventMaterializer } from '../materialization/event-materializer.js'
+import { sessionLifecycleConfig } from '../session-lifecycle/config.js'
+import { inspectLifecycleEligibility } from '../session-lifecycle/eligibility.js'
 import { lifecycleTestPool } from './session-lifecycle-test-database.js'
 
 // Authentication has its own regression suite; this fixture exercises the
@@ -63,6 +65,52 @@ suite('session lifecycle activity PostgreSQL', () => {
       await pool.query(`SELECT last_activity_at, last_business_activity_at,
     activity_epoch::text, activity_verified FROM sessions WHERE session_id='activity-session'`)
     ).rows[0]
+
+  test('DSH reconnect preserves archive and purge eligibility until the next live message', async () => {
+    const sessionId = 'activity-session'
+    const materializer = new EventMaterializer({ pool })
+    const original = new Date()
+    const reconnect = new Date(original.getTime() + 14 * 86_400_000)
+    const deliver = (eventType: string, payload: Record<string, unknown>, receivedAt: Date) =>
+      materializer.materialize({
+        inboxId: 0, daemonId: 'activity-daemon', sessionId, userId, eventType, receivedAt,
+        payload: { type: eventType, session_id: sessionId, ...payload },
+      })
+    const prediction = async () => {
+      await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT MAX(id) FROM events)')
+      return (await inspectLifecycleEligibility(pool, sessionId, sessionLifecycleConfig({}), { now: reconnect.toISOString() })).prediction
+    }
+    await pool.query("UPDATE sessions SET agent_type='dsh', source='terminal', status='idle' WHERE session_id=$1", [sessionId])
+    const reply = { event_id: 'dsh:activity-session:1:0', text: 'previous reply' }
+    await deliver('agent_text', reply, original)
+    const previous = await state()
+    const beforeReconnect = await prediction()
+    expect(beforeReconnect.action).toBe('archive')
+
+    const snapshot = { last_activity_at: original.toISOString(), resync: true }
+    await deliver('session_discovered', { ...snapshot, agent: 'dsh', status: 'disconnected' }, reconnect)
+    await deliver('session_status', { ...snapshot, status: 'disconnected' }, reconnect)
+    await deliver('agent_text', { ...reply, resync: true }, reconnect)
+    await deliver('session_status', { ...snapshot, status: 'idle' }, reconnect)
+    // Status changes may fence an in-flight job. They must preserve its age.
+    expect(await state()).toMatchObject({
+      last_activity_at: previous.last_activity_at,
+      last_business_activity_at: previous.last_business_activity_at,
+    })
+    expect(await prediction()).toMatchObject({ action: 'archive', archiveAt: beforeReconnect.archiveAt })
+
+    const archived = new Date(original.getTime() + 8 * 86_400_000)
+    await pool.query("UPDATE sessions SET archive_reason='inactivity', archived_at=$1 WHERE session_id=$2", [archived, sessionId])
+    await deliver('session_status', { ...snapshot, status: 'idle', seq: 2 }, reconnect)
+    expect((await prediction()).action).toBe('purge')
+    await deliver('user_text', { event_id: 'dsh:activity-session:2', text: 'new message' }, reconnect)
+    expect(await state()).toMatchObject({ last_activity_at: reconnect, last_business_activity_at: reconnect })
+    expect((await prediction()).action).toBeNull()
+
+    const laterReconnect = new Date(reconnect.getTime() + 86_400_000)
+    await deliver('approval_request', { request_id: 'native-request', call_id: 'native-tool', tool: 'read', resync: true }, laterReconnect)
+    expect(await state()).toMatchObject({ last_activity_at: reconnect, last_business_activity_at: reconnect })
+  })
   test('manual archive preserves intent and activity time across idempotent requests and restore', async () => {
     await pool.query(`UPDATE sessions SET archived_at='2026-03-02T00:00:00Z',archive_reason='inactivity'
       WHERE session_id='activity-session'`)

@@ -671,6 +671,10 @@ func (sm *SessionManager) agentForTurn(active turn.TurnRecord) string {
 // of the same session that are still active are abandoned — a subagent turn
 // cannot outlive the user intent that spawned it (review P1-7).
 func (sm *SessionManager) terminalizeTurn(key turn.ActorKey, rec turn.TurnRecord, state, reason, confidence string) {
+	sm.terminalizeObservedTurn(key, rec, state, reason, confidence, false)
+}
+
+func (sm *SessionManager) terminalizeObservedTurn(key turn.ActorKey, rec turn.TurnRecord, state, reason, confidence string, resync bool) {
 	if !sm.turnEnabled() {
 		return
 	}
@@ -678,7 +682,9 @@ func (sm *SessionManager) terminalizeTurn(key turn.ActorKey, rec turn.TurnRecord
 	if err != nil {
 		return // typed: stale, illegal or already terminal — never a guess
 	}
-	sm.emitTurnStatus(final, state, reason)
+	event := turn.StatusEvent(final, state, reason)
+	event.Resync = resync
+	sm.outputCh <- event
 	sm.finishTerminalizedTurn(final, state)
 }
 

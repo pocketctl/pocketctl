@@ -28,6 +28,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/i18n"
 	"github.com/pocketctl/pocketctl/internal/platform"
 	"github.com/pocketctl/pocketctl/internal/protocol"
+	"github.com/pocketctl/pocketctl/internal/repositoryidentity"
 	"github.com/pocketctl/pocketctl/internal/session"
 	"github.com/pocketctl/pocketctl/internal/watcher"
 	"github.com/pocketctl/pocketctl/internal/ws"
@@ -2007,9 +2008,10 @@ func TestReconnectDiscoveryEventCarriesExplicitRepositoryFacts(t *testing.T) {
 		}
 	}
 
-	event := reconnectDiscoveryEvent(session.SessionInfo{
+	events, _ := reconnectSessionEvents(context.Background(), []session.SessionInfo{{
 		SessionID: "session-repository", Cwd: repo, Status: protocol.StatusIdle, Agent: adapter.AgentCodex,
-	})
+	}}, nil, repositoryidentity.Resolve)
+	event := events[0]
 	encoded, err := json.Marshal(event)
 	if err != nil {
 		t.Fatal(err)
