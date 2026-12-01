@@ -17,6 +17,24 @@ beforeEach(()=>{
 })
 async function render(){const router=createRouter({history:createMemoryHistory(),routes:[{path:'/teams',component:{template:'<div />'}},{path:'/team/:teamId/session/:id',name:'team-session',component:{template:'<div />'}}]});await router.push('/teams');await router.isReady();const wrapper=mount(TeamSessionCreateDialog,{props:{teamId:'team'},global:{plugins:[router]}});await flushPromises();return{wrapper,router}}
 describe('Team shared-session creation',()=>{
+ test('identifies the same member’s Codex offers by host in the selection list',async()=>{
+  const codex={owner_user_id:7,provider:'codex',state:'active'}
+  api.listTeamAgentOffers.mockResolvedValue([
+   {...codex,id:'offer-a',daemon_id:'daemon-a',host_display_name:'Build Mac',managed_callable:true},
+   {...codex,id:'offer-b',daemon_id:'daemon-b',host_display_name:'mini.local',managed_callable:false},
+   {...codex,id:'offer-c',daemon_id:'legacy-daemon',managed_callable:true},
+  ])
+  const {wrapper}=await render()
+  try{
+   const rows=wrapper.findAll('.offer-choice')
+   expect(rows.map(row=>row.get('span > small').text())).toEqual(['Lin · Build Mac','Lin · mini.local','Lin · legacy-daemon'])
+   expect(rows[1].get('input').attributes('disabled')).toBeDefined()
+   await rows[0].get('input').setValue(true)
+   await wrapper.get('[data-testid="team-session-title"]').setValue('Host selection')
+   await wrapper.get('form').trigger('submit');await flushPromises()
+   expect(api.createTeamSession).toHaveBeenCalledWith('team',expect.objectContaining({offerIDs:['offer-a']}))
+  }finally{wrapper.unmount()}
+ })
  test('retains actual members, callable Agent gates and linked task selection',async()=>{
   const {wrapper,router}=await render()
   try{

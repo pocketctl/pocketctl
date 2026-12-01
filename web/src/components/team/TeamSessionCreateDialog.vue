@@ -63,7 +63,7 @@
               members.find((member) => member.user_id === offer.owner_user_id)
                 ?.display_label || t('team.member')
             }}
-            · {{ offer.daemon_id }}</small
+            · {{ offer.host_display_name || offer.daemon_id }}</small
           ></span
         >
         <small>{{ t(offer.managed_callable ? 'team.online' : 'replica.agent_not_callable') }}</small><button v-if="selected.includes(offer.id) && agentConfigEnabled" type="button" @click.prevent="configuring=offer">配置</button>

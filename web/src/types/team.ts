@@ -81,6 +81,7 @@ export interface TeamAgentOffer {
   team_id: TeamID
   owner_user_id: number
   daemon_id: string
+  host_display_name?: string | null
   provider: TeamProvider
   runtime_profile_id: string | null
   capability_revision: number

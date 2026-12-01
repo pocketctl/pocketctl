@@ -134,6 +134,7 @@ func (sm *SessionManager) verifyAdoptionRollout(profile adapter.CodexHomeProfile
 	if meta.IsSubagent || meta.ThreadSource == "subagent" || (meta.ParentThreadID != "" && meta.ParentThreadID != id) {
 		return empty, "subsession"
 	}
+	origin := strings.ToLower(strings.TrimSpace(meta.Originator))
 	if len(meta.NativeSource) > 0 && string(meta.NativeSource) != "null" {
 		var label string
 		if json.Unmarshal(meta.NativeSource, &label) != nil {
@@ -143,7 +144,11 @@ func (sm *SessionManager) verifyAdoptionRollout(profile adapter.CodexHomeProfile
 			}
 			return empty, "unsupported_source"
 		}
-		if label != "cli" && label != "exec" {
+		// Standalone app-servers record "vscode" for TUI and PocketCtl clients.
+		// PocketCtl's own threads also require a live binding below.
+		appServerUser := label == "vscode" && (origin == "codex-tui" || origin == "pocketctl") &&
+			(meta.ThreadSource == "user" || meta.ThreadSource == "")
+		if label != "cli" && label != "exec" && !appServerUser {
 			return empty, "unsupported_source"
 		}
 	}
@@ -151,7 +156,7 @@ func (sm *SessionManager) verifyAdoptionRollout(profile adapter.CodexHomeProfile
 	if !class.Classified || class.AgentType != adapter.AgentCodex {
 		return empty, "unsupported_source"
 	}
-	if strings.EqualFold(meta.Originator, "pocketctl") && !sm.codexAdoptionBound(id, profile.ID) {
+	if origin == "pocketctl" && !sm.codexAdoptionBound(id, profile.ID) {
 		return empty, "unsupported_source"
 	}
 	return codexAdoptionSource{path: canonical, homeID: profile.ID, cwd: meta.Cwd, archived: archived}, ""

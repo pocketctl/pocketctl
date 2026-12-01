@@ -37,7 +37,7 @@ func newAdoptionTest(t *testing.T) *adoptionTest {
 	allowCwdForTest(t, sm)
 	f := &adoptionTest{t: t, sm: sm, id: uuid.NewString(), home: home, cwd: t.TempDir(), client: newFakeCodexRuntimeClient()}
 	f.path = filepath.Join(home, "sessions", "2001", "01", "01", "rollout-test-"+f.id+".jsonl")
-	f.writeMeta("codex-tui", "cli", "")
+	f.writeMeta("codex-tui", "cli", "", "")
 	cfg := agentcontrol.DefaultConfig()
 	cfg.Codex.State = agentcontrol.StateEnabled
 	if err := agentcontrol.SaveConfig(cfg); err != nil {
@@ -61,11 +61,13 @@ func newAdoptionTest(t *testing.T) *adoptionTest {
 	return f
 }
 
-func (f *adoptionTest) writeMeta(origin, source, parent string) {
+func (f *adoptionTest) writeMeta(origin string, source any, threadSource, parent string) {
 	f.t.Helper()
 	p := map[string]any{"id": f.id, "cwd": f.cwd, "originator": origin, "source": source}
+	if threadSource != "" {
+		p["thread_source"] = threadSource
+	}
 	if parent != "" {
-		p["thread_source"] = "subagent"
 		p["parent_thread_id"] = parent
 	}
 	raw, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": p})
@@ -149,6 +151,7 @@ func TestCodexAdoptionStrictOriginalThread(t *testing.T) {
 		setup      func(*adoptionTest)
 	}{
 		{"success", "managed", func(*adoptionTest) {}},
+		{"app-server-tui", "managed", func(f *adoptionTest) { f.writeMeta("codex-tui", "vscode", "user", "") }},
 		{"other-id", "unverified", func(f *adoptionTest) { f.resumeResult(uuid.NewString(), f.path, "on-request", "readOnly") }},
 		{"wrong-rollout", "unverified", func(f *adoptionTest) { f.resumeResult(f.id, f.path+".missing", "on-request", "readOnly") }},
 		{"missing-original-authority", "unverified", func(f *adoptionTest) {
@@ -166,9 +169,9 @@ func TestCodexAdoptionStrictOriginalThread(t *testing.T) {
 			f.resumeResult(f.id, f.path, "on-request", "workspaceWrite")
 		}},
 		{"dangerous", "permission_denied", func(f *adoptionTest) { f.resumeResult(f.id, f.path, "never", "dangerFullAccess") }},
-		{"desktop", "unsupported_source", func(f *adoptionTest) { f.writeMeta("Codex Desktop", "cli", "") }},
-		{"child", "subsession", func(f *adoptionTest) { f.writeMeta("codex-tui", "cli", uuid.NewString()) }},
-		{"unknown", "unsupported_source", func(f *adoptionTest) { f.writeMeta("unclassified", "appServer", "") }},
+		{"desktop", "unsupported_source", func(f *adoptionTest) { f.writeMeta("Codex Desktop", "cli", "", "") }},
+		{"child", "subsession", func(f *adoptionTest) { f.writeMeta("codex-tui", "cli", "subagent", uuid.NewString()) }},
+		{"unknown", "unsupported_source", func(f *adoptionTest) { f.writeMeta("unclassified", "appServer", "", "") }},
 		{"invalid-cwd", "cwd_not_authorized", func(f *adoptionTest) { f.sm.SetCwdPolicy(nil) }},
 		{"provider", "provider_mismatch", func(f *adoptionTest) {
 			f.client.errs["thread/resume"] = &codexapp.RPCError{Code: -32600, Message: "Cannot change this thread's model provider from a to b on resume"}
@@ -208,6 +211,64 @@ func TestCodexAdoptionStrictOriginalThread(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCodexAdoptionTUISourceAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin string
+		source       any
+		threadSource string
+		parent       string
+		wantReason   string
+	}{
+		{"app-server-tui", "codex-tui", "vscode", "user", "", "eligible"},
+		{"older-tui", "codex-tui", "vscode", "", "", "eligible"},
+		{"ide", "codex_vscode", "vscode", "user", "", "unsupported_source"},
+		{"desktop", "Codex Desktop", "vscode", "user", "", "unsupported_source"},
+		{"exec-origin", "codex_exec", "vscode", "user", "", "unsupported_source"},
+		{"unbound-pocketctl", "pocketctl", "vscode", "user", "", "unsupported_source"},
+		{"other-tui-source", "codex-tui", "appServer", "user", "", "unsupported_source"},
+		{"internal-thread", "codex-tui", "vscode", "internal", "", "unsupported_source"},
+		{"child-thread", "codex-tui", "vscode", "subagent", "", "subsession"},
+		{"parent-id", "codex-tui", "vscode", "user", uuid.NewString(), "subsession"},
+		{"structured-subagent", "codex-tui", map[string]any{"subagent": "review"}, "", "", "subsession"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdoptionTest(t)
+			f.writeMeta(tc.origin, tc.source, tc.threadSource, tc.parent)
+			r, err := f.sm.CodexAdoptionStatus(context.Background(), f.id, "")
+			if err != nil || r.Reason != tc.wantReason || r.LocalManaged {
+				t.Fatalf("status = %+v, error = %v", r, err)
+			}
+			if tc.wantReason == "eligible" {
+				if r.Phase != "available" || !slices.Equal(r.AllowedActions, []string{"adopt"}) {
+					t.Fatalf("expected adopt action, got %+v", r)
+				}
+			} else if r.Phase != "blocked" || len(r.AllowedActions) != 0 {
+				t.Fatalf("expected blocked adoption, got %+v", r)
+			}
+		})
+	}
+}
+
+func TestCodexAdoptionRecognizesManagedAppServerThread(t *testing.T) {
+	f := newAdoptionTest(t)
+	f.writeMeta("pocketctl", "vscode", "user", "")
+	ctx := context.Background()
+	c := f.sm.CodexRuntimeProvider().coordinator
+	caps := agentcontrol.CodexCapabilities{Core: true, TerminalRemote: true, SchemaHash: "adoption"}
+	runtime, err := c.ensureStarted(ctx, "/fake/codex", "0.172.0", caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.subscribeTerminalThread(ctx, f.client, runtime.Generation, f.id, newCodexProjection(runtime.Generation))
+	if !f.sm.codexAdoptionBound(f.id, c.codexHomeID) {
+		t.Fatal("terminal subscription did not bind the original thread")
+	}
+	r, err := f.sm.CodexAdoptionStatus(ctx, f.id, "")
+	if err != nil || r.Phase != "managed" || !r.LocalManaged {
+		t.Fatalf("status of bound thread = %+v, error = %v", r, err)
 	}
 }
 
@@ -476,7 +537,7 @@ func TestCodexAdoptionRecheckRepairedDiscovery(t *testing.T) {
 	if op.Reason != "source_missing" {
 		t.Fatal(op)
 	}
-	f.writeMeta("codex-tui", "cli", "")
+	f.writeMeta("codex-tui", "cli", "", "")
 	current, err := f.sm.CodexAdoptionStatus(context.Background(), f.id, "")
 	if err != nil || current.Phase != "available" || len(current.AllowedActions) != 1 || current.AllowedActions[0] != "adopt" {
 		t.Fatal(current, err)
