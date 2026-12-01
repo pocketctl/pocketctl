@@ -3,6 +3,7 @@ import type { Pool } from 'pg'
 import { platformStatisticsConfig, PLATFORM_STATISTICS_OWNER_EMAIL } from './config.js'
 import { parseStatisticsRange } from './range.js'
 import { readPlatformStatistics } from './service.js'
+import { sqlState, type StatisticsTimings } from './timing.js'
 import type { MemoryReader, StatisticsResponse } from './types.js'
 
 interface Dependencies {
@@ -63,9 +64,20 @@ export function registerPlatformStatisticsRoutes(app: FastifyInstance, dependenc
     let range
     try { range = parseStatisticsRange(request.query as Record<string, unknown>, now) }
     catch { return reply.code(400).send({ error: 'Invalid statistics date range', code: 'invalid_range' }) }
+    const started = performance.now()
+    const stages: StatisticsTimings = {}
+    let sqlstate: string | undefined
     try {
-      const response = await readPlatformStatistics(dependencies.pool, platformStatisticsConfig(dependencies.env), range, dependencies.memoryReader, now)
+      const response = await readPlatformStatistics(dependencies.pool, platformStatisticsConfig(dependencies.env), range, dependencies.memoryReader, now, stages)
       return exportCsv ? reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="platform-statistics.csv"').send(statisticsCsv(response)) : response
-    } catch { return reply.code(503).send({ error: 'Statistics source unavailable', code: 'statistics_unavailable' }) }
+    } catch (error) {
+      sqlstate = sqlState(error)
+      return reply.code(503).send({ error: 'Statistics source unavailable', code: 'statistics_unavailable' })
+    } finally {
+      console.info(JSON.stringify({
+        event: 'platform_statistics_query', requestId: request.id, endpoint: exportCsv ? 'csv' : 'summary',
+        days: range.days, status: reply.statusCode, ms: Math.round(performance.now() - started), stages, sqlstate,
+      }))
+    }
   })
 }

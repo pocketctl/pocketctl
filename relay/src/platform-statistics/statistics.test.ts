@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import Fastify from 'fastify'
 import type { Pool } from 'pg'
 import { parseStatisticsRange } from './range.js'
-import { platformStatisticsConfig } from './config.js'
+import { platformStatisticsConfig, PLATFORM_STATISTICS_OWNER_EMAIL } from './config.js'
 import { registerPlatformStatisticsRoutes } from './routes.js'
 
 describe('statistics bounded Shanghai dates', () => {
@@ -79,4 +79,44 @@ describe('statistics owner authorization', () => {
     expect((await instance.inject({ url: '/api/admin/statistics/export.csv', headers: { authorization: 'Bearer owner' } })).statusCode).toBe(403)
     await instance.close()
   })
+})
+
+it('records the failed query stage and SQLSTATE while returning the public 503', async () => {
+  const client = {
+    async query(sql: string) {
+      if (sql.includes('FROM platform_statistics_facts')) throw Object.assign(new Error('private SQL detail'), { code: '57014' })
+      return { rows: [] }
+    },
+    release: vi.fn(),
+  }
+  const pool = {
+    query: async (sql: string) => ({ rows: sql.includes('SELECT email') ? [{ email: PLATFORM_STATISTICS_OWNER_EMAIL }] : [] }),
+    connect: async () => client,
+  } as unknown as Pool
+  const app = Fastify()
+  registerPlatformStatisticsRoutes(app, {
+    pool, env: { PLATFORM_STATS_ENABLED: 'true' }, verifyAccessToken: async () => ({ userId: 1 }),
+    memoryReader: async () => { throw new Error('private upstream detail') },
+  })
+  const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+  try {
+    const response = await app.inject({ url: '/api/admin/statistics', headers: { authorization: 'Bearer owner' } })
+    expect(response.statusCode).toBe(503)
+    expect(response.json()).toEqual({ error: 'Statistics source unavailable', code: 'statistics_unavailable' })
+    expect(client.release).toHaveBeenCalledOnce()
+    expect(log).toHaveBeenCalledOnce()
+    const entry = log.mock.calls[0][0]
+    expect(JSON.parse(entry)).toMatchObject({
+      event: 'platform_statistics_query', endpoint: 'summary', days: 7, status: 503, sqlstate: '57014',
+      stages: {
+        memory: { ms: expect.any(Number), outcome: 'error' },
+        inbox: { ms: expect.any(Number), outcome: 'ok' },
+        facts: { ms: expect.any(Number), outcome: 'error', sqlstate: '57014' },
+      },
+    })
+    expect(entry).not.toMatch(/private|Bearer|SELECT/)
+  } finally {
+    log.mockRestore()
+    await app.close()
+  }
 })
