@@ -27,7 +27,7 @@ export interface MaintenanceRun {
 }
 export class DailyMaintenanceSchedule {
   constructor(private readonly db: Pick<pg.Pool, 'query'>) {}
-  async claim(config: SessionLifecycleConfig, now = new Date()): Promise<MaintenanceRun | null> {
+  async claim(config: SessionLifecycleConfig, now = new Date(), allowPurge = true): Promise<MaintenanceRun | null> {
     for (const action of ['archive', 'purge'] as const) {
       const slot = maintenanceSlot(action, now)
       if (config.effectiveAt && slot.getTime() < new Date(config.effectiveAt).getTime()) continue
@@ -44,11 +44,13 @@ export class DailyMaintenanceSchedule {
     const row = (await this.db.query(`WITH candidate AS (
       SELECT policy_version,action,scheduled_at FROM session_lifecycle_daily_runs r
       WHERE policy_version=$1 AND completed_at IS NULL AND scheduled_at<=$2
+        AND (action='archive' OR ($5::boolean AND EXISTS (SELECT 1 FROM session_lifecycle_purge_control
+          WHERE singleton AND NOT paused AND foreground_busy_until<=clock_timestamp() AND next_page_at<=clock_timestamp())))
         AND (lease_until IS NULL OR lease_until<=NOW())
-      ORDER BY scheduled_at,CASE WHEN action='archive' THEN 0 ELSE 1 END FOR UPDATE SKIP LOCKED LIMIT 1)
+      ORDER BY CASE WHEN action='archive' THEN 0 ELSE 1 END,updated_at,scheduled_at FOR UPDATE SKIP LOCKED LIMIT 1)
       UPDATE session_lifecycle_daily_runs r SET started_at=COALESCE(r.started_at,NOW()),lease_token=$3,lease_until=NOW()+($4::int*interval '1 millisecond'),updated_at=NOW()
       FROM candidate c WHERE r.policy_version=c.policy_version AND r.action=c.action AND r.scheduled_at=c.scheduled_at
-      RETURNING r.*`, [config.policyVersion, now, token, config.runBudgetMs + 120_000])).rows[0]
+      RETURNING r.*`, [config.policyVersion, now, token, config.runBudgetMs + 120_000,allowPurge])).rows[0]
     return row ? { policyVersion: row.policy_version, action: row.action, scheduledAt: row.scheduled_at,
       token, afterRowId: Number(row.after_row_id), scanComplete: row.scan_complete } : null
   }
@@ -56,7 +58,7 @@ export class DailyMaintenanceSchedule {
     return Boolean((await this.db.query(`UPDATE session_lifecycle_daily_runs
       SET after_row_id=$5,scan_complete=$6,completed_at=CASE WHEN $7 THEN NOW() ELSE NULL END,
         lease_token=NULL,lease_until=NULL,updated_at=NOW()
-      WHERE policy_version=$1 AND action=$2 AND scheduled_at=$3 AND lease_token=$4 AND lease_until>NOW()
+      WHERE policy_version=$1 AND action=$2 AND scheduled_at=$3 AND lease_token=$4 AND lease_until>clock_timestamp()
       RETURNING action`, [run.policyVersion, run.action, run.scheduledAt, run.token, afterRowId, scanComplete, completed])).rows[0])
   }
 }

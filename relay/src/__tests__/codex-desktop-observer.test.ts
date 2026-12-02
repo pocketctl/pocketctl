@@ -1,6 +1,7 @@
 import {withCanonicalReplayRows} from './fixtures/canonical-replay-unit.js'
 import {nativeAliasUnitResult} from './fixtures/native-alias-unit.js'
-import { afterAll, beforeEach, describe, expect, test, vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
+import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import pg from 'pg'
 
 vi.mock('../quota.js', async (importOriginal) => {
@@ -249,6 +250,17 @@ function sessionPool(
       if (sql.includes('SELECT user_id FROM sessions')) {
         const found = sessionExists && !state.deleted
         return { rows: found ? [{ user_id: state.userId }] : [], rowCount: found ? 1 : 0 }
+      }
+      if (sql.includes('SELECT daemon_id, activity_epoch, content_state')) {
+        return {rows:sessionExists ? [{daemon_id:state.daemonId,activity_epoch:'1',content_state:'hot'}] : [],rowCount:Number(sessionExists)}
+      }
+      if (sql.includes('INSERT INTO session_lifecycle_jobs')) {
+        return {rows:[{operation_id:params[0],user_id:params[1],session_id:params[2],action:'purge',activity_epoch:'1',attempt:0}],rowCount:1}
+      }
+      if (sql.includes('FROM session_lifecycle_purge_progress')) return {rows:[],rowCount:0}
+      if (sql.includes("UPDATE sessions SET content_state='deleting'")) {
+        state.deleted = true
+        return {rows:[{session_id:state.sessionId}],rowCount:1}
       }
       if (sql.includes('DELETE FROM sessions WHERE session_id = $1')) {
         state.deleted = true
@@ -922,9 +934,8 @@ describe('Codex Desktop observer Relay boundary', () => {
 })
 
 describeWithPostgres('Codex Desktop observer cross-pool PostgreSQL fence', () => {
-  const sessionId = 'task6-observer-fence-session'
-  const daemonId = 'task6-observer-fence-daemon'
-  const email = 'task6-observer-fence@example.test'
+  let sessionId: string
+  let daemonId: string
   let controlPool: pg.Pool
   let queryPool: pg.Pool
   let ingestPool: pg.Pool
@@ -943,11 +954,9 @@ describeWithPostgres('Codex Desktop observer cross-pool PostgreSQL fence', () =>
     ingestPool ??= new pg.Pool({ connectionString: databaseUrl, max: 2 })
     workerPool ??= new pg.Pool({ connectionString: databaseUrl, max: 2 })
     await db.initDB(controlPool)
-    await controlPool.query('DELETE FROM extension_source_outbox WHERE session_id = $1', [sessionId])
-    await controlPool.query('DELETE FROM events WHERE session_id = $1', [sessionId])
-    await controlPool.query('DELETE FROM sessions WHERE session_id = $1', [sessionId])
-    await controlPool.query('DELETE FROM daemons WHERE daemon_id = $1', [daemonId])
-    await controlPool.query('DELETE FROM users WHERE email = $1', [email])
+    sessionId = randomUUID()
+    daemonId = randomUUID()
+    const email = daemonId+'@example.test'
     const user = await controlPool.query<{ id: number }>(
       'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id',
       [email, ''],
@@ -967,6 +976,14 @@ describeWithPostgres('Codex Desktop observer cross-pool PostgreSQL fence', () =>
     )
     vi.mocked(reserveConcurrentSession).mockClear()
   }, 30_000)
+
+  afterEach(async () => {
+    await controlPool.query('DELETE FROM extension_source_outbox WHERE session_id IN (SELECT session_id FROM sessions WHERE daemon_id=$1)',[daemonId])
+    await controlPool.query('DELETE FROM events WHERE session_id IN (SELECT session_id FROM sessions WHERE daemon_id=$1)',[daemonId])
+    await controlPool.query('DELETE FROM sessions WHERE daemon_id=$1',[daemonId])
+    await controlPool.query('DELETE FROM daemons WHERE daemon_id=$1',[daemonId])
+    await controlPool.query('DELETE FROM users WHERE id=$1',[userId])
+  })
 
   function localCommandRouter(extensionJournalSink: any = null) {
     const router = new Router({
@@ -1213,7 +1230,7 @@ describeWithPostgres('Codex Desktop observer cross-pool PostgreSQL fence', () =>
   })
 
   test('creates a missing PostgreSQL observer session before applying usage exactly once', async () => {
-    await controlPool.query('DELETE FROM sessions WHERE session_id = $1', [sessionId])
+    const sessionId = randomUUID() // Never materialized or retired.
     const broadcastQuota = vi.fn(async () => undefined)
     const materializer = new EventMaterializer({
       pool: workerPool, extensionJournalSink: null, hooks: { broadcastQuota },

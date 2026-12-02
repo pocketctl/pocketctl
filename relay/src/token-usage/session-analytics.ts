@@ -1,3 +1,4 @@
+import { visibleSubagent } from '../session-lifecycle/visibility.js'
 import type pg from 'pg'
 
 export class TokenQueryError extends Error {}
@@ -40,7 +41,7 @@ export async function getTokenSessionAnalytics(pool: Pick<pg.Pool,'query'>, user
     WHERE s.user_id=$1 AND s.date BETWEEN $5::date AND $6::date AND s.date < (NOW() AT TIME ZONE 'UTC')::date
     UNION ALL
     SELECT f.session_id,f.input,f.output,f.cache_read,f.cache_create FROM token_usage_facts f
-    WHERE f.user_id=$1 AND NOT f.session_attribution_revoked AND f.usage_date=(NOW() AT TIME ZONE 'UTC')::date AND f.usage_date BETWEEN $5::date AND $6::date
+    WHERE f.user_id=$1 AND NOT f.session_attribution_revoked AND NOT session_usage_revoked(f.user_id,f.session_id) AND f.usage_date=(NOW() AT TIME ZONE 'UTC')::date AND f.usage_date BETWEEN $5::date AND $6::date
   ),` : `usage AS (
     SELECT e.session_id, COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'input_tokens')::bigint,0) AS input,
       COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'output_tokens')::bigint,0) AS output,
@@ -51,7 +52,7 @@ export async function getTokenSessionAnalytics(pool: Pick<pg.Pool,'query'>, user
   ),`
   const ranged = !!query.from
   const base = `WITH ${usage} selected AS (
-    SELECT s.* FROM sessions s WHERE s.user_id=$1 AND s.session_id NOT LIKE 'pending-%'
+    SELECT s.* FROM sessions s WHERE s.user_id=$1 AND s.content_state NOT IN('deleting','deleted') AND NOT session_usage_revoked(s.user_id,s.session_id) AND s.session_id NOT LIKE 'pending-%'
       AND COALESCE(s.parent_session_id,'')=''
       AND ($2::text IS NULL OR s.daemon_id=$2) AND ($3::text IS NULL OR s.agent_type=$3)
       AND ($4::text='' OR strpos(lower(COALESCE(s.title,'') || ' ' || s.session_id || ' ' || COALESCE(s.model,'') || ' ' || COALESCE(s.agent_type,'')),lower($4))>0)
@@ -65,7 +66,7 @@ export async function getTokenSessionAnalytics(pool: Pick<pg.Pool,'query'>, user
       ${ranged ? 'u.cache_create' : 'COALESCE(s.tok_cache_create,0)'} AS tok_cache_create,
       ${ranged ? 'u.input+u.output+u.cache_read+u.cache_create' : 'COALESCE(s.total_tokens,0)+COALESCE(children.total,0)'} AS total_tokens
     FROM selected s
-    ${ranged ? `JOIN LATERAL (SELECT SUM(input) AS input,SUM(output) AS output,SUM(cache_read) AS cache_read,SUM(cache_create) AS cache_create FROM usage WHERE session_id=s.session_id HAVING COUNT(*)>0) u ON true` : `LEFT JOIN LATERAL (SELECT SUM(COALESCE(token_in,0)+COALESCE(token_out,0)+COALESCE(token_cache,0)+COALESCE(token_cache_create,0)) AS total FROM subagents WHERE parent_session_id=s.session_id) children ON true`}
+    ${ranged ? `JOIN LATERAL (SELECT SUM(input) AS input,SUM(output) AS output,SUM(cache_read) AS cache_read,SUM(cache_create) AS cache_create FROM usage WHERE session_id=s.session_id HAVING COUNT(*)>0) u ON true` : `LEFT JOIN LATERAL (SELECT SUM(COALESCE(token_in,0)+COALESCE(token_out,0)+COALESCE(token_cache,0)+COALESCE(token_cache_create,0)) AS total FROM subagents WHERE parent_session_id=s.session_id AND ${visibleSubagent}) children ON true`}
   )`
   const sort = query.sort === 'tokens' ? 'total_tokens' : 'last_activity_at'
   const direction = query.direction === 'asc' ? 'ASC' : 'DESC'
@@ -79,7 +80,7 @@ export async function getTokenSessionAnalytics(pool: Pick<pg.Pool,'query'>, user
   const sum=byAgent.reduce((n:number,entry:any)=>n+entry.total,0)
   const sessions=(row.sessions ?? []).map((session:any)=>({...session,...Object.fromEntries(['total_tokens','tok_input','tok_output','tok_cache_read','tok_cache_create'].map(key=>[key,Number(session[key]??0)]))}))
   if (sessions.length && !ranged) {
-    const children=await pool.query(`SELECT parent_session_id,agent_id AS "agentId",agent_type AS "agentType",title,token_in AS "tokenIn",token_out AS "tokenOut",token_cache AS "tokenCache",token_cache_create AS "tokenCacheCreate" FROM subagents WHERE parent_session_id=ANY($1::text[]) ORDER BY created_at,agent_id`,[sessions.map((s:any)=>s.session_id)])
+    const children=await pool.query(`SELECT parent_session_id,agent_id AS "agentId",agent_type AS "agentType",title,token_in AS "tokenIn",token_out AS "tokenOut",token_cache AS "tokenCache",token_cache_create AS "tokenCacheCreate" FROM subagents WHERE parent_session_id=ANY($1::text[]) AND ${visibleSubagent} ORDER BY created_at,agent_id`,[sessions.map((s:any)=>s.session_id)])
     for(const session of sessions) session.children=children.rows.filter(child=>child.parent_session_id===session.session_id).map(({parent_session_id,...child})=>child)
   }
   return { sessions,total,page:query.page,limit:query.limit,has_more:query.page*query.limit<total,

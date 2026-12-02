@@ -2,7 +2,7 @@ import {publishMaintenanceSummaries} from './maintenance-summary.js'
 import type pg from 'pg'
 import { randomUUID } from 'node:crypto'
 import type { ArchiveStorage } from '../session-archive/storage.js'
-import { ArchiveObjectCollector } from '../session-archive/object-gc.js'
+import { ArchiveObjectCollector, settleDeletionReceipts } from '../session-archive/object-gc.js'
 import { AttentionNotificationRepository } from '../attention-inbox/notification-repository.js'
 import { inspectLifecycleEligibility } from './eligibility.js'
 import { SessionLifecycleExecutor } from './executor.js'
@@ -11,27 +11,57 @@ import type { SessionLifecycleConfig } from './types.js'
 import { sessionLifecycleReadiness } from './readiness.js'
 import { nextMaintenanceAt } from './schedule.js'
 import { DailyMaintenanceSchedule } from './schedule.js'
+import { maintenanceLoop } from './maintenance-loop.js'
+import { hostCpuCounters, PurgePressure, withPurgeTicket } from './purge-pressure.js'
+import { LifecycleJobRepository } from './repository.js'
+import { purgeTransaction, runAcceptedPurge } from './purge-slices.js'
+import { runSessionUsageRevocationRepair } from './usage-retention.js'
 
-/** Single independent maintenance loop. Leases coordinate all workers; stop
- * drains current work and the next process can take expired durable claims. */
+/** Daily discovery, physical cleanup, and external receipts have separate clocks. */
 export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycleConfig,storage:ArchiveStorage|undefined,secret:string,options:{workerId:string;deleteOptions?:Parameters<SessionLifecycleExecutor['execute']>[1];onReport?:(report:Record<string,unknown>)=>void}){
-  let cursor=0,stopped=true,timer:ReturnType<typeof setTimeout>|undefined,current:Promise<void>|undefined
+  let cursor=0,stopped=false
+  const pressure=new PurgePressure(config.purgeLimits)
+  const sampleCpu=()=>{
+    try{pressure.sample(performance.now(),hostCpuCounters(),pool.waitingCount>0)}
+    catch{pressure.sample(performance.now(),{idle:0,total:0},true)}
+  }
+  sampleCpu()
+  let cpuTimer:ReturnType<typeof setInterval>|undefined
+  const jobs=new LifecycleJobRepository(pool)
+  const pageLimit=Math.min(config.batchSessions,100)
   let nextDelayMs=60_000
   const continuationDelayMs=Math.min(config.continuationDelayMs,config.scanIntervalMs)
   const scheduleRuns=new DailyMaintenanceSchedule(pool)
   const executor=storage?new SessionLifecycleExecutor(pool,config,storage,secret):undefined
   const collector=storage?new ArchiveObjectCollector(pool,storage):undefined
   const notices=new AttentionNotificationRepository(pool,secret)
+  let receiptCursor:string|null=null
   async function reconcile(){
-    const rows=(await pool.query(`SELECT r.*,
-      to_char(r.effective_purge_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS purge_time,d.objects_completed_at,d.extensions_completed_at FROM session_lifecycle_deletions d
-      JOIN session_lifecycle_results r ON r.operation_id=d.operation_id WHERE r.action='purge' AND r.state='partial' ORDER BY d.database_deleted_at LIMIT 100`)).rows
-    for(const row of rows){
-      const stages={database:'succeeded',objects:row.objects_completed_at?'succeeded':'pending',memory:row.extensions_completed_at?'succeeded':'pending'} as const
-      const state=row.objects_completed_at&&row.extensions_completed_at?'succeeded':'partial'
+    receiptCursor=await settleDeletionReceipts(pool,pageLimit,receiptCursor)
+    // Manual deletion has no lifecycle notification. Its durable job still
+    // finishes once both external receipts have arrived.
+    await pool.query(`WITH done AS (
+      SELECT j.operation_id FROM session_lifecycle_jobs j JOIN session_lifecycle_deletions d USING(operation_id)
+      WHERE j.state='partial' AND j.action='purge' AND d.objects_completed_at IS NOT NULL
+        AND d.extensions_completed_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM session_lifecycle_results r WHERE r.operation_id=j.operation_id)
+      ORDER BY d.database_deleted_at,j.operation_id LIMIT $1 FOR UPDATE OF j SKIP LOCKED)
+      UPDATE session_lifecycle_jobs j SET state='succeeded',result='{"reason":"cloud_cleanup_completed"}',updated_at=NOW()
+      FROM done WHERE j.operation_id=done.operation_id`,[pageLimit])
+    for(let index=0;index<pageLimit&&!stopped;index++){
       const db=await pool.connect()
       try{
         await db.query('BEGIN')
+        const row=(await db.query(`SELECT r.*,
+          to_char(r.effective_purge_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS purge_time,
+          d.objects_completed_at,d.extensions_completed_at FROM session_lifecycle_deletions d
+          JOIN session_lifecycle_results r ON r.operation_id=d.operation_id WHERE r.action='purge' AND r.state='partial'
+            AND ((d.objects_completed_at IS NOT NULL AND r.stages->>'objects' IS DISTINCT FROM 'succeeded')
+              OR (d.extensions_completed_at IS NOT NULL AND r.stages->>'memory' IS DISTINCT FROM 'succeeded')
+              OR (d.objects_completed_at IS NOT NULL AND d.extensions_completed_at IS NOT NULL))
+          ORDER BY d.database_deleted_at,r.operation_id LIMIT 1 FOR UPDATE OF r SKIP LOCKED`)).rows[0]
+        if(!row){await db.query('COMMIT');break}
+        const stages={database:'succeeded',objects:row.objects_completed_at?'succeeded':'pending',memory:row.extensions_completed_at?'succeeded':'pending'} as const
+        const state=row.objects_completed_at&&row.extensions_completed_at?'succeeded':'partial'
         const visible=(await db.query(`SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2 AND EXISTS(
           SELECT 1 FROM attention_notifications WHERE notification_id=$3 AND user_id=$2 AND expires_at>NOW())`,[row.daemon_id,row.user_id,row.notification_id])).rows[0]
         if(visible){
@@ -50,11 +80,6 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
     nextDelayMs=60_000
     const start=Date.now(),counts:Record<string,number>={},report:Record<string,unknown>={mode:config.mode,scanned:0,executed:0,bytes:0,blocked:counts}
     const emit=()=>{const now=new Date();nextDelayMs=Math.max(1,Math.min(nextDelayMs,...(['archive','purge'] as const).map(action=>nextMaintenanceAt(action,now).getTime()-now.getTime())));options.onReport?.({...report,nextDelayMs})}
-    // Committed cleanup continues with the maintenance switch off.
-    if(collector)report.objectsDeleted=await collector.runOnce(config.batchSessions)
-    await reconcile()
-    await publishMaintenanceSummaries(pool,config.policyVersion,config.mode==='enforce',new Date())
-    await notices.expire(Math.min(100,config.batchSessions));await notices.deliverPending(100)
     if(config.mode==='off'){emit();return}
     if(config.mode==='observe'){
       const page=await new SessionLifecycleScanner(pool,config).scanPage({limit:Math.min(100,config.batchSessions),afterRowId:cursor})
@@ -70,21 +95,41 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
       emit()
       return
     }
-    const run=await scheduleRuns.claim(config)
+    const run=await scheduleRuns.claim(config,new Date(),pressure.allows(performance.now()) && pool.waitingCount===0)
     if(!run){emit();return}
     report.scheduledAction=run.action;report.scheduledAt=run.scheduledAt
     let afterRowId=run.afterRowId,scanComplete=run.scanComplete,completed=false,continuationWakeAt:number|null=null
-    try{
+    const runPage=async()=>{
+      const inspectionStart=performance.now()
       if(!scanComplete){
         const due=run.action==='purge'
           ? "archived_at<NOW()-($2::int*interval '24 hours')"
           : "(last_activity_at IS NULL OR last_activity_at<NOW()-($2::int*interval '24 hours'))"
-        const rows=(await pool.query(`SELECT id,session_id FROM sessions WHERE id>$1 AND ${due}
+        const rows=(await pool.query(`SELECT id,session_id,user_id,activity_epoch FROM sessions WHERE id>$1 AND ${due}
           ORDER BY id LIMIT $3`,[afterRowId,run.action==='purge'?config.purgeDays:config.archiveDays,config.batchSessions+1])).rows
         let inspected=0
         for(const row of rows.slice(0,config.batchSessions)){
           if(stopped||Date.now()-start>=config.runBudgetMs)break
-          const inspection=await inspectLifecycleEligibility(pool,row.session_id,config),root=inspection.root
+          if(run.action==='purge' && performance.now()-inspectionStart>=1_000)break
+          let inspection:Awaited<ReturnType<typeof inspectLifecycleEligibility>>
+          try{
+            inspection=run.action==='purge'
+              ? await purgeTransaction(pool,db=>inspectLifecycleEligibility(db,row.session_id,config))
+              : await inspectLifecycleEligibility(pool,row.session_id,config)
+          }catch(error){
+            const cause=error as {code?:string;message?:string}
+            const busy=cause.code==='55P03' || (cause.code==='57014' && /statement timeout|purge transaction deadline exceeded/i.test(cause.message??''))
+            if(run.action!=='purge'||!busy)throw error
+            // A delayed eligibility check never grants deletion. Persist only
+            // the candidate; the executor must still inspect all members under
+            // its ownership, activity and pin fences before admitting it.
+            if(row.user_id!=null)await executor.jobs.enqueue({userId:row.user_id,sessionId:row.session_id,
+              action:'purge',activityEpoch:String(row.activity_epoch),policyVersion:config.policyVersion,scheduledAt:run.scheduledAt})
+            counts.probe_deferred=(counts.probe_deferred??0)+1
+            afterRowId=Number(row.id);report.scanned=++inspected
+            break
+          }
+          const root=inspection.root
           for(const reason of inspection.prediction.blockedReasons)counts[reason]=(counts[reason]??0)+1
           const action=inspection.prediction.action
           const matching=run.action==='purge'?action==='purge':action==='archive'||action==='cool'
@@ -101,7 +146,7 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
         report.executed=Number(report.executed)+1;counts[state]=(counts[state]??0)+1
         const result=(await pool.query('SELECT result FROM session_lifecycle_jobs WHERE operation_id=$1',[lease.operationId])).rows[0]?.result
         report.bytes=Number(report.bytes)+Number(result?.bytes??0)
-        if(Number(report.bytes)>=config.batchBytes||lease.action==='archive'||lease.action==='cool')break
+        if(run.action==='purge'||Number(report.bytes)>=config.batchBytes||lease.action==='archive'||lease.action==='cool')break
       }
       // Published budget-limited transfers continue in the same batch after
       // their retry delay. Actual failures retain the existing daily retry.
@@ -109,11 +154,17 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
       const pending=(await pool.query(`SELECT min(CASE WHEN state='running' THEN lease_until ELSE next_attempt_at END) AS wake_at
         FROM session_lifecycle_jobs j WHERE policy_version=$1 AND action=ANY($2::text[])
           AND ((state IN ('queued','failed','partial') AND next_attempt_at<=NOW()) OR state='running'
-            OR (state='partial' AND result->>'reason'='transfer_budget_reached'))
+            OR (state='partial' AND result->>'reason' IN ('transfer_budget_reached','purge_page_pending','purge_page_busy'))
+            OR (j.maintenance_scheduled_at=$3 AND j.state='partial' AND j.result->>'reason'='database_purge_failed')
+            OR EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p WHERE p.operation_id=j.operation_id AND j.state='partial'))
           AND NOT EXISTS(SELECT 1 FROM session_lifecycle_deletions d WHERE d.operation_id=j.operation_id)`,
-        [config.policyVersion,run.action==='purge'?['purge']:['archive','cool']])).rows[0]
+        [config.policyVersion,run.action==='purge'?['purge']:['archive','cool'],run.scheduledAt])).rows[0]
       continuationWakeAt=pending.wake_at?new Date(pending.wake_at).getTime():null
       completed=scanComplete&&continuationWakeAt===null
+    }
+    try{
+      if(run.action==='archive')await runPage()
+      else if(!await withPurgeTicket(pool,runPage,config.purgeLimits))report.purgeDeferred='pressure_or_cooldown'
     }finally{
       report.scanCursor=afterRowId;report.scanComplete=scanComplete;report.dailyRunComplete=completed
       report.scanCheckpointSaved=await scheduleRuns.finish(run,afterRowId,scanComplete,completed)
@@ -122,9 +173,65 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
     }
     emit()
   }
-  const runOnce=async()=>{if(current)return current;current=pass();try{await current}finally{current=undefined}}
-  const schedule=()=>{if(stopped)return;timer=setTimeout(()=>{timer=undefined;void runOnce().catch(error=>options.onReport?.({errorName:error instanceof Error?error.name:'unknown'})).finally(schedule)},nextDelayMs);timer.unref?.()}
-  return {start(){if(!stopped)return;stopped=false;void runOnce().catch(error=>options.onReport?.({errorName:error instanceof Error?error.name:'unknown'})).finally(schedule)},
-    // One-shot maintenance honors the same daily schedule and durable leases.
-    async stop(){stopped=true;if(timer)clearTimeout(timer);timer=undefined;await current},async runOnce(){const previous=stopped;stopped=false;try{await runOnce()}finally{stopped=previous}}}
+  const failure=(task:string)=>(err:unknown)=>options.onReport?.({task,errorName:err instanceof Error?err.name:'unknown'})
+  const daily=maintenanceLoop(pass,()=>nextDelayMs,failure('daily_run'))
+  const collect=maintenanceLoop(async()=>{
+    if(collector)await collector.runOnce(pageLimit,false)
+  },()=>continuationDelayMs,failure('object_cleanup'))
+  const receipts=maintenanceLoop(reconcile,()=>continuationDelayMs,failure('external_receipts'))
+  const summaryPage={limit:pageLimit}
+  const summaries=maintenanceLoop(async()=>{
+    await publishMaintenanceSummaries(pool,config.policyVersion,config.mode==='enforce',new Date(),summaryPage)
+  },()=>60_000,failure('summaries'))
+  const notifications=maintenanceLoop(async()=>{
+    await notices.deliverPending(100)
+    await notices.expire(pageLimit)
+  },()=>60_000,failure('notifications'))
+
+  // Accepted deletions continue even outside the daily discovery slot. Give
+  // deferred statistics a turn when both queues are continuously busy.
+  let repairFirst=false
+  const recover=maintenanceLoop(async()=>{
+    if(!pressure.allows(performance.now()) || pool.waitingCount>0)return
+    const due=(await pool.query(`SELECT EXISTS(SELECT 1 FROM session_usage_revocations
+        WHERE next_attempt_at<=statement_timestamp()) OR EXISTS(
+        SELECT 1 FROM session_lifecycle_purge_progress p JOIN session_lifecycle_jobs j USING(operation_id)
+        WHERE (j.state IN ('queued','partial','failed') AND j.next_attempt_at<=statement_timestamp())
+          OR (j.state='running' AND j.lease_until<=statement_timestamp())) AS ready`)).rows[0]?.ready
+    if(!due)return
+    await withPurgeTicket(pool,async()=>{
+      repairFirst=!repairFirst
+      if(repairFirst && await runSessionUsageRevocationRepair(pool))return
+      const lease=await jobs.claimAcceptedPurge(options.workerId,300_000)
+      if(lease){await runAcceptedPurge(pool,lease);return}
+      if(!repairFirst)await runSessionUsageRevocationRepair(pool)
+    },config.purgeLimits)
+  },()=>continuationDelayMs,failure('purge_continuation'))
+  const loops=[daily,collect,receipts,summaries,notifications,recover]
+  return {
+    start(){
+      if(cpuTimer)return
+      stopped=false
+      cpuTimer=setInterval(sampleCpu,5000)
+      cpuTimer.unref?.()
+      for(const loop of loops)loop.start()
+    },
+    async stop(){
+      stopped=true
+      clearInterval(cpuTimer);cpuTimer=undefined
+      await Promise.all(loops.map(loop=>loop.stop()))
+    },
+    async runOnce(){
+      stopped=false
+      // Synchronous maintenance callers expect reconciliation after collection.
+      // The periodic tasks above start independently and drain independently.
+      await collect.once().catch(failure('object_cleanup'))
+      await receipts.once().catch(failure('external_receipts'))
+      await summaries.once().catch(failure('summaries'))
+      await notifications.once().catch(failure('notifications'))
+      sampleCpu()
+      await recover.once().catch(failure('purge_continuation'))
+      await daily.once()
+    },
+  }
 }

@@ -33,6 +33,6 @@ export const accountedDeadLetter = `i.event_type='agent_text'
     ELSE false END
   AND EXISTS (SELECT 1 FROM events e JOIN token_usage_facts f ON f.source_event_id=e.id
     WHERE ${sameStableEvent} AND f.user_id=i.user_id AND f.daemon_id=i.daemon_id
-      AND f.session_id=i.session_id AND NOT f.session_attribution_revoked AND f.requests=1
+      AND f.session_id=i.session_id AND NOT f.session_attribution_revoked AND NOT session_usage_revoked(f.user_id,f.session_id) AND f.requests=1
       AND ${Object.entries(components).map(([key,column]) =>
         `COALESCE(${usage}->'${key}','0'::jsonb)=to_jsonb(f.${column})`).join(' AND ')})`

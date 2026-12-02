@@ -1,6 +1,6 @@
 import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
-import { deleteSession, deleteUserAccount, initDB } from '../db.js'
+import { deleteSession, deleteUserAccount, initDB, getTokenSummary, prepareSessionDeletionUsage } from '../db.js'
 import { EventMaterializer } from '../materialization/event-materializer.js'
 import {
   getSessionTokenTrendV2,
@@ -8,6 +8,7 @@ import {
   getTokenDashboardV2,
 } from '../token-usage/dashboard-v2.js'
 import { closeEligibleTokenUsageDays, closeTokenUsageDay } from '../token-usage/day-closer.js'
+import {runSessionUsageRevocationRepair} from '../session-lifecycle/usage-retention.js'
 import { migrateTokenUsageAccounting } from '../token-usage/migration.js'
 import {resetDurableIngressPublicSchema} from './durable-ingress-test-db.js'
 
@@ -662,4 +663,105 @@ describeWithDatabase('token usage Task 2 PostgreSQL contracts', () => {
       date, status: 'sealed', factCount: 1, total: 15,
     })
   })
+  test('retains historical and current legacy usage under the daemon sealed at acceptance', async()=>{
+    const user=(await pool.query("INSERT INTO users(email,password_hash) VALUES('sealed-accounting@local.test','') RETURNING id")).rows[0].id
+    await pool.query("INSERT INTO daemons(daemon_id,user_id) VALUES('accepted-host',$1),('rebound-host',$1)",[user])
+    await pool.query("INSERT INTO sessions(session_id,daemon_id,user_id) VALUES('rebound-session','rebound-host',$1)",[user])
+    await pool.query(`INSERT INTO events(session_id,user_id,event_type,payload,created_at)
+      SELECT 'rebound-session',$1,'agent_text','{"usage":{"input_tokens":9}}',now()-n*interval '1 day' FROM generate_series(0,1)n`,[user])
+    const client=await pool.connect()
+    try{
+      await client.query('BEGIN')
+      await prepareSessionDeletionUsage(client,'rebound-session',[],user,{acceptedDaemonId:'accepted-host',usageFactsAuthoritative:false})
+      await client.query('COMMIT')
+    }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+    expect((await pool.query("SELECT daemon_id FROM session_usage_retention_totals WHERE session_id='rebound-session'")).rows).toEqual([{daemon_id:'accepted-host'}])
+    expect((await pool.query("SELECT DISTINCT daemon_id FROM session_usage_retention_daily WHERE session_id='rebound-session'")).rows).toEqual([{daemon_id:'accepted-host'}])
+    expect((await pool.query("SELECT daemon_id,SUM(input)::int AS n FROM token_daily_stats WHERE user_id=$1 GROUP BY daemon_id",[user])).rows).toEqual([{daemon_id:'accepted-host',n:18}])
+  })
+
+  test('account erasure removes private aliases and preserves the global barrier for earlier owners', async()=>{
+    const requesting=(await pool.query("INSERT INTO users(email,password_hash) VALUES('erase-scope@local.test','') RETURNING id")).rows[0].id
+    const original=(await pool.query("INSERT INTO users(email,password_hash) VALUES('original-scope@local.test','') RETURNING id")).rows[0].id
+    await pool.query(`INSERT INTO session_usage_revocations(source_session,scope_owner,requested_by,include_facts)
+      VALUES('global-erased-owner',0,$1,true),('private-erased-alias',$1,$1,true)`,[requesting])
+    await deleteUserAccount(pool,requesting)
+    expect((await pool.query("SELECT requested_by FROM session_usage_revocations WHERE source_session='global-erased-owner'")).rows).toEqual([{requested_by:null}])
+    expect((await pool.query("SELECT 1 FROM session_usage_revocations WHERE source_session='private-erased-alias'")).rowCount).toBe(0)
+    expect((await pool.query("SELECT session_usage_revoked($1,'global-erased-owner') AS revoked",[original])).rows[0].revoked).toBe(true)
+    // Keep later repair-page tests isolated from this intentionally permanent barrier.
+    await pool.query("UPDATE session_usage_revocations SET next_attempt_at=NULL,stage=4 WHERE source_session='global-erased-owner'")
+  })
+
+  test('serves authoritative daily totals when the legacy snapshot is locked', async()=>{
+    const user=(await pool.query("INSERT INTO users(email,password_hash) VALUES('legacy-fallback@local.test','') RETURNING id")).rows[0].id
+    await pool.query("INSERT INTO daemons(daemon_id,user_id) VALUES('legacy-fallback-host',$1)",[user])
+    await pool.query("INSERT INTO sessions(session_id,daemon_id,user_id) VALUES('legacy-fallback','legacy-fallback-host',$1)",[user])
+    await pool.query(`INSERT INTO token_usage_facts(fact_key,user_id,daemon_id,session_id,usage_date,recorded_at,input)
+      VALUES('legacy-fallback',$1,'legacy-fallback-host','legacy-fallback',CURRENT_DATE,now(),19)`,[user])
+    const lock=await pool.connect()
+    try{
+      await lock.query('BEGIN')
+      await lock.query('LOCK TABLE session_usage_retention_daily IN SHARE MODE')
+      await deleteSession(pool,'legacy-fallback',{writeUsageFacts:true,usageFactsAuthoritative:true})
+    }finally{await lock.query('ROLLBACK');lock.release()}
+    expect((await pool.query("SELECT daily_from_facts FROM session_usage_retention_totals WHERE session_id='legacy-fallback'")).rows).toEqual([{daily_from_facts:true}])
+    expect(await getTokenSummary(pool,user)).toMatchObject({total:19,today:19})
+  })
+
+  test('rolls back the deletion when an operator cancels the optional flag update', async()=>{
+    const user=(await pool.query("INSERT INTO users(email,password_hash) VALUES('cancel-fallback@local.test','') RETURNING id")).rows[0].id
+    await pool.query("INSERT INTO daemons(daemon_id,user_id) VALUES('cancel-host',$1)",[user])
+    await pool.query("INSERT INTO sessions(session_id,daemon_id,user_id) VALUES('cancel-session','cancel-host',$1)",[user])
+    await pool.query(`INSERT INTO token_usage_facts(fact_key,user_id,daemon_id,session_id,usage_date,recorded_at,input)
+      VALUES('cancel-fact',$1,'cancel-host','cancel-session',CURRENT_DATE,now(),5)`,[user])
+    await pool.query(`CREATE FUNCTION cancel_usage_flag_for_test() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION USING ERRCODE='57014', MESSAGE='canceling statement due to user request'; END $$;
+      CREATE TRIGGER cancel_usage_flag_for_test BEFORE UPDATE ON token_usage_facts FOR EACH ROW
+      WHEN (OLD.fact_key='cancel-fact') EXECUTE FUNCTION cancel_usage_flag_for_test()`)
+    try{
+      await expect(deleteSession(pool,'cancel-session',{writeUsageFacts:true,usageFactsAuthoritative:true}))
+        .rejects.toMatchObject({code:'57014',message:'canceling statement due to user request'})
+      expect((await pool.query("SELECT 1 FROM sessions WHERE session_id='cancel-session'")).rowCount).toBe(1)
+      expect((await pool.query("SELECT 1 FROM session_usage_revocations WHERE source_session='cancel-session'")).rowCount).toBe(0)
+    }finally{await pool.query('DROP FUNCTION cancel_usage_flag_for_test() CASCADE')}
+  })
+
+  test('continues deleting after usage write contention and settles stale inbox-only evidence exactly once', async()=>{
+    const user=(await pool.query("INSERT INTO users(email,password_hash) VALUES('fallback@local.test','') RETURNING id")).rows[0].id
+    await pool.query("INSERT INTO daemons(daemon_id,user_id) VALUES('fallback-host',$1)",[user])
+    await pool.query("INSERT INTO sessions(session_id,daemon_id,user_id) VALUES('fallback-session','fallback-host',$1)",[user])
+    await pool.query(`INSERT INTO event_inbox(user_id,daemon_id,daemon_generation,seq,dedup_key,session_id,event_type,
+      priority_class,received_at,payload,status,last_error) VALUES($1,'fallback-host',1,1,'fallback','fallback-session',
+      'agent_text',0,'2010-05-11T03:00:00Z','{"usage":{"input_tokens":47}}',3,'lifecycle_abandoned_stale')`,[user])
+    const lock=await pool.connect()
+    try{
+      await lock.query('BEGIN')
+      await lock.query('LOCK TABLE token_usage_facts IN SHARE MODE')
+      await deleteSession(pool,'fallback-session',{writeUsageFacts:true,usageFactsAuthoritative:true})
+    }finally{await lock.query('ROLLBACK');lock.release()}
+    expect((await pool.query("SELECT 1 FROM sessions WHERE session_id='fallback-session'")).rowCount).toBe(0)
+    expect((await pool.query("SELECT input::int FROM session_usage_pending_facts WHERE session_id='fallback-session'")).rows).toEqual([{input:47}])
+    expect(await closeTokenUsageDay(pool,'2010-05-11')).toMatchObject({status:'waiting'})
+    for(let n=0;n<20&&await runSessionUsageRevocationRepair(pool);n++){}
+    expect((await pool.query("SELECT input::int,session_attribution_revoked FROM token_usage_facts WHERE session_id='fallback-session'")).rows)
+      .toEqual([{input:47,session_attribution_revoked:true}])
+    expect((await pool.query("SELECT 1 FROM session_usage_pending_facts WHERE session_id='fallback-session'")).rowCount).toBe(0)
+    expect(await closeTokenUsageDay(pool,'2010-05-11')).toMatchObject({status:'sealed',total:47})
+  })
+
+  test('a large session is sealed without scanning all facts and each independent repair commits at most one page', async()=>{
+    const user=(await pool.query("INSERT INTO users(email,password_hash) VALUES('fallback-large@local.test','') RETURNING id")).rows[0].id
+    await pool.query("INSERT INTO daemons(daemon_id,user_id) VALUES('fallback-large-host',$1)",[user])
+    await pool.query("INSERT INTO sessions(session_id,daemon_id,user_id) VALUES('fallback-large','fallback-large-host',$1)",[user])
+    await pool.query(`INSERT INTO token_usage_facts(fact_key,user_id,daemon_id,session_id,usage_date,recorded_at,input)
+      SELECT 'fallback-large-'||n,$1,'fallback-large-host','fallback-large',CURRENT_DATE,now(),1 FROM generate_series(1,1740)n`,[user])
+    await deleteSession(pool,'fallback-large',{writeUsageFacts:true,usageFactsAuthoritative:true})
+    expect((await pool.query("SELECT count(*)::int AS n FROM token_usage_facts WHERE session_id='fallback-large' AND session_attribution_revoked")).rows[0].n).toBe(0)
+    expect((await pool.query("SELECT session_usage_revoked($1,'fallback-large') AS revoked",[user])).rows[0].revoked).toBe(true)
+    expect(await getSessionTokenTrendV2(pool,user,'fallback-large',1)).toEqual([])
+    await runSessionUsageRevocationRepair(pool)
+    expect((await pool.query("SELECT count(*)::int AS n FROM token_usage_facts WHERE session_id='fallback-large' AND session_attribution_revoked")).rows[0].n).toBe(100)
+  })
+
 })

@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import {attributedUsageFactSQL} from '../session-lifecycle/usage-retention.js'
 import { accountedDeadLetter, nonAccountingDeadLetter } from './dead-letter-policy.js'
 
 export type TokenDayCloseResult =
@@ -63,7 +64,7 @@ export async function closeTokenUsageDay(
     }
 
     const active = await client.query(
-      `SELECT COUNT(*) AS count
+      `SELECT COUNT(*) + (SELECT COUNT(*) FROM session_usage_pending_facts WHERE usage_date=$1::date) AS count
        FROM event_inbox
        WHERE received_at >= ($1::date::timestamp AT TIME ZONE 'UTC')
          AND received_at < (($1::date + 1)::timestamp AT TIME ZONE 'UTC')
@@ -165,7 +166,7 @@ export async function closeTokenUsageDay(
        SELECT user_id, session_id, usage_date, SUM(input), SUM(output), SUM(cache_read),
               SUM(cache_create), SUM(requests)
        FROM token_usage_facts
-       WHERE usage_date = $1::date AND session_attribution_revoked = false
+       WHERE usage_date = $1::date AND ${attributedUsageFactSQL}
        GROUP BY user_id, session_id, usage_date`,
       [date],
     )
@@ -178,7 +179,7 @@ export async function closeTokenUsageDay(
           FROM token_daily_stats WHERE date = $1::date) AS rollup_request_count,
          (SELECT COALESCE(SUM(requests), 0)
           FROM token_usage_facts
-          WHERE usage_date = $1::date AND session_attribution_revoked = false) AS session_source_request_count,
+          WHERE usage_date = $1::date AND ${attributedUsageFactSQL}) AS session_source_request_count,
          (SELECT COALESCE(SUM(requests), 0)
           FROM token_session_daily_stats WHERE date = $1::date) AS session_rollup_request_count,
          (SELECT COALESCE(SUM(input + output + cache_read + cache_create), 0)
@@ -187,7 +188,7 @@ export async function closeTokenUsageDay(
           FROM token_daily_stats WHERE date = $1::date) AS rollup_total,
          (SELECT COALESCE(SUM(input + output + cache_read + cache_create), 0)
           FROM token_usage_facts
-          WHERE usage_date = $1::date AND session_attribution_revoked = false) AS session_source_total,
+          WHERE usage_date = $1::date AND ${attributedUsageFactSQL}) AS session_source_total,
          (SELECT COALESCE(SUM(input + output + cache_read + cache_create), 0)
           FROM token_session_daily_stats WHERE date = $1::date) AS session_rollup_total`,
       [date],
@@ -277,6 +278,8 @@ export async function closeEligibleTokenUsageDays(
        SELECT (received_at AT TIME ZONE 'UTC')::date AS date
        FROM event_inbox
        WHERE received_at < ($1::date::timestamp AT TIME ZONE 'UTC')
+       UNION
+       SELECT usage_date FROM session_usage_pending_facts WHERE usage_date < $1::date
        UNION
        SELECT date FROM token_daily_closures WHERE date < $1::date
      )

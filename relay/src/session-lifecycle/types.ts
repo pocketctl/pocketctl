@@ -1,3 +1,4 @@
+import type { PurgeLimits } from './purge-pressure.js'
 import type { SessionLifecycleRelease } from './release.js'
 
 export type LifecycleMode = 'off' | 'observe' | 'enforce'
@@ -55,6 +56,7 @@ export interface SessionLifecycleConfig {
   batchSessions: number
   batchBytes: number
   runBudgetMs: number
+  purgeLimits?: PurgeLimits
   transferConcurrency: number
   maxChunkBytes: number
   maxCompressedBytes: number

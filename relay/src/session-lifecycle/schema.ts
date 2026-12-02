@@ -1,10 +1,12 @@
 import type pg from 'pg'
+import { initialPurgeControlSchema } from './purge-pressure.js'
 
 /** Additive only: cold body constraints are introduced after all readers work. */
 export async function initSessionLifecycleSchema(
   db: Pick<pg.Pool, 'query'>,
 ): Promise<void> {
   await db.query(`
+    ${initialPurgeControlSchema}
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity_epoch BIGINT NOT NULL DEFAULT 0;
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_business_activity_at TIMESTAMPTZ;
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity_verified BOOLEAN NOT NULL DEFAULT false;

@@ -103,7 +103,7 @@ export function registerAttentionNotificationRoutes(
       s.codex_home_id,s.codex_home_label,s.parent_session_id,s.root_session_id,s.is_subagent,
       ${personalTeamBindingSQL} AS team_binding
       FROM sessions s JOIN daemons d ON d.daemon_id=s.daemon_id
-      WHERE s.session_id=$1 AND s.user_id=$2 AND d.user_id=$2
+      WHERE s.session_id=$1 AND s.user_id=$2 AND s.content_state NOT IN ('deleting','deleted') AND d.user_id=$2
         AND s.content_state NOT IN ('deleting','deleted')
         AND NOT EXISTS (SELECT 1 FROM deleted_sessions ds WHERE ds.session_id=s.session_id)`, [sessionId, access.userId])
     return result.rows[0] ? { session: result.rows[0] } : error(reply, 404, 'session_not_found')

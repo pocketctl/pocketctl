@@ -40,13 +40,17 @@ export async function initMaintenanceSummarySchema(db:Pick<pg.Pool,'query'>){
 
 /** Durable drafts become visible once the whole day's work settles, or at
  * 05:00. Follow-up compensation changes the same notice without clearing read_at. */
-export async function publishMaintenanceSummaries(pool:pg.Pool,policyVersion:string,requireLifecycle:boolean,now=new Date()):Promise<number>{
- const users=(await pool.query(`SELECT DISTINCT n.user_id,to_char(n.maintenance_day,'YYYY-MM-DD') maintenance_day FROM attention_notifications n
+export interface MaintenanceSummaryPage { limit:number; after?:{userId:number;day:string} }
+export async function publishMaintenanceSummaries(pool:pg.Pool,policyVersion:string,requireLifecycle:boolean,now=new Date(),page?:MaintenanceSummaryPage):Promise<number>{
+ const users=(await pool.query(`WITH candidates AS (SELECT DISTINCT n.user_id,to_char(n.maintenance_day,'YYYY-MM-DD') maintenance_day FROM attention_notifications n
    WHERE n.maintenance_day IS NOT NULL AND n.expires_at>NOW() AND (n.published_at IS NULL OR n.maintenance_summary IS NOT NULL)
    UNION SELECT DISTINCT i.owner_user_id,to_char(r.scheduled_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD')
    FROM maintenance_provider_results r JOIN extension_installations i USING(installation_id)
    WHERE i.status IN('active','paused') AND i.owner_type='user' AND r.scheduled_at>=NOW()-INTERVAL '7 days'
-    AND (r.counts<>'{}'::jsonb OR r.last_error_code IS NOT NULL)`)).rows
+    AND (r.counts<>'{}'::jsonb OR r.last_error_code IS NOT NULL))
+   SELECT user_id,maintenance_day FROM candidates
+   WHERE $1::int IS NULL OR (user_id,maintenance_day)>($1,$2::text)
+   ORDER BY user_id,maintenance_day LIMIT $3`,[page?.after?.userId??null,page?.after?.day??null,page?.limit??null])).rows
  let published=0
  for(const user of users){
   const db=await pool.connect()
@@ -104,6 +108,10 @@ export async function publishMaintenanceSummaries(pool:pg.Pool,policyVersion:str
    }
    await db.query('COMMIT')
   }catch(error){await db.query('ROLLBACK');throw error}finally{db.release()}
+ }
+ if(page){
+  const last=users.at(-1)
+  page.after=last && users.length===page.limit ? {userId:last.user_id,day:last.maintenance_day} : undefined
  }
  return published
 }

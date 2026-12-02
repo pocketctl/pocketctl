@@ -1,3 +1,4 @@
+import {lockPurgeIngress} from '../ingress/deleted-sessions.js'
 import {assertNoSourceProcessingPins,SourceProcessingPurgeBlocked} from '../shared-source/processing-pins.js'
 import { randomUUID } from 'node:crypto'
 import type pg from 'pg'
@@ -12,7 +13,7 @@ import { LifecycleJobRepository,type LifecycleJob } from './repository.js'
 import type { SessionLifecycleConfig } from './types.js'
 import { sessionLifecycleReadiness } from './readiness.js'
 import { closeExpiredLifecycleGrants } from './expired-grants.js'
-import { isPurgeStatementTimeout, PurgePageFailure } from './purge-pages.js'
+import { acquirePurgePage, purgeRetryDelay, purgeTransaction, runAcceptedPurge, sealPurge } from './purge-slices.js'
 
 class Superseded extends Error {}
 interface StagedChunk {manifest:ArchiveChunkManifest;events?:ArchiveEventBody[];document?:Record<string,any>}
@@ -50,7 +51,7 @@ export class SessionLifecycleExecutor {
     if(JSON.stringify(aliasSet)!==JSON.stringify(currentAliasSet))throw new Superseded()
     await db.query('SELECT session_id FROM sessions WHERE session_id=ANY($1::varchar[]) ORDER BY session_id FOR UPDATE',[preliminary.sessionIds])
     const valid=(await db.query(`SELECT 1 FROM session_lifecycle_jobs WHERE operation_id=$1 AND state='running'
-      AND lease_token=$2 AND attempt=$3 AND lease_owner=$4 AND lease_until>NOW() FOR UPDATE`,[lease.operationId,lease.leaseToken,lease.attempt,lease.leaseOwner])).rows[0]
+      AND lease_token=$2 AND attempt=$3 AND lease_owner=$4 AND lease_until>clock_timestamp() FOR UPDATE`,[lease.operationId,lease.leaseToken,lease.attempt,lease.leaseOwner])).rows[0]
     if(!valid)throw new Superseded()
     const marker=(await db.query('SELECT cooling_operation_id FROM sessions WHERE session_id=$1',[lease.sessionId])).rows[0]?.cooling_operation_id
     const current=await inspectLifecycleEligibility(db,lease.sessionId,this.config,{ownCoolingEpochs:marker===lease.operationId?new Map([[lease.sessionId,lease.activityEpoch]]):undefined,lockGrants:lease.action==='purge'})
@@ -214,7 +215,7 @@ export class SessionLifecycleExecutor {
       const cancelled=error instanceof Superseded,state=cancelled?'cancelled':'partial'
       await this.transaction(async db=>{
         await lockSessionMaterializationFence(db,lease.sessionId)
-        const valid=(await db.query(`SELECT 1 FROM session_lifecycle_jobs WHERE operation_id=$1 AND lease_token=$2 AND attempt=$3 AND state='running' AND lease_until>NOW() FOR UPDATE`,[lease.operationId,lease.leaseToken,lease.attempt])).rows[0]
+        const valid=(await db.query(`SELECT 1 FROM session_lifecycle_jobs WHERE operation_id=$1 AND lease_token=$2 AND attempt=$3 AND state='running' AND lease_until>clock_timestamp() FOR UPDATE`,[lease.operationId,lease.leaseToken,lease.attempt])).rows[0]
         if(!valid)return
         await db.query(`UPDATE sessions s SET content_state=CASE WHEN EXISTS(SELECT 1 FROM events e WHERE e.session_id=s.session_id AND body_storage='cold')
           OR EXISTS(SELECT 1 FROM session_document_versions v WHERE v.session_id=s.session_id AND body_storage='cold') THEN 'mixed' ELSE 'hot' END,cooling_operation_id=NULL
@@ -229,49 +230,77 @@ export class SessionLifecycleExecutor {
     }
   }
   private async purge(lease:LifecycleJob,options:NonNullable<Parameters<typeof deleteSessionInTransaction>[2]>):Promise<'partial'|'cancelled'>{
+    if((await this.pool.query('SELECT 1 FROM session_lifecycle_purge_progress WHERE operation_id=$1',[lease.operationId])).rowCount){
+      return runAcceptedPurge(this.pool,lease)
+    }
     try{
-      await this.transaction(async db=>{
-        const current=await this.fenced(db,lease),notificationId=randomUUID(),operations:LifecycleJob[]=[]
+      await purgeTransaction(this.pool,async db=>{
+        const jobs=new LifecycleJobRepository(db)
+        if(!await acquirePurgePage(db)){
+          await jobs.finish(lease,'partial',{reason:'purge_page_busy'},1_000)
+          return
+        }
+        const current=await this.fenced(db,lease),notificationId=randomUUID()
+        // Check the complete component under the same locks as admission. A
+        // selected parent may have acquired an additional child since discovery.
+        const policy=await db.query(`SELECT NOT paused AND (admission_scope IS NULL OR
+          COALESCE((admission_scope->($1::int::text)) ?& $2::text[],false)) AS allowed
+          FROM session_lifecycle_purge_control WHERE singleton FOR SHARE`,[lease.userId,current.sessionIds])
+        if(!policy.rows[0]?.allowed){
+          await jobs.finish(lease,'partial',{reason:'purge_admission_deferred'},60_000)
+          return
+        }
+        await lockPurgeIngress(db,current.members.flatMap(m=>[m.session_id,...(m.owned_names??[])]))
         await assertNoSourceProcessingPins(db,lease.userId,current.sessionIds)
         await this.settleStale(db,lease,current)
         await closeExpiredLifecycleGrants(db,current.expiredGrants)
-        // One component transaction: removing a parent cannot strand children
-        // behind an unknown-ancestor guard. Adopt only unclaimed sibling jobs.
-        for(const member of current.members){
-          const operation=member.session_id===lease.sessionId?lease:await new LifecycleJobRepository(db).enqueue({userId:lease.userId,
+        // Preserve the inexpensive atomic path for small components. A missing
+        // size estimate selects staged deletion. No usage COUNT is required.
+        let atomic=false
+        if(lease.attempt===1){
+          await db.query('SAVEPOINT purge_size_probe')
+          try{
+            await db.query("SET LOCAL statement_timeout='200ms'")
+            const extra=await db.query('SELECT 1 FROM events WHERE session_id=ANY($1::varchar[]) LIMIT 1 OFFSET 100',[current.sessionIds])
+            atomic=extra.rowCount===0
+          }catch(error){
+            const code=(error as {code?:string}).code
+            if(code!=='55P03'&&!(code==='57014'&&/statement timeout/i.test(String(error))))throw error
+            await db.query('ROLLBACK TO SAVEPOINT purge_size_probe')
+          }
+          await db.query('RELEASE SAVEPOINT purge_size_probe')
+          await db.query("SET LOCAL statement_timeout='1s'")
+        }
+        // Finish the owner's lease last, immediately before committing all members.
+        const members=[...current.members.filter(m=>m.session_id!==lease.sessionId),current.root!]
+        for(const member of members){
+          const operation=member.session_id===lease.sessionId?lease:await jobs.enqueue({userId:lease.userId,
             sessionId:member.session_id,action:'purge',activityEpoch:member.epoch,policyVersion:lease.policyVersion,scheduledAt:lease.maintenanceScheduledAt??undefined})
           if(operation.operationId!==lease.operationId&&operation.state==='running')throw new Superseded()
-          operations.push(operation)
-        }
-        for(let index=0;index<current.members.length;index++){
-          const member=current.members[index],operation=operations[index]
-          await deleteSessionInTransaction(db,member.session_id,{...options,pagedPurge:lease.attempt>1})
-          await db.query('UPDATE session_lifecycle_deletions SET operation_id=$2 WHERE session_id=$1',[member.session_id,operation.operationId])
-          const stages={database:'succeeded',objects:'pending',memory:'pending'} as const
-          await this.record(db,operation,{...current,root:member},'partial','archived_3_days',stages,notificationId)
+          if(atomic){
+            await deleteSessionInTransaction(db,member.session_id,options)
+            await db.query('UPDATE session_lifecycle_deletions SET operation_id=$2 WHERE session_id=$1',[member.session_id,operation.operationId])
+          }else{
+            await sealPurge(db,operation,{sessionId:member.session_id,userId:lease.userId,daemonId:member.daemon_id,
+              activityEpoch:member.epoch,historicalIds:(member.owned_names??[]).filter((id:string)=>id!==member.session_id)},options)
+          }
+          await this.record(db,operation,{...current,root:member},'partial','archived_3_days',
+            {database:atomic?'succeeded':'pending',objects:'pending',memory:'pending'},notificationId)
+          const result={reason:atomic?'external_cleanup_pending':'purge_page_pending'}
           if(operation.operationId===lease.operationId){
-            if(!await new LifecycleJobRepository(db).finish(lease,'partial',{reason:'external_cleanup_pending'},86400000))throw new Superseded()
-          }else await db.query(`UPDATE session_lifecycle_jobs SET state='partial',result='{"reason":"external_cleanup_pending"}',
-            next_attempt_at=NOW()+interval '1 day',lease_owner=NULL,lease_token=NULL,lease_until=NULL,updated_at=NOW() WHERE operation_id=$1`,[operation.operationId])
+            if(!await jobs.finish(lease,'partial',result,atomic?86_400_000:0))throw new Superseded()
+          }else await db.query(`UPDATE session_lifecycle_jobs SET state='partial',result=$2::jsonb,
+            next_attempt_at=clock_timestamp()+($3::int*interval '1 millisecond'),lease_owner=NULL,lease_token=NULL,lease_until=NULL,
+            updated_at=clock_timestamp() WHERE operation_id=$1`,[operation.operationId,JSON.stringify(result),atomic?86_400_000:0])
         }
       })
       return 'partial'
     }catch(error){
       this.onError?.(error)
-      // A temporary lease must remain claimable after its bounded delay.
-      // Genuine supersession stays terminal; pins never reopen cancelled jobs.
       const state=error instanceof Superseded?'cancelled':'partial'
       const reason=error instanceof SourceProcessingPurgeBlocked?'source_processing_pin_active':state==='cancelled'?'superseded':'database_purge_failed'
-      const code=(error as {code?:unknown}|null)?.code
-      const details=reason==='database_purge_failed'?{
-        strategy:lease.attempt>1?'paged':'bulk',
-        sqlstate:typeof code==='string'&&/^[0-9A-Z]{5}$/.test(code)?code:undefined,
-        ...(error instanceof PurgePageFailure?{stage:error.stage,page_size:error.pageSize}:{}),
-      }:{}
-      // A bulk timeout gets one immediate paged attempt in this maintenance
-      // window. Other failures retain the normal bounded retry schedule.
-      const retryMs=lease.attempt===1&&isPurgeStatementTimeout(error)?0:60_000
-      await this.jobs.finish(lease,state,{reason,...details},retryMs)
+      const code=(error as {code?:string}).code
+      await this.jobs.finish(lease,state,{reason,strategy:'admission',sqlstate:code},purgeRetryDelay(lease.attempt))
       return state
     }
   }

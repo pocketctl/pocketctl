@@ -2,11 +2,37 @@ import { randomUUID } from 'node:crypto'
 import type pg from 'pg'
 import type { ArchiveStorage } from './storage.js'
 
+/** Rotate through bounded ledger pages. A subject waiting for an extension
+ * may remain open for days; it must not starve later completed sessions. */
+export async function settleDeletionReceipts(pool:pg.Pool,limit:number,after:string|null=null):Promise<string|null>{
+  const result=await pool.query(`WITH candidates AS MATERIALIZED (
+    SELECT d.* FROM session_lifecycle_deletions d
+    WHERE (objects_completed_at IS NULL OR extensions_completed_at IS NULL)
+      AND ($2::text IS NULL OR session_id>$2)
+    ORDER BY session_id LIMIT $1 FOR UPDATE SKIP LOCKED
+  ), observed AS MATERIALIZED (
+    SELECT d.session_id,d.objects_completed_at IS NULL AND NOT EXISTS(
+      SELECT 1 FROM session_archive_object_deletions q WHERE q.user_id=d.user_id
+        AND (q.deletion_subject_session_id=d.session_id OR q.session_id=ANY(public.native_session_alias_set(ARRAY[d.session_id])))
+        AND q.state<>'deleted') AS objects_done,
+      d.extensions_completed_at IS NULL AND NOT EXISTS(
+        SELECT 1 FROM extension_session_deletions q WHERE q.session_id=ANY(public.native_session_alias_set(ARRAY[d.session_id]))
+        AND q.status='pending') AS extensions_done FROM candidates d
+  ), settled AS (
+    UPDATE session_lifecycle_deletions d SET
+      objects_completed_at=CASE WHEN o.objects_done THEN NOW() ELSE d.objects_completed_at END,
+      extensions_completed_at=CASE WHEN o.extensions_done THEN NOW() ELSE d.extensions_completed_at END
+    FROM observed o WHERE d.session_id=o.session_id AND (o.objects_done OR o.extensions_done)
+  ) SELECT count(*)::int AS examined,max(session_id) AS last FROM candidates`,[limit,after])
+  return result.rows[0].examined===limit?result.rows[0].last:null
+}
+
 /** Durable cleanup survives content/manifest/account removal. Namespace and
  * reference checks prevent a different bucket or live body being deleted. */
 export class ArchiveObjectCollector {
+  private receiptCursor:string|null=null
   constructor(private readonly pool:pg.Pool,private readonly storage:ArchiveStorage){if(!storage.namespace)throw new Error('object collector namespace required')}
-  async runOnce(limit=20):Promise<number>{
+  async runOnce(limit=20,settleReceipts=true):Promise<number>{
     if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw new Error('invalid object cleanup limit')
     // Reap abandoned staged manifests, preserving every authoritative body.
     await this.pool.query(`DELETE FROM session_archive_manifests WHERE manifest_id IN(
@@ -41,10 +67,7 @@ export class ArchiveObjectCollector {
           WHERE storage_namespace=$1 AND object_key=$2 AND state='running' AND lease_token=$3`,[this.storage.namespace,claimed.object_key,token,errorCode])
       }
     }
-    await this.pool.query(`UPDATE session_lifecycle_deletions d SET objects_completed_at=NOW() WHERE objects_completed_at IS NULL
-      AND NOT EXISTS(SELECT 1 FROM session_archive_object_deletions q WHERE q.user_id=d.user_id AND (q.deletion_subject_session_id=d.session_id OR q.session_id=ANY(public.native_session_alias_set(ARRAY[d.session_id]))) AND q.state<>'deleted')`)
-    await this.pool.query(`UPDATE session_lifecycle_deletions d SET extensions_completed_at=NOW() WHERE extensions_completed_at IS NULL
-      AND NOT EXISTS(SELECT 1 FROM extension_session_deletions q WHERE q.session_id=ANY(public.native_session_alias_set(ARRAY[d.session_id])) AND q.status='pending')`)
+    if(settleReceipts)this.receiptCursor=await settleDeletionReceipts(this.pool,limit,this.receiptCursor)
     return completed
   }
 }

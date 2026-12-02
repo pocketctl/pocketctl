@@ -31,7 +31,7 @@ export async function adoptionTarget(db: pg.PoolClient, userId: number, sessionI
       EXISTS (SELECT 1 FROM collaboration_session_agent_bindings b
         WHERE b.native_session_id=s.session_id AND b.owner_user_id=s.user_id) AS has_team_binding
     FROM sessions s JOIN daemons d ON d.daemon_id=s.daemon_id AND d.user_id=s.user_id
-    WHERE s.session_id=$1 AND s.user_id=$2 FOR SHARE OF s,d`, [sessionId, userId])
+    WHERE s.session_id=$1 AND s.user_id=$2 AND s.content_state NOT IN ('deleting','deleted') FOR SHARE OF s,d`, [sessionId, userId])
   const row = rows[0]
   if (!row) return { error: 'forbidden' }
   if (row.agent_type !== 'codex' || (row.source != null && row.source !== '' && row.source !== 'terminal') || row.is_subagent || row.parent_session_id

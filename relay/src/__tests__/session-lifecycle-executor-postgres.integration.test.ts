@@ -2,10 +2,13 @@ import { createHash,randomBytes } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import pg from 'pg'
 import { afterAll,afterEach,beforeAll,beforeEach,describe,expect,test } from 'vitest'
-import { initDB,advanceSessionActivity,getSessionAllEvents,renameOwnedDaemonSession } from '../db.js'
+import { deleteSession,initDB,advanceSessionActivity,getSessionAllEvents,renameOwnedDaemonSession } from '../db.js'
 import { lifecycleTestPool } from './session-lifecycle-test-database.js'
 import { sessionLifecycleConfig } from '../session-lifecycle/config.js'
 import { inspectLifecycleEligibility } from '../session-lifecycle/eligibility.js'
+import {runSessionUsageRevocationRepair} from '../session-lifecycle/usage-retention.js'
+import {acceptOwnedSessionDeletion} from '../session-lifecycle/manual-purge.js'
+import {runAcceptedPurge} from '../session-lifecycle/purge-slices.js'
 import { SessionLifecycleExecutor } from '../session-lifecycle/executor.js'
 import { enableSessionColdBodies } from '../session-lifecycle/cold-schema.js'
 import { PrivateObjectArchiveStorage } from '../session-archive/object-storage.js'
@@ -151,8 +154,23 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
     expect((await pool.query("SELECT 1 FROM session_message_admissions WHERE state='issued'")).rowCount).toBe(2)
     expect((await pool.query("SELECT 1 FROM sessions WHERE session_id='root'")).rowCount).toBe(1)
   })
-  test('a database timeout retries in smaller pages; a later fault rolls back all pages and grant closures',async()=>{
-    const count=1_203
+  test('changing the automatic purge cohort after claim fences a queued deletion',async()=>{
+    await pool.query("UPDATE sessions SET archive_reason='manual',archived_at=NOW()-interval '10 days'")
+    const job=await lease('purge')
+    try{
+      await pool.query("UPDATE session_lifecycle_purge_control SET admission_scope='{}'")
+      await executor.execute(job)
+      expect((await pool.query('SELECT result FROM session_lifecycle_jobs WHERE operation_id=$1',[job.operationId])).rows[0].result.reason)
+        .toBe('purge_admission_deferred')
+      expect((await pool.query("SELECT 1 FROM deleted_sessions WHERE session_id='root'")).rowCount).toBe(0)
+      await pool.query('UPDATE session_lifecycle_jobs SET next_attempt_at=clock_timestamp() WHERE operation_id=$1',[job.operationId])
+      expect(await executor.jobs.claim('canary-test',60_000)).toBeNull()
+      await pool.query('UPDATE session_lifecycle_purge_control SET admission_scope=$1::jsonb',[JSON.stringify({[userId]:['root']})])
+      expect((await executor.jobs.claim('canary-test',60_000))?.operationId).toBe(job.operationId)
+    }finally{await pool.query('UPDATE session_lifecycle_purge_control SET admission_scope=NULL')}
+  })
+  test('admitted purges survive page timeouts, concurrent lease loss and a fault before the last page',async()=>{
+    const count=5_525
     const boundedPool=new pg.Pool({connectionString:process.env.TEST_DATABASE_URL,options:'-c statement_timeout=1500',max:2})
     const bounded=new SessionLifecycleExecutor(boundedPool,config,adapter,'fixture-secret')
     const options={writeUsageFacts:true,usageFactsAuthoritative:true}
@@ -164,13 +182,13 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
       await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT max(id) FROM events)')
       await pool.query(`INSERT INTO token_usage_facts(fact_key,user_id,daemon_id,session_id,usage_date,recorded_at,input)
         SELECT 'fixture:'||i,$1,'host',CASE WHEN i=0 THEN 'neighbor' ELSE 'root' END,CURRENT_DATE,NOW(),10
-        FROM generate_series(0,1100) i`,[userId])
+        FROM generate_series(0,1740) i`,[userId])
       await pool.query(`INSERT INTO session_message_admissions(id,user_id,daemon_id,session_id,request_id,command_hash,expires_at)
         VALUES(gen_random_uuid(),$1,'host','root','expired','hash',NOW()-interval '14 days')`,[userId])
       await pool.query(`CREATE TABLE lifecycle_test_fault AS SELECT max(id) AS id FROM events WHERE session_id='root';
         CREATE FUNCTION lifecycle_test_page_fault() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-          IF (SELECT count(*) FROM removed)>256 THEN PERFORM pg_sleep(4); END IF;
+          IF (SELECT count(*) FROM removed)>75 THEN PERFORM pg_sleep(4); END IF;
           IF EXISTS(SELECT 1 FROM removed JOIN lifecycle_test_fault USING(id)) THEN
             RAISE EXCEPTION 'fixture late page failure' USING ERRCODE='23514';
           END IF;
@@ -179,33 +197,59 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
         CREATE TRIGGER lifecycle_test_fault AFTER DELETE ON events REFERENCING OLD TABLE AS removed
         FOR EACH STATEMENT EXECUTE FUNCTION lifecycle_test_page_fault()`)
       await pool.query('ANALYZE events,native_source_publications,token_usage_facts,lifecycle_test_fault')
+      // A later sequence may already be materialized while its earlier ACK gap
+      // is unresolved. Deleting the session may strip its body, not the receipt.
+      await pool.query(`WITH inserted AS (
+        INSERT INTO event_inbox(user_id,daemon_id,daemon_generation,seq,dedup_key,session_id,event_type,priority_class,payload,status,received_at)
+        VALUES($1,'host',867,82,'purge-gap:82','root','session_meta',1,'{}',2,now()-interval '40 days') RETURNING inbox_id)
+        INSERT INTO event_inbox_receipt(inbox_id,daemon_id,daemon_generation,seq) SELECT inbox_id,'host',867,82 FROM inserted`,[userId])
       const bulk=await lease('purge')
       expect(await bounded.execute(bulk,options)).toBe('partial')
       const result=async()=>(await pool.query('SELECT result FROM session_lifecycle_jobs WHERE operation_id=$1',[bulk.operationId])).rows[0].result
-      expect(await result()).toMatchObject({reason:'database_purge_failed',strategy:'bulk',sqlstate:'57014'})
-      const retry=await bounded.jobs.claim('immediate-retry',300000)
-      expect(retry?.operationId).toBe(bulk.operationId)
-      expect(await bounded.execute(retry!,options)).toBe('partial')
-      expect(await result()).toMatchObject({strategy:'paged',sqlstate:'23514',stage:'delete_events',page_size:256})
-      expect((await pool.query("SELECT count(*)::int AS n FROM events WHERE session_id='root'")).rows[0].n).toBe(count)
-      expect((await pool.query('SELECT 1 FROM token_usage_facts WHERE session_attribution_revoked')).rowCount).toBe(0)
-      expect((await pool.query('SELECT state FROM session_message_admissions')).rows[0].state).toBe('issued')
+      expect(await result()).toMatchObject({reason:'purge_page_pending'})
+      expect((await pool.query("SELECT content_state FROM sessions WHERE session_id='root'")).rows[0].content_state).toBe('deleting')
+      expect((await pool.query("SELECT 1 FROM deleted_sessions WHERE session_id='root'")).rowCount).toBe(1)
       expect((await pool.query("SELECT 1 FROM session_lifecycle_deletions WHERE session_id='root'")).rowCount).toBe(0)
-      await pool.query('DELETE FROM lifecycle_test_fault')
-      await pool.query('UPDATE session_lifecycle_jobs SET next_attempt_at=NOW() WHERE operation_id=$1',[bulk.operationId])
-      const recovered=await bounded.jobs.claim('recovered-retry',300000)
-      expect(await bounded.execute(recovered!,options)).toBe('partial')
-      expect(await result()).toMatchObject({reason:'external_cleanup_pending'})
-      expect((await pool.query('SELECT session_id FROM events')).rows).toEqual([{session_id:'neighbor'}])
+      const tick=async()=>{
+        const j=await bounded.jobs.claimAcceptedPurge('page-runner',300000)
+        expect(j?.operationId).toBe(bulk.operationId)
+        await runAcceptedPurge(boundedPool,j!)
+        return result()
+      }
+      // A stale claimant must not advance the cursor, even after it resumes.
+      const stale=(await bounded.jobs.claimAcceptedPurge('stale',300000))!
+      await pool.query("UPDATE session_lifecycle_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE operation_id=$1",[bulk.operationId])
+      await runAcceptedPurge(boundedPool,stale)
+      expect((await pool.query('SELECT stage FROM session_lifecycle_purge_progress WHERE operation_id=$1',[bulk.operationId])).rows[0].stage).toBe('usage')
+      const drive=async(reason:string,max:number)=>{
+        for(let i=0;i<max;i++){const r=await tick();if(r.reason===reason)return r;expect(r.reason).toBe('purge_page_pending')}
+        throw Error('checkpoint did not reach '+reason)
+      }
+      const failed=await drive('database_purge_failed',15)
+      expect(failed).toMatchObject({strategy:'checkpoint',sqlstate:'57014',stage:'events',page_size:100})
+      expect(await bounded.jobs.claimAcceptedPurge('no-hot-retry',300000)).toBeNull()
+      const reset=()=>pool.query('UPDATE session_lifecycle_jobs SET next_attempt_at=clock_timestamp() WHERE operation_id=$1',[bulk.operationId])
+      await reset()
+      expect(await drive('database_purge_failed',120)).toMatchObject({strategy:'checkpoint',sqlstate:'23514',stage:'events',page_size:50})
+      const remaining=(await pool.query("SELECT count(*)::int n FROM events WHERE session_id='root'")).rows[0].n
+      expect(remaining).toBeGreaterThan(0);expect(remaining).toBeLessThanOrEqual(50)
+      expect((await pool.query("SELECT 1 FROM session_lifecycle_deletions WHERE session_id='root'")).rowCount).toBe(0)
+      await pool.query('DELETE FROM lifecycle_test_fault');await reset()
+      await drive('external_cleanup_pending',4)
+      expect((await pool.query("SELECT inbox_id FROM event_inbox_receipt WHERE daemon_id='host' AND daemon_generation=867 AND seq=82")).rows)
+        .toEqual([{inbox_id:null}])
+      for(let i=0;i<50&&await runSessionUsageRevocationRepair(pool);i++){}
+      expect((await pool.query("SELECT session_id FROM events")).rows).toEqual([{session_id:'neighbor'}])
       expect((await pool.query('SELECT session_id,count(*)::int AS n,sum(input)::int AS tokens,session_attribution_revoked AS revoked FROM token_usage_facts GROUP BY 1,4 ORDER BY 1')).rows)
-        .toEqual([{session_id:'neighbor',n:1,tokens:10,revoked:false},{session_id:'root',n:1100,tokens:11000,revoked:true}])
+        .toEqual([{session_id:'neighbor',n:1,tokens:10,revoked:false},{session_id:'root',n:1740,tokens:17400,revoked:true}])
       expect((await pool.query('SELECT outcome FROM session_message_admissions')).rows[0].outcome).toBe('session_expired')
       expect((await pool.query('SELECT operation_id FROM session_lifecycle_deletions WHERE session_id=$1',['root'])).rows[0].operation_id).toBe(bulk.operationId)
     }finally{
+      await pool.query("DELETE FROM event_inbox_receipt WHERE daemon_id='host' AND daemon_generation=867")
       await boundedPool.end()
       await pool.query('DROP TRIGGER IF EXISTS lifecycle_test_fault ON events; DROP FUNCTION IF EXISTS lifecycle_test_page_fault(); DROP TABLE IF EXISTS lifecycle_test_fault')
     }
-  },30000)
+  },180000)
   test.runIf(process.env.RUN_SESSION_LIFECYCLE_CAPACITY==='1')('an existing failed purge can retire 84606 events and their source identities',async()=>{
     await pool.query("UPDATE sessions SET archive_reason='manual',archived_at=NOW()-interval '10 days'")
     await pool.query("DELETE FROM events WHERE session_id='root'")
@@ -229,10 +273,14 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
     const retry=await executor.jobs.claim('upgraded-worker',300000)
     expect(retry?.operationId).toBe(previous.operationId)
     await executor.execute(retry!,{writeUsageFacts:true,usageFactsAuthoritative:true})
+    for(let pages=0;pages<900;pages++){
+      const claimed=await executor.jobs.claimAcceptedPurge('capacity',300000);if(!claimed)break
+      await runAcceptedPurge(pool,claimed)
+    }
     expect((await pool.query("SELECT 1 FROM events WHERE session_id='root'")).rowCount).toBe(0)
     expect((await pool.query(`SELECT count(*)::int AS n ${publications} WHERE p.retired AND p.owner_key IS NULL AND p.source_session_id IS NULL`,[range.first,range.last])).rows[0].n).toBe(84606)
     expect((await pool.query("SELECT operation_id FROM session_lifecycle_deletions WHERE session_id='root'")).rows[0].operation_id).toBe(previous.operationId)
-  },120000)
+  },600000)
   test('bounded passes publish a prefix and retry remaining bodies without rewriting published objects',async()=>{
     await pool.query('DELETE FROM events')
     for(let index=0;index<8;index++)await pool.query("INSERT INTO events(session_id,event_type,payload,effect_status,user_id) VALUES('root','user_text',$1,'completed',$2)",[JSON.stringify({text:'a'.repeat(6000),index}),userId])
@@ -272,6 +320,53 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
       .toEqual({state:'succeeded',stages:{database:'succeeded',objects:'succeeded',memory:'succeeded'}})
     for(const job of jobs)await expect(storage.read(job.object_key)).rejects.toThrow()
   })
+  test('an unrecordable unique input holds only its source and its referenced event',async()=>{
+    await pool.query(`INSERT INTO token_usage_accounting_state(key,completed_at) VALUES('baseline-v1',now()-interval '2 days')
+      ON CONFLICT(key) DO UPDATE SET completed_at=EXCLUDED.completed_at`)
+    const {rows:[input]}=await pool.query(`INSERT INTO event_inbox(user_id,daemon_id,daemon_generation,seq,dedup_key,session_id,
+      event_type,priority_class,payload,status,materialized_event_id)
+      VALUES($1,'host',1,1,'bad-number','root','agent_text',1,'{"usage":{"input_tokens":"invalid"}}',2,(SELECT min(id) FROM events))
+      RETURNING inbox_id,materialized_event_id`,[userId])
+    await pool.query(`INSERT INTO event_inbox(user_id,daemon_id,daemon_generation,seq,dedup_key,session_id,event_type,priority_class,payload,status)
+      VALUES($1,'host',1,2,'healthy','root','agent_text',1,'{"usage":{"input_tokens":7}}',2)`,[userId])
+    await acceptOwnedSessionDeletion(pool,userId,'root',{writeUsageFacts:true,usageFactsAuthoritative:true})
+    const drain=async()=>{
+      for(let page=0;page<30;page++){
+        const claim=await executor.jobs.claimAcceptedPurge('isolated-source',300000)
+        if(!claim)return
+        await runAcceptedPurge(pool,claim)
+      }
+      throw new Error('source isolation did not yield')
+    }
+    await drain()
+    expect((await pool.query('SELECT dedup_key FROM event_inbox')).rows).toEqual([{dedup_key:'bad-number'}])
+    expect((await pool.query('SELECT id FROM events')).rows).toEqual([{id:input.materialized_event_id}])
+    expect((await pool.query('SELECT stage,inbox_retry_round,inbox_error FROM session_lifecycle_purge_progress')).rows)
+      .toEqual([{stage:'inbox',inbox_retry_round:1,inbox_error:'22P02'}])
+    expect((await pool.query('SELECT 1 FROM session_lifecycle_deletions')).rowCount).toBe(0)
+    expect((await pool.query('SELECT input::int FROM token_usage_facts')).rows).toEqual([{input:7}])
+    await pool.query(`UPDATE event_inbox SET payload='{"usage":{"input_tokens":11}}' WHERE inbox_id=$1`,[input.inbox_id])
+    await pool.query("UPDATE session_lifecycle_jobs SET next_attempt_at=clock_timestamp() WHERE session_id='root'")
+    await drain()
+    expect((await pool.query('SELECT count(*) FROM events')).rows[0].count).toBe('0')
+    expect((await pool.query('SELECT sum(input)::int AS n FROM token_usage_facts')).rows[0].n).toBe(18)
+    expect((await pool.query('SELECT 1 FROM session_lifecycle_deletions')).rowCount).toBe(1)
+  })
+  test('provider deletion receipts stop at the owner boundary of a renamed session',async()=>{
+    await renameOwnedDaemonSession(pool,{oldSessionId:'root',newSessionId:'transferred',daemonId:'host',userId})
+    const owner=(await pool.query("INSERT INTO users(email,password_hash) VALUES('new-owner@test.invalid','x') RETURNING id")).rows[0].id
+    await pool.query("INSERT INTO daemons(daemon_id,user_id,alias) VALUES('new-daemon',$1,'New daemon')",[owner])
+    await pool.query("UPDATE sessions SET user_id=$1,daemon_id='new-daemon' WHERE session_id='transferred'",[owner])
+    await renameOwnedDaemonSession(pool,{oldSessionId:'transferred',newSessionId:'current',daemonId:'new-daemon',userId:owner})
+    await pool.query(`INSERT INTO extension_providers(provider_id,manifest_version,manifest) VALUES('alias-purge-test',1,'{}') ON CONFLICT DO NOTHING`)
+    await pool.query(`INSERT INTO extension_installations(installation_id,provider_id,owner_user_id,status,granted_scopes,
+      subscriptions,enabled_services,event_filter,start_policy)
+      VALUES(gen_random_uuid(),'alias-purge-test',$1,'active',ARRAY['session:deletion:read'],'{}','{}','{}','from_now')`,[owner])
+    await deleteSession(pool,'current')
+    expect((await pool.query('SELECT session_id FROM extension_session_deletions ORDER BY session_id')).rows)
+      .toEqual([{session_id:'current'},{session_id:'transferred'}])
+    expect((await pool.query("SELECT 1 FROM deleted_sessions WHERE session_id='root'")).rowCount).toBe(0)
+  })
   test('purging a renamed archive follows owned routes, receipts and deliveries while preserving unrelated data',async()=>{
     const archivedId = 'renamed'
     await renameOwnedDaemonSession(pool,{oldSessionId:'root',newSessionId:archivedId,daemonId:'host',userId})
@@ -285,6 +380,9 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
              ($1,'host',1,2,'other','neighbor','user_text',1,'{}',2,NOW(),NULL),
              ($2,'elsewhere',1,3,'different-owner','root','user_text',1,'{}',2,NOW(),NULL),
              ($1,'host',1,4,'via-event',NULL,'user_text',1,'{}',2,NOW()-interval '100 days',(SELECT max(id) FROM events))`,[userId,otherOwner])
+    // Only receipts already covered by the durable contiguous ACK can disappear.
+    await pool.query(`INSERT INTO daemon_ack_checkpoint(daemon_id,daemon_generation,ack_seq) VALUES('host',1,4)
+      ON CONFLICT(daemon_id,daemon_generation) DO UPDATE SET ack_seq=EXCLUDED.ack_seq`)
     await pool.query(`INSERT INTO event_inbox_receipt(inbox_id,daemon_id,daemon_generation,seq)
       SELECT inbox_id,daemon_id,daemon_generation,seq FROM event_inbox`)
     await pool.query(`INSERT INTO realtime_outbox(inbox_id,delivery_key,user_id,session_id,event_type,audience,payload,delivered_at)
@@ -317,7 +415,7 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
     await pool.query("UPDATE sessions SET parent_session_id=NULL WHERE session_id='neighbor'")
     const job = await lease('purge',archivedId)
     await executor.execute(job,{extensionMode:'enabled',writeUsageFacts:true,usageFactsAuthoritative:true})
-    expect((await pool.query('SELECT session_id FROM sessions')).rows).toEqual([{session_id:'neighbor'}])
+    expect((await pool.query('SELECT session_id FROM sessions')).rows,String(lastError)).toEqual([{session_id:'neighbor'}])
     expect((await pool.query('SELECT dedup_key FROM event_inbox ORDER BY dedup_key')).rows.map(row=>row.dedup_key)).toEqual(['different-owner','other'])
     expect((await pool.query('SELECT seq::int FROM event_inbox_receipt ORDER BY seq')).rows.map(row=>row.seq)).toEqual([2,3])
     expect((await pool.query('SELECT delivery_key FROM realtime_outbox')).rows).toEqual([{delivery_key:'other-target'}])

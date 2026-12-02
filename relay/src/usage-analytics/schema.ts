@@ -51,10 +51,10 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
  WITH RECURSIVE chain(event_id,depth) AS(SELECT p_later,0 UNION ALL SELECT m.metadata->>'previous_event_identity',c.depth+1 FROM chain c JOIN usage_source_metadata m ON m.owner_user_id=p_owner AND m.daemon_id=p_daemon AND m.source_session=p_session AND m.logical_usage_id=p_logical AND m.metadata->>'event_identity'=c.event_id WHERE c.depth<64 AND m.metadata->>'previous_event_identity' IS NOT NULL)
  SELECT p_earlier IS NOT NULL AND EXISTS(SELECT 1 FROM chain WHERE event_id=p_earlier AND depth>0) $chain$;
  CREATE OR REPLACE FUNCTION usage_current_session(p_owner INT,p_daemon TEXT,p_source TEXT) RETURNS TEXT LANGUAGE SQL STABLE AS $authority$
- SELECT CASE WHEN EXISTS(SELECT 1 FROM session_aliases WHERE old_session_id=p_source) THEN CASE WHEN a->>'state'='current' THEN a->>'sessionId' END ELSE (SELECT session_id FROM sessions WHERE session_id=p_source AND user_id=p_owner AND daemon_id=p_daemon AND content_state NOT IN('deleting','deleted') AND NOT EXISTS(SELECT 1 FROM deleted_sessions WHERE session_id=p_source)) END FROM (SELECT CASE WHEN EXISTS(SELECT 1 FROM session_aliases WHERE old_session_id=p_source) THEN native_session_authority(p_source,p_owner,p_daemon) END AS a) q $authority$;
+ SELECT CASE WHEN session_usage_revoked(p_owner,p_source) THEN NULL WHEN EXISTS(SELECT 1 FROM session_aliases WHERE old_session_id=p_source) THEN CASE WHEN a->>'state'='current' THEN a->>'sessionId' END ELSE (SELECT session_id FROM sessions WHERE session_id=p_source AND user_id=p_owner AND daemon_id=p_daemon AND content_state NOT IN('deleting','deleted') AND NOT EXISTS(SELECT 1 FROM deleted_sessions WHERE session_id=p_source)) END FROM (SELECT CASE WHEN EXISTS(SELECT 1 FROM session_aliases WHERE old_session_id=p_source) THEN native_session_authority(p_source,p_owner,p_daemon) END AS a) q $authority$;
  CREATE OR REPLACE VIEW usage_session_authority AS
  SELECT s.user_id AS owner_user_id,s.daemon_id,s.session_id AS source_session,s.session_id AS current_session FROM sessions s WHERE s.user_id IS NOT NULL AND s.content_state NOT IN('deleting','deleted') AND NOT EXISTS(SELECT 1 FROM deleted_sessions d WHERE d.session_id=s.session_id)
- UNION ALL SELECT a.owner_user_id,s.daemon_id,a.old_session_id,s.session_id FROM session_aliases a CROSS JOIN LATERAL (SELECT native_session_authority(a.old_session_id,a.owner_user_id,a.original_daemon_id) AS authority) n JOIN sessions s ON s.session_id=n.authority->>'sessionId' AND s.user_id=a.owner_user_id WHERE NOT a.blocked AND n.authority->>'state'='current';
+ UNION ALL SELECT a.owner_user_id,s.daemon_id,a.old_session_id,s.session_id FROM session_aliases a CROSS JOIN LATERAL (SELECT native_session_authority(a.old_session_id,a.owner_user_id,a.original_daemon_id) AS authority) n JOIN sessions s ON s.session_id=n.authority->>'sessionId' AND s.user_id=a.owner_user_id WHERE NOT a.blocked AND n.authority->>'state'='current' AND s.content_state NOT IN('deleting','deleted') AND NOT session_usage_revoked(a.owner_user_id,a.old_session_id);
  CREATE OR REPLACE FUNCTION usage_source_daemon_provenance() RETURNS TRIGGER LANGUAGE plpgsql AS $provenance$ BEGIN
  IF TG_OP='INSERT' THEN NEW.original_daemon_id:=COALESCE(NEW.original_daemon_id,NEW.daemon_id);NEW.original_daemon_basis:=COALESCE(NEW.original_daemon_basis,'capture');
  ELSIF (NEW.original_daemon_id,NEW.original_daemon_basis) IS DISTINCT FROM(OLD.original_daemon_id,OLD.original_daemon_basis) THEN RAISE EXCEPTION 'immutable usage source daemon';END IF;RETURN NEW;END $provenance$;
@@ -120,7 +120,7 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
   END IF;
  END IF;
  INSERT INTO usage_token_projection(owner_user_id,daemon_id,source_session,logical_usage_id,source_fact_key,source_revision_identity,revision,agent_type,model,parent_session_id,child_agent_id,occurred_at,received_at,time_basis,input,output,cache_read,cache_create,total,requests,request_id,quality,attribution_revoked,original_daemon_id,original_daemon_basis)
- VALUES(f.user_id,f.daemon_id,source_identity,identity,f.fact_key,event_identity,rev,COALESCE(NULLIF(left(m->>'agent_type',100),''),f.agent_type,'unknown'),COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),CASE WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=m->>'parent_session_id' AND s.user_id=f.user_id AND s.daemon_id=f.daemon_id) THEN left(m->>'parent_session_id',100) END,COALESCE(left(m->>'child_agent_id',100),CASE WHEN envelope->>'is_subagent'='true' THEN left(envelope->>'agent_id',100) END),occurred,f.recorded_at,basis,inp,outp,cr,cc,total_value,req,CASE WHEN req IS NOT NULL THEN m->>'request_id' END,qual,f.session_attribution_revoked,(SELECT original_daemon_id FROM usage_source_metadata WHERE fact_key=f.fact_key),(SELECT original_daemon_basis FROM usage_source_metadata WHERE fact_key=f.fact_key))
+ VALUES(f.user_id,f.daemon_id,source_identity,identity,f.fact_key,event_identity,rev,COALESCE(NULLIF(left(m->>'agent_type',100),''),f.agent_type,'unknown'),COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),CASE WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=m->>'parent_session_id' AND s.user_id=f.user_id AND s.daemon_id=f.daemon_id) THEN left(m->>'parent_session_id',100) END,COALESCE(left(m->>'child_agent_id',100),CASE WHEN envelope->>'is_subagent'='true' THEN left(envelope->>'agent_id',100) END),occurred,f.recorded_at,basis,inp,outp,cr,cc,total_value,req,CASE WHEN req IS NOT NULL THEN m->>'request_id' END,qual,(f.session_attribution_revoked OR session_usage_revoked(f.user_id,source_identity)),(SELECT original_daemon_id FROM usage_source_metadata WHERE fact_key=f.fact_key),(SELECT original_daemon_basis FROM usage_source_metadata WHERE fact_key=f.fact_key))
  ON CONFLICT(owner_user_id,daemon_id,source_session,logical_usage_id,accounting_version) DO UPDATE SET source_fact_key=EXCLUDED.source_fact_key,source_revision_identity=EXCLUDED.source_revision_identity,revision=EXCLUDED.revision,agent_type=EXCLUDED.agent_type,model=EXCLUDED.model,occurred_at=EXCLUDED.occurred_at,received_at=EXCLUDED.received_at,time_basis=EXCLUDED.time_basis,input=EXCLUDED.input,output=EXCLUDED.output,cache_read=EXCLUDED.cache_read,cache_create=EXCLUDED.cache_create,total=EXCLUDED.total,requests=EXCLUDED.requests,request_id=EXCLUDED.request_id,quality=EXCLUDED.quality,parent_session_id=EXCLUDED.parent_session_id,child_agent_id=EXCLUDED.child_agent_id,attribution_revoked=usage_token_projection.attribution_revoked OR EXCLUDED.attribution_revoked;
  INSERT INTO usage_dirty_days VALUES(f.user_id,f.daemon_id,(occurred AT TIME ZONE 'UTC')::date,1) ON CONFLICT(owner_user_id,daemon_id,usage_date) DO UPDATE SET revision=usage_dirty_days.revision+1;
  IF prior.occurred_at IS NOT NULL THEN INSERT INTO usage_dirty_days VALUES(f.user_id,f.daemon_id,(prior.occurred_at AT TIME ZONE 'UTC')::date,1) ON CONFLICT(owner_user_id,daemon_id,usage_date) DO UPDATE SET revision=usage_dirty_days.revision+1;END IF;
@@ -154,9 +154,30 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
  DROP TRIGGER IF EXISTS usage_skill_revision ON usage_skill_facts;
  CREATE TRIGGER usage_skill_revision AFTER INSERT OR UPDATE ON usage_skill_facts FOR EACH ROW EXECUTE FUNCTION usage_skill_revision();
  CREATE OR REPLACE FUNCTION usage_token_fact_capture() RETURNS TRIGGER LANGUAGE plpgsql AS $usage$ BEGIN
- IF TG_OP='INSERT' THEN PERFORM usage_project_token_fact(NEW);ELSE UPDATE usage_token_projection SET attribution_revoked=NEW.session_attribution_revoked WHERE owner_user_id=NEW.user_id AND source_session=NEW.session_id;END IF;RETURN NEW;END $usage$;
+ PERFORM usage_project_token_fact(NEW);RETURN NEW;END $usage$;
+ -- Compatibility for writers predating session-level revocations. Transition
+ -- rows collapse repeated updates of the same session into one projection update.
+ CREATE OR REPLACE FUNCTION usage_token_attribution_capture() RETURNS TRIGGER LANGUAGE plpgsql AS $usage$ BEGIN
+ WITH changed AS MATERIALIZED (
+   SELECT DISTINCT n.user_id,n.daemon_id,n.session_id FROM usage_new n JOIN usage_old o USING(fact_key)
+    WHERE n.session_attribution_revoked AND NOT o.session_attribution_revoked
+ ), unmanaged AS MATERIALIZED (
+   SELECT c.*,COALESCE((SELECT a->>'originSessionId' FROM
+     (SELECT native_session_authority(c.session_id,c.user_id,c.daemon_id) a) resolved
+     WHERE a->>'state'='current'),c.session_id) AS origin
+   FROM changed c WHERE NOT session_usage_revoked(c.user_id,c.session_id)
+ )
+ UPDATE usage_token_projection p SET attribution_revoked=TRUE FROM unmanaged c WHERE
+   p.owner_user_id=c.user_id AND p.source_session IN(c.session_id,c.origin) AND NOT p.attribution_revoked;
+ RETURN NULL;END $usage$;
  DROP TRIGGER IF EXISTS usage_token_fact_capture ON token_usage_facts;
- CREATE TRIGGER usage_token_fact_capture AFTER INSERT OR UPDATE OF session_attribution_revoked ON token_usage_facts FOR EACH ROW EXECUTE FUNCTION usage_token_fact_capture();
+ CREATE TRIGGER usage_token_fact_capture AFTER INSERT ON token_usage_facts FOR EACH ROW EXECUTE FUNCTION usage_token_fact_capture();
+ DROP TRIGGER IF EXISTS usage_token_attribution_capture ON token_usage_facts;
+ CREATE TRIGGER usage_token_attribution_capture AFTER UPDATE ON token_usage_facts REFERENCING OLD TABLE AS usage_old NEW TABLE AS usage_new
+ FOR EACH STATEMENT EXECUTE FUNCTION usage_token_attribution_capture();
+ CREATE INDEX IF NOT EXISTS usage_token_revocation_source ON usage_token_projection(source_session,owner_user_id) WHERE NOT attribution_revoked;
+ CREATE INDEX IF NOT EXISTS usage_call_revocation_source ON usage_call_facts(source_session,owner_user_id) WHERE NOT attribution_revoked;
+ CREATE INDEX IF NOT EXISTS usage_skill_revocation_source ON usage_skill_facts(source_session,owner_user_id) WHERE NOT attribution_revoked;
  `)
  if(process.env.PERSONAL_USAGE_WRITE==='true')await db.query('UPDATE usage_analytics_state SET write_enabled=TRUE')
 }

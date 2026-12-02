@@ -6,6 +6,20 @@ export async function initLifecycleResumeSchema(db:Pick<pg.Pool,'query'>):Promis
   await db.query(`CREATE OR REPLACE FUNCTION resume_session_lifecycle() RETURNS TRIGGER LANGUAGE plpgsql AS $$
     DECLARE operation UUID; notification UUID; host_name TEXT; notice_revision BIGINT;
     BEGIN
+      -- A sealed job owns its original generation. Ordinary daemon status
+      -- reconciliation and dependency triggers can still update this row.
+      IF OLD.content_state='deleting' THEN
+        IF NEW.user_id IS DISTINCT FROM OLD.user_id OR NEW.session_id IS DISTINCT FROM OLD.session_id THEN
+          RAISE EXCEPTION 'cannot reassign a session accepted for deletion' USING ERRCODE='55000';
+        END IF;
+        IF NEW.daemon_id IS DISTINCT FROM OLD.daemon_id AND NEW.daemon_id IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM daemons d WHERE d.daemon_id=NEW.daemon_id AND d.user_id=OLD.user_id) THEN
+          RAISE EXCEPTION 'cannot rebind a deleting session to a foreign daemon' USING ERRCODE='55000';
+        END IF;
+        NEW.content_state='deleting';
+        NEW.activity_epoch=OLD.activity_epoch;
+        RETURN NEW;
+      END IF;
       IF NEW.user_id IS DISTINCT FROM OLD.user_id OR NEW.daemon_id IS DISTINCT FROM OLD.daemon_id
         OR NEW.parent_session_id IS DISTINCT FROM OLD.parent_session_id OR NEW.root_session_id IS DISTINCT FROM OLD.root_session_id
         OR NEW.control_mode IS DISTINCT FROM OLD.control_mode OR NEW.status IS DISTINCT FROM OLD.status
@@ -55,6 +69,10 @@ export async function initLifecycleResumeSchema(db:Pick<pg.Pool,'query'>):Promis
     CREATE TRIGGER session_lifecycle_resume BEFORE UPDATE ON sessions FOR EACH ROW EXECUTE FUNCTION resume_session_lifecycle();
     CREATE OR REPLACE FUNCTION notify_session_lifecycle_state() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN
       IF NEW.user_id IS NOT NULL AND (NEW.archived_at IS DISTINCT FROM OLD.archived_at OR NEW.archive_reason IS DISTINCT FROM OLD.archive_reason OR NEW.content_state IS DISTINCT FROM OLD.content_state) THEN
+        IF NEW.content_state='deleting' AND OLD.content_state IS DISTINCT FROM NEW.content_state THEN
+          INSERT INTO session_organization_settings(user_id,deletion_revision) VALUES(NEW.user_id,1)
+          ON CONFLICT(user_id) DO UPDATE SET deletion_revision=session_organization_settings.deletion_revision+1;
+        END IF;
         PERFORM pg_notify('pocketctl_attention',json_build_object('entity','organization','user_id',NEW.user_id,'item_id',NEW.session_id,
           'revision',NEW.organization_revision,'operation','changed')::text);
       END IF;

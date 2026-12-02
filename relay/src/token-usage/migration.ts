@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import {attributedUsageFactSQL} from '../session-lifecycle/usage-retention.js'
 
 export interface TokenUsageMigrationResult {
   adoptedHistoricalDays: number
@@ -150,7 +151,7 @@ export async function migrateTokenUsageAccounting(
     const sessionDates = await client.query(
       `SELECT DISTINCT usage_date::text AS usage_date
        FROM token_usage_facts
-       WHERE usage_date < $1::date AND session_attribution_revoked = false
+       WHERE usage_date < $1::date AND ${attributedUsageFactSQL}
        ORDER BY usage_date`,
       [today],
     )
@@ -164,7 +165,7 @@ export async function migrateTokenUsageAccounting(
          SELECT user_id, session_id, usage_date,
                 SUM(input), SUM(output), SUM(cache_read), SUM(cache_create), SUM(requests)
          FROM token_usage_facts
-         WHERE usage_date = $1::date AND session_attribution_revoked = false
+         WHERE usage_date = $1::date AND ${attributedUsageFactSQL}
          GROUP BY user_id, session_id, usage_date
          ON CONFLICT (user_id, session_id, date) DO NOTHING`,
         [String(row.usage_date)],

@@ -26,6 +26,7 @@ export async function initSessionOrganizationSchema(pool: Pick<pg.Pool, 'query'>
       ungrouped_order_mode VARCHAR(16) NOT NULL DEFAULT 'activity' CHECK (ungrouped_order_mode IN ('activity','manual')),
       ungrouped_revision BIGINT NOT NULL DEFAULT 0
     );
+    ALTER TABLE session_organization_settings ADD COLUMN IF NOT EXISTS deletion_revision BIGINT NOT NULL DEFAULT 0;
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS project_id UUID;
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS manual_rank BIGINT;

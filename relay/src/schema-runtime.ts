@@ -72,6 +72,31 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
    const actual=(await c.query('SELECT attname FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped',['public.'+table])).rows.map(r=>r.attname)
    if(columns.some(column=>!actual.includes(column)))throw new Error('relay_schema_contract_missing')
   }
+  const revocation=(await c.query(`SELECT
+    COALESCE(has_table_privilege(to_regclass('public.session_usage_revocations'),'SELECT'),false)
+    AND COALESCE(has_table_privilege(to_regclass('public.session_usage_revocations'),'INSERT'),false)
+    AND COALESCE(has_table_privilege(to_regclass('public.session_usage_revocations'),'UPDATE'),false)
+    AND COALESCE(has_table_privilege(to_regclass('public.session_usage_pending_facts'),'SELECT'),false)
+    AND COALESCE(has_table_privilege(to_regclass('public.session_usage_pending_facts'),'INSERT'),false)
+    AND COALESCE(has_table_privilege(to_regclass('public.session_usage_pending_facts'),'DELETE'),false)
+    AND COALESCE(has_function_privilege(to_regprocedure('public.session_usage_revoked(integer,text)'),'EXECUTE'),false)
+    AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.token_usage_facts')
+      AND tgname='usage_token_fact_capture' AND tgtype=5 AND tgenabled IN ('O','A'))
+    AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.token_usage_facts')
+      AND tgname='usage_token_attribution_capture' AND tgtype=16 AND tgenabled IN ('O','A'))
+    AS ready`)).rows[0]?.ready
+  if(!revocation)throw Error('session_usage_revocation_migrator_required')
+  // Verify checkpoint compatibility before accepting requests on a mixed-version deployment.
+  await c.query(`SELECT p.operation_id,p.daemon_id,p.historical_ids,p.delete_options,p.stage,p.page_size,p.consecutive_failures,
+    p.inbox_cursor,p.inbox_single_until,p.inbox_deferred,p.inbox_retry_round,p.inbox_error,
+    cfg.deletion_revision FROM public.session_lifecycle_purge_progress p, public.session_organization_settings cfg LIMIT 0`)
+  const gate=await c.query(`SELECT paused,next_page_at,foreground_busy_until,ticket,admission_scope,
+    has_table_privilege('public.session_lifecycle_purge_control','UPDATE')
+    AND has_table_privilege('public.session_lifecycle_purge_progress','INSERT')
+    AND has_table_privilege('public.session_lifecycle_purge_progress','UPDATE')
+    AND has_table_privilege('public.session_lifecycle_purge_progress','DELETE') AS writable
+    FROM public.session_lifecycle_purge_control WHERE singleton`)
+  if(!gate.rows[0]?.writable)throw Error('session_purge_control_migrator_required')
   if(process.env.PERSONAL_USAGE_ENABLED==='true'||process.env.PERSONAL_USAGE_WRITE==='true')await assertUsageAnalyticsSchema(c as unknown as pg.Pool)
   if(process.env.PERSONAL_USAGE_HISTORY_READ==='true')await assertHistorySchema(c)
   await assertNativeSessionAliasSchema(c as unknown as pg.Pool)

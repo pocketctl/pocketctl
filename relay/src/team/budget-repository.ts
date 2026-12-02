@@ -38,7 +38,7 @@ export class TeamTaskBudgetRepository {
       LEFT JOIN event_inbox i ON e.native_source_event_id IS NULL AND i.daemon_id=o.daemon_id AND i.user_id=o.owner_user_id AND i.session_id=c.native_session_id
         AND e.request_id='transport:'||i.daemon_id||':'||i.daemon_generation||':'||i.seq AND i.event_type='agent_text'
       JOIN token_usage_facts f ON f.source_event_id=COALESCE(e.native_source_event_id,i.materialized_event_id) AND f.user_id=o.owner_user_id
-        AND f.daemon_id=o.daemon_id AND f.session_id=c.native_session_id AND NOT f.session_attribution_revoked
+        AND f.daemon_id=o.daemon_id AND f.session_id=c.native_session_id AND NOT f.session_attribution_revoked AND NOT session_usage_revoked(f.user_id,f.session_id)
       JOIN events source ON source.id=f.source_event_id AND source.session_id=c.native_session_id
       WHERE a.task_id=$1 AND EXISTS (
         SELECT 1 FROM (VALUES ('input_tokens'),('output_tokens'),('cache_read_tokens'),('cache_create_tokens')) component(name)
@@ -51,7 +51,7 @@ export class TeamTaskBudgetRepository {
       JOIN team_agent_offers o ON o.offer_id=c.offer_id AND o.provider='agentteams'
       JOIN team_external_usage_facts x ON x.call_id=c.call_id AND x.request_id=c.provider_request_id
       JOIN token_usage_facts f ON f.fact_key=x.fact_key AND f.user_id=o.owner_user_id AND f.daemon_id=o.daemon_id
-        AND f.session_id=c.native_session_id AND NOT f.session_attribution_revoked
+        AND f.session_id=c.native_session_id AND NOT f.session_attribution_revoked AND NOT session_usage_revoked(f.user_id,f.session_id)
       WHERE a.task_id=$1
     ), all_links AS (SELECT * FROM links UNION SELECT * FROM external_links)
     SELECT count(*)::int fact_count,count(DISTINCT call_id)::int attributed_calls,SUM(tokens)::text observed_tokens FROM all_links`, [taskId])).rows[0]

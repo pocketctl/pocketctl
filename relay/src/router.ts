@@ -1,3 +1,5 @@
+import { acceptOwnedSessionDeletion } from './session-lifecycle/manual-purge.js';
+import { slowAckReporter, purgeAckDelayMs } from './session-lifecycle/purge-pressure.js'
 import { adoptionCommands, adoptionTarget, publicAdoption, validAdoptionCommand } from './session-adoption.js';
 import { MessageQueueService } from './session-message-queue/service.js';
 import { recordHumanDecision } from './platform-statistics/facts.js';
@@ -576,6 +578,7 @@ export class Router {
     this.durableIngress = options.durableIngress?.controller ?? new IngressController({
       chunkFlushDelayMs: Number(process.env.RELAY_LIVE_CHUNK_FLUSH_MS),
       repository: this.durableInbox,
+      onAckDelay: slowAckReporter(this.ingestPool,purgeAckDelayMs(process.env.SESSION_LIFECYCLE_PURGE_ACK_DELAY_MS)),
       sendAck: (daemonId, checkpoint, window) => this.sendDurableAck(daemonId, checkpoint, window),
       sendFlowControl: (target, state) => this.sendDurableFlowControl(target, state),
       disconnectRetryable: (target, reason, retryAfterMs) => this.disconnectDurableIngress(target, reason, retryAfterMs),
@@ -1665,7 +1668,7 @@ export class Router {
     const sessionIds = new Set<string>(reportedIds || []);
     try {
       const rows = await this.pool.query(
-        `SELECT session_id FROM sessions WHERE daemon_id = $1 AND session_id NOT LIKE 'pending-%'`,
+        `SELECT session_id FROM sessions WHERE daemon_id = $1 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')`,
         [daemonId]
       );
       for (const r of rows.rows) sessionIds.add(r.session_id);
@@ -2599,6 +2602,38 @@ export class Router {
   private async handleClientMessageLogged(clientWs: WebSocket, msg: any): Promise<void> {
     const client = this.clients.get(clientWs);
     if (!client) return;
+    // Deletion retries authenticate against the checkpoint or receipt after the session becomes invisible.
+    if (msg.type === 'session_delete') {
+      const sessionId = msg.session_id;
+      if (typeof sessionId !== 'string' || !sessionId) { this.send(clientWs, { type: 'error', error: 'session_id required' }); return; }
+      if (client.userId === null) {
+        this.send(clientWs, { type: 'error', session_id: sessionId, error: 'forbidden' });
+        return;
+      }
+      try {
+        const accepted = await acceptOwnedSessionDeletion(this.controlPool, client.userId, sessionId, {
+          usageFactsAuthoritative: this.tokenUsageFactsAuthoritative,
+          writeUsageFacts: this.writeTokenUsageFacts,
+          extensionMode: this.extensionJournalSink === null ? 'off' : 'enabled',
+        });
+        if (!accepted) {
+          this.send(clientWs, { type: 'error', session_id: sessionId, error: 'session not found or not owned' });
+          return;
+        }
+        this.sessionToDaemon.delete(sessionId);
+        for (const [ws, c] of this.clients) {
+          if (ws.readyState === 1 && this.sameUser(c.userId, client.userId)) {
+            c.subscribedSessions.delete(sessionId);
+            this.send(ws, { type: 'session_deleted', session_id: sessionId });
+          }
+        }
+      } catch (error) {
+        console.error('[router] session delete failed', { errorName: error instanceof Error ? error.name : 'unknown' });
+        this.send(clientWs, { type: 'error', session_id: sessionId, error: 'session delete unavailable' });
+      }
+      return;
+    }
+
     if (adoptionCommands.has(msg.type)) return this.routeAdoption(clientWs, client.userId, msg);
     if (msg.type === 'session_adoption_result') return;
     if (['read_zcode_quota','read_codex_host_rate_limits','consume_codex_reset_credit','consume_selected_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type)) {
@@ -2861,37 +2896,6 @@ export class Router {
           this.send(ws, receiptEvt);
         }
       }
-      return;
-    }
-
-    if (msg.type === 'session_delete') {
-      const sessionId = msg.session_id;
-      if (!sessionId) { this.send(clientWs, { type: 'error', error: 'session_id required' }); return; }
-      // Ownership check, then delete under the session fence. The deletion
-      // transaction also clears extension feed/journal content and journals a
-      // tombstone (ADR-0003), so the broadcast only happens after commit.
-      db.isSessionOwnedByUser(this.pool, client.userId!, sessionId).then(async (owned) => {
-        if (!owned) { this.send(clientWs, { type: 'error', error: 'session not found or not owned' }); return; }
-        try {
-          await db.deleteSession(this.pool, sessionId, {
-            usageFactsAuthoritative: this.tokenUsageFactsAuthoritative,
-            writeUsageFacts: this.writeTokenUsageFacts,
-            extensionMode: this.extensionJournalSink === null ? 'off' : 'enabled',
-          });
-        } catch (error) {
-          console.error('[router] session delete failed', {
-            errorName: error instanceof Error ? error.name : typeof error,
-          });
-          return;
-        }
-        this.sessionToDaemon.delete(sessionId);
-        for (const [ws, c] of this.clients) {
-          if (ws.readyState === 1 && this.sameUser(c.userId, client.userId)) {
-            c.subscribedSessions.delete(sessionId);
-            this.send(ws, { type: 'session_deleted', session_id: sessionId });
-          }
-        }
-      }).catch(console.error);
       return;
     }
 
@@ -3812,7 +3816,7 @@ export class Router {
         `SELECT COUNT(*)::int AS total,
                 COUNT(*) FILTER (WHERE status IN ('running','busy','retry'))::int AS active
          FROM sessions
-         WHERE user_id = $1 AND daemon_id = $2 AND session_id NOT LIKE 'pending-%'`,
+         WHERE user_id = $1 AND daemon_id = $2 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')`,
         [userId, daemonId]
       );
       const counts = countsRow.rows[0];
@@ -3852,7 +3856,7 @@ export class Router {
         `SELECT COUNT(*)::int AS total,
                 COUNT(*) FILTER (WHERE status IN ('running','busy','retry'))::int AS active
          FROM sessions
-         WHERE user_id = $1 AND daemon_id = $2 AND session_id NOT LIKE 'pending-%'`,
+         WHERE user_id = $1 AND daemon_id = $2 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')`,
         [userId, daemonId]
       );
       const counts = countsRow.rows[0];

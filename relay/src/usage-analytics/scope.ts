@@ -45,8 +45,9 @@ export async function resolvePersonalUsageScope(db:Pick<pg.Pool,'query'>,owner:n
  const authority=(await db.query(`
   SELECT COALESCE(jsonb_agg(jsonb_build_array(old_session_id,next_session_id,original_daemon_id,
     request_daemon_id,blocked,owner_boundary,revision::text) ORDER BY old_session_id),'[]')::text AS aliases
+    , (SELECT count(*)::text FROM session_usage_revocations WHERE requested_by=$1) AS deletions
   FROM session_aliases WHERE owner_user_id=$1
- `,[owner])).rows[0]?.aliases??'[]'
+ `,[owner])).rows[0]
  return {kind:'personal',actorUserId:owner,windows,daemons,
-  authorizationRevision:createHash('sha256').update(JSON.stringify([windows,authority])).digest('hex')}
+  authorizationRevision:createHash('sha256').update(JSON.stringify([windows,authority?.aliases??'[]',authority?.deletions??'0'])).digest('hex')}
 }
