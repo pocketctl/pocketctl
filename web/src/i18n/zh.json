@@ -2708,6 +2708,7 @@
   "memory.review_loaded": "已载入 {{loaded}} / {{total}} 条候选",
   "memory.review_filter_loaded": "筛选作用于已载入候选；可继续载入更多。",
   "memory.review_load_more": "载入更多候选",
+  "quota_reset.reset_quota": "重置额度",
   "quota_reset.use_one": "使用一张",
   "quota_reset.confirm_title": "使用一张重置卡？",
   "quota_reset.confirm_message": "将消耗 1 张所选类型的重置卡。实际恢复范围以服务端结果为准。",

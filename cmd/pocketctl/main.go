@@ -57,7 +57,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.28"
+var version = "0.5.29"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -4301,7 +4301,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 				client.SendMsg(event)
 
-			case "consume_codex_reset_credit", "consume_zcode_reset_credit", "read_quota_reset_result":
+			case "consume_selected_codex_reset_credit", "consume_codex_reset_credit", "consume_zcode_reset_credit", "read_quota_reset_result":
 				select {
 				case quotaReadSlots <- struct{}{}:
 					go func(cmd protocol.ClientMessage) {
@@ -4314,8 +4314,12 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 							err = errors.New("invalid_request")
 						} else {
 							switch cmd.Type {
-							case "consume_codex_reset_credit":
-								result, err = sm.ConsumeCodexReset(operationCtx, cmd.CodexHomeID, cmd.QuotaScopeID, cmd.IdempotencyKey, resetStore)
+							case "consume_selected_codex_reset_credit", "consume_codex_reset_credit":
+								if (cmd.Type == "consume_selected_codex_reset_credit" && len(cmd.CardRef) != 64) || (cmd.Type == "consume_codex_reset_credit" && cmd.CardRef != "") {
+									err = errors.New("invalid_request")
+									break
+								}
+								result, err = sm.ConsumeCodexReset(operationCtx, cmd.CodexHomeID, cmd.QuotaScopeID, cmd.IdempotencyKey, cmd.CardRef, resetStore)
 							case "consume_zcode_reset_credit":
 								result, err = zcodeQuotaReader.ConsumeReset(operationCtx, cmd.QuotaScopeID, cmd.ResetType, cmd.IdempotencyKey, resetStore)
 							case "read_quota_reset_result":

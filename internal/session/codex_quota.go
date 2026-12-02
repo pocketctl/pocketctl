@@ -33,7 +33,9 @@ type CodexResetCredits struct {
 	Credits        []CodexResetCredit `json:"credits"`
 }
 type CodexResetCredit struct {
-	ExpiresAt *int64 `json:"expires_at"`
+	CardRef    string `json:"card_ref"`
+	providerID string
+	ExpiresAt  *int64 `json:"expires_at"`
 }
 type CodexQuotaBucket struct {
 	ID        string             `json:"id"`
@@ -227,7 +229,8 @@ func readCodexQuota(ctx context.Context, client codexQuotaCaller, homeID string)
 				if c.ExpiresAt != nil && quotaTimestamp(c.ExpiresAt) == nil {
 					continue
 				}
-				result.ResetCredits.Credits = append(result.ResetCredits.Credits, CodexResetCredit{ExpiresAt: c.ExpiresAt})
+				ref := sha256.Sum256([]byte(result.ScopeID + "\x00" + c.ID))
+				result.ResetCredits.Credits = append(result.ResetCredits.Credits, CodexResetCredit{CardRef: hex.EncodeToString(ref[:]), providerID: c.ID, ExpiresAt: c.ExpiresAt})
 			}
 		}
 	}

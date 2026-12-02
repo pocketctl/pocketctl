@@ -2708,6 +2708,7 @@
   "memory.review_loaded": "Loaded {{loaded}} of {{total}} candidates",
   "memory.review_filter_loaded": "Filters apply to loaded candidates. Load more to extend the list.",
   "memory.review_load_more": "Load more candidates",
+  "quota_reset.reset_quota": "Reset quota",
   "quota_reset.use_one": "Use one",
   "quota_reset.confirm_title": "Use one reset credit?",
   "quota_reset.confirm_message": "This consumes one credit of the selected type. The service determines which limits reset.",

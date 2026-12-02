@@ -3,9 +3,9 @@ import { ref, nextTick } from 'vue'
 import { beforeEach, test, expect, vi } from 'vitest'
 import CodexQuota from '../CodexQuota.vue'
 import { useLocale } from '../../../composables/useLocale'
-const fixture=vi.hoisted(()=>({snapshot:null as any,stale:null as any,refresh:vi.fn()}))
+const fixture=vi.hoisted(()=>({snapshot:null as any,stale:null as any,refresh:vi.fn(),send:vi.fn(), handlers:new Set<(event:any)=>void>()}))
 vi.mock('../../../composables/useCodexQuota',()=>({useCodexQuota:()=>({snapshot:fixture.snapshot,loading:ref(false),failed:ref(false),online:ref(true),stale:fixture.stale,refresh:fixture.refresh})}))
-vi.mock('../../../composables/useWebSocket',()=>({useWebSocket:()=>({send:vi.fn(),onEvent:()=>()=>{}})}))
+vi.mock('../../../composables/useWebSocket',()=>({useWebSocket:()=>({send:fixture.send,onEvent:(handler:(event:any)=>void)=>{fixture.handlers.add(handler);return ()=>fixture.handlers.delete(handler)}})}))
 vi.mock('../../../composables/useAuth',()=>({useAuth:()=>({user:ref({id:7})})}))
 vi.mock('../../../composables/useEnv',()=>({getRelayWs:()=> 'ws://fixture'}))
 const window=(duration:number,remaining=8)=>({remaining_percent:remaining,duration_minutes:duration,resets_at:null})
@@ -26,7 +26,7 @@ test('unknown cards remain unknown, while a capped detail list does not replace 
  fixture.snapshot.value=snapshot('pro',null);const wrapper=start();await wrapper.get('button').trigger('click')
  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Reset credit information is unavailable')
  fixture.snapshot.value={...snapshot('pro',3),reset_credits:{available_count:3,credits:[{expires_at:null}]}};await nextTick()
- const dialog=document.querySelector('[role="dialog"]')!;expect(dialog.textContent).toContain('3 credits');expect(dialog.textContent).toContain('details for 1 credits');expect(dialog.querySelector('summary')).not.toBeNull();wrapper.unmount()
+ const dialog=document.querySelector('[role="dialog"]')!;expect(dialog.textContent).toContain('3 credits');expect(dialog.textContent).toContain('details for 1 credits');expect(dialog.querySelector<HTMLButtonElement>('.codex-credit button')?.disabled).toBe(true);wrapper.unmount()
 })
 test('session mode takes no conversation space and exposes only menu metadata and presentation',async()=>{
  const wrapper=start('session');expect(wrapper.find('.codex-quota-entry').exists()).toBe(false);expect(wrapper.text()).toBe('')
@@ -48,4 +48,35 @@ test('a rounded zero CLI notice uses less than one percent without claiming a ha
  fixture.snapshot.value={...snapshot(),usage_notice:window(10080,0)};const wrapper=start('session')
  expect(wrapper.get('.codex-quota-session-notice').text()).toContain('<1% left')
  fixture.snapshot.value={...fixture.snapshot.value,exhausted:true};await nextTick();expect(wrapper.find('.codex-quota-session-notice').exists()).toBe(false);wrapper.unmount()
+})
+
+test('confirms only the selected credit and refreshes the weekly balance after redemption', async()=>{
+ const scope='a'.repeat(32), refs=['b'.repeat(64),'c'.repeat(64)]
+ fixture.send.mockReset().mockReturnValue(true)
+ fixture.snapshot.value={...snapshot(),scope_id:scope,reset_supported:true,reset_credits:{available_count:2,credits:refs.map(card_ref=>({card_ref,expires_at:null}))}}
+ const wrapper=start()
+ try {
+  await wrapper.get('button').trigger('click')
+  const buttons=document.querySelectorAll<HTMLButtonElement>('.codex-credit button')
+  expect(buttons).toHaveLength(2)
+  buttons[1]!.click();await nextTick()
+  const dialog=()=>document.querySelector<HTMLElement>('[role="alertdialog"]')!
+  expect(dialog().textContent).toContain('2')
+  dialog().querySelector<HTMLButtonElement>('footer button')!.click();await nextTick()
+  expect(fixture.send.mock.calls.filter(([m])=>m.type.includes('consume'))).toHaveLength(0)
+  buttons[1]!.click();await nextTick()
+  dialog().querySelector<HTMLButtonElement>('footer .primary')!.click();await nextTick()
+  const calls=fixture.send.mock.calls.filter(([m])=>m.type.includes('consume'))
+  expect(calls).toHaveLength(1)
+  const cmd=calls[0]![0]
+  expect(cmd).toMatchObject({type:'consume_selected_codex_reset_credit',card_ref:refs[1]})
+  fixture.refresh.mockImplementationOnce(()=>{
+   fixture.snapshot.value={...snapshot('pro',1,[window(10080,100)]),scope_id:scope,reset_supported:true,reset_credits:{available_count:1,credits:[{card_ref:refs[0],expires_at:null}]}}
+  })
+  for(const handler of fixture.handlers)handler({type:'invocation_result',request_id:cmd.request_id,daemon_id:'d',invocation:{kind:'quota_reset',scope_id:scope,outcome:'reset'}})
+  await nextTick()
+  expect(fixture.refresh).toHaveBeenCalledWith(true)
+  expect(document.querySelector('.quota-window-heading')?.textContent).toContain('100%')
+  expect(document.querySelectorAll('.codex-credit button')).toHaveLength(1)
+ } finally { wrapper.unmount();localStorage.clear() }
 })

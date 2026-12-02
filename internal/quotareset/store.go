@@ -20,6 +20,7 @@ type Result struct {
 	Outcome string `json:"outcome"`
 }
 type record struct {
+	Target  string `json:"target,omitempty"`
 	Type    string `json:"type"`
 	Outcome string `json:"outcome"`
 }
@@ -109,6 +110,12 @@ func (s *Store) Status(scope, key string) (*Result, error) {
 	return &Result{Kind: "quota_reset", ScopeID: scope, Outcome: outcome}, nil
 }
 func (s *Store) Do(ctx context.Context, scope, key, kind string, retryUnknown bool, action func() (string, error)) (*Result, error) {
+	return s.DoTarget(ctx, scope, key, kind, "", retryUnknown, func(string) (string, error) { return action() })
+}
+
+// DoTarget keeps the original provider target for an uncertain retry, even
+// when the card is no longer listed in the latest account snapshot.
+func (s *Store) DoTarget(ctx context.Context, scope, key, kind, target string, retryUnknown bool, action func(string) (string, error)) (*Result, error) {
 	if !s.mu.TryLock() {
 		return nil, errors.New("busy")
 	}
@@ -128,6 +135,7 @@ func (s *Store) Do(ctx context.Context, scope, key, kind string, retryUnknown bo
 		if r.Type != kind {
 			return nil, errors.New("request_id_conflict")
 		}
+		target = r.Target
 		if r.Outcome != "unknown" || !retryUnknown {
 			return result(r.Outcome), nil
 		}
@@ -139,21 +147,22 @@ func (s *Store) Do(ctx context.Context, scope, key, kind string, retryUnknown bo
 		return nil, errors.New("quota_reset_unavailable")
 	}
 	j.Pending = key
-	j.Operations[key] = record{kind, "unknown"}
+	j.Operations[key] = record{Type: kind, Target: target, Outcome: "unknown"}
 	if err = s.save(scope, j); err != nil {
 		return nil, err
 	}
-	outcome, callErr := action()
+	outcome, callErr := action(target)
 	if callErr != nil {
 		outcome = "unknown"
 	}
 	switch outcome {
 	case "reset", "alreadyRedeemed", "nothingToReset", "noCredit", "unsupported":
 		j.Pending = ""
+		target = ""
 	default:
 		outcome = "unknown"
 	}
-	j.Operations[key] = record{kind, outcome}
+	j.Operations[key] = record{Type: kind, Target: target, Outcome: outcome}
 	if err = s.save(scope, j); err != nil {
 		return result("unknown"), nil
 	}

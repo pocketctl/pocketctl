@@ -3,7 +3,7 @@ import {useWebSocket} from './useWebSocket'
 import {useAuth} from './useAuth'
 import {getRelayWs} from './useEnv'
 export interface QuotaResetOptions {daemonId:string;scopeId:string;provider:'codex'|'zcode';homeId?:string;enabled:boolean;online:boolean;recoverable?:boolean}
-type Operation={key:string;type:string;phase:string}
+type Operation={cardRef?:string;key:string;type:string;phase:string}
 export function useQuotaReset(options:Ref<QuotaResetOptions>){
  const {send,onEvent}=useWebSocket(),{user}=useAuth()
  const phase=ref('idle'),outcome=ref(''),operation=ref<Operation|null>(null)
@@ -20,16 +20,17 @@ export function useQuotaReset(options:Ref<QuotaResetOptions>){
   if(!operation.value||!options.value.online)return
   const id=crypto.randomUUID();request=id
   const o=options.value,op=operation.value
-  const command={type,daemon_id:o.daemonId,request_id:id,quota_scope_id:o.scopeId,idempotency_key:op.key,...(type==='consume_codex_reset_credit'?{codex_home_id:o.homeId??''}:{}),...(type==='consume_zcode_reset_credit'?{reset_type:op.type}:{})}
+  const targeted=type==='consume_codex_reset_credit' && op.cardRef!==undefined
+  const command={type:targeted?'consume_selected_codex_reset_credit':type,...(targeted?{card_ref:op.cardRef}:{}),daemon_id:o.daemonId,request_id:id,quota_scope_id:o.scopeId,idempotency_key:op.key,...(type==='consume_codex_reset_credit'?{codex_home_id:o.homeId??''}:{}),...(type==='consume_zcode_reset_credit'?{reset_type:op.type}:{})}
   if(!send(command)){finish(type==='read_quota_reset_result'?'unknown':'failed');return}
   timer=setTimeout(()=>{if(request===id)finish('unknown')},22000)
  }
- function submit(type:string){
+ function submit(type:string,cardRef?:string){
   if(current!==identity())reset()
   if(!options.value.enabled||!options.value.online||locked.value||!user.value?.id||!/^[a-f0-9]{32}$/.test(options.value.scopeId))return
   if(options.value.provider==='codex'?type!=='codex':!['FIVE_HOUR','WEEK'].includes(type))return
   const existing=load();if(existing&&['submitting','unknown','checking'].includes(existing.phase)){operation.value=existing;phase.value='unknown';return}
-  recovering=false;operation.value={key:crypto.randomUUID(),type,phase:'submitting'};phase.value='submitting';outcome.value=''
+  recovering=false;operation.value={key:crypto.randomUUID(),type,cardRef,phase:'submitting'};phase.value='submitting';outcome.value=''
   if(!save()){phase.value='failed';return} // No durable recovery record means no redemption.
   transmit(options.value.provider==='codex'?'consume_codex_reset_credit':'consume_zcode_reset_credit')
  }

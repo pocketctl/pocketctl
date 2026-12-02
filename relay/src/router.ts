@@ -2601,27 +2601,29 @@ export class Router {
     if (!client) return;
     if (adoptionCommands.has(msg.type)) return this.routeAdoption(clientWs, client.userId, msg);
     if (msg.type === 'session_adoption_result') return;
-    if (['read_zcode_quota','read_codex_host_rate_limits','consume_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type)) {
- const resetCommand=['consume_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type);
- const codexCommand=['read_codex_host_rate_limits','consume_codex_reset_credit'].includes(msg.type);
+    if (['read_zcode_quota','read_codex_host_rate_limits','consume_codex_reset_credit','consume_selected_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type)) {
+ const resetCommand=['consume_codex_reset_credit','consume_selected_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type);
+ const codexCommand=['read_codex_host_rate_limits','consume_codex_reset_credit','consume_selected_codex_reset_credit'].includes(msg.type);
       const reject = (error:string) => this.send(clientWs, {type:'invocation_result',request_id:msg.request_id,daemon_id:msg.daemon_id,error});
       if (client.userId == null) { reject('forbidden'); return; }
       if (typeof msg.daemon_id !== 'string' || !msg.daemon_id || msg.daemon_id.length > 256
         || typeof msg.request_id !== 'string' || !msg.request_id || msg.request_id.length > 128
         || msg.session_id != null || (codexCommand && msg.codex_home_id != null && (typeof msg.codex_home_id !== 'string' || (msg.codex_home_id !== '' && !/^codex-home-[a-f0-9]{24}$/.test(msg.codex_home_id))))) { reject('invalid_request'); return; }
+      const targeted = msg.type === "consume_selected_codex_reset_credit";
+      if (targeted && (typeof msg.card_ref !== "string" || !/^[a-f0-9]{64}$/.test(msg.card_ref))) { reject("invalid_request"); return; }
       if(resetCommand&&(typeof msg.quota_scope_id!=='string'||!/^[a-f0-9]{32}$/.test(msg.quota_scope_id)||typeof msg.idempotency_key!=='string'||!/^[A-Za-z0-9_-]{16,64}$/.test(msg.idempotency_key)||(msg.type==='consume_zcode_reset_credit'&&!['FIVE_HOUR','WEEK'].includes(msg.reset_type)))){reject('invalid_request');return;}
       const daemon=this.daemons.get(msg.daemon_id);
       if (!daemon) { reject('daemon_unreachable'); return; }
       if (!this.sameUser(client.userId,daemon.userId)) { reject('forbidden'); return; }
       if (daemon.ws.readyState !== 1) { reject('daemon_unreachable'); return; }
-      const fingerprint=JSON.stringify([msg.type,msg.daemon_id,msg.codex_home_id ?? '',msg.quota_scope_id??'',msg.idempotency_key??'',msg.reset_type??'']);
+      const fingerprint=JSON.stringify([msg.type,msg.daemon_id,msg.codex_home_id ?? '',msg.quota_scope_id??'',msg.idempotency_key??'',msg.reset_type??'',msg.card_ref??'']);
       const existing=[...this.invocationRequests.values()].find(p=>p.client===clientWs&&p.requestId===msg.request_id);
       if (existing) { if(existing.fingerprint!==fingerprint)reject('request_id_conflict');else if(existing.reply)this.send(clientWs,existing.reply);return; }
       if(this.invocationRequests.size>=2048||[...this.invocationRequests.values()].filter(p=>p.client===clientWs&&!p.reply).length>=4){reject('busy');return;}
       const id=randomUUID();
       const timer=setTimeout(()=>{this.invocationRequests.delete(id);reject(resetCommand?'quota_reset_unknown':'quota_unavailable');},20_000);timer.unref?.();
       this.invocationRequests.set(id,{client:clientWs,daemonId:msg.daemon_id,daemonWs:daemon.ws,sessionId:'',requestId:msg.request_id,fingerprint,hostQuotaKind:resetCommand?'reset':codexCommand?'codex':'zcode',timer});
-      this.send(daemon.ws,{type:msg.type,request_id:id,...(codexCommand ? {codex_home_id:msg.codex_home_id ?? ''} : {}),...(resetCommand?{quota_scope_id:msg.quota_scope_id,idempotency_key:msg.idempotency_key,...(msg.type==='consume_zcode_reset_credit'?{reset_type:msg.reset_type}:{})}:{})});
+      this.send(daemon.ws,{type:msg.type,request_id:id,...(targeted ? {card_ref:msg.card_ref} : {}),...(codexCommand ? {codex_home_id:msg.codex_home_id ?? ''} : {}),...(resetCommand?{quota_scope_id:msg.quota_scope_id,idempotency_key:msg.idempotency_key,...(msg.type==='consume_zcode_reset_credit'?{reset_type:msg.reset_type}:{})}:{})});
       return;
     }
     if (msg.type === 'message_queue') {
@@ -4165,7 +4167,7 @@ function sanitizeCodexQuota(value:any):any {
  if(value?.kind!=='codex_rate_limits')return null;
  return {kind:value.kind,codex_home_id:value.codex_home_id,reset_supported:value.reset_supported===true,scope_id:value.scope_id,observed_at:value.observed_at,status:value.status,plan_type:value.plan_type,exhausted:value.exhausted,usage_notice:value.usage_notice==null?null:{remaining_percent:value.usage_notice.remaining_percent,duration_minutes:value.usage_notice.duration_minutes,resets_at:value.usage_notice.resets_at},
  buckets:Array.isArray(value.buckets)?value.buckets.slice(0,32).map((b:any)=>({id:b.id,name:b.name,plan_type:b.plan_type,exhausted:b.exhausted,windows:Array.isArray(b.windows)?b.windows.slice(0,2).map((w:any)=>({remaining_percent:w.remaining_percent,duration_minutes:w.duration_minutes,resets_at:w.resets_at})):[]})):[],
- reset_credits:value.reset_credits==null?null:{available_count:value.reset_credits.available_count,credits:Array.isArray(value.reset_credits.credits)?value.reset_credits.credits.slice(0,64).map((c:any)=>({expires_at:c.expires_at})):null}};
+ reset_credits:value.reset_credits==null?null:{available_count:value.reset_credits.available_count,credits:Array.isArray(value.reset_credits.credits)?value.reset_credits.credits.slice(0,64).map((c:any)=>({expires_at:c.expires_at,...(typeof c.card_ref === "string" && /^[a-f0-9]{64}$/.test(c.card_ref) ? {card_ref:c.card_ref} : {})})):null}};
 }
 
 function sanitizeQuotaReset(value:any):any{

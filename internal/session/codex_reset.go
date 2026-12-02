@@ -17,7 +17,7 @@ func codexResetVersionSupported(version string) bool {
 	}
 	return major > 0 || minor >= 166
 }
-func consumeCodexQuota(ctx context.Context, client codexQuotaCaller, home, scope, key string, store *quotareset.Store, guards ...func() bool) (*quotareset.Result, error) {
+func consumeCodexQuota(ctx context.Context, client codexQuotaCaller, home, scope, key, cardRef string, store *quotareset.Store, guards ...func() bool) (*quotareset.Result, error) {
 	fresh, err := readCodexQuota(ctx, client, home)
 	if err != nil {
 		return nil, err
@@ -25,7 +25,19 @@ func consumeCodexQuota(ctx context.Context, client codexQuotaCaller, home, scope
 	if fresh.Status != "ok" || fresh.ScopeID != scope {
 		return nil, errors.New("quota_account_changed")
 	}
-	return store.Do(ctx, scope, key, "codex", true, func() (string, error) {
+	kind, target := "codex", ""
+	if cardRef != "" {
+		kind += ":" + cardRef
+		if fresh.ResetCredits != nil {
+			for _, card := range fresh.ResetCredits.Credits {
+				if card.CardRef == cardRef {
+					target = card.providerID
+					break
+				}
+			}
+		}
+	}
+	return store.DoTarget(ctx, scope, key, kind, target, true, func(originalTarget string) (string, error) {
 		for _, guard := range guards {
 			if !guard() {
 				return "", errors.New("quota_account_changed")
@@ -34,7 +46,14 @@ func consumeCodexQuota(ctx context.Context, client codexQuotaCaller, home, scope
 		var result struct {
 			Outcome string `json:"outcome"`
 		}
-		if err := client.Call(ctx, "account/rateLimitResetCredit/consume", map[string]any{"idempotencyKey": key}, &result); err != nil {
+		params := map[string]any{"idempotencyKey": key}
+		if cardRef != "" {
+			if originalTarget == "" {
+				return "noCredit", nil
+			}
+			params["creditId"] = originalTarget
+		}
+		if err := client.Call(ctx, "account/rateLimitResetCredit/consume", params, &result); err != nil {
 			return "", errors.New("quota_reset_unknown")
 		}
 		switch result.Outcome {
@@ -44,7 +63,7 @@ func consumeCodexQuota(ctx context.Context, client codexQuotaCaller, home, scope
 		return "", errors.New("quota_reset_unknown")
 	})
 }
-func (sm *SessionManager) ConsumeCodexReset(ctx context.Context, home, scope, key string, store *quotareset.Store) (*quotareset.Result, error) {
+func (sm *SessionManager) ConsumeCodexReset(ctx context.Context, home, scope, key, cardRef string, store *quotareset.Store) (*quotareset.Result, error) {
 	p := sm.CodexRuntimeProvider()
 	coord, profile, err := p.coordinatorForHomeID(home)
 	if err != nil {
@@ -71,7 +90,7 @@ func (sm *SessionManager) ConsumeCodexReset(ctx context.Context, home, scope, ke
 		if !codexResetVersionSupported(version) {
 			return nil, errors.New("quota_reset_unsupported")
 		}
-		result, err = consumeCodexQuota(ctx, client, profile.ID, scope, key, store, func() bool {
+		result, err = consumeCodexQuota(ctx, client, profile.ID, scope, key, cardRef, store, func() bool {
 			_, next, online := coord.backendClient()
 			return online && next == generation && validStamp()
 		})
@@ -82,7 +101,7 @@ func (sm *SessionManager) ConsumeCodexReset(ctx context.Context, home, scope, ke
 		}
 		err = withCodexQuotaProcess(ctx, binary, profile.Home, func(client codexQuotaCaller) error {
 			var e error
-			result, e = consumeCodexQuota(ctx, client, profile.ID, scope, key, store, validStamp)
+			result, e = consumeCodexQuota(ctx, client, profile.ID, scope, key, cardRef, store, validStamp)
 			return e
 		})
 	}

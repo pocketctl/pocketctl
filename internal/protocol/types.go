@@ -171,6 +171,7 @@ type ClientMessage struct {
 	// opaque allowlisted identity, never a client-supplied filesystem path.
 	CodexHomeID    string `json:"codex_home_id,omitempty"`
 	QuotaScopeID   string `json:"quota_scope_id,omitempty"`
+	CardRef        string `json:"card_ref,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 	ResetType      string `json:"reset_type,omitempty"`
 	// Read-only cross-host session history response fields. Identity and
