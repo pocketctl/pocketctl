@@ -58,15 +58,18 @@ describe('session deletion token accounting', () => {
     })
 
     const projection = statements.findIndex((sql) => sql.includes('INSERT INTO token_usage_facts'))
+    const revocation = statements.findIndex((sql) =>
+      /UPDATE\s+token_usage_facts\s+SET\s+session_attribution_revoked\s*=\s*true\b/i.test(sql),
+    )
     const inboxDelete = statements.findIndex((sql) => sql.includes('DELETE FROM event_inbox'))
     expect(projection).toBeGreaterThan(0)
-    expect(projection).toBeLessThan(inboxDelete)
+    expect(revocation).toBeGreaterThan(projection)
+    expect(revocation).toBeLessThan(inboxDelete)
     expect(statements[projection]).toContain("'inbox:' || inbox_id")
     expect(statements[projection]).toContain('status IN (0, 1)')
     expect(statements[projection]).toContain('inbox.status = 2')
     expect(statements[projection]).toContain("event_type = 'agent_text'")
     expect(statements.some((sql) => sql.includes('token-usage-accounting-global'))).toBe(true)
-    expect(statements.some((sql) => sql.includes('session_attribution_revoked = true'))).toBe(true)
   })
 
   test('keeps legacy compensation while the facts feature is disabled', async () => {

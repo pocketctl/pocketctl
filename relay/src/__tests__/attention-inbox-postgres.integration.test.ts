@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import Fastify, { type FastifyInstance } from 'fastify'
 import pg from 'pg'
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 
-import { initDB } from '../db.js'
+import { deleteSession, initDB, renameOwnedDaemonSession } from '../db.js'
+import { initApprovalLifecycleSchema } from '../attention-inbox/approval-lifecycle.js'
 import { attentionInboxConfig } from '../attention-inbox/config.js'
 import { createAttentionProjectionWorker } from '../attention-inbox/projection-worker.js'
 import { AttentionInboxRepository } from '../attention-inbox/repository.js'
@@ -19,6 +21,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
   let pool: pg.Pool
   let repository: AttentionInboxRepository
   let userId: number
+  let sessionId: string
 
   beforeAll(async () => {
     pool = new pg.Pool({ connectionString: databaseUrl, max: 8 })
@@ -33,7 +36,8 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
   afterAll(async () => { await pool?.end() })
 
   beforeEach(async () => {
-    await pool.query(`DELETE FROM sessions WHERE session_id = 'attention-session'`)
+    sessionId = randomUUID()
+    await pool.query(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email='attention-inbox@example.test')`)
     await pool.query(`DELETE FROM daemons WHERE daemon_id = 'attention-daemon'`)
     await pool.query(`DELETE FROM users WHERE email = 'attention-inbox@example.test'`)
     const user = await pool.query<{ id: number }>(
@@ -49,10 +53,10 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
       `INSERT INTO sessions (
          session_id, daemon_id, user_id, agent_type, control_mode, capabilities, status, title
        ) VALUES (
-         'attention-session', 'attention-daemon', $1, 'codex', 'managed',
+         $2, 'attention-daemon', $1, 'codex', 'managed',
          '["terminal_coapproval","questions"]'::jsonb, 'waiting_approval', 'Release'
        )`,
-      [userId],
+      [userId, sessionId],
     )
     await pool.query(
       `UPDATE attention_projection_cursor
@@ -64,11 +68,11 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
   async function insertRequest(requestId: string): Promise<void> {
     await pool.query(
       `INSERT INTO events (session_id, event_type, payload)
-       VALUES ('attention-session', 'approval_request', $1::jsonb)`,
+       VALUES ($2, 'approval_request', $1::jsonb)`,
       [JSON.stringify({
-        type: 'approval_request', session_id: 'attention-session', request_id: requestId,
+        type: 'approval_request', session_id: sessionId, request_id: requestId,
         available_decisions: ['accept', 'decline'], command: 'git status',
-      })],
+      }), sessionId],
     )
   }
 
@@ -102,8 +106,8 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
   async function resolveRequest(requestId: string, action = 'once'): Promise<void> {
     await pool.query(
       `INSERT INTO events (session_id, event_type, payload)
-       VALUES ('attention-session', 'approval_resolved', $1::jsonb)`,
-      [JSON.stringify({ request_id: requestId, action, approved: action !== 'reject' })],
+       VALUES ($2, 'approval_resolved', $1::jsonb)`,
+      [JSON.stringify({ request_id: requestId, action, approved: action !== 'reject' }), sessionId],
     )
     await createAttentionProjectionWorker({ pool, repository }).runOnce()
   }
@@ -157,9 +161,9 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
 
     const resolvedEvent = await pool.query<{ id: string }>(
       `INSERT INTO events (session_id, event_type, payload)
-       VALUES ('attention-session', 'approval_resolved', $1::jsonb)
+       VALUES ($2, 'approval_resolved', $1::jsonb)
        RETURNING id`,
-      [JSON.stringify({ request_id: 'resolve-race', action: 'once', approved: true })],
+      [JSON.stringify({ request_id: 'resolve-race', action: 'once', approved: true }), sessionId],
     )
 
     const client = await pool.connect()
@@ -168,7 +172,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
       await repository.applyProjection(client, {
         operation: 'resolve',
         identity: {
-          userId, daemonId: 'attention-daemon', sessionId: 'attention-session',
+          userId, daemonId: 'attention-daemon', sessionId,
           requestId: 'resolve-race', kind: 'approval',
         },
         resolutionEventId: Number(resolvedEvent.rows[0].id),
@@ -234,6 +238,122 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
     )).rowCount).toBe(0)
   })
 
+  test.each([
+    ["status='exited'", 'session_exited'],
+    ["archived_at=NOW()", 'session_archived'],
+  ])('invalidates every outstanding approval on %s and keeps the daemon decision authoritative', async (transition, reason) => {
+    const worker = createAttentionProjectionWorker({ pool, repository })
+    for (const state of ['open','snoozed','submitting','result_unknown','decided']) await insertRequest(state)
+    await resolveRequest('decided')
+    await worker.runOnce()
+    await pool.query(`UPDATE attention_items SET state=request_id WHERE session_id=$1 AND request_id IN ('snoozed','submitting','result_unknown')`, [sessionId])
+    await pool.query(`UPDATE sessions SET ${transition} WHERE session_id=$1`, [sessionId])
+
+    const snapshot = await repository.listItems({ userId, daemonId: null, states: ['expired'], cursor: null, limit: 50 })
+    expect(snapshot.counts.actionable).toBe(0)
+    expect(snapshot.items).toHaveLength(4)
+    for (const item of snapshot.items) {
+      expect(item).toMatchObject({ state: 'expired', allowedActions: [], resolution: { source: 'session_lifecycle', reason } })
+      expect(item.handledAt).not.toBeNull()
+      expect((await repository.claimAction({ userId, itemId: item.itemId, idempotencyKey: randomUUID(),
+        requestHash: 'stale', request: { expectedRevision: 1, actionId: 'once' } })).outcome).toBe('resolved_elsewhere')
+    }
+    // Projection can lag across a rapid exit/archive and restart/restore.
+    await insertRequest('before-resume')
+    await pool.query("UPDATE sessions SET status='idle',archived_at=NULL WHERE session_id=$1", [sessionId])
+    await insertRequest('open')
+    await insertRequest('new-request')
+    await resolveRequest('submitting', 'reject')
+    await worker.runOnce()
+    const all = await repository.listItems({ userId, daemonId: null, states: ['expired','resolved','open'], cursor: null, limit: 50 })
+    expect(all.items.filter(i => i.state === 'open').map(i => i.requestId)).toEqual(['new-request'])
+    expect(all.items.find(i => i.requestId === 'before-resume')).toMatchObject({ state:'expired', resolution:{reason} })
+    expect(all.items.find(i => i.requestId === 'decided')?.resolution?.action).toBe('once')
+    expect(all.items.find(i => i.requestId === 'submitting')?.resolution?.action).toBe('reject')
+  })
+
+  test('keeps an approval during disconnection and expires it when its renamed session is archived', async () => {
+    await insertRequest('renamed-session')
+    await createAttentionProjectionWorker({ pool, repository }).runOnce()
+    await pool.query("UPDATE sessions SET status='disconnected' WHERE session_id=$1", [sessionId])
+    const snapshot = () => repository.listItems({ userId, daemonId:null, states:['open','expired'], cursor:null, limit:10 })
+    expect((await snapshot()).counts.actionable).toBe(1)
+    const newSessionId = randomUUID()
+    await renameOwnedDaemonSession(pool, {oldSessionId:sessionId, newSessionId, daemonId:'attention-daemon', userId})
+    await pool.query('UPDATE sessions SET archived_at=NOW() WHERE session_id=$1', [newSessionId])
+    expect((await snapshot()).items[0]).toMatchObject({state:'expired', resolution:{reason:'session_archived'}})
+    await deleteSession(pool, newSessionId)
+    expect((await snapshot()).items).toEqual([])
+  })
+
+  test('repairs legacy unknown and orphan approvals idempotently', async () => {
+    await insertRequest('legacy')
+    await insertRequest('orphan')
+    await createAttentionProjectionWorker({ pool, repository }).runOnce()
+    await pool.query("UPDATE sessions SET status='exited' WHERE session_id=$1", [sessionId])
+    await pool.query(`UPDATE attention_items SET state='result_unknown', resolution=NULL,
+      session_id=CASE WHEN request_id='orphan' THEN $2 ELSE session_id END WHERE session_id=$1`, [sessionId, randomUUID()])
+    await initApprovalLifecycleSchema(pool)
+    const snapshot = () => pool.query('SELECT request_id,state,revision,resolution FROM attention_items WHERE user_id=$1', [userId])
+    const first = (await snapshot()).rows
+    expect(first).toEqual([expect.objectContaining({ request_id:'legacy', state:'expired', resolution:{source:'session_lifecycle',reason:'session_exited'} })])
+    await initApprovalLifecycleSchema(pool)
+    expect((await snapshot()).rows).toEqual(first)
+  })
+
+  test('archive between claim and send blocks both immediate and queued approval delivery', async () => {
+    await insertRequest('racing-archive')
+    await createAttentionProjectionWorker({ pool, repository }).runOnce()
+    const item = (await repository.listItems({ userId, daemonId:null, states:['open'], cursor:null, limit:10 })).items[0]
+    const router = new Router(pool)
+    const daemon = daemonSocket()
+    ;(router as any).daemons.set('attention-daemon', { ws:daemon, daemonId:'attention-daemon', userId })
+    const service = new AttentionInboxService({ mode:'on', repository, router: {
+      async submitAttentionInboxInteraction(owner, command) {
+        await pool.query(`INSERT INTO team_private_command_outbox(owner_user_id,daemon_id,session_id,request_id,command)
+          VALUES ($1,'attention-daemon',$2,$3,$4)`, [owner, sessionId, item.requestId, command])
+        await pool.query('UPDATE sessions SET archived_at=NOW() WHERE session_id=$1', [sessionId])
+        await pool.query('UPDATE sessions SET archived_at=NULL WHERE session_id=$1', [sessionId])
+        return router.submitAttentionInboxInteraction(owner, command)
+      },
+    } })
+    try {
+      const result = await service.submitAction({ userId, itemId:item.itemId, idempotencyKey:randomUUID(),
+        request:{expectedRevision:item.revision,actionId:'once'} })
+      expect(result).toMatchObject({ outcome:'resolved_elsewhere', final:true, item:{state:'expired'} })
+      await router.drainTeamPrivateCommands()
+      expect((await pool.query('SELECT state FROM team_private_command_outbox WHERE session_id=$1', [sessionId])).rows[0].state).toBe('expired')
+      expect(daemon._sent).toEqual([])
+    } finally { router.stop() }
+  })
+
+  test('deleting a session removes its approval, receipts, and live client entry', async () => {
+    await insertRequest('delete-me')
+    await createAttentionProjectionWorker({ pool, repository }).runOnce()
+    const item = (await repository.listItems({ userId, daemonId:null, states:['open'], cursor:null, limit:10 })).items[0]
+    const claim = { userId, itemId:item.itemId, idempotencyKey:randomUUID(), requestHash:'delete',
+      request:{expectedRevision:item.revision,actionId:'once' as const} }
+    expect((await repository.claimAction(claim)).outcome).toBe('claimed')
+    const listener = await pool.connect()
+    const messages: unknown[] = []
+    const collect = (notice: pg.Notification) => messages.push(JSON.parse(notice.payload!))
+    listener.on('notification', collect)
+    try {
+      await listener.query('LISTEN pocketctl_attention')
+      await deleteSession(pool, sessionId)
+      await vi.waitFor(() => expect(messages).toContainEqual(expect.objectContaining({
+        user_id:userId, item_id:item.itemId, operation:'removed', reason:'session_deleted',
+      })))
+      expect(await repository.getItem(userId,item.itemId)).toBeNull()
+      expect((await repository.claimAction(claim)).outcome).toBe('not_found')
+      expect((await pool.query('SELECT 1 FROM attention_action_receipts WHERE item_id=$1',[item.itemId])).rowCount).toBe(0)
+    } finally {
+      await listener.query('UNLISTEN pocketctl_attention')
+      listener.off('notification', collect)
+      listener.release()
+    }
+  })
+
   test('HTTP action reaches the owned daemon once and converges from its authoritative resolution', async () => {
     await insertRequest('http-first')
     await createAttentionProjectionWorker({ pool, repository }).runOnce()
@@ -266,7 +386,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
         item: expect.objectContaining({ state: 'submitting' }),
       }))
       expect(daemon._sent).toEqual([{
-        type: 'approval_response', session_id: 'attention-session',
+        type: 'approval_response', session_id: sessionId,
         request_id: 'http-first', action: 'once',
       }])
 
@@ -297,7 +417,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
       `UPDATE sessions
        SET agent_type = 'codex-desktop', source = 'observer',
            control_mode = 'legacy_read_only', capabilities = '["history_sync"]'::jsonb
-       WHERE session_id = 'attention-session'`,
+       WHERE session_id = $1`, [sessionId],
     )
     const row = await pool.query(
       `SELECT item_id, revision FROM attention_items
@@ -418,7 +538,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
     await pool.query(
       `UPDATE sessions
        SET agent_type = 'opencode', control_mode = 'managed'
-       WHERE session_id = 'attention-session'`,
+       WHERE session_id = $1`, [sessionId],
     )
     await insertRequest('opencode-http')
     await createAttentionProjectionWorker({ pool, repository }).runOnce()
@@ -452,7 +572,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
       })
       expect(response.statusCode).toBe(202)
       expect(daemon._sent).toEqual([{
-        type: 'approval_response', session_id: 'attention-session',
+        type: 'approval_response', session_id: sessionId,
         request_id: 'opencode-http', action: 'once',
       }])
     } finally {

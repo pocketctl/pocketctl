@@ -1,5 +1,6 @@
 import { generateKeyPairSync } from 'crypto'
 import jwt from 'jsonwebtoken'
+import { registry } from '../metrics.js'
 import { createCapabilityGrantService } from '../extensions/capability-routes.js'
 import { describe, expect, test, vi } from 'vitest'
 import {
@@ -438,6 +439,31 @@ describe('session-bound context grant broker (Phase 2)', () => {
     const payload = jwt.decode(result.grant) as jwt.JwtPayload
     expect(result.expires_in).toBe(300)
     expect((payload.exp ?? 0) - (payload.iat ?? 0)).toBe(300)
+  })
+
+  test('reports exactly one bounded broker decision per Context request, including a disabled broker', async () => {
+    const name = 'pocketctl_relay_memory_context_grants_total'
+    const outcomes = async () => {
+      const metric = registry.getSingleMetric(name)
+      return Object.fromEntries((await metric?.get())?.values.map(v => [v.labels.result, v.value]) ?? [])
+    }
+    const before = await outcomes()
+    const broker = contextBroker({
+      installations: [INSTALL], ownedSessions: [{ session_id: 'ses-own', user_id: 42 }],
+    })
+    const send = vi.fn()
+    const message = { request_id: 'correlation', session_id: 'ses-own' }
+    await handleMemoryContextGrantMessage(undefined, { userId: 42 }, message, send)
+    expect(JSON.parse(send.mock.calls[0][0])).toEqual({
+      type: 'memory_context_grant_error', code: 'feature_disabled', request_id: 'correlation',
+    })
+    await handleMemoryContextGrantMessage(broker, { userId: 42 }, message, send)
+    await handleMemoryContextGrantMessage(broker, { userId: 42 }, { ...message, session_id: 'other' }, send)
+    expect(send).toHaveBeenCalledTimes(3)
+    const after = await outcomes()
+    for (const key of ['feature_disabled', 'issued', 'session_not_owned']) {
+      expect(after[key]).toBe((before[key] ?? 0) + 1)
+    }
   })
 
   test('a session owned by someone else is rejected as not owned', async () => {

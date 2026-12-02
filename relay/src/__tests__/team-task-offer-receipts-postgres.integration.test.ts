@@ -130,6 +130,27 @@ describeWithDatabase('Task and offer receipt authorization (PostgreSQL)', () => 
     await expect(f.teams.addAgentOffer({ ...f.offerInput, daemonId: 'other' })).rejects.toMatchObject({ code: 'idempotency_conflict' })
     expect(await snapshot(f)).toEqual(before)
   })
+  test('shares the current host alias or hostname with another team member', async () => {
+    const f = await fixture()
+    const list = () => f.teams.listAgentOffers(f.team.id, f.owner)
+    const hostname = { id: f.offer.id, host_display_name: 'receipt-fixture' }
+    expect(f.offer).toMatchObject(hostname)
+    expect(await list()).toMatchObject([hostname])
+
+    await pool.query('UPDATE daemons SET alias=$2 WHERE daemon_id=$1', [f.key, '  Build Mac  '])
+    expect(await list()).toMatchObject([{ id: f.offer.id, host_display_name: 'Build Mac' }])
+
+    await pool.query('UPDATE daemons SET alias=$2 WHERE daemon_id=$1', [f.key, '   '])
+    expect(await list()).toMatchObject([hostname])
+  })
+  test('does not publish subsequent host names through a revoked share', async () => {
+    const f = await fixture()
+    await f.teams.revokeAgentOffer({ offerId: f.offer.id, actorUserId: f.member, expectedRevision: 1, requestId: 'revoke' })
+    await pool.query('UPDATE daemons SET alias=$2 WHERE daemon_id=$1', [f.key, 'Renamed after revocation'])
+    expect(await f.teams.listAgentOffers(f.team.id, f.owner)).toMatchObject([
+      { id: f.offer.id, state: 'revoked', host_display_name: null },
+    ])
+  })
   test.each(['left', 'dissolved'] as const)('terminal %s and accepted-invitation receipts remain replayable', async action => {
     const f = await fixture(), result = await revoke(f, action)
     const replay = action === 'left'

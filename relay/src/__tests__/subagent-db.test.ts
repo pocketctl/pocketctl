@@ -75,6 +75,7 @@ describe('db subagent layer', () => {
     const client = {
       query: vi.fn(async (sql: string, params?: any[]) => {
         calls.push({ sql, params })
+        if (sql.includes('native_session_alias_set')) return { rows: [{ ids: ['child', 'root'] }], rowCount: 1 }
         return { rows: [], rowCount: 1 }
       }),
       release: vi.fn(),

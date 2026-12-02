@@ -11,6 +11,7 @@ import (
 
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
 	"github.com/pocketctl/pocketctl/internal/config"
+	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/platform"
 	"github.com/pocketctl/pocketctl/internal/session"
 )
@@ -181,7 +182,7 @@ func TestPersistDaemonSecurityPolicyStoresEffectiveCanonicalPolicy(t *testing.T)
 	if err != nil {
 		t.Fatalf("NewCwdPolicy: %v", err)
 	}
-	if err := persistDaemonSecurityPolicy(policy, true, "on"); err != nil {
+	if err := daemon.PublishDaemonStart(&daemon.DaemonState{PID: os.Getpid()}, config.DaemonSecurityPolicy{AllowedCwdRoots: policy.Roots(), AllowDangerousRemotePermissions: true, TrustedActionPolicy: "on"}, false, nil); err != nil {
 		t.Fatalf("persistDaemonSecurityPolicy: %v", err)
 	}
 	wantRoots := []string{canonicalRoot}

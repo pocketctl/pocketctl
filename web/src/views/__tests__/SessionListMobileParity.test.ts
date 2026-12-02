@@ -10,6 +10,7 @@ enableAutoUnmount(afterEach)
 let emitEvent: ((event: any) => void) | undefined
 const push = vi.fn()
 const renameSession = vi.fn().mockResolvedValue(null)
+const mobileLayout = ref(true)
 const routeQuery = ref<Record<string, string>>({})
 
 vi.mock('vue-router', () => ({
@@ -18,7 +19,7 @@ vi.mock('vue-router', () => ({
 }))
 
 vi.mock('../../composables/useResponsiveLayout', () => ({
-  useResponsiveLayout: () => ({ isMobile: ref(true) }),
+  useResponsiveLayout: () => ({ isMobile: mobileLayout }),
 }))
 
 vi.mock('../../composables/useWebSocket', () => ({
@@ -76,9 +77,64 @@ describe('SessionList latest iOS mobile parity', () => {
     vi.spyOn(organization, 'listProjects').mockRejectedValue(new Error('Organization unavailable in fallback test'))
     vi.spyOn(organization, 'listOrganizedSessions').mockRejectedValue(new Error('Organization unavailable in fallback test'))
     useLocale().setLocale('zh')
+    mobileLayout.value = true
     push.mockClear()
     emitEvent = undefined
     routeQuery.value = { host: 'daemon-1' }
+  })
+
+  test.each([false, true])('a hierarchy refresh replaces stale WebSocket children (mobile=%s)', async mobile => {
+    mobileLayout.value = mobile
+    const children = ['one', 'two', 'three'].map(agentId => ({
+      agentId, title: 'Child ' + agentId, kind: 'codex_subagent', status: 'completed',
+    }))
+    let grouped = [{ ...sessions[0], children: children.slice(0, 1) }]
+    vi.spyOn(organization, 'listProjects').mockResolvedValue({
+      projects: [], ungrouped_count: 1, archived_count: 0,
+      project_order_revision: 0, ungrouped_revision: 0, ungrouped_order_mode: 'activity',
+    })
+    vi.spyOn(organization, 'listOrganizedSessions').mockImplementation(async () => ({
+      sessions: grouped, has_more: false, next_cursor: null, revision: 0, order_mode: 'activity',
+    }))
+    const wrapper = mount(SessionList)
+    emitEvent?.({ type: 'daemon_list', daemons: [{ daemon_id: 'daemon-1', hostname: 'test', daemon_online: true }] })
+    emitEvent?.({ type: 'session_list', daemon_id: 'daemon-1', sessions: grouped })
+    await flushPromises()
+
+    grouped = [{ ...sessions[0], children }]
+    emitEvent?.({ type: 'session_organization_changed', session_id: 'alpha', daemon_id: 'daemon-1' })
+    await flushPromises()
+    expect(wrapper.findAll('[data-session-drop]')).toHaveLength(1)
+    await wrapper.get(mobile ? '.mobile-subagent-toggle' : '.fold-toggle').trigger('click')
+    if (mobile) {
+      expect(wrapper.get('.mobile-child-header strong').text()).toContain('3')
+      await wrapper.get('.mobile-child-header button').trigger('click')
+      const actions = Array.from(document.querySelectorAll('.mobile-child-action'))
+      expect(actions.map(row => row.querySelector('span:nth-child(2)')?.textContent)).toEqual(children.map(child => child.title))
+    } else {
+      expect(wrapper.findAll('.child-row').map(row => row.attributes('title'))).toEqual(children.map(child => child.title))
+    }
+  })
+
+  test('an open search drops a previously independent child after the relationship arrives', async () => {
+    const child = { ...sessions[0], session_id: 'child', title: 'Orphan search match' }
+    let searchRows = [child]
+    vi.spyOn(organization, 'listProjects').mockResolvedValue({
+      projects: [], ungrouped_count: 1, archived_count: 0,
+      project_order_revision: 0, ungrouped_revision: 0, ungrouped_order_mode: 'activity',
+    })
+    vi.spyOn(organization, 'listOrganizedSessions').mockImplementation(async options => ({
+      sessions: options.q ? searchRows : [sessions[0]], has_more: false, next_cursor: null, revision: 0, order_mode: 'activity',
+    }))
+    const wrapper = mount(SessionList)
+    await flushPromises()
+    await wrapper.get('[data-testid="session-list-search-toggle"]').trigger('click')
+    await wrapper.get('input[type=search]').setValue('Orphan')
+    await vi.waitFor(() => expect(wrapper.text()).toContain(child.title))
+    searchRows = []
+    emitEvent?.({ type: 'session_organization_changed', session_id: 'alpha', daemon_id: 'daemon-1' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain(child.title)
   })
 
   test('renders host navigation, daemon status, fixed search and new-session controls', async () => {

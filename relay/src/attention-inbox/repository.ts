@@ -99,15 +99,21 @@ async function notifyChanged(client: Queryable, row: ChangedRow): Promise<void> 
 
 async function upsertRequest(client: Queryable, item: AttentionItemDraft): Promise<ChangedRow | null> {
   const result = await client.query<ChangedRow>(
-    `INSERT INTO attention_items (
+    `WITH owned_session AS (
+       SELECT CASE WHEN $7::varchar='approval' THEN COALESCE(attention_approval_expiry_reason(status,archived_at),
+         CASE WHEN $15::bigint <= approval_closed_through_event_id THEN approval_closure_reason END) END AS reason
+       FROM sessions WHERE session_id=$4 AND user_id=$2 AND daemon_id=$3 FOR SHARE
+     )
+     INSERT INTO attention_items (
        item_id, user_id, daemon_id, session_id, request_id, provider, kind, state,
        risk_level, classification_incomplete, risk_reasons, title, summary, context, allowed_actions,
-       source_event_id, source_event_type, source_event_key, expires_at, created_at, updated_at
-     ) VALUES (
-       $1, $2, $3, $4, $5, $6, $7, 'open',
-       $8, $9, $10::jsonb, $11, $12, $13::jsonb, $14::jsonb,
-       $15, $16, $17, $18, $19, NOW()
-     )
+       source_event_id, source_event_type, source_event_key, expires_at, created_at, updated_at, handled_at, resolution
+     ) SELECT $1, $2, $3, $4, $5, $6, $7, CASE WHEN reason IS NULL THEN 'open' ELSE 'expired' END,
+       $8, $9, $10::jsonb, $11, $12, $13::jsonb, CASE WHEN reason IS NULL THEN $14::jsonb ELSE '[]'::jsonb END,
+       $15, $16, $17, CASE WHEN reason IS NULL THEN $18::timestamptz ELSE NOW() END, $19, NOW(),
+       CASE WHEN reason IS NOT NULL THEN NOW() END,
+       CASE WHEN reason IS NOT NULL THEN jsonb_build_object('source','session_lifecycle','reason',reason) END
+     FROM owned_session
      ON CONFLICT (user_id, daemon_id, session_id, request_id, kind) DO UPDATE SET
        provider = EXCLUDED.provider,
        risk_level = EXCLUDED.risk_level,
@@ -187,6 +193,7 @@ async function resolveRequest(
          resolution = $7::jsonb,
          resolved_at = NOW(),
          handled_at = NOW(),
+         expires_at = CASE WHEN state='expired' AND resolution->>'source'='session_lifecycle' THEN NULL ELSE expires_at END,
          submitted_at = NULL,
          submission_deadline_at = NULL,
          submission_key = NULL,
@@ -198,7 +205,7 @@ async function resolveRequest(
        AND session_id = $3
        AND request_id = $4
        AND kind = $5
-       AND state NOT IN ('resolved', 'expired')
+       AND (state NOT IN ('resolved', 'expired') OR (state='expired' AND resolution->>'source'='session_lifecycle'))
      RETURNING item_id, user_id, revision`,
     [
       identity.userId,

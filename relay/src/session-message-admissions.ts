@@ -83,11 +83,13 @@ export async function admitSessionMessage(pool: pg.Pool, input: {
 }
 
 export async function recoverContinueAdmission(pool: pg.Pool, input: { userId: number; daemonId: string; sessionId: string; requestId: string }, msgId?: string | null, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<ContinueAdmission | null> {
-  const result = await pool.query(`SELECT a.* FROM session_message_admissions a
+  const result = await pool.query(`SELECT a.*, a.state='completed' AND EXISTS (
+      SELECT 1 FROM deleted_sessions d WHERE d.session_id=COALESCE(a.canonical_session_id,a.session_id)
+    ) AS session_deleted FROM session_message_admissions a
     WHERE a.user_id = $1 AND a.request_id = $2`, [input.userId,input.requestId])
   const row = result.rows[0]
   if (!row) return null
-  if (row.daemon_id !== input.daemonId || ![row.session_id,row.canonical_session_id,...(row.session_aliases ?? [])].includes(input.sessionId) || ['user_deleted','daemon_deleted'].includes(row.outcome) || (row.outcome === 'rejected' && outcome !== 'rejected') || (['accepted','session_active'].includes(row.outcome) && outcome === 'rejected') || (msgId !== undefined && row.msg_id !== msgId)) throw new QuotaReservationBindingError()
+  if (row.session_deleted || row.daemon_id !== input.daemonId || ![row.session_id,row.canonical_session_id,...(row.session_aliases ?? [])].includes(input.sessionId) || ['user_deleted','daemon_deleted','session_expired'].includes(row.outcome) || (row.outcome === 'rejected' && outcome !== 'rejected') || (['accepted','session_active'].includes(row.outcome) && outcome === 'rejected') || (msgId !== undefined && row.msg_id !== msgId)) throw new QuotaReservationBindingError()
   // expires_at authorizes starting execution, not durable replay of its outcome.
   return { id: row.id, ...input, sessionId: row.session_id, canonicalSessionId: row.canonical_session_id ?? row.session_id, state: row.state, expiresAt: new Date(row.expires_at) }
 }

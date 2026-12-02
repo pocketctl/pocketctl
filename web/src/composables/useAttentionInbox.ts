@@ -530,7 +530,12 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
     return Boolean(cursors.get(scopeKey(scope)))
   }
 
-  function acceptError(error: unknown): void {
+  function acceptError(itemID: string, error: unknown): void {
+    if (error instanceof AttentionInboxApiError && error.code === 'item_not_found') {
+      remove(itemID, Number.MAX_SAFE_INTEGER)
+      errorMessage.value = ''
+      return
+    }
     if (error instanceof AttentionInboxApiError && error.item) upsert(error.item)
     errorMessage.value = error instanceof Error ? error.message : 'Attention Inbox request failed'
   }
@@ -550,7 +555,7 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
       return true
     } catch (error) {
       if (requestGeneration !== generation) return false
-      acceptError(error)
+      acceptError(itemID, error)
       return false
     } finally {
       inFlight.delete(itemID)
@@ -577,7 +582,7 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
       return true
     } catch (error) {
       if (requestGeneration !== generation) return false
-      acceptError(error)
+      acceptError(itemID, error)
       return false
     } finally {
       inFlight.delete(itemID)

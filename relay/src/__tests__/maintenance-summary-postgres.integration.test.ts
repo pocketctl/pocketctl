@@ -7,6 +7,7 @@ import {lifecycleTestPool} from './session-lifecycle-test-database.js'
 import {AttentionNotificationRepository} from '../attention-inbox/notification-repository.js'
 import {LifecycleJobRepository} from '../session-lifecycle/repository.js'
 import {publishMaintenanceSummaries} from '../session-lifecycle/maintenance-summary.js'
+import {maintenanceCounterRules} from '../session-lifecycle/maintenance-contract.js'
 import {maintenanceSlot} from '../session-lifecycle/schedule.js'
 import {registerMaintenanceRoutes} from '../extensions/maintenance-routes.js'
 import {signProviderExtensionToken} from '../extensions/provider-auth.js'
@@ -34,7 +35,7 @@ suite('one notification for the entire maintenance cycle',()=>{
   const c=await pool.connect();try{await c.query('BEGIN');const r=await repo.recordResultInTransaction(c,{operationId:job.operationId,notificationId:randomUUID(),userId:user,sessionId:session,daemonId:host,titleSnapshot:session,daemonNameSnapshot:host,action:'archive',state,activityAt:slot.toISOString(),reasonCode:'inactivity_30_days',retentionDays:90});await c.query('COMMIT');return r}finally{c.release()}
  }
  async function finishRelay(){await pool.query(`INSERT INTO session_lifecycle_daily_runs(policy_version,action,scheduled_at,completed_at) VALUES('session-lifecycle-v2','archive',$1,NOW()),('session-lifecycle-v2','purge',$1,NOW())`,[slot])}
- async function memory(state='completed',revision=1,counts={inbox_body:500}){await pool.query(`INSERT INTO maintenance_provider_results(installation_id,scheduled_at,revision,state,counts,started_at,completed_at)
+ async function memory(state='completed',revision=1,counts:Record<string,number>={inbox_body:500}){await pool.query(`INSERT INTO maintenance_provider_results(installation_id,scheduled_at,revision,state,counts,started_at,completed_at)
   VALUES($1,$2,$3,$4,$5,$2,CASE WHEN $4='completed' THEN NOW() ELSE NULL END) ON CONFLICT(installation_id,scheduled_at) DO UPDATE SET revision=EXCLUDED.revision,state=EXCLUDED.state,counts=EXCLUDED.counts`,[installation,slot,revision,state,JSON.stringify(counts)])}
  const publish=(now=beforeDeadline)=>publishMaintenanceSummaries(pool,'session-lifecycle-v2',true,now)
  test('draft progress is invisible, all subjects and Memory results publish once',async()=>{
@@ -69,6 +70,54 @@ suite('one notification for the entire maintenance cycle',()=>{
   await finishRelay();await memory('completed',1,{} as any);expect(await publish()).toBe(0)
   await pool.query(`INSERT INTO attention_notifications(notification_id,user_id,maintenance_day,expires_at) VALUES($1,$2,$3,NOW()+INTERVAL '90 days')`,[randomUUID(),user,day])
   expect(await publish()).toBe(0)
+ })
+ test('review observations and gauges alone stay quiet, while performed failure cleanup publishes',async()=>{
+  await finishRelay()
+  const observations=Object.fromEntries(Object.entries(maintenanceCounterRules).filter(([,rule])=>rule!=='work').map(([key])=>[key,5]))
+  await memory('completed',1,observations)
+  expect(await publish()).toBe(0)
+  expect((await repo.list({userId:user,limit:10})).notifications).toHaveLength(0)
+  const counts={...observations,failure_cleaned:1}
+  await memory('completed',2,counts)
+  expect(await publish()).toBe(1)
+  const notices=(await repo.list({userId:user,limit:10})).notifications
+  expect(notices).toHaveLength(1)
+  expect(notices[0].maintenance?.counts).toEqual(counts)
+ })
+ test('historical revision 120 completes the same read partial notice once, regardless of retries',async()=>{
+  const replaySlot=new Date(slot.getTime()-3*86400000)
+  const started=replaySlot.toISOString(),finished=new Date(replaySlot.getTime()+600000).toISOString()
+  await pool.query("UPDATE extension_installations SET created_at=$1::timestamptz-INTERVAL '1 day' WHERE installation_id=$2",[replaySlot,installation])
+  await pool.query(`INSERT INTO session_lifecycle_daily_runs(policy_version,action,scheduled_at,started_at,completed_at)
+   VALUES('session-lifecycle-v2','archive',$1,$1,$2),('session-lifecycle-v2','purge',$1,$1,$2)`,[started,finished])
+  const app=Fastify(),secret='maintenance-contract-test',issuer='http://relay.test'
+  registerMaintenanceRoutes(app,{pool,mode:'enabled',providerJwtSecret:secret,issuer})
+  const headers={authorization:'Bearer '+signProviderExtensionToken({providerId:'pocketctl-memory',credentialId:randomUUID(),secret,issuer})}
+  const pending={installation_id:installation,scheduled_at:started,revision:2,state:'running',counts:{inbox_body:3},started_at:started,completed_at:null}
+  const counts={inbox_body:8,inbox_skipped_retired:1,failure_unmatched:7,failure_oldest_eligible_seconds:200,failure_last_success_epoch:Math.floor(Date.parse(finished)/1000)}
+  const completed={...pending,revision:120,state:'completed',counts,completed_at:finished}
+  const send=(payload:typeof pending|typeof completed)=>app.inject({method:'POST',url:'/api/extensions/v1/maintenance',headers,payload})
+  try{
+   expect((await send(pending)).statusCode).toBe(200)
+   expect(await publish()).toBe(1)
+   const [original]=(await repo.list({userId:user,limit:10})).notifications
+   expect(original.maintenance).toMatchObject({state:'partial',pending_installations:1})
+   expect(await repo.markRead(user,original.id,original.revision)).toBe('read')
+   expect((await send(completed)).statusCode).toBe(200)
+   expect(await publish()).toBe(1)
+   expect((await send(completed)).statusCode).toBe(200)
+   expect((await send(pending)).statusCode).toBe(200)
+   expect(await publish()).toBe(0)
+   const snapshot=(await pool.query('SELECT revision,state,counts FROM maintenance_provider_results')).rows
+   expect(snapshot).toEqual([{revision:'120',state:'completed',counts}])
+   const page=await repo.list({userId:user,limit:10})
+   expect(page.notifications).toHaveLength(1);expect(page.unread).toBe(0)
+   expect(page.notifications[0]).toMatchObject({id:original.id,maintenance:{state:'completed',duration_seconds:600,counts,pending_installations:0,failed_installations:0}})
+   // First publication, mark-read and completion each advance the same notice once.
+   const deliveries=await pool.query("SELECT notification_id,revision FROM notification_delivery_outbox ORDER BY revision")
+   expect(deliveries.rows.map(row=>[row.notification_id,Number(row.revision)])).toEqual(
+    [original.revision,original.revision+1,original.revision+2].map(revision=>[original.id,revision]))
+  }finally{await app.close()}
  })
  test('critical failures publish one immediate partial notice and subsequent results stay on it',async()=>{
   await memory('running',1,{} as any)

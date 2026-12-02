@@ -72,6 +72,7 @@ export interface CollaborationAgentOfferView {
   team_id: string
   owner_user_id: number
   daemon_id: string
+  host_display_name?: string | null
   provider: TeamProvider
   runtime_profile_id: string | null
   capability_revision: number
@@ -770,7 +771,7 @@ export class TeamRepository {
   async listAgentOffers(teamId: string, actorUserId: number): Promise<CollaborationAgentOfferView[]> {
     await this.requireTeam(this.pool, teamId, actorUserId)
     const result = await this.pool.query(
-      `SELECT o.*, d.hostname, d.status, d.agents, d.collaboration_capabilities, b.team_id AS occupied_team_id, owner.team_enabled AS owner_team_enabled
+      `SELECT o.*, d.hostname, d.alias, d.status, d.agents, d.collaboration_capabilities, b.team_id AS occupied_team_id, owner.team_enabled AS owner_team_enabled
        FROM team_agent_offers o
        JOIN users owner ON owner.id = o.owner_user_id
        JOIN daemons d ON d.daemon_id = o.daemon_id
@@ -799,7 +800,7 @@ export class TeamRepository {
       const team = await this.requireTeam(client, input.teamId, input.actorUserId, { write: true, lock: true })
       this.expectRevision(team.revision, input.expectedRevision)
       const daemonResult = await client.query<DaemonAgentEvidence & { user_id: number }>(
-        `SELECT daemon_id, hostname, status, agents, collaboration_capabilities, user_id FROM daemons
+        `SELECT daemon_id, hostname, alias, status, agents, collaboration_capabilities, user_id FROM daemons
          WHERE daemon_id = $1 AND user_id = $2 FOR UPDATE`,
         [input.daemonId, input.actorUserId],
       )
@@ -823,7 +824,7 @@ export class TeamRepository {
         throw new TeamRepositoryError('daemon_team_conflict', 'daemon is already associated with another team')
       }
       const existing = await client.query(
-        `SELECT o.*, d.hostname, d.status, d.agents, d.collaboration_capabilities, b.team_id AS occupied_team_id, owner.team_enabled AS owner_team_enabled
+        `SELECT o.*, d.hostname, d.alias, d.status, d.agents, d.collaboration_capabilities, b.team_id AS occupied_team_id, owner.team_enabled AS owner_team_enabled
          FROM team_agent_offers o
          JOIN users owner ON owner.id = o.owner_user_id
          JOIN daemons d ON d.daemon_id = o.daemon_id
@@ -1035,6 +1036,7 @@ export class TeamRepository {
       team_id: row.team_id,
       owner_user_id: Number(row.owner_user_id),
       daemon_id: row.daemon_id,
+      host_display_name: row.state === 'active' ? row.alias?.trim() || row.hostname?.trim() || null : null,
       provider: row.provider,
       runtime_profile_id: row.runtime_profile_id,
       capability_revision: Number(row.capability_revision),

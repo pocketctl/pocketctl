@@ -250,7 +250,9 @@ func (cw *CodexSessionWatcher) inspectRollout(path string, fresh bool) {
 		cw.seenSubagentIDs[meta.ID] = true
 		return
 	}
-	if !fresh {
+	// An explicitly marked child with an incomplete parent link cannot be
+	// published as a main session. Leave the path available for a later scan.
+	if !fresh || meta.ThreadSource == "subagent" {
 		return
 	}
 	session := cw.projectSession(path, meta)

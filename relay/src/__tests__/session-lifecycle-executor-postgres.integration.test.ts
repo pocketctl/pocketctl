@@ -1,6 +1,6 @@
 import { createHash,randomBytes } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
-import type pg from 'pg'
+import pg from 'pg'
 import { afterAll,afterEach,beforeAll,beforeEach,describe,expect,test } from 'vitest'
 import { initDB,advanceSessionActivity,getSessionAllEvents,renameOwnedDaemonSession } from '../db.js'
 import { lifecycleTestPool } from './session-lifecycle-test-database.js'
@@ -14,6 +14,8 @@ import { installPostgresHistoryBodyReader,withSessionHistoryScope } from '../ses
 import { installDocumentBodyReader,readDocumentBody } from '../session-documents/body-reader.js'
 import { ArchiveObjectCollector } from '../session-archive/object-gc.js'
 import { createSessionLifecycleWorker } from '../session-lifecycle/worker.js'
+import { recoverContinueAdmission } from '../session-message-admissions.js'
+import { recoverQuotaReservation } from '../quota.js'
 
 const suite=process.env.RUN_SESSION_LIFECYCLE_POSTGRES==='1'&&process.env.RUN_SESSION_LIFECYCLE_OBJECTS==='1'?describe:describe.skip
 suite('actual archive, cooling and business resume PostgreSQL + private objects',()=>{
@@ -109,6 +111,128 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
     expect((await pool.query('SELECT payload FROM events')).rows.every(row=>row.payload!==null)).toBe(true)
     expect((await pool.query('SELECT content_state,cooling_operation_id FROM sessions')).rows[0]).toEqual({content_state:'hot',cooling_operation_id:null})
   })
+  test('expired permits survive archive and close atomically with the renamed host and its SDK child',async()=>{
+    await pool.query(`INSERT INTO session_message_admissions(id,user_id,daemon_id,session_id,request_id,command_hash,state,claimed_outcome,outcome,expires_at)
+      VALUES(gen_random_uuid(),$1,'host','root','permit','hash','uncertain','accepted',NULL,NOW()-interval '14 days'),
+            (gen_random_uuid(),$1,'host','root','recorded','hash','uncertain','accepted','accepted',NOW()-interval '14 days')`,[userId])
+    await pool.query(`INSERT INTO quota_reservations(id,user_id,resource,operation,daemon_id,session_id,request_id,expires_at,state)
+      VALUES(gen_random_uuid(),$1,'concurrent_session','resume','host','root','resume',NOW()-interval '14 days','uncertain'),
+            (gen_random_uuid(),$1,'concurrent_session','create','host',NULL,'unbound',NOW()-interval '14 days','pending')`,[userId])
+    const renamed='renamed-expired'
+    await renameOwnedDaemonSession(pool,{oldSessionId:'root',newSessionId:renamed,daemonId:'host',userId})
+    await pool.query(`INSERT INTO subagents(parent_session_id,agent_id,kind,status,created_at,updated_at)
+      VALUES($1,'sdk-child','sdk_session','abandoned',NOW()-interval '20 days',NOW()-interval '18 days')`,[renamed])
+    expect(await executor.execute(await lease('archive',renamed))).toBe('succeeded')
+    expect((await pool.query('SELECT state FROM session_message_admissions')).rows[0].state).toBe('uncertain')
+    expect((await pool.query("SELECT state FROM quota_reservations WHERE request_id='resume'")).rows[0].state).toBe('uncertain')
+    await pool.query("UPDATE sessions SET archived_at=NOW()-interval '4 days'")
+    expect((await inspectLifecycleEligibility(pool,renamed,config)).prediction.action).toBe('purge')
+    const job=await lease('purge',renamed)
+    await executor.execute(job)
+    expect((await pool.query('SELECT session_id FROM session_lifecycle_deletions WHERE operation_id=$1',[job.operationId])).rows).toEqual([{session_id:renamed}])
+    expect((await pool.query('SELECT 1 FROM subagents')).rowCount).toBe(0)
+    expect((await pool.query('SELECT state,outcome,claimed_outcome FROM session_message_admissions ORDER BY request_id')).rows)
+      .toEqual([{state:'completed',outcome:'session_expired',claimed_outcome:'accepted'},
+        {state:'completed',outcome:'accepted',claimed_outcome:'accepted'}])
+    expect((await pool.query('SELECT request_id,state,settlement_reason FROM quota_reservations ORDER BY request_id')).rows)
+      .toEqual([{request_id:'resume',state:'settled',settlement_reason:'session_expired'},
+        {request_id:'unbound',state:'pending',settlement_reason:null}])
+    await expect(recoverContinueAdmission(pool,{userId,daemonId:'host',sessionId:renamed,requestId:'permit'})).rejects.toThrow()
+    await expect(recoverContinueAdmission(pool,{userId,daemonId:'host',sessionId:renamed,requestId:'recorded'})).rejects.toThrow()
+    await expect(recoverQuotaReservation(pool,{userId,daemonId:'host',sessionId:'root',requestId:'resume',operation:'resume'},'session_active')).rejects.toThrow()
+  })
+  test('a newly issued grant after enqueue fences the purge and preserves expired holds',async()=>{
+    await pool.query("UPDATE sessions SET archive_reason='manual',archived_at=NOW()-interval '10 days'")
+    const job=await lease('purge')
+    await pool.query(`INSERT INTO session_message_admissions(id,user_id,daemon_id,session_id,request_id,command_hash,expires_at)
+      VALUES(gen_random_uuid(),$1,'host','root','old','hash',NOW()-interval '14 days'),
+            (gen_random_uuid(),$1,'host','root','new','hash',NOW()+interval '20 seconds')`,[userId])
+    expect(await executor.execute(job)).toBe('cancelled')
+    expect((await pool.query("SELECT 1 FROM session_message_admissions WHERE state='issued'")).rowCount).toBe(2)
+    expect((await pool.query("SELECT 1 FROM sessions WHERE session_id='root'")).rowCount).toBe(1)
+  })
+  test('a database timeout retries in smaller pages; a later fault rolls back all pages and grant closures',async()=>{
+    const count=1_203
+    const boundedPool=new pg.Pool({connectionString:process.env.TEST_DATABASE_URL,options:'-c statement_timeout=1500',max:2})
+    const bounded=new SessionLifecycleExecutor(boundedPool,config,adapter,'fixture-secret')
+    const options={writeUsageFacts:true,usageFactsAuthoritative:true}
+    try{
+      await pool.query("UPDATE sessions SET archive_reason='manual',archived_at=NOW()-interval '10 days'")
+      await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at)
+        SELECT $1,'root','user_text','{}','completed',NOW()-interval '40 days' FROM generate_series(1,$2::int)`,[userId,count-2])
+      await pool.query("INSERT INTO events(session_id,event_type,payload,effect_status) VALUES('neighbor','user_text','{}','completed')")
+      await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT max(id) FROM events)')
+      await pool.query(`INSERT INTO token_usage_facts(fact_key,user_id,daemon_id,session_id,usage_date,recorded_at,input)
+        SELECT 'fixture:'||i,$1,'host',CASE WHEN i=0 THEN 'neighbor' ELSE 'root' END,CURRENT_DATE,NOW(),10
+        FROM generate_series(0,1100) i`,[userId])
+      await pool.query(`INSERT INTO session_message_admissions(id,user_id,daemon_id,session_id,request_id,command_hash,expires_at)
+        VALUES(gen_random_uuid(),$1,'host','root','expired','hash',NOW()-interval '14 days')`,[userId])
+      await pool.query(`CREATE TABLE lifecycle_test_fault AS SELECT max(id) AS id FROM events WHERE session_id='root';
+        CREATE FUNCTION lifecycle_test_page_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF (SELECT count(*) FROM removed)>256 THEN PERFORM pg_sleep(4); END IF;
+          IF EXISTS(SELECT 1 FROM removed JOIN lifecycle_test_fault USING(id)) THEN
+            RAISE EXCEPTION 'fixture late page failure' USING ERRCODE='23514';
+          END IF;
+          RETURN NULL;
+        END $$;
+        CREATE TRIGGER lifecycle_test_fault AFTER DELETE ON events REFERENCING OLD TABLE AS removed
+        FOR EACH STATEMENT EXECUTE FUNCTION lifecycle_test_page_fault()`)
+      await pool.query('ANALYZE events,native_source_publications,token_usage_facts,lifecycle_test_fault')
+      const bulk=await lease('purge')
+      expect(await bounded.execute(bulk,options)).toBe('partial')
+      const result=async()=>(await pool.query('SELECT result FROM session_lifecycle_jobs WHERE operation_id=$1',[bulk.operationId])).rows[0].result
+      expect(await result()).toMatchObject({reason:'database_purge_failed',strategy:'bulk',sqlstate:'57014'})
+      const retry=await bounded.jobs.claim('immediate-retry',300000)
+      expect(retry?.operationId).toBe(bulk.operationId)
+      expect(await bounded.execute(retry!,options)).toBe('partial')
+      expect(await result()).toMatchObject({strategy:'paged',sqlstate:'23514',stage:'delete_events',page_size:256})
+      expect((await pool.query("SELECT count(*)::int AS n FROM events WHERE session_id='root'")).rows[0].n).toBe(count)
+      expect((await pool.query('SELECT 1 FROM token_usage_facts WHERE session_attribution_revoked')).rowCount).toBe(0)
+      expect((await pool.query('SELECT state FROM session_message_admissions')).rows[0].state).toBe('issued')
+      expect((await pool.query("SELECT 1 FROM session_lifecycle_deletions WHERE session_id='root'")).rowCount).toBe(0)
+      await pool.query('DELETE FROM lifecycle_test_fault')
+      await pool.query('UPDATE session_lifecycle_jobs SET next_attempt_at=NOW() WHERE operation_id=$1',[bulk.operationId])
+      const recovered=await bounded.jobs.claim('recovered-retry',300000)
+      expect(await bounded.execute(recovered!,options)).toBe('partial')
+      expect(await result()).toMatchObject({reason:'external_cleanup_pending'})
+      expect((await pool.query('SELECT session_id FROM events')).rows).toEqual([{session_id:'neighbor'}])
+      expect((await pool.query('SELECT session_id,count(*)::int AS n,sum(input)::int AS tokens,session_attribution_revoked AS revoked FROM token_usage_facts GROUP BY 1,4 ORDER BY 1')).rows)
+        .toEqual([{session_id:'neighbor',n:1,tokens:10,revoked:false},{session_id:'root',n:1100,tokens:11000,revoked:true}])
+      expect((await pool.query('SELECT outcome FROM session_message_admissions')).rows[0].outcome).toBe('session_expired')
+      expect((await pool.query('SELECT operation_id FROM session_lifecycle_deletions WHERE session_id=$1',['root'])).rows[0].operation_id).toBe(bulk.operationId)
+    }finally{
+      await boundedPool.end()
+      await pool.query('DROP TRIGGER IF EXISTS lifecycle_test_fault ON events; DROP FUNCTION IF EXISTS lifecycle_test_page_fault(); DROP TABLE IF EXISTS lifecycle_test_fault')
+    }
+  },30000)
+  test.runIf(process.env.RUN_SESSION_LIFECYCLE_CAPACITY==='1')('an existing failed purge can retire 84606 events and their source identities',async()=>{
+    await pool.query("UPDATE sessions SET archive_reason='manual',archived_at=NOW()-interval '10 days'")
+    await pool.query("DELETE FROM events WHERE session_id='root'")
+    // The fixture restarts event IDs between tests. Durable source identities
+    // outlive that reset; allocate fresh keys so every retirement is observable.
+    await pool.query(`SELECT setval(pg_get_serial_sequence('events','id'),
+      COALESCE(max(source_key::bigint),0)+1,false)
+      FROM native_source_publications WHERE source_kind='relay_event'`)
+    await pool.query('ANALYZE native_source_publications')
+    const range=(await pool.query(`WITH inserted AS (
+      INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at)
+      SELECT $1,'root','user_text','{}','completed',NOW()-interval '40 days' FROM generate_series(1,84606) RETURNING id
+    ) SELECT min(id) AS first,max(id) AS last FROM inserted`,[userId])).rows[0]
+    await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT max(id) FROM events)')
+    await pool.query('ANALYZE events')
+    const publications=`FROM generate_series($1::bigint,$2::bigint) n JOIN native_source_publications p
+      ON p.source_kind='relay_event' AND p.source_key=n::text`
+    expect((await pool.query(`SELECT count(*)::int AS n ${publications} WHERE NOT p.retired AND p.source_session_id='root'`,[range.first,range.last])).rows[0].n).toBe(84606)
+    const previous=await lease('purge')
+    await executor.jobs.finish(previous,'partial',{reason:'database_purge_failed'},0)
+    const retry=await executor.jobs.claim('upgraded-worker',300000)
+    expect(retry?.operationId).toBe(previous.operationId)
+    await executor.execute(retry!,{writeUsageFacts:true,usageFactsAuthoritative:true})
+    expect((await pool.query("SELECT 1 FROM events WHERE session_id='root'")).rowCount).toBe(0)
+    expect((await pool.query(`SELECT count(*)::int AS n ${publications} WHERE p.retired AND p.owner_key IS NULL AND p.source_session_id IS NULL`,[range.first,range.last])).rows[0].n).toBe(84606)
+    expect((await pool.query("SELECT operation_id FROM session_lifecycle_deletions WHERE session_id='root'")).rows[0].operation_id).toBe(previous.operationId)
+  },120000)
   test('bounded passes publish a prefix and retry remaining bodies without rewriting published objects',async()=>{
     await pool.query('DELETE FROM events')
     for(let index=0;index<8;index++)await pool.query("INSERT INTO events(session_id,event_type,payload,effect_status,user_id) VALUES('root','user_text',$1,'completed',$2)",[JSON.stringify({text:'a'.repeat(6000),index}),userId])

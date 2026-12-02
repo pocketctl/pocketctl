@@ -274,7 +274,7 @@ func (b *CodexAppServerBackend) Start(ctx context.Context, config protocol.Sessi
 	b.coord.subscribeMu.Lock()
 	_, previouslyManaged := b.coord.managedThreads[response.Thread.ID]
 	b.coord.subscribeMu.Unlock()
-	newlyCreated := !previouslyManaged && !b.coord.isCodexDesktopOrigin(response.Thread.ID)
+	newlyCreated := !previouslyManaged && !b.coord.isCodexObserverOrSubagent(response.Thread.ID)
 	if b.sm != nil {
 		b.sm.mu.RLock()
 		newlyCreated = newlyCreated && b.sm.sessions[response.Thread.ID] == nil

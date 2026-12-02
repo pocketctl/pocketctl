@@ -10,6 +10,7 @@
       <div class="zq-panel">
         <div class="zq-plan"><div><strong>{{ t('zcode_quota.plan') }}</strong><p>{{ t('zcode_quota.personal') }}</p></div><span v-if="snapshot?.level" class="zq-level">{{ snapshot.level.toUpperCase() }}</span></div>
         <p v-if="notice" class="zq-notice" :class="{warning:!stale&&hasLow}" role="status">{{ notice }}</p>
+        <ZcodeQuotaGuide :expanded="snapshot?.binding_required" />
         <h3>{{ t(stale?'zcode_quota.previous_title':'zcode_quota.remaining') }}</h3>
         <div class="zq-group"><section v-for="w in windows" :key="w.id" class="zq-window">
           <div class="zq-window-title"><span>{{ t(w.id==='five_hour'?'zcode_quota.five':'zcode_quota.week') }}</span><strong :class="{warning:!stale&&isLow(w),muted:stale}">{{ percent(w.remaining_percent) }}<small>{{ t(w.remaining_percent===null?'zcode_quota.unknown':stale?'codex_quota.previous_remaining':'codex_quota.remaining') }}</small></strong></div>
@@ -31,6 +32,7 @@ import { computed, ref, watch } from 'vue'
 import { useZcodeQuota, type ZcodeQuotaWindow } from '../../composables/useZcodeQuota'
 import { useLocale } from '../../composables/useLocale'
 import CodexQuotaDialog from './CodexQuotaDialog.vue'
+import ZcodeQuotaGuide from './ZcodeQuotaGuide.vue'
 import QuotaResetActions from './QuotaResetActions.vue'
 const props=withDefaults(defineProps<{daemonId:string;hostname?:string;daemonOnline?:boolean;variant?:'agent'|'session'}>(),{variant:'session',daemonOnline:true})
 const {t}=useLocale(),open=ref(false)

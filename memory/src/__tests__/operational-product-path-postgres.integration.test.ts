@@ -43,7 +43,7 @@ describeWithDatabase('operational candidate to Context product path (PostgreSQL)
   let episodeId: string
 
   beforeAll(async () => {
-    pool = createMemoryPool({ databaseUrl: databaseUrl!, dbPoolMax: 4 })
+    pool = createMemoryPool({ databaseUrl: databaseUrl!, dbPoolMax: 4, databaseNamespace: 'public' })
     await assertMemoryTestDatabase(pool, databaseUrl!)
     await applyMemorySchema(pool)
     claims = createClaimRepository(pool, { tombstoneHmacKeys: [TOMBSTONE_KEY] })

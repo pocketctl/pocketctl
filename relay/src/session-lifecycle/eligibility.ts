@@ -1,6 +1,7 @@
 import type pg from 'pg'
 import { isAppReviewDemoDaemon, isAppReviewDemoSession } from '../config/app-review-demo.js'
 import { evaluateLifecycle } from './policy.js'
+import { readLifecycleGrants, type ExpiredGrantIds } from './expired-grants.js'
 import { DAY_US, timestampMicros, microsTimestamp } from './time.js'
 import type { LifecycleBlocker, LifecycleEvaluation, LifecycleInput, SessionLifecycleConfig } from './types.js'
 
@@ -9,21 +10,24 @@ export interface LifecycleEligibility {
   root:Record<string,any>|null
   members:Record<string,any>[]
   sessionIds:string[]
+  sdkChildIds:string[]
   evaluatedAt:string
   prediction:LifecycleEvaluation
   /** Exact diagnostic totals are opt-in; execution never scans all payloads. */
   eventCount:string|null
   hotEventBytes:string|null
   hotDocumentBytes:string|null
+  expiredGrants:ExpiredGrantIds
   staleEvidence?:{activityAt:string;pendingEffects:number;pendingInbox:number;states:Record<string,string>}
 }
 const inactive=new Set(['idle','exited','completed','failed','stopped','terminated','abandoned','error','killed'])
 const active=new Set(['running','busy','retry','waiting','waiting_approval','waiting_question'])
-const buckets=new Set(['claude_subagent','codex_subagent','zcode_subagent'])
+const buckets=new Set(['claude_subagent','codex_subagent','zcode_subagent','sdk_session'])
+const terminalSdkStatus=(status:string)=>status==='interrupted'||(status!=='idle'&&inactive.has(status))
 
 /** Final factual eligibility, usable on the fenced executor connection. No
  * upload or mutation occurs here. BFS queries stop after 1001 identifiers. */
-export async function inspectLifecycleEligibility(db:Database,sessionId:string,config:SessionLifecycleConfig,options:{now?:string;ownCoolingEpochs?:ReadonlyMap<string,string>;includeStatistics?:boolean}={}):Promise<LifecycleEligibility> {
+export async function inspectLifecycleEligibility(db:Database,sessionId:string,config:SessionLifecycleConfig,options:{now?:string;ownCoolingEpochs?:ReadonlyMap<string,string>;includeStatistics?:boolean;lockGrants?:boolean}={}):Promise<LifecycleEligibility> {
   const clock=(await db.query(`SELECT to_char(COALESCE($1::timestamptz,NOW()) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS time`,[options.now??null])).rows[0].time
   const members=new Map<string,Record<string,any>>(),seen=new Set<string>(),bucketRows=new Map<string,Record<string,any>>()
   const currentNames = new Map<string,string>()
@@ -61,7 +65,13 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
       if (row.parent_session_id) neighbors.add(row.parent_session_id)
       if (row.root_session_id) neighbors.add(row.root_session_id)
     }
-    const subagents=await db.query(`SELECT b.*,COALESCE(s.session_id,
+    const subagents=await db.query(`SELECT b.*,
+      to_char(GREATEST(b.created_at,b.updated_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS latest_bucket_time,
+      CASE WHEN b.kind='sdk_session' THEN ARRAY(
+        SELECT other.parent_session_id FROM subagents other
+        WHERE other.agent_id=b.agent_id AND other.parent_session_id<>b.parent_session_id LIMIT 1001
+      ) END AS other_sdk_hosts,
+      COALESCE(s.session_id,
         CASE WHEN a.old_session_id IS NOT NULL THEN public.native_session_authority(a.old_session_id,a.owner_user_id,a.original_daemon_id)->>'sessionId' END
       ) AS independent_session FROM subagents b LEFT JOIN sessions s ON s.session_id=b.agent_id
       LEFT JOIN session_aliases a ON a.old_session_id=b.agent_id
@@ -87,8 +97,6 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
   const inboxOwner = `(i.user_id=$3 OR (i.user_id IS NULL AND EXISTS(
     SELECT 1 FROM session_aliases a WHERE a.old_session_id=i.session_id AND a.original_daemon_id=i.daemon_id)))`
   const p=(await db.query(`SELECT
-    EXISTS(SELECT 1 FROM session_message_admissions WHERE state IN ('issued','uncertain') AND (session_id=ANY($1::varchar[]) OR canonical_session_id=ANY($1::varchar[]) OR session_aliases ?| $1::text[]))
-      OR EXISTS(SELECT 1 FROM quota_reservations WHERE (session_id=ANY($1::varchar[]) OR (session_id=ANY($4::varchar[]) AND user_id=$3)) AND state IN ('pending','uncertain')) AS admission,
     EXISTS(SELECT 1 FROM realtime_outbox o
       JOIN event_inbox i USING(inbox_id)
       WHERE o.delivered_at IS NULL AND (
@@ -136,7 +144,7 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
       WHERE session_id=ANY($1::varchar[]) AND body_storage='hot') AS document_bytes
     FROM events WHERE session_id=ANY($1::varchar[])`,[ids])).rows[0]:null
   const activitySources=[...rows.flatMap(row=>[row.activity_time,row.last_business_activity_at,row.turn_started_at]),
-    ...[...bucketRows.values()].map(row=>row.created_at),p.latest_data_at]
+    ...[...bucketRows.values()].map(row=>row.kind==='sdk_session'?row.latest_bucket_time:row.created_at),p.latest_data_at]
   // Creation is only a fallback for source-less historical rows. It never
   // overwrites verified business activity or makes reconnect time activity.
   for(const row of rows)if(!row.activity_time||!row.activity_verified)activitySources.push(row.created_at)
@@ -146,7 +154,7 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
   const stale=latestMicros!==null && timestampMicros(clock)-latestMicros>BigInt(config.archiveDays)*DAY_US
     && !overflow && !!root && rows.every(row=>row.user_id===root.user_id&&row.daemon_owner===root.user_id)
     && rows.every(row=>inactive.has(row.status)||active.has(row.status)||['unknown','disconnected','shell'].includes(row.status))
-    && [...bucketRows.values()].every(row=>buckets.has(row.kind)&&(inactive.has(row.status)||active.has(row.status)))
+    && [...bucketRows.values()].every(row=>row.kind==='sdk_session'?terminalSdkStatus(row.status):buckets.has(row.kind)&&(inactive.has(row.status)||active.has(row.status)))
   for(const row of rows){
     if(!root?.user_id||row.user_id!==root.user_id||row.daemon_owner!==root.user_id)blocked.add('owner_unknown')
     if(!stale&&!row.activity_verified)blocked.add('activity_unverified')
@@ -158,10 +166,27 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
   }
   for(const bucket of bucketRows.values()){
     if(!buckets.has(bucket.kind))blocked.add('dependency_unknown')
+    // A reported terminal SDK child belongs to its host. An inferred host
+    // alone is insufficient evidence to abandon an idle or running SDK.
+    if(bucket.kind==='sdk_session'){
+      const host=currentNames.get(bucket.parent_session_id)??bucket.parent_session_id
+      if(!bucket.latest_bucket_time||bucket.other_sdk_hosts.some((id:string)=>(currentNames.get(id)??id)!==host))blocked.add('dependency_unknown')
+      if(!terminalSdkStatus(bucket.status))blocked.add(active.has(bucket.status)||['idle','interrupt_requested'].includes(bucket.status)?'session_active':'status_unknown')
+      continue
+    }
     if(!stale&&active.has(bucket.status))blocked.add('session_active')
     else if(!stale&&!inactive.has(bucket.status))blocked.add('status_unknown')
   }
-  const protections:Record<string,LifecycleBlocker>={admission:'admission_pending',inbox:'inbox_pending',indirect_inbox:'inbox_pending',outbox:'outbox_pending',effect:'effect_pending',attention:'attention_pending',uploads:'document_upload_pending',collaboration:'collaboration_pending',tombstone:'session_deleted',extension:'extension_pending',projection:'attention_pending'}
+  const cutoff=microsTimestamp(timestampMicros(clock)-BigInt(config.archiveDays)*DAY_US)
+  const grants=await readLifecycleGrants(db,ids,historicalIds,root?.user_id??null,cutoff,options.lockGrants===true)
+  const expiredGrants:ExpiredGrantIds={message:[],quota:[]}
+  for(const grant of grants){
+    const owner=members.get(currentNames.get(grant.session_id)??grant.session_id)
+    if(stale&&grant.expired&&owner&&grant.user_id===owner.user_id&&grant.daemon_id===owner.daemon_id){
+      expiredGrants[grant.ledger].push(grant.id)
+    }else blocked.add('admission_pending')
+  }
+  const protections:Record<string,LifecycleBlocker>={inbox:'inbox_pending',indirect_inbox:'inbox_pending',outbox:'outbox_pending',effect:'effect_pending',attention:'attention_pending',uploads:'document_upload_pending',collaboration:'collaboration_pending',tombstone:'session_deleted',extension:'extension_pending',projection:'attention_pending'}
   for(const [flag,reason] of Object.entries(protections))if(p[flag]&&!(stale&&['effect','inbox'].includes(flag)))blocked.add(reason)
   const coolingOwned=root?.content_state==='cooling'&&options.ownCoolingEpochs?.get(sessionId)===root?.epoch
   // Exclude the whole dependency component so a real root cannot indirectly
@@ -175,5 +200,6 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
     activityVerified:stale||(root?.activity_verified??false),staleSnapshot:stale,status:root?.status??null,turnActive:!!root?.turn_started_at,archivedAt,archiveReason:root?.archive_reason??null,
     contentState:coolingOwned?'hot':root?.content_state??'hot',dependencyActivityAt:stale?[]:rows.map(row=>row.activity_time??null),
     historical:!!config.effectiveAt&&rows.some(row=>row.activity_time&&timestampMicros(row.activity_time)<timestampMicros(config.effectiveAt!)),blockers:[...blocked]}
-  return {root,members:rows,sessionIds:ids,evaluatedAt:clock,prediction:evaluateLifecycle(input,clock,config),eventCount:statistics?.event_count??null,hotEventBytes:statistics?.event_bytes??null,hotDocumentBytes:statistics?.document_bytes??null,staleEvidence:stale?{activityAt:latestAt!,pendingEffects:p.pending_effects,pendingInbox:p.pending_inbox,states:Object.fromEntries([...rows.map(row=>[row.session_id,row.status]),...[...bucketRows.values()].map(row=>[`${row.parent_session_id}:${row.agent_id}`,row.status])])}:undefined}
+  const sdkChildIds=[...new Set<string>([...bucketRows.values()].filter(row=>row.kind==='sdk_session').map(row=>row.agent_id))].sort()
+  return {root,members:rows,sessionIds:ids,sdkChildIds,expiredGrants,evaluatedAt:clock,prediction:evaluateLifecycle(input,clock,config),eventCount:statistics?.event_count??null,hotEventBytes:statistics?.event_bytes??null,hotDocumentBytes:statistics?.document_bytes??null,staleEvidence:stale?{activityAt:latestAt!,pendingEffects:p.pending_effects,pendingInbox:p.pending_inbox,states:Object.fromEntries([...rows.map(row=>[row.session_id,row.status]),...[...bucketRows.values()].map(row=>[`${row.parent_session_id}:${row.agent_id}`,row.status])])}:undefined}
 }

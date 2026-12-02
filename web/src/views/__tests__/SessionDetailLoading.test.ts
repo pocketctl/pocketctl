@@ -369,6 +369,24 @@ describe('SessionDetail history loading', () => {
     wrapper.unmount()
   })
 
+  test('the session sidebar expands the refreshed group even while its WebSocket snapshot is older', async () => {
+    const children = ['one', 'two', 'three'].map(agentId => ({ agentId, title: agentId, kind: 'codex_subagent' }))
+    const parent = { session_id: 'parent', daemon_id: 'host', agent_type: 'codex', status: 'idle', children }
+    const wrapper = shallowMount(SessionDetail)
+    await flushPromises()
+    websocketMock.handlers.get('session_list')?.({ sessions: [{ ...parent, children: [] }] })
+    vi.mocked(organization.listOrganizedSessions).mockResolvedValueOnce({
+      sessions: [parent], has_more: false, next_cursor: null, revision: 0, order_mode: 'activity',
+    })
+    websocketMock.handlers.get('session_organization_changed')?.({ session_id: parent.session_id })
+    await flushPromises()
+
+    expect(wrapper.findAll('.session-list-item')).toHaveLength(1)
+    await wrapper.get('.sl-fold').trigger('click')
+    expect(wrapper.findAll('.sl-child-title').map(row => row.text())).toEqual(children.map(child => child.title))
+    wrapper.unmount()
+  })
+
   test('sidebar refresh keeps its status row and does not replace loaded projects with a disk preview', async () => {
     const disk = { projects: [{ id: 'old', name: 'Old project', count: 0 }], buckets: {}, ungrouped_count: 0 }
     vi.spyOn(personalReadCache, 'valid').mockReturnValue(true)

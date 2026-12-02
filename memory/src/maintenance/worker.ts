@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import type {MaintenanceCounter} from './report-contract.js'
 import {createTransactionBoundPool} from '../api/transaction-bound-pool.js'
 import {closeSupersededConsolidationJobs} from '../curation/superseded-jobs.js'
 import {expirePendingCandidates} from '../claims/candidate-expiry.js'
@@ -73,26 +74,27 @@ export function createDailyMaintenanceWorker(options:{
      const bound=createTransactionBoundPool(client),delta:Counts={},counts:Counts={...row.counts}
      let more=false,busy=false,cursor:RetentionPreviewCursor&{lifecycleTurnId?:string;failureReview?:FailureCursor}={...row.cursor}
      if(row.installation_id){
-      if(row.stage===0){delta.candidates_expired=await expirePendingCandidates(bound,500,row.installation_id);more=delta.candidates_expired===500}
+      const personal:Partial<Record<MaintenanceCounter,number>>=delta
+      if(row.stage===0){personal.candidates_expired=await expirePendingCandidates(bound,500,row.installation_id);more=personal.candidates_expired===500}
       else if(row.stage===1){
        const r=await retainInboxInstallation(bound,row.installation_id,options.inbox)
-       add(delta,{inbox_body:r.reclaimed,inbox_metadata:r.deleted})
+       personal.inbox_body=r.reclaimed;personal.inbox_metadata=r.deleted
        more=r.reclaimed>0||r.deleted>0;busy=r.skipped==='busy'
-       if(r.skipped&&r.skipped!=='busy')delta['inbox_skipped_'+r.skipped]=1
-       if(r.metadataBlocked)delta.inbox_metadata_blocked=1
+       if(r.skipped&&r.skipped!=='busy')personal[`inbox_skipped_${r.skipped}`]=1
+       if(r.metadataBlocked)personal.inbox_metadata_blocked=1
       }else if(row.stage===2&&options.data.mode==='enabled'){
        const key=preview?.reclaiming[0]??preview?.eligible[0]??lifecycleKey
        if(key){
         const r=await reclaimSourceTurn(bound,{installationId:key.installation_id,sessionId:key.session_id,turnId:key.turn_id,episodeId:key.episode_id},options.data)
-        for(const k of ['events','artifacts','snapshots','candidates','episodes'] as const)delta['source_'+k]=r[k]
+        for(const k of ['events','artifacts','snapshots','candidates','episodes'] as const)personal[`source_${k}`]=r[k]
         busy=r.skipped==='busy';more=true
         if(key===lifecycleKey&&!busy)cursor.lifecycleTurnId=key.turn_id
-        if(r.skipped&&!busy){delta.source_skipped=1;cursor={...cursor,eligibleEpisodeId:key.episode_id??cursor.eligibleEpisodeId,receiptInstallationId:key.installation_id,receiptTurnId:key.turn_id}}
+        if(r.skipped&&!busy){personal.source_skipped=1;cursor={...cursor,eligibleEpisodeId:key.episode_id??cursor.eligibleEpisodeId,receiptInstallationId:key.installation_id,receiptTurnId:key.turn_id}}
        }else{
         const protectedRun=(await client.query(`SELECT EXISTS(SELECT 1 FROM memory_governance_migration_runs
          WHERE sealed_at IS NULL AND abandoned_at IS NULL AND details_reclaimed_at IS NULL
           AND (cardinality(scope_ids)=0 OR $1::uuid=ANY(scope_ids))) protected`,[row.installation_id])).rows[0].protected
-        if(protectedRun)delta.source_migration_protected=1
+        if(protectedRun)personal.source_migration_protected=1
        }
       }
      }else{
@@ -120,8 +122,9 @@ export function createDailyMaintenanceWorker(options:{
       const review=await retainFailureBatch(client,row.installation_id,failures,cursor.failureReview)
       more=review.more;cursor.failureReview=review.after
       add(delta,review.counts)
-      counts.failure_oldest_eligible_seconds=Math.max(counts.failure_oldest_eligible_seconds??0,review.oldest)
-      counts.failure_last_success_epoch=Math.floor(Date.now()/1000)
+      const totals:Partial<Record<MaintenanceCounter,number>>=counts
+      totals.failure_oldest_eligible_seconds=Math.max(totals.failure_oldest_eligible_seconds??0,review.oldest)
+      totals.failure_last_success_epoch=Math.floor(Date.now()/1000)
      }
      add(counts,delta)
      const stage=row.stage+(more||busy?0:1),completed=stage>=4

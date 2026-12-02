@@ -641,27 +641,17 @@ func TestStopDoesNotSignalSamePIDProcessHoldingLockOverStaleMetadata(t *testing.
 }
 
 func TestStopRevalidatesRuntimeIdentityImmediatelyBeforeSignal(t *testing.T) {
-	var signaled bool
+	proc := &identitySwitchingProcess{}
 	identityChanged := fmt.Errorf("%w: owner token changed", ErrRuntimeStatusUncertain)
-	stopped, err := stopVerifiedRuntimeIdentity(
-		101,
-		"initial-runtime-token",
+	err := stopDaemonProcessWithIdentity(101, "initial-runtime-token", proc,
 		func(pid int, token string) (bool, error) {
 			if pid != 101 || token != "initial-runtime-token" {
 				t.Fatalf("verify identity=(%d, %q)", pid, token)
 			}
 			return false, identityChanged
-		},
-		func(pid int) error {
-			signaled = true
-			return nil
-		},
-	)
-	if stopped || !errors.Is(err, ErrRuntimeStatusUncertain) {
-		t.Fatalf("stopped=%v err=%v", stopped, err)
-	}
-	if signaled {
-		t.Fatal("runtime identity changed before signal, but signal seam was called")
+		}, waitForDaemonProcessExit)
+	if !errors.Is(err, ErrRuntimeStatusUncertain) || proc.terminateCalls != 0 || proc.killCalls != 0 {
+		t.Fatalf("err=%v, terminate=%d, kill=%d", err, proc.terminateCalls, proc.killCalls)
 	}
 }
 

@@ -89,6 +89,19 @@ describe('ZCode host quota private reads',()=>{
   expect(d.sent).toHaveLength(1)
   router.unregisterClient(a);router.unregisterClient(b);expect(r.invocationRequests.size).toBe(0)
  })
+ test.each([
+  ['unsupported', true, true],
+  ['unsupported', undefined, undefined],
+  ['unsupported', 'true', undefined],
+  ['ok', true, undefined],
+ ])('forwards the binding hint only for a protected login (%s, %s)',async(status, binding, expected)=>{
+  const {router,a,d}=fixture()
+  await router.handleClientMessage(a,{type:'read_zcode_quota',daemon_id:'d',request_id:'quota'})
+  router.handleDaemonMessage('d',{type:'invocation_result',request_id:d.sent[0].request_id,
+    invocation:{kind:'zcode_quota',status,binding_required:binding}})
+  expect(a.sent.at(-1)?.invocation.binding_required).toBe(expected)
+  router.unregisterClient(a)
+ })
  test('rejects foreign hosts and client supplied session references',async()=>{
   const {router,r,a,d}=fixture();const foreign=socket();router.registerClient(foreign,8)
   for(const msg of [{type:'read_zcode_quota',daemon_id:'d',request_id:'foreign'},{type:'read_zcode_quota',daemon_id:'d',session_id:'s',request_id:'session'}]){

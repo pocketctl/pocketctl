@@ -77,7 +77,7 @@ func usageRolloutFile(t *testing.T, home, dir, thread, records string) string {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "rollout-2026-11-30T09-00-00-"+thread+".jsonl")
-	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":"/repo","originator":"codex-tui","thread_source":"subagent"}}`, thread)
+	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":"/repo","originator":"codex-tui","thread_source":"user"}}`, thread)
 	if err := os.WriteFile(path, []byte(meta+"\n"+records), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestCodexManagedUsageForkHistoryRequiresChildBoundary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "rollout.jsonl")
-			data := `{"type":"session_meta","payload":{"id":"child","subagent_history_start_ordinal":4}}` + "\n" +
+			data := `{"type":"session_meta","payload":{"id":"child","thread_source":"subagent","parent_thread_id":"parent","subagent_history_start_ordinal":4}}` + "\n" +
 				usageTurnRecord("copied-before-parent-header", "parent-model") +
 				`{"type":"session_meta","payload":{"id":"parent"}}` + "\n" +
 				usageTurnRecord("child-turn", "parent-model") +

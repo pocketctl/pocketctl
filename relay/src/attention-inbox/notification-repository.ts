@@ -1,3 +1,4 @@
+import { mergeMaintenanceCounts } from '../session-lifecycle/maintenance-summary.js'
 import { maintenanceSlot } from '../session-lifecycle/schedule.js'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import type pg from 'pg'
@@ -364,7 +365,7 @@ export class AttentionNotificationRepository {
         const reports=await this.pool.query(`SELECT mr.counts FROM maintenance_provider_results mr
           JOIN extension_installations mi USING(installation_id) WHERE mi.owner_user_id=$1 AND mi.owner_type='user'
           AND mi.status IN('active','paused') AND (mr.scheduled_at AT TIME ZONE 'Asia/Shanghai')::date=$2`,[userId,row.maintenance_day])
-        for(const report of reports.rows)for(const [key,n] of Object.entries(report.counts))counts[key]=(counts[key]??0)+Number(n)
+        for(const report of reports.rows)mergeMaintenanceCounts(counts,report.counts)
       }
       const actions=await this.pool.query(`SELECT s.action,count(*)::int n FROM attention_notification_subjects s
         WHERE s.notification_id=$3 AND ${visibility} GROUP BY s.action`,[userId,daemonId??null,id])

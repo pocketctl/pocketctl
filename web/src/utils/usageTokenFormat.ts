@@ -1,4 +1,4 @@
-import type { UsageAmounts, UsageComposition } from '../types/usage'
+import type { UsageAmounts, UsageComposition, UsagePeriod } from '../types/usage'
 
 /** Decimal SI units for display only; retain exact server integers for accounting. */
 export function formatUsageTokens(value: string | bigint | number | null | undefined): string {
@@ -17,6 +17,10 @@ export function formatUsageTokens(value: string | bigint | number | null | undef
 
 export const usageComponents = ['input', 'output', 'cache_read', 'cache_create'] as const
 
+export const usageColors = {
+  input: 'var(--accent)', output: '#a0b6ec', cache_read: '#16805e',
+  cache_create: '#7caa8c', unknown_total: 'var(--muted)',
+}
 type Amount = Parameters<typeof formatUsageTokens>[0]
 type Composition = Partial<Record<typeof usageComponents[number] | 'total', Amount>>
 
@@ -73,4 +77,11 @@ export function dashboardComposition(analysis: UsageAmounts, reported?: UsageCom
   const rows: CompositionRow[] = usageComponents.some(key => analysis[key] != null)
     ? usageComponents.map(key => ({ key, value: analysis[key] })) : []
   return { rows, chartable: hasChartableComposition(analysis) }
+}
+
+export function periodComposition(period: UsagePeriod) {
+  const { rows, chartable } = dashboardComposition(period, period.composition)
+  const onlyTotal = period.total != null && !rows.some(row => row.key !== 'unknown_total' && row.value != null)
+  const partial = !onlyTotal && rows.some(row => row.key === 'unknown_total')
+  return { rows, chartable, onlyTotal, partial }
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import ActionSelect from '../components/ActionSelect.vue'
-import {formatUsageTokens as token, formatUsageShare as percent, formatUsageWithShare, hasChartableComposition, dashboardComposition} from '../utils/usageTokenFormat'
+import {formatUsageTokens as token, formatUsageShare as percent, formatUsageWithShare, hasChartableComposition, dashboardComposition, usageColors} from '../utils/usageTokenFormat'
 import {computed,onMounted,onBeforeUnmount,ref,nextTick,watch} from 'vue'
 import {useRoute} from 'vue-router'
 import {useUsageText} from '../composables/useUsageText'
@@ -43,7 +43,7 @@ const compositionGradient = computed(() => {
   })
   return `conic-gradient(${stops.join(', ')})`
 })
-const colors:Record<string,string>={input:'var(--accent)',output:'#a0b6ec',cache_read:'#16805e',cache_create:'#7caa8c',unknown_total:'var(--muted)'}
+const colors: Record<string, string> = usageColors
 const labels=computed<Record<string,string>>(()=>({input:tr('输入'),output:tr('输出'),cache_read:tr('缓存读取'),cache_create:tr('缓存写入'),unknown_total:tr('未确认构成'),total:tr('总量'),requests:tr('模型请求'),tools:tr('工具调用'),mcp:tr('MCP调用'),skills:tr('Skill执行'),success:tr('成功'),failure:tr('失败'),unknown:tr('结果未知'),count:tr('次数'),sessions:tr('相关会话')}))
 async function show(title: string, value: any, anchor: HTMLElement | null = null) {
   const sequence = ++modalSequence

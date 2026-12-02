@@ -195,6 +195,13 @@ export function boundedProviderLabel(providerId: string | undefined | null): str
   return ALLOWED.has(providerId ?? '') ? (providerId as string) : 'unknown'
 }
 
+export const memoryContextGrantRequests = new Counter({
+  name: 'pocketctl_relay_memory_context_grants_total',
+  help: 'Daemon Context grant decisions before Memory compilation',
+  labelNames: ['result'] as const,
+  registers: [registry],
+})
+
 export const extensionProviderStatusReports = new Counter({
   name: 'pocketctl_extension_provider_status_reports_total',
   help: 'Provider status reports by bounded provider and result',

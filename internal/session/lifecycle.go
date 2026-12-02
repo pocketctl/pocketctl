@@ -858,6 +858,9 @@ func (sm *SessionManager) tryResumeHistorical(sessionID string) bool {
 		control := ""
 		if agentType == adapter.AgentCodex {
 			if meta, metaOK := adapter.ReadCodexRolloutMetadata(jsonlPath); metaOK {
+				if meta.ThreadSource == "subagent" {
+					return false
+				}
 				cwd = meta.Cwd
 				classification := adapter.ClassifyCodexOrigin(meta)
 				if classification.Classified && adapter.IsObserverAgent(classification.AgentType) {

@@ -402,3 +402,22 @@ func TestCodexWatcherSubagentDedupedAcrossHomes(t *testing.T) {
 		t.Fatalf("unexpected event: %+v", got[0])
 	}
 }
+
+func TestCodexWatcherWaitsForSubagentParent(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("CODEX_HOME", tmp)
+	now := time.Now()
+	dir := filepath.Join(tmp, "sessions", now.Format("2006"), now.Format("01"), now.Format("02"))
+	const name = "rollout-subagent.jsonl"
+	writeRollout(t, dir, name, `{"type":"session_meta","payload":{"id":"child","thread_source":"subagent"}}`+"\n", now)
+	cw := NewCodexSessionWatcher()
+	cw.scan(now)
+	if events := drainEvents(cw.eventsCh); len(events) != 0 {
+		t.Fatalf("published incomplete child: %v", events)
+	}
+	writeRollout(t, dir, name, `{"type":"session_meta","payload":{"id":"child","thread_source":"subagent","parent_thread_id":"parent"}}`+"\n", now)
+	cw.scan(now)
+	if events := drainEvents(cw.eventsCh); len(events) != 1 || events[0].Action != "subagent_discovered" {
+		t.Fatalf("completed child relation = %v", events)
+	}
+}

@@ -16,6 +16,24 @@ func (m msg) template(l Lang) string {
 	return m.en
 }
 
+const zcodeQuotaHelpEn = `ZCode Desktop · Personal Coding Plan quota
+  Select the BigModel individual Coding Plan in ZCode Desktop. If a key is required,
+  run these commands on the host as the daemon user.
+  pocketctl agent zcode quota bind     Enter the same account's personal plan API key at the hidden prompt
+  pocketctl agent zcode quota status   Check the five-hour and weekly remaining quota
+  pocketctl agent zcode quota unbind   Remove the saved key from this host
+  Refresh the ZCode Desktop quota panel in Host management after binding.
+  A bound API key provides quota reads only. Check reset cards in ZCode Desktop.
+  Bind again if PocketCtl asks for a new binding after you sign in or switch accounts.`
+
+const zcodeQuotaHelpZh = `ZCode Desktop · 个人 Coding Plan 额度
+  在 ZCode Desktop 选择智谱个人 Coding Plan。提示需要绑定时，在该主机以运行 daemon 的系统用户执行以下命令。
+  pocketctl agent zcode quota bind     在隐藏输入提示中输入同一智谱账号的个人套餐 API Key
+  pocketctl agent zcode quota status   查看 5 小时和每周剩余额度
+  pocketctl agent zcode quota unbind   移除本机保存的 Key
+  绑定后在主机管理中刷新 ZCode Desktop 额度。API Key 绑定仅支持读取额度，重置卡请在 ZCode Desktop 中查看。
+  重新登录或切换账号后，如提示需要绑定，请再次执行 bind。`
+
 // helpEn / helpZh are the full `pocketctl help` body in each language.
 const helpEn = `pocketctl - Remote AI coding agent control
 
@@ -28,6 +46,7 @@ Commands:
   agent claude-code enable|disable|status Manage Claude terminal approval relay
   agent codex enable|disable|status      Manage Codex CLI terminal control (Desktop is read-only)
   agent zcode sync enable|disable|status Sync ZCode sessions read-only (view in Web/iOS)
+  agent zcode quota bind|status|unbind   Manage a personal Coding Plan quota key
   memory scopes     List Memory scope names and installation UUIDs
   memory sync-repo  Sync committed source for Code Graph (see memory --help)
   task-tools status|enable|disable|reset  Configure native task tools (see task-tools --help)
@@ -177,6 +196,8 @@ ZCode session content sync (read-only):
   pocketctl agent zcode sync status   Show sync state (never prints session content)
   Note: ZCode sessions are view-only. No remote send/approve/resume/control.
 
+` + zcodeQuotaHelpEn + `
+
 Environment:
   POCKETCTL_RELAY_URL   Relay WebSocket URL (e.g. ws://localhost:8080/ws, wss://relay.example.com/ws)
   POCKETCTL_TOKEN       JWT token for authentication
@@ -194,6 +215,7 @@ const helpZh = `pocketctl - 远程 AI 编程代理控制
   agent claude-code enable|disable|status 管理 Claude 终端审批中继
   agent codex enable|disable|status      管理 Codex CLI 终端控制（Desktop 只读）
   agent zcode sync enable|disable|status 只读同步 ZCode 会话（在 Web/iOS 查看）
+  agent zcode quota bind|status|unbind   管理个人 Coding Plan 额度 Key
   memory scopes     查询 Memory 范围与安装 UUID
   memory sync-repo  同步已提交源码到代码图谱（详见 memory --help）
   task-tools status|enable|disable|reset  配置原生任务工具（详见 task-tools --help）
@@ -339,6 +361,8 @@ ZCode 会话内容同步（只读）:
   pocketctl agent zcode sync status   查看同步状态（不显示会话内容）
   说明: ZCode 会话为只读查看，不支持远程发送/审批/恢复/控制。
 
+` + zcodeQuotaHelpZh + `
+
 环境变量:
   POCKETCTL_RELAY_URL   Relay WebSocket URL（如 ws://localhost:8080/ws, wss://relay.example.com/ws）
   POCKETCTL_CODEX_HOMES  额外监听的 Codex 配置目录，PATH 风格列表（如 ~/.codex-a:~/.codex-proxy）；
@@ -371,8 +395,8 @@ var messages = map[string]msg{
 
 	// ---- agent.* ---------------------------------------------------------
 	"agent.help": {
-		"Agent control:\n  pocketctl agent opencode enable\n  pocketctl agent opencode disable\n  pocketctl agent opencode status\n  pocketctl agent opencode help\n  pocketctl agent codex enable\n  pocketctl agent codex disable\n  pocketctl agent codex status\n  pocketctl agent codex submit <session-id>\n  pocketctl agent codex help\n  pocketctl agent claude-code enable\n  pocketctl agent claude-code disable\n  pocketctl agent claude-code status\n  pocketctl agent claude-code help\n  pocketctl agent zcode sync enable [--history recent|all] [--lookback-days N]\n  pocketctl agent zcode sync disable\n  pocketctl agent zcode sync status\n  pocketctl agent zcode sync help\n\nManaged agents (opencode/codex CLI): enable does not require a daemon restart. Reload your login shell if PATH is not active. Use `opencode --native` or `codex --native` to bypass Pocketctl once.\nCodex Desktop is a read-only observer discovered automatically by the daemon (agent type codex-desktop): Web/iOS can view rollout history and increments, but there is no remote input, approval, interrupt, kill, resume, or Desktop session creation. New PocketCtl sessions always start a Codex CLI session.\nClaude Code (claude-code): installs a Terminal shim that injects the Pocketctl Channel permission relay for interactive Claude sessions. The native Claude terminal approval is always preserved; use `claude --native` to bypass once. Requires Claude Code >= 2.1.211 and both POCKETCTL_CLAUDE_CHANNEL_APPROVAL=1 and POCKETCTL_CLAUDE_CHANNEL_DEVELOPMENT=1 in the launching shell. This is an approval relay, not full terminal session control; use Web/iOS-created sessions for full remote operations.\nZCode sync is read-only: it surfaces local ZCode session content in Web/iOS. Enable requires a daemon restart to take effect. No remote send/approve/resume/control.",
-		"Agent 控制:\n  pocketctl agent opencode enable\n  pocketctl agent opencode disable\n  pocketctl agent opencode status\n  pocketctl agent opencode help\n  pocketctl agent codex enable\n  pocketctl agent codex disable\n  pocketctl agent codex status\n  pocketctl agent codex submit <session-id>\n  pocketctl agent codex help\n  pocketctl agent claude-code enable\n  pocketctl agent claude-code disable\n  pocketctl agent claude-code status\n  pocketctl agent claude-code help\n  pocketctl agent zcode sync enable [--history recent|all] [--lookback-days N]\n  pocketctl agent zcode sync disable\n  pocketctl agent zcode sync status\n  pocketctl agent zcode sync help\n\n托管型 Agent（opencode/codex CLI）：启用后无需重启 daemon；若 PATH 尚未生效，请重新载入登录 shell。可用 `opencode --native` 或 `codex --native` 单次绕过 Pocketctl。\nCodex Desktop 为 daemon 自动发现的只读观察者（Agent 类型 codex-desktop）：Web/iOS 可查看 rollout 历史与增量，不支持远程输入、审批、中断、终止、恢复或创建 Desktop 会话。新建会话入口始终创建 Codex CLI 会话。\nClaude Code（claude-code）：安装终端 shim，为交互式 Claude 会话注入 Pocketctl Channel 权限中继。Claude 原生终端审批始终保留；可用 `claude --native` 单次绕过。需要 Claude Code >= 2.1.211，且启动终端同时设置 POCKETCTL_CLAUDE_CHANNEL_APPROVAL=1 与 POCKETCTL_CLAUDE_CHANNEL_DEVELOPMENT=1。这是审批中继，不是终端会话完全控制；完整远程操作请使用 Web/iOS 创建的会话。\nZCode 同步为只读：将本地 ZCode 会话内容展示到 Web/iOS。启用后需重启 daemon 生效。不支持远程发送/审批/恢复/控制。",
+		"Agent control:\n  pocketctl agent opencode enable\n  pocketctl agent opencode disable\n  pocketctl agent opencode status\n  pocketctl agent opencode help\n  pocketctl agent codex enable\n  pocketctl agent codex disable\n  pocketctl agent codex status\n  pocketctl agent codex submit <session-id>\n  pocketctl agent codex help\n  pocketctl agent claude-code enable\n  pocketctl agent claude-code disable\n  pocketctl agent claude-code status\n  pocketctl agent claude-code help\n  pocketctl agent zcode sync enable [--history recent|all] [--lookback-days N]\n  pocketctl agent zcode sync disable\n  pocketctl agent zcode sync status\n  pocketctl agent zcode sync help\n  pocketctl agent zcode quota --help\n\nManaged agents (opencode/codex CLI): enable does not require a daemon restart. Reload your login shell if PATH is not active. Use `opencode --native` or `codex --native` to bypass Pocketctl once.\nCodex Desktop is a read-only observer discovered automatically by the daemon (agent type codex-desktop): Web/iOS can view rollout history and increments, but there is no remote input, approval, interrupt, kill, resume, or Desktop session creation. New PocketCtl sessions always start a Codex CLI session.\nClaude Code (claude-code): installs a Terminal shim that injects the Pocketctl Channel permission relay for interactive Claude sessions. The native Claude terminal approval is always preserved; use `claude --native` to bypass once. Requires Claude Code >= 2.1.211 and both POCKETCTL_CLAUDE_CHANNEL_APPROVAL=1 and POCKETCTL_CLAUDE_CHANNEL_DEVELOPMENT=1 in the launching shell. This is an approval relay, not full terminal session control; use Web/iOS-created sessions for full remote operations.\nZCode sync is read-only: it surfaces local ZCode session content in Web/iOS. Enable requires a daemon restart to take effect. No remote send/approve/resume/control.",
+		"Agent 控制:\n  pocketctl agent opencode enable\n  pocketctl agent opencode disable\n  pocketctl agent opencode status\n  pocketctl agent opencode help\n  pocketctl agent codex enable\n  pocketctl agent codex disable\n  pocketctl agent codex status\n  pocketctl agent codex submit <session-id>\n  pocketctl agent codex help\n  pocketctl agent claude-code enable\n  pocketctl agent claude-code disable\n  pocketctl agent claude-code status\n  pocketctl agent claude-code help\n  pocketctl agent zcode sync enable [--history recent|all] [--lookback-days N]\n  pocketctl agent zcode sync disable\n  pocketctl agent zcode sync status\n  pocketctl agent zcode sync help\n  pocketctl agent zcode quota --help\n\n托管型 Agent（opencode/codex CLI）：启用后无需重启 daemon；若 PATH 尚未生效，请重新载入登录 shell。可用 `opencode --native` 或 `codex --native` 单次绕过 Pocketctl。\nCodex Desktop 为 daemon 自动发现的只读观察者（Agent 类型 codex-desktop）：Web/iOS 可查看 rollout 历史与增量，不支持远程输入、审批、中断、终止、恢复或创建 Desktop 会话。新建会话入口始终创建 Codex CLI 会话。\nClaude Code（claude-code）：安装终端 shim，为交互式 Claude 会话注入 Pocketctl Channel 权限中继。Claude 原生终端审批始终保留；可用 `claude --native` 单次绕过。需要 Claude Code >= 2.1.211，且启动终端同时设置 POCKETCTL_CLAUDE_CHANNEL_APPROVAL=1 与 POCKETCTL_CLAUDE_CHANNEL_DEVELOPMENT=1。这是审批中继，不是终端会话完全控制；完整远程操作请使用 Web/iOS 创建的会话。\nZCode 同步为只读：将本地 ZCode 会话内容展示到 Web/iOS。启用后需重启 daemon 生效。不支持远程发送/审批/恢复/控制。",
 	},
 	"agent.opencode_help": {
 		"usage: pocketctl agent opencode <enable|disable|status|help>",
@@ -415,6 +439,7 @@ var messages = map[string]msg{
 	"agent.no":                {"no", "否"},
 
 	// ---- agent.zcode.* (read-only session content sync) -----------------
+	"agent.zcode_quota_help":          {zcodeQuotaHelpEn, zcodeQuotaHelpZh},
 	"agent.zcode_quota_key_prompt":    {"Current ZCode account’s personal BigModel Coding Plan API key (hidden): ", "当前 ZCode 账号的智谱个人 Coding Plan API Key（输入隐藏）："},
 	"agent.zcode_quota_bound":         {"Coding Plan quota key verified and bound to this ZCode login.", "已验证额度 Key，并绑定到当前 ZCode 登录。"},
 	"agent.zcode_quota_unbound":       {"Coding Plan quota key removed.", "已移除本机保存的额度 Key。"},
@@ -429,8 +454,8 @@ var messages = map[string]msg{
 	},
 	"agent.zcode_unknown_action": {"unknown zcode sync action: %s", "未知的 zcode sync 操作: %s"},
 	"agent.zcode_enabled_restart": {
-		"ZCode session content sync enabled (history=%s, lookback=%dd). Restart the daemon for it to take effect: pocketctl daemon restart",
-		"ZCode 会话内容同步已启用（history=%s，lookback=%dd）。需要重启 daemon 后生效：pocketctl daemon restart",
+		"ZCode session content sync enabled (history=%s, lookback=%dd). In Host management, restart the daemon on this host to start syncing.",
+		"ZCode 会话内容同步已启用（history=%s，lookback=%dd）。请在主机管理中重启这台主机的 daemon，以启动同步。",
 	},
 	"agent.zcode_enable_failed": {"ZCode sync enable failed: %s", "ZCode 同步启用失败: %s"},
 	"agent.zcode_disabled": {
@@ -462,6 +487,10 @@ var messages = map[string]msg{
 	"daemon.relay_connecting": {
 		"Relay: %s (connecting in background)",
 		"Relay: %s (后台连接中)",
+	},
+	"daemon.stop_incomplete": {
+		"Daemon stop is in progress or was interrupted. Run pocketctl daemon stop again to finish it, then retry start.",
+		"上次 daemon 停止操作尚未完成。请再次运行 pocketctl daemon stop 完成停机，然后重新启动。",
 	},
 	"daemon.start_failed": {
 		"daemon failed to start — check logs: %s",

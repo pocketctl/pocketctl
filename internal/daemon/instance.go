@@ -225,14 +225,9 @@ func AcquireInstanceLock() (io.Closer, error) {
 // probing old locks before startup leaves a race with an older binary. All
 // aliases carry the same identity and status coalesces them into one instance.
 func acquireRuntimeLocks(dirs []string) (io.Closer, error) {
-	locks := &runtimeLocks{}
-	for _, dir := range dirs {
-		lock, err := defaultLocker.Acquire(filepath.Join(dir, "daemon.lock"))
-		if err != nil {
-			_ = locks.Close()
-			return nil, err
-		}
-		locks.held = append(locks.held, lock)
+	locks, err := lockRuntimeDirectories(dirs)
+	if err != nil {
+		return nil, err
 	}
 	owner, err := newInstanceOwner()
 	if err != nil {
@@ -244,6 +239,20 @@ func acquireRuntimeLocks(dirs []string) (io.Closer, error) {
 			_ = locks.Close()
 			return nil, fmt.Errorf("write daemon instance owner: %w", err)
 		}
+	}
+	return locks, nil
+}
+
+// Stop uses the same locks without replacing their last owner's metadata.
+func lockRuntimeDirectories(dirs []string) (*runtimeLocks, error) {
+	locks := &runtimeLocks{}
+	for _, dir := range dirs {
+		lock, err := defaultLocker.Acquire(filepath.Join(dir, "daemon.lock"))
+		if err != nil {
+			_ = locks.Close()
+			return nil, err
+		}
+		locks.held = append(locks.held, lock)
 	}
 	return locks, nil
 }

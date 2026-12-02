@@ -2,9 +2,11 @@ import {afterAll,beforeAll,describe,expect,test,vi} from 'vitest'
 import {createHash,randomUUID} from 'node:crypto'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
-import {SharedSourceReader} from '@pocketctl/session-source'
+import {SharedSourceReader, SourceUnavailableError} from '@pocketctl/session-source'
 import {createEpisodeRepository} from '../../episodes/repository.js'
 import {createJobRepository} from '../../jobs/repository.js'
+import {migrateMain} from '../../migrate-main.js'
+import {assertMemorySchedulingContract} from '../../migrations/shared-db/namespace.js'
 import {createJobWorker} from '../../jobs/worker.js'
 import {directLaunchFixture,type DirectLaunchFixture} from './direct-launch-fixture.js'
 
@@ -13,6 +15,27 @@ const url=process.env.DIALOGUE_ISOLATION_TEST_DATABASE_URL
   let f:DirectLaunchFixture
   beforeAll(async()=>{f=await directLaunchFixture(url!,{captureRelayControls:true,failureIsolation:true})},120000)
   afterAll(async()=>{await f?.close()})
+  type DialogueSource=Awaited<ReturnType<DirectLaunchFixture['source']>>
+  async function emit(target:DialogueSource,turn:string,type:string,fields:Record<string,unknown>){
+    const journal=(await import(pathToFileURL(resolve('../relay/dist/extensions/journal.js')).href)).createPostgresExtensionJournalSink({sharedHeaders:true})
+    const eventId=randomUUID(),payload={type,turn_id:turn,event_id:eventId,actor_scope:'root',...fields}
+    const e=(await f.publisher.query(`INSERT INTO public.events(session_id,user_id,event_type,payload,event_hash,effect_status)
+      VALUES($1,$2,$3,$4,$5,'completed') RETURNING id::text`,[target.session,target.owner,type,payload,eventId.replaceAll('-','')])).rows[0]
+    await journal.appendCanonicalEvent(f.publisher,{sourceEventId:e.id,ownerUserId:target.owner,sessionId:target.session,eventType:type,payload})
+  }
+  const dispatch=async()=>Number((await f.runtime.query('SELECT shared.dispatch_turn_dialogues() AS n')).rows[0].n)
+  const closeTurn=async(target:DialogueSource,turn:string)=>{
+    await emit(target,turn,'user_text',{text:'I use the train for this trip.'})
+    await emit(target,turn,'agent_text',{text:'Travel preference recorded.',message_phase:'final_answer'})
+    await emit(target,turn,'turn_status',{turn_status:'completed'})
+    await dispatch()
+  }
+  const worker=()=>{
+    const jobs=createJobRepository(f.runtime,{nativeSourcesOnly:true})
+    const queue=createJobWorker({pool:f.runtime,jobs,workerId:randomUUID(),signal:new AbortController().signal,claimLimit:1})
+    queue.register('compile_episode',createEpisodeRepository(f.runtime,{stabilizationMs:0}).handleCompileEpisode)
+    return queue
+  }
   test('fences changed turns, accepts unrelated appends and probes isolated contention after restart', async()=>{
     const source=await f.source()
     const {inst}=await f.install(source,'retained_history'), install=inst.installation_id
@@ -23,28 +46,9 @@ const url=process.env.DIALOGUE_ISOLATION_TEST_DATABASE_URL
     await f.pool.query('INSERT INTO shared.memory_dialogue_installations(installation_id) VALUES($1) ON CONFLICT DO NOTHING',[other.installation_id])
     await f.pool.query("SELECT shared.transition_memory_source_mode($1,2,'shared-active')",[install])
     await f.pool.query('INSERT INTO shared.memory_dialogue_installations(installation_id) VALUES($1) ON CONFLICT DO NOTHING',[install])
-    const journal=(await import(pathToFileURL(resolve('../relay/dist/extensions/journal.js')).href)).createPostgresExtensionJournalSink({sharedHeaders:true})
-    async function emit(turn:string,type:string,fields:Record<string,unknown>,target=source){
-      const eventId=randomUUID(),payload={type,turn_id:turn,event_id:eventId,actor_scope:'root',...fields}
-      const e=(await f.publisher.query(`INSERT INTO public.events(session_id,user_id,event_type,payload,event_hash,effect_status)
-        VALUES($1,$2,$3,$4,$5,'completed') RETURNING id::text`,[target.session,target.owner,type,payload,eventId.replaceAll('-','')])).rows[0]
-      await journal.appendCanonicalEvent(f.publisher,{sourceEventId:e.id,ownerUserId:target.owner,sessionId:target.session,eventType:type,payload})
-    }
-    const dispatch=()=>f.runtime.query('SELECT shared.dispatch_turn_dialogues()')
-    const close=async(turn:string,target=source)=>{
-      await emit(turn,'user_text',{text:'I use the train for this trip.'},target)
-      await emit(turn,'agent_text',{text:'Travel preference recorded.',message_phase:'final_answer'},target)
-      await emit(turn,'turn_status',{turn_status:'completed'},target)
-      await dispatch()
-    }
+    const close=(turn:string,target=source)=>closeTurn(target,turn)
     const receipts=async(turn:string,installationId=install)=>(await f.runtime.query(`SELECT status,reason,attempts,closed_at IS NOT NULL AS closed FROM memory_dialogue_compile_receipts
       WHERE installation_id=$1 AND turn_id=$2 ORDER BY generation`,[installationId,turn])).rows
-    const jobs=createJobRepository(f.runtime,{nativeSourcesOnly:true})
-    const worker=()=>{
-      const queue=createJobWorker({pool:f.runtime,jobs,workerId:randomUUID(),signal:new AbortController().signal,claimLimit:1})
-      queue.register('compile_episode',createEpisodeRepository(f.runtime,{stabilizationMs:0}).handleCompileEpisode)
-      return queue
-    }
     const cleanTurn=randomUUID(),noisyTurn=randomUUID(),unchanged=randomUUID(),lockedTurn=randomUUID()
     // One corrupt legacy queue payload cannot roll back a later turn's
     // dispatch. The source-captured generation replaces that queue metadata.
@@ -53,7 +57,7 @@ const url=process.env.DIALOGUE_ISOLATION_TEST_DATABASE_URL
        80,jsonb_build_object('dialogue_session',$2::text,'turn',$3::text,'dialogue_generation','9223372036854775808'),'completed')`,[install,source.session,cleanTurn])
     await close(cleanTurn)
     const original=SharedSourceReader.prototype.resolveBodies
-    let hook:undefined|(()=>Promise<void>)=async()=>{await emit(noisyTurn,'user_text',{text:'unrelated append'})}
+    let hook:undefined|(()=>Promise<void>)=async()=>{await emit(source,noisyTurn,'user_text',{text:'unrelated append'})}
     const read=vi.spyOn(SharedSourceReader.prototype,'resolveBodies').mockImplementation(async function(this:SharedSourceReader,...args){
       const mutate=hook;hook=undefined
       await mutate?.()
@@ -63,7 +67,7 @@ const url=process.env.DIALOGUE_ISOLATION_TEST_DATABASE_URL
       await worker().tick()
       expect(await receipts(cleanTurn)).toMatchObject([{status:'published',attempts:0}])
       await close(unchanged)
-      hook=async()=>{await emit(unchanged,'tool_call',{tool:'lookup',call_meta:{tool_kind:'mcp'}})}
+      hook=async()=>{await emit(source,unchanged,'tool_call',{tool:'lookup',call_meta:{tool_kind:'mcp'}})}
       await worker().tick()
       expect(await receipts(unchanged)).toMatchObject([{status:'superseded'}])
       await dispatch();await worker().tick()
@@ -100,9 +104,9 @@ const url=process.env.DIALOGUE_ISOLATION_TEST_DATABASE_URL
     // Pre-upgrade dead rows carry no generation. The explicit manifest must
     // match this exact failure (including its original JSON.stringify hash).
     const legacyTurn=randomUUID(),legacyJob=randomUUID()
-    await emit(legacyTurn,'user_text',{text:'Compare heating costs.'})
-    await emit(legacyTurn,'agent_text',{message_phase:'final_answer',text:'Here is the estimate.'})
-    await emit(legacyTurn,'turn_status',{turn_status:'completed'})
+    await emit(source,legacyTurn,'user_text',{text:'Compare heating costs.'})
+    await emit(source,legacyTurn,'agent_text',{message_phase:'final_answer',text:'Here is the estimate.'})
+    await emit(source,legacyTurn,'turn_status',{turn_status:'completed'})
     await f.pool.query('DELETE FROM shared.memory_dialogue_pending WHERE installation_id=$1 AND turn_id=$2',[install,legacyTurn])
     const dead=(await f.runtime.query(`INSERT INTO memory_jobs(job_id,installation_id,job_type,idempotency_key,payload,state,
       attempts,claim_epoch,last_error_code,completed_at,priority) VALUES($1,$2,'compile_episode',
@@ -130,6 +134,93 @@ const url=process.env.DIALOGUE_ISOLATION_TEST_DATABASE_URL
     await worker().tick()
     expect(await receipts(legacyTurn)).toMatchObject([{status:'published'}])
 
+  },60000)
+  test('resumes a timed-out prepare for the exact generation and bounds delayed retries',async()=>{
+    const source=await f.source(),{inst}=await f.install(source,'retained_history'),install=inst.installation_id
+    await f.pool.query('UPDATE shared.memory_source_contract SET activation_ready=TRUE')
+    await f.pool.query("SELECT shared.transition_memory_source_mode($1,2,'shared-active')",[install])
+    await f.pool.query('INSERT INTO shared.memory_dialogue_installations(installation_id) VALUES($1) ON CONFLICT DO NOTHING',[install])
+    const receipt=async(turn:string)=>(await f.runtime.query(`SELECT c.job_id,c.status,c.reason,c.last_step,c.probes,c.attempts,
+      c.next_probe_at IS NOT NULL AS scheduled,j.state,j.claim_epoch=c.claim_epoch AS same_claim,
+      e.state AS episode_state, e.dialogue_generation=c.generation AS same_generation
+      FROM memory_dialogue_compile_receipts c JOIN memory_jobs j USING(job_id)
+      LEFT JOIN work_episodes e ON (e.installation_id,e.session_id,e.turn_id)=(c.installation_id,c.session_id,c.turn_id)
+      WHERE c.installation_id=$1 AND c.turn_id=$2`,[install,turn])).rows[0]
+    const makeDue=(id:string)=>f.runtime.query('UPDATE memory_dialogue_compile_receipts SET next_probe_at=now() WHERE job_id=$1',[id])
+    const original=SharedSourceReader.prototype.resolveBodies
+    const read=vi.spyOn(SharedSourceReader.prototype,'resolveBodies')
+    // Age the first failure to reproduce the short retry window expiring on the second read.
+    async function failPrepare(turn:string){
+      read.mockRejectedValue(new SourceUnavailableError('source_store_timeout'))
+      await closeTurn(source,turn)
+      await worker().tick()
+      const first=await receipt(turn)
+      expect(first).toMatchObject({status:'retrying',reason:'source_store_timeout',last_step:'prepare',state:'pending',episode_state:null})
+      await f.runtime.query("UPDATE memory_dialogue_compile_receipts SET first_failed_at=now()-interval '3 minutes' WHERE job_id=$1",[first.job_id])
+      await f.runtime.query('UPDATE memory_jobs SET available_at=now() WHERE job_id=$1',[first.job_id])
+      await worker().tick()
+      expect(await receipt(turn)).toMatchObject({state:'completed',status:'failed',attempts:2,scheduled:true,probes:0,same_claim:true,episode_state:null})
+      return first.job_id as string
+    }
+    try{
+      const recovered=randomUUID(),id=await failPrepare(recovered)
+      // Earlier binaries left no due date. An exact job epoch, prepare stage
+      // and elapsed backoff are required before either dispatcher may enqueue.
+      // An older function body has the same signature and grant. Startup
+      // detects it even when the schema migration ledger is already complete.
+      await f.runtime.query("UPDATE memory_dialogue_compile_receipts SET next_probe_at=NULL WHERE job_id=$1",[id])
+      const binding=async()=>(await f.pool.query(`SELECT p.oid,p.proowner,p.proacl FROM pg_proc p
+        WHERE p.oid='shared.dispatch_turn_dialogues()'::regprocedure`)).rows[0]
+      const before=await binding()
+      await f.pool.query('DROP INDEX memory.dialogue_compile_unscheduled_timeouts')
+      await expect(assertMemorySchedulingContract(f.runtime)).rejects.toThrow('shared_source_scheduling_migration_required')
+      await f.pool.query(`CREATE OR REPLACE FUNCTION shared.dispatch_turn_dialogues() RETURNS INT
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,memory,shared SET lock_timeout='250ms' AS $$ BEGIN RETURN 0; END $$`)
+      await expect(assertMemorySchedulingContract(f.runtime)).rejects.toThrow('shared_source_scheduling_migration_required')
+      vi.stubEnv('MEMORY_MIGRATION_DATABASE_URL',process.env.DIRECT_LAUNCH_FIXTURE_ADMIN_DATABASE_URL)
+      vi.stubEnv('MEMORY_MIGRATION_ROLES',JSON.stringify({memoryRole:'failure_isolation_memory',relayRole:'failure_isolation_relay',migratorRole:'failure_isolation_definer'}))
+      vi.stubEnv('MEMORY_MIGRATION_SOURCE_TARGET_PROFILE','full')
+      vi.stubEnv('MEMORY_MIGRATION_PRESERVED_INSTALLATIONS',undefined)
+      try{
+        expect(await migrateMain(['apply','memory','shared_failure_isolation_test'])).toBe(0)
+      }finally{vi.unstubAllEnvs()}
+      expect(await binding()).toEqual(before)
+      await assertMemorySchedulingContract(f.runtime)
+      expect((await f.runtime.query("SELECT to_regclass('memory.dialogue_compile_unscheduled_timeouts') IS NOT NULL AS installed")).rows[0].installed).toBe(true)
+      expect(await receipt(recovered)).toMatchObject({status:'failed',state:'completed',scheduled:false,probes:0})
+      await f.runtime.query('UPDATE memory_dialogue_compile_receipts SET updated_at=now() WHERE job_id=$1',[id])
+      expect(await dispatch()).toBe(0)
+      await f.runtime.query(`UPDATE memory_dialogue_compile_receipts SET updated_at=now()-interval '1 hour',last_step='publish' WHERE job_id=$1`,[id])
+      expect(await dispatch()).toBe(0)
+      await f.runtime.query("UPDATE memory_dialogue_compile_receipts SET last_step='prepare',claim_epoch=claim_epoch-1 WHERE job_id=$1",[id])
+      expect(await dispatch()).toBe(0)
+      await f.runtime.query('UPDATE memory_dialogue_compile_receipts SET claim_epoch=claim_epoch+1 WHERE job_id=$1',[id])
+      await f.pool.query("UPDATE public.extension_installations SET status='paused' WHERE installation_id=$1",[install])
+      expect(await Promise.all([dispatch(),dispatch()])).toEqual([0,0])
+      expect(await receipt(recovered)).toMatchObject({status:'failed',state:'completed',probes:1,scheduled:true})
+      expect(await dispatch()).toBe(0)
+      await f.pool.query("UPDATE public.extension_installations SET status='active' WHERE installation_id=$1",[install])
+      await makeDue(id)
+      expect((await Promise.all([dispatch(),dispatch()])).sort()).toEqual([0,1])
+      read.mockImplementation(original)
+      await worker().tick()
+      expect(await receipt(recovered)).toMatchObject({job_id:id,status:'published',state:'completed',probes:2,scheduled:false,
+        same_claim:true,episode_state:'ready',same_generation:true})
+
+      const repeated=randomUUID(),repeatedId=await failPrepare(repeated)
+      for(let probe=1;probe<=4;probe++){
+        expect(await dispatch()).toBe(0)
+        await makeDue(repeatedId)
+        expect(await dispatch()).toBe(1)
+        await worker().tick()
+        expect(await receipt(repeated)).toMatchObject({status:'failed',reason:'source_store_timeout',state:'completed',
+          probes:probe,scheduled:probe<4,episode_state:null})
+      }
+      await f.runtime.query("UPDATE memory_dialogue_compile_receipts SET updated_at=now()-interval '1 day' WHERE job_id=$1",[repeatedId])
+      expect(await dispatch()).toBe(0)
+      expect((await f.runtime.query('SELECT 1 FROM memory_dead_letters WHERE job_id=$1',[repeatedId])).rowCount).toBe(0)
+      expect((await f.runtime.query('SELECT 1 FROM memory_curation_calls WHERE installation_id=$1',[install])).rowCount).toBe(0)
+    }finally{read.mockRestore()}
   },60000)
   test('closes an exhausted native rebuild, waits for a dependency change and accepts its actual page receipt',async()=>{
     const src=await f.source(),{inst}=await f.install(src,'retained_history'),install=inst.installation_id

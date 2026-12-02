@@ -98,6 +98,41 @@ describe.skipIf(!dsn)('platform statistics PostgreSQL durable facts', () => {
     expect(result.metrics.activeUsers.status).toBe('partial')
     expect(result.previous.newUsers).toMatchObject({ value: null,status: 'unavailable' })
   })
+  it('deduplicates Shanghai days inside the exact elapsed bounds of both periods', async () => {
+    await pool.query(`INSERT INTO platform_statistics_facts(kind,source_id,user_id,session_id,occurred_at) VALUES
+      ('session','previous-start',1,'shared','2026-11-04 00:00+08'),
+      ('session','previous-repeat',1,'shared','2026-11-05 12:29:59.999999+08'),
+      ('session','previous-end',1,'outside','2026-11-05 12:30+08'),
+      ('session','between-periods',2,'gap','2026-11-05 23:59:59+08'),
+      ('session','current-start',1,'shared','2026-11-06 00:00+08'),
+      ('session','current-repeat',1,'shared','2026-11-07 00:00+08'),
+      ('session','current-last',2,'another','2026-11-07 12:29:59.999999+08'),
+      ('session','current-end',2,'outside','2026-11-07 12:30+08'),
+      ('session','excluded',3,'excluded','2026-11-06 10:00+08'),
+      ('session','missing-id',1,NULL,'2026-11-06 11:00+08'),
+      ('human','relay-human',1,NULL,'2026-11-06 10:00+08'),
+      ('registration','new',2,NULL,'2026-11-07 00:00+08'),
+      ('registration','excluded-new',3,NULL,'2026-11-06 10:00+08')`)
+    const installationId = randomUUID()
+    await pool.query('INSERT INTO extension_installations(installation_id,owner_user_id) VALUES($1,2)', [installationId])
+    const snapshot = memory()
+    const actor = { installationId, readRequests: 1, writeRequests: 0, humanActivity: true }
+    snapshot.periods.current.actors = [actor]
+    snapshot.periods.current.dailyActors = [{ ...actor, date: '2026-11-07' }]
+    const elapsedRange = parseStatisticsRange({ from: '2026-11-06', to: '2026-11-07' }, now)
+    const result = await readPlatformStatistics(pool, config, elapsedRange, async () => snapshot, now)
+    expect(result.previous.sessions.value).toBe(1)
+    expect(result.previousDaily.map(day => day.sessions.value)).toEqual([1, 1])
+    expect(result.metrics.sessions.value).toBe(2)
+    expect(result.metrics.activeUsers.value).toBe(2)
+    expect(result.daily.map(day => [day.sessions.value, day.activeUsers.value, day.newUsers.value])).toEqual([[1, 1, 0], [2, 1, 1]])
+
+    const today = parseStatisticsRange({ from: '2026-11-07', to: '2026-11-07' }, now)
+    const oneDay = await readPlatformStatistics(pool, config, today, async () => snapshot, now)
+    expect(oneDay.metrics.sessions.value).toBe(2)
+    expect(oneDay.daily[0].activeUsers.value).toBe(1)
+    expect(oneDay.previous.sessions.value).toBe(1)
+  })
   it('shows the first observed session immediately, then keeps it in historical daily and distinct totals', async () => {
     const started = '2026-11-01T02:40:00Z'
     await pool.query('UPDATE platform_statistics_coverage SET starts_at=$1', [started])

@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg'
 import { COLLECTOR_LEASE_MS, COLLECTOR_METRICS, type CollectorChannel } from './collector.js'
 import type { StatisticsConfig } from './config.js'
 import { addDays, dateStart, type StatisticsRange } from './range.js'
+import { measureRead, type StatisticsTimings } from './timing.js'
 import type { DailyMetrics, MemoryActor, MemoryPeriod, MemoryReader, MemorySnapshot, Metric, MetricKey, Metrics, StatisticsResponse } from './types.js'
 
 const KEYS: MetricKey[] = ['newUsers', 'activeUsers', 'sessions', 'memory', 'memoryUsers', 'readRequests']
@@ -52,47 +53,49 @@ function validSnapshot(snapshot: MemorySnapshot): boolean {
       && Array.isArray(period.dailyActors) && period.dailyActors.length <= 20000 && period.dailyActors.every(value => actor(value) && /^\d{4}-\d{2}-\d{2}$/.test(value.date)))
 }
 
-async function relayCounts(client: PoolClient, bins: Array<{ start: string; end: string; humanIds: number[] }>, excludedIds: number[]): Promise<Map<string, Counts>> {
-  // The period distinct is computed from the complete bounded interval, never
-  // by summing daily distinct counts. Memory human IDs join the same union.
+interface FactDay { start_at: string; end_at: string; bucket: string; period_bucket: string }
+
+async function relayCounts(client: PoolClient, days: FactDay[], memoryHumans: Map<string, number[]>, excludedIds: number[]): Promise<Map<string, Counts>> {
   const result = await client.query<{ bucket: string; new_users: string; active_users: string; sessions: string }>(`
-    WITH bins AS (
-      SELECT * FROM jsonb_to_recordset($1::jsonb) AS bins(bucket text,start_at timestamptz,end_at timestamptz,human_ids jsonb)
-    ), scoped AS (
-      SELECT bins.bucket,f.kind,f.user_id,f.session_id FROM bins JOIN platform_statistics_facts f
-        ON f.occurred_at >= bins.start_at AND f.occurred_at < bins.end_at
-      WHERE NOT f.user_id=ANY($2::int[])
-    ), humans AS (
-      SELECT bucket,user_id FROM scoped WHERE kind='human'
-      UNION SELECT bucket,actor.value::int FROM bins CROSS JOIN LATERAL jsonb_array_elements_text(human_ids) actor(value)
-    ), fact_counts AS (
-      SELECT bucket,count(DISTINCT user_id) FILTER(WHERE kind='registration') AS new_users,
-        count(DISTINCT session_id) FILTER(WHERE kind='session') AS sessions FROM scoped GROUP BY bucket
-    ), human_counts AS (
-      SELECT bucket,count(DISTINCT user_id) AS active_users FROM humans GROUP BY bucket
-    ) SELECT bins.bucket,COALESCE(fact_counts.new_users,0) AS new_users,
-      COALESCE(human_counts.active_users,0) AS active_users,COALESCE(fact_counts.sessions,0) AS sessions
-      FROM bins LEFT JOIN fact_counts USING(bucket) LEFT JOIN human_counts USING(bucket)`,
-  [JSON.stringify(bins.map(bin => ({ bucket: `${bin.start}/${bin.end}`,start_at: bin.start,end_at: bin.end,human_ids: bin.humanIds }))), excludedIds])
+    -- Read each disjoint, cutoff-clipped day once. Expand only its distinct entities into both buckets.
+    WITH daily_entities AS MATERIALIZED (
+      SELECT d.bucket, d.period_bucket, e.kind, e.entity
+      FROM jsonb_to_recordset($1::jsonb) AS d(start_at timestamptz, end_at timestamptz, bucket text, period_bucket text)
+      CROSS JOIN LATERAL (
+        SELECT DISTINCT f.kind, CASE WHEN f.kind = 'session' THEN f.session_id ELSE f.user_id::text END AS entity
+        FROM platform_statistics_facts f
+        WHERE f.occurred_at >= d.start_at AND f.occurred_at < d.end_at AND NOT f.user_id = ANY($2::int[])
+      ) e
+    ), contributions AS (
+      SELECT b.bucket, e.kind, e.entity FROM daily_entities e
+      CROSS JOIN LATERAL (VALUES (e.bucket), (e.period_bucket)) AS b(bucket)
+      UNION ALL
+      SELECT m.bucket, 'human', u.id::text
+      FROM jsonb_to_recordset($3::jsonb) AS m(bucket text, user_ids int[])
+      CROSS JOIN LATERAL unnest(m.user_ids) AS u(id)
+    )
+    SELECT bucket,
+      count(DISTINCT entity) FILTER (WHERE kind = 'registration') AS new_users,
+      count(DISTINCT entity) FILTER (WHERE kind = 'human') AS active_users,
+      count(DISTINCT entity) FILTER (WHERE kind = 'session') AS sessions
+    FROM contributions GROUP BY bucket`,
+  [JSON.stringify(days), excludedIds, JSON.stringify(Array.from(memoryHumans, ([bucket, user_ids]) => ({ bucket, user_ids })))])
   return new Map(result.rows.map(row => [row.bucket, { newUsers: Number(row.new_users), activeUsers: Number(row.active_users), sessions: Number(row.sessions) }]))
 }
 
-export async function readPlatformStatistics(pool: Pool, config: StatisticsConfig, range: StatisticsRange, memoryReader?: MemoryReader, now = new Date()): Promise<StatisticsResponse> {
+export async function readPlatformStatistics(pool: Pool, config: StatisticsConfig, range: StatisticsRange, memoryReader?: MemoryReader, now = new Date(), timings: StatisticsTimings = {}): Promise<StatisticsResponse> {
   const warnings: string[] = []
-  let memory: MemorySnapshot | null = null
   let excludedInstallations = config.excludedInstallationIds
   // Fetch exclusions before invoking upstream; never silently truncate scope.
-  try {
+  const memory = memoryReader ? await measureRead(timings, 'memory', async () => {
     const excluded = await pool.query<{ installation_id: string }>('SELECT installation_id FROM extension_installations WHERE owner_user_id=ANY($1::int[]) LIMIT 1001', [config.excludedUserIds])
     excludedInstallations = [...new Set([...excludedInstallations, ...excluded.rows.map(row => row.installation_id)])]
     if (excludedInstallations.length > 1000) throw new Error('exclusion_limit')
-    if (memoryReader) {
-      const snapshot = await memoryReader({ from: range.start, to: range.end, previousFrom: range.previousStart, previousTo: range.previousEnd, excludeInstallationIds: excludedInstallations })
-      if (!validSnapshot(snapshot)) throw new Error('invalid_memory_snapshot')
-      memory = snapshot
-    }
-  } catch { warnings.push('memory_source_unavailable') }
-  if (!memory && !warnings.length) warnings.push('memory_source_unavailable')
+    const snapshot = await memoryReader({ from: range.start, to: range.end, previousFrom: range.previousStart, previousTo: range.previousEnd, excludeInstallationIds: excludedInstallations })
+    if (!validSnapshot(snapshot)) throw new Error('invalid_memory_snapshot')
+    return snapshot
+  }).catch(() => null) : null
+  if (!memory) warnings.push('memory_source_unavailable')
 
   const client = await pool.connect()
   try {
@@ -102,7 +105,7 @@ export async function readPlatformStatistics(pool: Pool, config: StatisticsConfi
     const coverage = new Map(coverageRows.map(row => [row.metric, new Date(row.starts_at).toISOString()]))
     // Each affected day keeps its own watermark. A failed output cannot
     // invalidate human activity or a later fully processed calendar day.
-    const pending = (await client.query<{ session_cutoff: Date; human_cutoff: Date | null }>(`
+    const pending = (await measureRead(timings, 'inbox', () => client.query<{ session_cutoff: Date; human_cutoff: Date | null }>(`
       SELECT min(received_at) AS session_cutoff,
         min(received_at) FILTER (WHERE event_type IN ('session_created','session_status')
           AND (NULLIF(payload->>'request_id','') IS NOT NULL OR NULLIF(materialization_context->>'requestId','') IS NOT NULL)
@@ -115,7 +118,7 @@ export async function readPlatformStatistics(pool: Pool, config: StatisticsConfi
         AND received_at >= $1 AND received_at < $2 AND user_id IS NOT NULL AND NOT user_id=ANY($3::int[])
         AND COALESCE(payload->>'resync','false')<>'true'
       GROUP BY (received_at AT TIME ZONE 'Asia/Shanghai')::date`,
-    [new Date(Math.max(Date.parse(range.previousStart),Date.parse(coverage.get('sessions') ?? range.previousStart))).toISOString(),range.end,config.excludedUserIds])).rows
+    [new Date(Math.max(Date.parse(range.previousStart),Date.parse(coverage.get('sessions') ?? range.previousStart))).toISOString(),range.end,config.excludedUserIds]))).rows
     function through(start: string, end: string, key: 'session_cutoff' | 'human_cutoff', limit: number): string {
       const from = Date.parse(start), to = Date.parse(end)
       for (const row of pending) {
@@ -176,18 +179,27 @@ export async function readPlatformStatistics(pool: Pool, config: StatisticsConfi
       activeUsers: memory ? through(range.start, range.end, 'human_cutoff', memoryAt) : null,
       memory: memoryThrough, memoryUsers: memoryThrough, readRequests: memoryThrough,
     }
-    const bins = [{ start: range.start,end: range.end,humanIds: memory ? humanIds(memory.periods.current.actors) : [] },
-      { start: range.previousStart,end: range.previousEnd,humanIds: memory ? humanIds(memory.periods.previous.actors) : [] }]
-    for (const [from, end, source] of [[range.from,range.end,memory?.periods.current],[range.previousFrom,range.previousEnd,memory?.periods.previous]] as const) {
+    const factDays: FactDay[] = []
+    const memoryHumans = new Map<string, number[]>()
+    for (const [from, start, end, source] of [
+      [range.from, range.start, range.end, memory?.periods.current],
+      [range.previousFrom, range.previousStart, range.previousEnd, memory?.periods.previous],
+    ] as const) {
+      const periodBucket = `${start}/${end}`
       for (let index = 0; index < range.days; index++) {
         const date = addDays(from, index)
-        bins.push({ start: new Date(dateStart(date)).toISOString(),end: new Date(Math.min(dateStart(addDays(date, 1)),Date.parse(end))).toISOString(),
-          humanIds: source ? humanIds(source.dailyActors.filter(actor => actor.date === date)) : [] })
+        const dayStart = new Date(dateStart(date)).toISOString()
+        const dayEnd = new Date(Math.min(dateStart(addDays(date, 1)), Date.parse(end))).toISOString()
+        const bucket = `${dayStart}/${dayEnd}`
+        factDays.push({ start_at: dayStart, end_at: dayEnd, bucket, period_bucket: periodBucket })
+        if (source) memoryHumans.set(bucket, humanIds(source.dailyActors.filter(actor => actor.date === date)))
       }
+      // For a one-day period the period and daily buckets are identical.
+      if (source) memoryHumans.set(periodBucket, humanIds(source.actors))
     }
-    const countsByRange = await relayCounts(client, [...new Map([...bins].reverse().map(bin => [`${bin.start}/${bin.end}`,bin])).values()], config.excludedUserIds)
+    const countsByRange = await measureRead(timings, 'facts', () => relayCounts(client, factDays, memoryHumans, config.excludedUserIds))
     async function period(start: string, end: string, source: MemoryPeriod | undefined): Promise<Metrics> {
-      const counts = countsByRange.get(`${start}/${end}`)!
+      const counts = countsByRange.get(`${start}/${end}`) ?? { newUsers: 0, activeUsers: 0, sessions: 0 }
       const result = Object.fromEntries(KEYS.map(key => [key, unavailable('memory_source_unavailable')])) as Metrics
       for (const key of ['newUsers', 'sessions'] as const) result[key] = metric(counts[key], coverage.get(key) ?? null, start, end, gaps, key, key === 'sessions' ? through(start, end, 'session_cutoff', observedAt) : now.toISOString())
       result.activeUsers = metric(counts.activeUsers, memory ? latest(coverage.get('activeUsers') ?? null, memory.coverageStart) : coverage.get('activeUsers') ?? null,

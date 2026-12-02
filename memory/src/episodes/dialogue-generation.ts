@@ -1,4 +1,4 @@
-import {DIALOGUE_PROCESSOR_REVISION} from '../migrations/shared-db/dialogue-generations.js'
+import {DIALOGUE_PROCESSOR_REVISION,dialogueTimeoutProbeDelay} from '../migrations/shared-db/dialogue-generations.js'
 import {createHash} from 'node:crypto'
 import type pg from 'pg'
 import { assertJobFence,releaseJobFence } from '../generation/fence.js'
@@ -93,11 +93,16 @@ export async function settleDialogueFailure(pool:pg.Pool,g:DialogueGeneration,er
           job_id,claim_epoch,status,reason,attempts,first_failed_at,closed_at,next_probe_at,last_step,error_fingerprint,processor_revision)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),
            CASE WHEN $7='failed' THEN clock_timestamp() END,
-           CASE WHEN $7='failed' AND $8 IN('lock_conflict','source_reference_unavailable','changed','revoked') THEN clock_timestamp()+interval '1 minute' END,$10,$11,$12)
+           CASE WHEN $7='failed' THEN CASE
+            WHEN $8='source_store_timeout' AND $10='prepare' THEN clock_timestamp()+${dialogueTimeoutProbeDelay('0')}
+            WHEN $8 IN('lock_conflict','source_reference_unavailable','changed','revoked') THEN clock_timestamp()+interval '1 minute' END END,$10,$11,$12)
          ON CONFLICT(installation_id,session_id,turn_id,generation) DO UPDATE SET status=excluded.status,
            claim_epoch=excluded.claim_epoch,reason=excluded.reason,attempts=excluded.attempts,
            first_failed_at=COALESCE(memory_dialogue_compile_receipts.first_failed_at,excluded.first_failed_at),
-           updated_at=clock_timestamp(),closed_at=excluded.closed_at,next_probe_at=CASE WHEN excluded.next_probe_at IS NOT NULL THEN
+           updated_at=clock_timestamp(),closed_at=excluded.closed_at,next_probe_at=CASE
+            WHEN excluded.next_probe_at IS NOT NULL AND excluded.reason='source_store_timeout' THEN
+             clock_timestamp()+${dialogueTimeoutProbeDelay('memory_dialogue_compile_receipts.probes')}
+            WHEN excluded.next_probe_at IS NOT NULL THEN
             clock_timestamp()+interval '1 minute'*LEAST(60,memory_dialogue_compile_receipts.probes+1) END,
            last_step=excluded.last_step,error_fingerprint=excluded.error_fingerprint,processor_revision=excluded.processor_revision`,
           [...identity(g),g.fence.jobId,g.fence.claimEpoch,retryMs?'retrying':'failed',reason,attempts,stage,fingerprint,DIALOGUE_PROCESSOR_REVISION])

@@ -1,5 +1,6 @@
 import type { WebSocket } from 'ws'
 import type pg from 'pg'
+import { memoryContextGrantRequests } from '../metrics.js'
 import type { ExtensionMode } from './types.js'
 import {
   createCapabilityGrantService,
@@ -641,7 +642,7 @@ export function createMemoryContextGrantBroker(deps: MemoryMcpGrantBrokerDeps & 
 export type MemoryContextGrantBroker = ReturnType<typeof createMemoryContextGrantBroker>
 
 export async function handleMemoryContextGrantMessage(
-  broker: MemoryContextGrantBroker,
+  broker: MemoryContextGrantBroker | undefined,
   daemon: { userId: number | null },
   msg: unknown,
   send: (payload: string) => void,
@@ -654,19 +655,17 @@ export async function handleMemoryContextGrantMessage(
   const scopeInstallationIds = Array.isArray(message?.scope_installation_ids)
     ? message.scope_installation_ids.filter((value): value is string => typeof value === 'string')
     : undefined
+  let result: MemoryContextGrantResult | MemoryContextGrantError
   try {
-    const result = await broker.requestGrant(daemon, sessionId, scopeInstallationIds)
-    send(JSON.stringify(
-      'grant' in result ? { ...result, ...(requestId ? { request_id: requestId } : {}) }
-        : { ...result, ...(requestId ? { request_id: requestId } : {}) },
-    ))
+    result = broker
+      ? await broker.requestGrant(daemon, sessionId, scopeInstallationIds)
+      : { type: 'memory_context_grant_error', code: 'feature_disabled' }
   } catch {
-    send(JSON.stringify({
-      type: 'memory_context_grant_error',
-      ...(requestId ? { request_id: requestId } : {}),
-      code: 'internal_error',
-    }))
+    result = { type: 'memory_context_grant_error', code: 'internal_error' }
   }
+
+  memoryContextGrantRequests.inc({ result: result.type === 'memory_context_grant_result' ? 'issued' : result.code })
+  send(JSON.stringify({ ...result, ...(requestId ? { request_id: requestId } : {}) }))
 }
 
 /**

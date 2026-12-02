@@ -11,14 +11,14 @@ suite('durable daily maintenance PostgreSQL',()=>{
  const reports:Array<Record<string,any>>=[],errors:unknown[]=[]
  const inbox={mode:'enabled' as const,bodyDays:7,metadataDays:14,batchSize:2,intervalMs:60000}
  const data={mode:'enabled' as const,bodyDays:14,batchSize:2,intervalMs:86400000}
- const slot=new Date('2026-10-30T19:00:00Z')
+ const slot=new Date(Date.now()-86400000);slot.setUTCHours(19,0,0,0)
  const make=(report=async(r:Record<string,any>)=>{reports.push(r)})=>createDailyMaintenanceWorker({pool,inbox,data,signal:new AbortController().signal,report,onError:e=>errors.push(e)})
  beforeAll(async()=>{pool=new pg.Pool({connectionString:url,max:6});await assertMemoryTestDatabase(pool,url!);await applyMemorySchema(pool)})
  afterAll(async()=>{vi.restoreAllMocks();await pool?.end()})
  beforeEach(async()=>{
   vi.restoreAllMocks();vi.spyOn(daily,'dailyMaintenanceSlot').mockReturnValue(slot)
   await pool.query('TRUNCATE memory_maintenance_runs,memory_installations CASCADE')
-  await pool.query(`INSERT INTO memory_installations(installation_id,provider_id,relay_status,local_status,config_version,created_at) VALUES($1,'pocketctl-memory','active','ready',1,TIMESTAMPTZ '2026-10-01 00:00:00+00')`,[id])
+  await pool.query(`INSERT INTO memory_installations(installation_id,provider_id,relay_status,local_status,config_version,created_at) VALUES($1,'pocketctl-memory','active','ready',1,$2::timestamptz-INTERVAL '7 days')`,[id,slot])
   await pool.query(`INSERT INTO memory_inbox_checkpoints(installation_id,last_ack_feed_id) VALUES($1,10)`,[id])
   await pool.query(`INSERT INTO memory_feed_inbox(installation_id,feed_id,envelope_version,recorded_at,topic,source_kind,source_id,session_id,event_type,data,classification,payload_hash,projection_state,projected_at)
    SELECT $1,n,1,NOW(),'session.event.v1','canonical_event',n::text,'s','agent_text','{"text":"private"}','{}',decode(repeat('ab',32),'hex'),'projected',NOW()-INTERVAL '15 days' FROM generate_series(1,5) n`,[id])
@@ -86,6 +86,33 @@ suite('durable daily maintenance PostgreSQL',()=>{
   expect((await pool.query('SELECT count(*)::int n FROM memory_maintenance_runs WHERE installation_id IS NOT NULL AND revision>reported_revision')).rows[0].n).toBe(1)
   await pool.query("UPDATE memory_maintenance_runs SET report_retry_at=NOW()-INTERVAL '1 second'")
   await step();expect(reports.length).toBeGreaterThan(0)
+ })
+ test('retries four completed historical snapshots in order without running cleanup again',async()=>{
+  vi.mocked(daily.dailyMaintenanceSlot).mockReturnValue(null)
+  const counts={inbox_skipped_retired:1,failure_unmatched:7,failure_last_success_epoch:1795737600}
+  const days=Array.from({length:4},(_,i)=>new Date(slot.getTime()-(3-i)*86400000))
+  for(const day of days){
+   await pool.query(`INSERT INTO memory_maintenance_runs(scheduled_at,scope_key,installation_id,stage,state,revision,reported_revision,
+    counts,cursor,started_at,completed_at) VALUES
+    ($1,'global',NULL,4,'completed',12,0,'{}','{}',$1,$1::timestamptz+interval '10 minutes'),
+    ($1,$2::uuid::text,$2::uuid,4,'completed',120,2,$3,'{"done":true}',$1,$1::timestamptz+interval '5 minutes')`,[day,id,JSON.stringify(counts)])
+  }
+  const offline=make(async()=>{throw Error('rejected by old Relay')})
+  try{expect(await offline.runOnce()).toBe(false)}finally{await offline.stop()}
+  expect(errors).toHaveLength(4)
+  await step()
+  expect(reports).toEqual([])
+  await pool.query("UPDATE memory_maintenance_runs SET report_retry_at=NOW() WHERE installation_id=$1",[id])
+  await step()
+  expect(reports).toEqual(days.map(day=>({installation_id:id,scheduled_at:day.toISOString(),
+   revision:120,state:'completed',last_error_code:null,counts,started_at:day.toISOString(),
+   completed_at:new Date(day.getTime()+600000).toISOString()})))
+  const result=await pool.query(`SELECT state,stage,revision,reported_revision,counts,cursor FROM memory_maintenance_runs
+   WHERE installation_id=$1 ORDER BY scheduled_at`,[id])
+  expect(result.rows).toEqual(days.map(()=>({state:'completed',stage:4,revision:'120',reported_revision:'120',counts,cursor:{done:true}})))
+  await step()
+  expect(reports).toHaveLength(4)
+  expect((await pool.query('SELECT count(*)::int n FROM memory_feed_inbox')).rows[0].n).toBe(5)
  })
  test('concurrent workers cannot count or delete the same batch twice',async()=>{
   await step();await pool.query("UPDATE memory_maintenance_runs SET state='completed' WHERE scope_key='global'")

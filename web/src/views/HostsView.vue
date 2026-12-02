@@ -6,6 +6,7 @@
         <div v-for="agent in agentCards(selectedDaemon)" :key="agentRawName(agent)" class="setting-row">
           <div class="grow"><AgentBadge :agent="agentRawName(agent)" size="md" /><p>{{ agentVersionLabel(agent) }} · {{ agentMetaLabel(agent) }}</p>
             <ZcodeQuota v-if="agentRawName(agent)==='zcode'" :daemon-id="selectedDaemon.daemon_id" :hostname="selectedDaemon.daemon_alias || selectedDaemon.hostname" :daemon-online="selectedDaemon.daemon_online" variant="agent" />
+            <ZcodeQuotaGuide v-else-if="agentRawName(agent) === 'zcode-managed' && !hasZcodeDesktop" show-sync-setup />
             <CodexQuota v-if="agentRawName(agent)==='codex'" :daemon-id="selectedDaemon.daemon_id" :hostname="selectedDaemon.daemon_alias || selectedDaemon.hostname" :daemon-online="selectedDaemon.daemon_online" variant="agent" />
           </div><button class="btn small" :disabled="!selectedDaemon.daemon_online" @click="openMobileAgentManager(selectedDaemon)">{{ t('mobile.host_agent_manage') }}</button>
         </div><div v-if="!agentCards(selectedDaemon).length" class="card-body sub">{{ t('hosts.agent_none') }}</div>
@@ -129,6 +130,7 @@
                 <span v-else-if="!agentManageable(a)" class="ag-sysinstall">{{ t(agentRawName(a) === 'dsh' ? 'hosts.dsh_native_host' : 'hosts.agent_system_install') }}</span>
                 <span v-else-if="isAgentLatest(a)" class="ag-latest">✓ {{ t('settings.installed') }}</span>
                 <ZcodeQuota v-if="agentRawName(a)==='zcode'" :daemon-id="selectedDaemon.daemon_id" :hostname="selectedDaemon.daemon_alias || selectedDaemon.hostname" :daemon-online="selectedDaemon.daemon_online" variant="agent" style="flex-basis:100%" />
+                <ZcodeQuotaGuide v-else-if="agentRawName(a) === 'zcode-managed' && !hasZcodeDesktop" show-sync-setup />
                 <CodexQuota v-if="agentRawName(a)==='codex'" :daemon-id="selectedDaemon.daemon_id" :hostname="selectedDaemon.daemon_alias || selectedDaemon.hostname" :daemon-online="selectedDaemon.daemon_online" variant="agent" style="flex-basis:100%" />
               </div>
             </template>
@@ -305,6 +307,7 @@ import HostActionsMenu from '../components/hosts/HostActionsMenu.vue'
 import MobileAgentManager from '../components/hosts/MobileAgentManager.vue'
 import AgentBadge from '../components/AgentBadge.vue'
 import CodexQuota from '../components/session/CodexQuota.vue'
+import ZcodeQuotaGuide from '../components/session/ZcodeQuotaGuide.vue'
 import ZcodeQuota from '../components/session/ZcodeQuota.vue'
 import ActionSelect from '../components/ActionSelect.vue'
 import { getRelayOrigin } from '../composables/useEnv'
@@ -442,6 +445,7 @@ function agentCards(d: any): any[] {
   if (d && Array.isArray(d.agents) && d.agents.length) return d.agents
   return []
 }
+const hasZcodeDesktop = computed(() => agentCards(selectedDaemon.value).some(a => agentRawName(a) === 'zcode'))
 function agentRawName(a: any): string { return typeof a === 'string' ? a : (a?.name || a?.type || 'Agent') }
 function agentName(a: any): string {
   return agentDisplayName(agentRawName(a))
@@ -892,7 +896,7 @@ onUnmounted(() => {
 
 /* Agent Card */
 .agent-card { display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-md); margin-bottom: 10px; transition: border-color 0.15s; }
-.agent-card:has(.zcode-quota, .codex-quota-entry){flex-wrap:wrap}
+.agent-card:has(.zcode-quota, .codex-quota-entry, .zcode-quota-guide){flex-wrap:wrap}
 .agent-card:last-child { margin-bottom: 0; }
 .agent-card .ag-icon { width: 32px; height: 32px; border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 14px; font-weight: 700; }
 .agent-card .ag-icon.claude { background: rgba(88,166,255,0.15); color: var(--accent); }

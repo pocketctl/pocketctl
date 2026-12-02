@@ -57,7 +57,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.28"
+var version = "0.5.29"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -255,6 +255,8 @@ func cmdDaemon(args []string) {
 	}
 
 	switch args[0] {
+	case "help", "--help", "-h":
+		printUsage()
 	case "start":
 		cmdDaemonStart(args[1:])
 	case "stop":
@@ -1090,10 +1092,20 @@ func cmdDaemonStart(args []string) {
 		fmt.Fprintln(os.Stderr, intentErr)
 		os.Exit(1)
 	}
-	if restartReadyFile != "" {
-		if observedIntentExists {
-			os.Exit(0)
-		}
+	if restartReadyFile != "" && observedIntentExists {
+		os.Exit(0)
+	}
+	if observedIntent.Status == daemon.StopIntentActive {
+		fmt.Fprintln(os.Stderr, i18n.T("daemon.stop_incomplete"))
+		os.Exit(1)
+	}
+	// The detached child must honor stops that happened after its parent began.
+	const startIntentEnv = "POCKETCTL_DAEMON_START_INTENT"
+	parentToken, inherited := os.LookupEnv(startIntentEnv)
+	os.Unsetenv(startIntentEnv)
+	if inherited && os.Getenv("POCKETCTL_DAEMON_CHILD") == "1" && parentToken != observedIntent.Token {
+		fmt.Fprintln(os.Stderr, "stop intent changed while starting daemon")
+		os.Exit(1)
 	}
 	// A replacement deliberately starts while the old owner is alive. It must
 	// bypass only this racy PID pre-check; the instance lock remains authoritative.
@@ -1131,7 +1143,7 @@ func cmdDaemonStart(args []string) {
 	// fresh connection, marking the host permanently offline). Only the child
 	// (or a --foreground run) performs the work below.
 	if !*foreground && os.Getenv("POCKETCTL_DAEMON_CHILD") != "1" {
-		childEnv := append(os.Environ(), "POCKETCTL_DAEMON_CHILD=1", "POCKETCTL_DAEMON_ID="+preForkID)
+		childEnv := append(os.Environ(), "POCKETCTL_DAEMON_CHILD=1", "POCKETCTL_DAEMON_ID="+preForkID, startIntentEnv+"="+observedIntent.Token)
 		exe, err := os.Executable()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, i18n.T("error.executable_path", err))
@@ -1179,6 +1191,10 @@ func cmdDaemonStart(args []string) {
 		// Print the startup banner from the launcher (the child's stdout is nil /
 		// detached, so only the launcher can write to the user's terminal).
 		if !running || startupUncertainty != nil {
+			if intent, _, err := daemon.ObserveStopIntent(); err == nil && intent.Status == daemon.StopIntentActive {
+				fmt.Fprintln(os.Stderr, i18n.T("daemon.stop_incomplete"))
+				os.Exit(1)
+			}
 			renderDetachedDaemonStartupFailure(
 				os.Stdout,
 				daemon.LogPath(),
@@ -1221,17 +1237,6 @@ func cmdDaemonStart(args []string) {
 		os.Exit(1)
 	}
 	defer instanceLock.Close()
-	// Only the process that owns the singleton lock may publish the effective
-	// restart policy. A failed or concurrent start therefore cannot overwrite
-	// the policy of the daemon that is actually running.
-	if err := persistDaemonSecurityPolicy(
-		cwdPolicy,
-		*allowDangerousRemotePermissions,
-		effectiveTrustedActionPolicyValue,
-	); err != nil {
-		fmt.Fprintln(os.Stderr, "persist daemon security policy:", err)
-		os.Exit(1)
-	}
 	runtimeInstanceToken, err := daemon.CurrentInstanceToken()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, i18n.T("daemon.status_uncertain", err))
@@ -1264,23 +1269,6 @@ func cmdDaemonStart(args []string) {
 		EventWindow:          -1,
 		UnackedEvents:        -1,
 	}
-	// Persist daemon_id immediately so the next start always reads the same ID,
-	// even if the process is killed before the relay connection callback fires.
-	var statePersistence *daemonStatePersistence
-	if err := persistInitialDaemonStateAndContinue(
-		initialState,
-		daemon.WriteState,
-		func() {
-			_ = instanceLock.Close()
-		},
-		func(persistence *daemonStatePersistence) {
-			statePersistence = persistence
-		},
-	); err != nil {
-		fmt.Fprintln(os.Stderr, i18n.T("daemon.initial_state_fail", err))
-		os.Exit(1)
-	}
-
 	// Setup logging: a date-rotating writer under ~/.pocketctl/logs so logs are
 	// split by day (daemon-YYYY-MM-DD.log) for easier troubleshooting. The
 	// writer switches files automatically when the calendar date changes, and
@@ -1331,15 +1319,20 @@ func cmdDaemonStart(args []string) {
 		fmt.Fprintln(os.Stderr, i18n.T("daemon.debug_banner", logWriter.CurrentPath()))
 	}
 	logger.Info("starting daemon", "version", version, "id", id, "relay", url, "debug", *debug)
-	// Write PID file
 	var observedIntentPtr *daemon.StopIntent
 	if observedIntentExists {
 		observedIntentPtr = &observedIntent
 	}
-	if err := daemon.PublishDaemonPID(os.Getpid(), restartReadyFile != "", observedIntentPtr); err != nil {
-		logger.Error("write pid", "error", err)
+	policy := config.DaemonSecurityPolicy{
+		AllowedCwdRoots:                 cwdPolicy.Roots(),
+		AllowDangerousRemotePermissions: *allowDangerousRemotePermissions,
+		TrustedActionPolicy:             effectiveTrustedActionPolicyValue,
+	}
+	if err := daemon.PublishDaemonStart(&initialState, policy, restartReadyFile != "", observedIntentPtr); err != nil {
+		logger.Error("publish daemon startup", "error", err)
 		os.Exit(1)
 	}
+	statePersistence := newDaemonStatePersistence(initialState)
 	defer os.Remove(daemon.PIDPath())
 
 	// Lower our OOM score (Linux) so the kernel OOM killer disfavors the daemon
@@ -2952,21 +2945,6 @@ func daemonSessionStates(sessions []session.SessionInfo) []daemon.SessionState {
 		}
 	}
 	return states
-}
-
-func persistInitialDaemonStateAndContinue(
-	initial daemon.DaemonState,
-	write func(*daemon.DaemonState) error,
-	cleanup func(),
-	continueStartup func(*daemonStatePersistence),
-) error {
-	persistence := newDaemonStatePersistence(initial)
-	if err := write(&persistence.state); err != nil {
-		cleanup()
-		return fmt.Errorf("write initial daemon state: %w", err)
-	}
-	continueStartup(persistence)
-	return nil
 }
 
 func (p *daemonStatePersistence) write() error {
@@ -5166,17 +5144,19 @@ func cmdDaemonUpdate(args []string) {
 	fmt.Println(i18n.T("update.replaced"))
 
 	// 5. Restart daemon (unless --no-restart)
+	var supervisedPolicy *config.DaemonSecurityPolicy
 	if !*noRestart {
 		fmt.Println()
 		fmt.Println(i18n.T("update.check_daemon"))
-		if err := update.RestartDaemon(); err != nil {
+		supervisedPolicy, err = update.RestartDaemon()
+		if err != nil {
 			fmt.Fprintln(os.Stderr, i18n.T("update.restart_fail", err))
 			os.Exit(1)
 		}
 	}
 
-	if !*noRestart && wasRunning {
-		if err := waitUpdatedDaemon(tag, 15*time.Second); err != nil {
+	if !*noRestart && (wasRunning || supervisedPolicy != nil) {
+		if err := waitUpdatedDaemon(tag, 15*time.Second, supervisedPolicy); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -5187,18 +5167,6 @@ func cmdDaemonUpdate(args []string) {
 	fmt.Println(i18n.T("update.done"))
 	fmt.Println(i18n.T("update.version_change", version, tag))
 	fmt.Println()
-}
-
-func persistDaemonSecurityPolicy(
-	policy *session.CwdPolicy,
-	allowDangerousRemotePermissions bool,
-	trustedActionPolicy string,
-) error {
-	return config.SaveDaemonSecurityPolicy(config.DaemonSecurityPolicy{
-		AllowedCwdRoots:                 policy.Roots(),
-		AllowDangerousRemotePermissions: allowDangerousRemotePermissions,
-		TrustedActionPolicy:             trustedActionPolicy,
-	})
 }
 
 // multiFlag collects a repeatable string flag (e.g. --allowed-cwd-root).
