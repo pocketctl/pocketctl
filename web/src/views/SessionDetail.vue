@@ -719,7 +719,7 @@
         </div>
         <div v-else-if="isSubagent || focusedSubAgentId" class="readonly-hint">{{ t('session.subagent_readonly') }}</div>
         <SessionAdoptionNotice v-else-if="adoptionScope && !adoptionDenied"
-          :state="adoptionState" :actions="adoptionActions" :archive-changed="adoptionReceipt?.archive_changed"
+          :key="adoptionScope" :state="adoptionState" :actions="adoptionActions" :archive-changed="adoptionReceipt?.archive_changed"
           :start-paused="adoptionReceipt?.start_enabled === false" :confirming="adoptionConfirm" @confirm="adoptionConfirm=$event" @act="issueAdoption" @focus-history="focusAdoptedHistory" />
         <div v-else-if="isUnmanagedReadOnlySession" class="unmanaged-readonly-notice" role="note">
           <span class="unmanaged-readonly-icon" aria-hidden="true">
