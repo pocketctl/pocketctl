@@ -88,13 +88,18 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
   if(!revocation)throw Error('session_usage_revocation_migrator_required')
   // Verify checkpoint compatibility before accepting requests on a mixed-version deployment.
   await c.query(`SELECT p.operation_id,p.daemon_id,p.historical_ids,p.delete_options,p.stage,p.page_size,p.consecutive_failures,
-    p.inbox_cursor,p.inbox_single_until,p.inbox_deferred,p.inbox_retry_round,p.inbox_error,
+    p.legacy_usage,p.inbox_cursor,p.inbox_single_until,p.inbox_deferred,p.inbox_retry_round,p.inbox_error,
     cfg.deletion_revision FROM public.session_lifecycle_purge_progress p, public.session_organization_settings cfg LIMIT 0`)
+  await c.query(`SELECT r.page_size,r.retry_after_key,r.last_failure_key,d.staged,w.needs_past_rollup FROM public.session_usage_revocations r,
+    public.session_usage_retention_daily d, public.session_lifecycle_usage_days w LIMIT 0`)
   const gate=await c.query(`SELECT paused,next_page_at,foreground_busy_until,ticket,admission_scope,
     has_table_privilege('public.session_lifecycle_purge_control','UPDATE')
     AND has_table_privilege('public.session_lifecycle_purge_progress','INSERT')
     AND has_table_privilege('public.session_lifecycle_purge_progress','UPDATE')
-    AND has_table_privilege('public.session_lifecycle_purge_progress','DELETE') AS writable
+    AND has_table_privilege('public.session_lifecycle_purge_progress','DELETE')
+    AND has_table_privilege('public.session_lifecycle_usage_days','SELECT')
+    AND has_table_privilege('public.session_lifecycle_usage_days','INSERT')
+    AND has_table_privilege('public.session_lifecycle_usage_days','UPDATE') AS writable
     FROM public.session_lifecycle_purge_control WHERE singleton`)
   if(!gate.rows[0]?.writable)throw Error('session_purge_control_migrator_required')
   if(process.env.PERSONAL_USAGE_ENABLED==='true'||process.env.PERSONAL_USAGE_WRITE==='true')await assertUsageAnalyticsSchema(c as unknown as pg.Pool)

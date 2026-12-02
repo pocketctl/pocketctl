@@ -116,6 +116,7 @@ test.skipIf(process.env.RUN_PURGE_FOREGROUND_BENCHMARK!=='1')('compare foregroun
         maxBacklog:Math.max(...s.flatMap(x=>x.depths)),lastBacklogs:s.map(x=>x.depths.at(-1))}))}
     process.stdout.write('PURGE_FOREGROUND_AB '+JSON.stringify(report)+'\n')
     if(process.env.PURGE_BENCH_RESULT)await writeFile(process.env.PURGE_BENCH_RESULT,JSON.stringify(report,null,2)+'\n')
+    expect(after.facts).toBe(0)
     expect(after.events).toBeLessThan(before.events)
   }finally{
     await maintenance?.stop()

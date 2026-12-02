@@ -20,6 +20,10 @@ export async function initSessionUsageRetentionSchema(db: Pick<pg.Pool,'query'>)
     );
     ALTER TABLE session_usage_revocations ADD COLUMN IF NOT EXISTS
       alias_owner int GENERATED ALWAYS AS (NULLIF(scope_owner,0)) STORED REFERENCES users ON DELETE CASCADE;
+    ALTER TABLE session_usage_revocations
+      ADD COLUMN IF NOT EXISTS page_size integer NOT NULL DEFAULT 100 CHECK(page_size BETWEEN 1 AND 100),
+      ADD COLUMN IF NOT EXISTS retry_after_key text[],
+      ADD COLUMN IF NOT EXISTS last_failure_key text[];
     DO $upgrade$ BEGIN
       IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='session_usage_revocations'::regclass
         AND conname='session_usage_revocations_requested_by_fkey' AND confdeltype='c') THEN
@@ -56,6 +60,7 @@ export async function initSessionUsageRetentionSchema(db: Pick<pg.Pool,'query'>)
       requests BIGINT NOT NULL, deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY(user_id,session_id,date,model,daemon_id)
     );
+    ALTER TABLE session_usage_retention_daily ADD COLUMN IF NOT EXISTS staged boolean NOT NULL DEFAULT false;
     CREATE INDEX IF NOT EXISTS idx_retained_usage_user_date ON session_usage_retention_daily(user_id,date,daemon_id);
     CREATE TABLE IF NOT EXISTS session_usage_retention_totals (
       user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -116,10 +121,10 @@ export async function retainSessionUsageInTransaction(db: Pick<pg.PoolClient,'qu
 }
 
 const targets = [
-  {table:'token_usage_facts', source:'session_id', owner:'user_id', flag:'session_attribution_revoked'},
-  {table:'usage_token_projection', source:'source_session', owner:'owner_user_id', flag:'attribution_revoked'},
-  {table:'usage_call_facts', source:'source_session', owner:'owner_user_id', flag:'attribution_revoked'},
-  {table:'usage_skill_facts', source:'source_session', owner:'owner_user_id', flag:'attribution_revoked'},
+  {table:'token_usage_facts', key:'fact_key', source:'session_id', owner:'user_id', flag:'session_attribution_revoked'},
+  {table:'usage_token_projection', key:'owner_user_id::text,daemon_id,logical_usage_id,accounting_version', source:'source_session', owner:'owner_user_id', flag:'attribution_revoked'},
+  {table:'usage_call_facts', key:'owner_user_id::text,daemon_id,runtime,invocation_id', source:'source_session', owner:'owner_user_id', flag:'attribution_revoked'},
+  {table:'usage_skill_facts', key:'owner_user_id::text,daemon_id,runtime,skill_invocation_id', source:'source_session', owner:'owner_user_id', flag:'attribution_revoked'},
 ] as const
 
 function recoverableTimeout(error: unknown) {
@@ -163,7 +168,7 @@ export async function recordSessionUsageRevocation(db:Db, session:string,aliases
   await db.query(`INSERT INTO session_usage_revocations(source_session,scope_owner,requested_by,include_facts)
     SELECT $1,0,$3::int,$4::boolean UNION ALL SELECT DISTINCT sid,$3,$3,$4 FROM unnest($2::text[]) sid
     WHERE $3 IS NOT NULL AND sid<>$1
-    ON CONFLICT(source_session,scope_owner) DO UPDATE SET stage=0,next_attempt_at=clock_timestamp(),
+    ON CONFLICT(source_session,scope_owner) DO UPDATE SET stage=0,retry_after_key=NULL,last_failure_key=NULL,next_attempt_at=clock_timestamp(),
       include_facts=session_usage_revocations.include_facts OR EXCLUDED.include_facts`,[session,aliases,owner,includeFacts])
 }
 
@@ -203,7 +208,7 @@ export async function revokeOrDeferSessionUsage(db:Db, session:string,aliases:st
     if(fallbackReason)await db.query('ROLLBACK TO SAVEPOINT session_usage_flags')
     else{
       await db.query("SELECT set_config('statement_timeout',$1,true)",[timeout?.previous??'0'])
-      await db.query(`UPDATE session_usage_revocations SET next_attempt_at=NULL,stage=$4,last_error=NULL
+      await db.query(`UPDATE session_usage_revocations SET next_attempt_at=NULL,stage=$4,last_error=NULL,last_failure_key=NULL,retry_after_key=NULL
         WHERE (source_session=$1 AND scope_owner=0) OR (source_session=ANY($2::text[]) AND scope_owner=$3)`,[session,aliases,owner,targets.length])
     }
   }catch(error){
@@ -222,47 +227,78 @@ export async function runSessionUsageRevocationRepair(pool:pg.Pool):Promise<bool
   return purgeTransaction(pool,async db=>{
     if(!await acquirePurgePage(db))return false
     await db.query("SET LOCAL statement_timeout='500ms'; SET LOCAL lock_timeout='100ms'")
-    const row=(await db.query(`SELECT source_session,scope_owner,include_facts,stage
+    const row=(await db.query(`SELECT source_session,scope_owner,include_facts,stage,page_size,retry_after_key
       FROM session_usage_revocations WHERE next_attempt_at<=clock_timestamp()
       ORDER BY next_attempt_at,source_session LIMIT 1 FOR UPDATE SKIP LOCKED`)).rows[0]
     if(!row)return false
     const bind=[row.source_session,row.scope_owner]
     const target=targets[row.stage]
+    let failedKey:string[]|undefined
+    // Only a one-row page needs a durable identity. Skip a failing row for
+    // this pass, then revisit it after the other rows have had a turn.
+    async function singleKey(table:string,key:string,predicate:string,params:unknown[]){
+      if(row.page_size!==1)return
+      const keySQL=`ARRAY['${table}',${key}]::text[]`
+      const cursor=row.retry_after_key?.[0]===table?row.retry_after_key:null
+      // The mutation below locks and rechecks this identity. Keep the probe
+      // nonlocking so a lock timeout can still identify the contended row.
+      const selected=await db.query(`SELECT ${keySQL} AS key FROM ${table} WHERE ${predicate}
+        AND ($${params.length+1}::text[] IS NULL OR ${keySQL}>$${params.length+1})
+        ORDER BY ${keySQL} LIMIT 1`,[...params,cursor])
+      failedKey=selected.rows[0]?.key
+      if(!failedKey && cursor){
+        await db.query(`UPDATE session_usage_revocations SET retry_after_key=NULL,
+          next_attempt_at=clock_timestamp()+interval '30 minutes' WHERE source_session=$1 AND scope_owner=$2`,bind)
+        return false
+      }
+      return true
+    }
     await db.query('SAVEPOINT session_usage_page')
     try {
       // Settle preserved accounting sources before revoking this scope's flags.
       if(row.scope_owner===0 && row.stage===0 && row.include_facts &&
         (await db.query('SELECT 1 FROM session_usage_pending_facts WHERE session_id=$1 LIMIT 1',[row.source_session])).rowCount){
         await db.query("SELECT pg_advisory_xact_lock(hashtext('token-usage-accounting-global'))")
+        if(await singleKey('session_usage_pending_facts','fact_key','session_id=$1',[row.source_session])===false)return true
         const {rowCount} = await db.query(`WITH page AS MATERIALIZED (SELECT * FROM session_usage_pending_facts
-          WHERE session_id=$1 ORDER BY fact_key LIMIT 100 FOR UPDATE), saved AS (
+          WHERE session_id=$1 AND ($3::text IS NULL OR fact_key=$3) ORDER BY fact_key LIMIT $2 FOR UPDATE), saved AS (
           INSERT INTO token_usage_facts (${accountingColumns},session_attribution_revoked)
           SELECT ${accountingColumns},true FROM page ON CONFLICT DO NOTHING)
-          DELETE FROM session_usage_pending_facts f USING page p WHERE f.fact_key=p.fact_key`,[row.source_session])
-        if(rowCount){
-          await db.query("UPDATE session_usage_revocations SET next_attempt_at=clock_timestamp(),last_error=NULL,attempts=0 WHERE source_session=$1 AND scope_owner=$2",bind)
+          DELETE FROM session_usage_pending_facts f USING page p WHERE f.fact_key=p.fact_key`,[row.source_session,row.page_size,failedKey?.[1]??null])
+        if(rowCount || failedKey){
+          await db.query("UPDATE session_usage_revocations SET next_attempt_at=clock_timestamp(),last_error=CASE WHEN last_failure_key IS NOT NULL THEN last_error END,attempts=0 WHERE source_session=$1 AND scope_owner=$2",bind)
           return true
         }
       }
       let updated=0
       if((row.stage!==0||row.include_facts) && (await db.query('SELECT to_regclass($1) IS NOT NULL AS ready',[target.table])).rows[0].ready){
-        const {table,source,owner,flag}=target
+        const {table,source,owner,flag,key}=target
         // ctid is used only inside this statement, while its selected rows are locked.
+        const predicate=`${source}=$1 AND ($2::int=0 OR ${owner}=$2) AND NOT ${flag}`
+        if(await singleKey(table,key,predicate,bind)===false)return true
         updated=(await db.query(`WITH page AS MATERIALIZED (SELECT ctid AS tid FROM ${table}
-          WHERE ${source}=$1 AND ($2::int=0 OR ${owner}=$2) AND NOT ${flag} LIMIT 100 FOR UPDATE)
-          UPDATE ${table} t SET ${flag}=true FROM page WHERE t.ctid=page.tid`,bind)).rowCount??0
+          WHERE ${predicate} ${failedKey?`AND ARRAY['${table}',${key}]::text[]=$4`:''} LIMIT $3 FOR UPDATE)
+          UPDATE ${table} t SET ${flag}=true FROM page WHERE t.ctid=page.tid`,failedKey?[...bind,row.page_size,failedKey]:[...bind,row.page_size])).rowCount??0
       }
-      const stage=updated<100?row.stage+1:row.stage
-      await db.query(`UPDATE session_usage_revocations SET stage=$3,attempts=0,last_error=NULL,
+      // A concurrent writer can remove the probed single row before UPDATE.
+      // Probe the scope again before declaring the stage exhausted.
+      const stage=updated<row.page_size && !failedKey ? row.stage+1 : row.stage
+      await db.query(`UPDATE session_usage_revocations SET stage=$3,attempts=0,
+        last_error=CASE WHEN stage=$3 AND last_failure_key IS NOT NULL THEN last_error END,
+        last_failure_key=CASE WHEN stage=$3 THEN last_failure_key END,
+        page_size=CASE WHEN stage=$3 THEN page_size ELSE 100 END,
+        retry_after_key=CASE WHEN stage=$3 THEN retry_after_key END,
         next_attempt_at=CASE WHEN $3::int<$4::int THEN clock_timestamp() END WHERE source_session=$1 AND scope_owner=$2`,
         [...bind,stage,targets.length])
     }catch(error){
       const code=(error as {code?:string}).code
       if(!recoverableTimeout(error) && !(code && /^(22|23|P0)/.test(code)))throw error
       await db.query('ROLLBACK TO SAVEPOINT session_usage_page')
-      await db.query(`UPDATE session_usage_revocations SET attempts=attempts+1,last_error=$3,next_attempt_at=clock_timestamp()
-        +(CASE attempts WHEN 0 THEN 1 WHEN 1 THEN 5 ELSE 30 END)*(1+random()*0.2)*interval '1 minute'
-        WHERE source_session=$1 AND scope_owner=$2`,[...bind,(error as {code:string}).code])
+      await db.query(`UPDATE session_usage_revocations SET attempts=attempts+1,last_error=$3,
+        last_failure_key=COALESCE($4::text[],last_failure_key),page_size=GREATEST(1,page_size/2),
+        retry_after_key=COALESCE($4::text[],retry_after_key),next_attempt_at=clock_timestamp()
+        +(CASE WHEN $3<>'55P03' AND (page_size>1 OR $4::text[] IS NOT NULL) THEN 0 WHEN attempts=0 THEN 1 WHEN attempts=1 THEN 5 ELSE 30 END)*(1+random()*0.2)*interval '1 minute'
+        WHERE source_session=$1 AND scope_owner=$2`,[...bind,(error as {code:string}).code,failedKey??null])
     }
     return true
   })
@@ -279,7 +315,9 @@ export const attributedUsageFactSQL=`session_attribution_revoked = false AND NOT
  * are no longer needed to provide historical totals. */
 export const retainedUsageDaysSQL=`(
   SELECT user_id,session_id,daemon_id,agent_type,date,input,output,cache_read,cache_create
-  FROM session_usage_retention_daily
+  FROM session_usage_retention_daily r
+  WHERE NOT r.staged OR EXISTS(SELECT 1 FROM session_usage_retention_totals t
+    WHERE t.user_id=r.user_id AND t.session_id=r.session_id)
   UNION ALL
   SELECT f.user_id,f.session_id,f.daemon_id,t.agent_type,f.usage_date,f.input,f.output,f.cache_read,f.cache_create
   FROM session_usage_retention_totals t JOIN token_usage_facts f

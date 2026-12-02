@@ -3,7 +3,8 @@ import { captureSessionInboxUsage, deleteSessionInTransaction, lockSessionMateri
 import {lockPurgeIngress} from '../ingress/deleted-sessions.js'
 import { extensionModeFromEnv } from '../extensions/config.js'
 import {deletePhysicalPage, stages, type Stage} from './purge-pages.js'
-import { recordSessionUsageRevocation } from './usage-retention.js'
+import {legacyUsagePage} from './legacy-usage-pages.js'
+import { recordSessionUsageRevocation, revokeOrDeferSessionUsage } from './usage-retention.js'
 import { LifecycleJobRepository, type LifecycleJob } from './repository.js'
 
 import {acquirePurgePage, purgeTransaction} from './purge-transaction.js'
@@ -52,6 +53,7 @@ export function purgeRetryDelay(failures:number):number{
 
 export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<'partial'>{
   let stage:Stage|undefined, pageSize=PAGE_LIMIT
+  let atomicLegacyUsage=false
   let deferredThrough:string|undefined
   let lastInboxId:string|undefined
   let inboxCount=0
@@ -63,7 +65,7 @@ export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<
       }
       // Match admission lock order: session fences/row before job lease.
       for(const id of await nativeSessionFenceSet(db,[lease.sessionId]))await lockSessionMaterializationFence(db,id)
-      const scope=(await db.query(`SELECT p.daemon_id,p.historical_ids,p.delete_options,p.stage,p.page_size,p.inbox_cursor,p.inbox_single_until,p.inbox_deferred,p.inbox_retry_round,p.inbox_error FROM session_lifecycle_purge_progress p
+      const scope=(await db.query(`SELECT p.daemon_id,p.historical_ids,p.delete_options,p.stage,p.page_size,p.legacy_usage,p.inbox_cursor,p.inbox_single_until,p.inbox_deferred,p.inbox_retry_round,p.inbox_error FROM session_lifecycle_purge_progress p
         JOIN session_lifecycle_jobs j USING(operation_id) JOIN sessions s ON s.session_id=j.session_id
         WHERE j.operation_id=$1 AND j.state='running' AND j.lease_owner=$2 AND j.lease_token=$3 AND j.attempt=$4
           AND j.lease_until>clock_timestamp() AND s.content_state='deleting' AND s.activity_epoch=j.activity_epoch
@@ -96,7 +98,13 @@ export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<
       }
       let advance=true
       if(stage==='usage'){
-        await prepareSessionDeletionUsage(db,lease.sessionId,scope.historical_ids,lease.userId,{...scope.delete_options,acceptedDaemonId:scope.daemon_id,skipInboxCapture:true})
+        if(scope.legacy_usage){
+          advance=await legacyUsagePage(db,lease,scope.daemon_id,scope.legacy_usage,pageSize,!scope.delete_options.usageFactsAuthoritative)
+          if(advance)await revokeOrDeferSessionUsage(db,lease.sessionId,scope.historical_ids,lease.userId,!!scope.delete_options.writeUsageFacts)
+        }else{
+          atomicLegacyUsage=!(scope.delete_options.usageFactsAuthoritative && scope.delete_options.writeUsageFacts)
+          await prepareSessionDeletionUsage(db,lease.sessionId,scope.historical_ids,lease.userId,{...scope.delete_options,acceptedDaemonId:scope.daemon_id,skipInboxCapture:true})
+        }
       }else{
         const isolating=BigInt(scope.inbox_cursor)<BigInt(scope.inbox_single_until)
         const limit=stage==='inbox' && (isolating || scope.inbox_retry_round>0) ? 1 : pageSize
@@ -146,9 +154,10 @@ export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<
         return
       }
       const failures=row.consecutive_failures+1
-      const reduce=Boolean(stage&&stage!=='usage'&&stage!=='finish'&&sqlstate==='57014'&&/statement timeout|deadline exceeded/i.test(String(error)))
+      const reduce=Boolean(stage&&stage!=='finish'&&sqlstate==='57014'&&/statement timeout|deadline exceeded/i.test(String(error)))
       await db.query(`UPDATE session_lifecycle_purge_progress SET consecutive_failures=$2,
-        page_size=CASE WHEN $3 THEN GREATEST(1,page_size/2) ELSE page_size END WHERE operation_id=$1`,[lease.operationId,failures,reduce])
+        legacy_usage=CASE WHEN $4 THEN '{}'::jsonb ELSE legacy_usage END,
+        page_size=CASE WHEN $3 AND NOT $4 THEN GREATEST(1,page_size/2) ELSE page_size END WHERE operation_id=$1`,[lease.operationId,failures,reduce,reduce&&atomicLegacyUsage])
       if(!await new LifecycleJobRepository(db).finish(lease,'partial',{reason:'database_purge_failed',stage,strategy:'checkpoint',
         sqlstate,page_size:pageSize},purgeRetryDelay(failures)))throw Error('expired purge lease')
     })

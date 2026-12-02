@@ -4045,7 +4045,7 @@ export async function captureSessionInboxUsage(client: pg.PoolClient,sessionId: 
              1
       ${eligibleInbox}
     `,params);
-    if(staged)await client.query(`UPDATE session_usage_revocations SET stage=0,attempts=0,next_attempt_at=clock_timestamp(),last_error='inbox_capture_pending'
+    if(staged)await client.query(`UPDATE session_usage_revocations SET stage=0,retry_after_key=NULL,last_failure_key=NULL,attempts=0,next_attempt_at=clock_timestamp(),last_error='inbox_capture_pending'
       WHERE source_session=$1 AND scope_owner=0`,[sessionId]);
 }
 

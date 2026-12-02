@@ -21,7 +21,15 @@ export async function initLifecycleDeletionSchema(db:Pick<pg.Pool,'query'>):Prom
     ADD COLUMN IF NOT EXISTS inbox_single_until BIGINT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS inbox_deferred BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS inbox_retry_round INT NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS inbox_error TEXT;
+    ADD COLUMN IF NOT EXISTS inbox_error TEXT,
+    ADD COLUMN IF NOT EXISTS legacy_usage JSONB;
+  CREATE TABLE IF NOT EXISTS session_lifecycle_usage_days (
+    operation_id UUID NOT NULL REFERENCES session_lifecycle_purge_progress ON DELETE CASCADE,
+    date date NOT NULL, input bigint NOT NULL, output bigint NOT NULL, cache_read bigint NOT NULL,
+    cache_create bigint NOT NULL, requests bigint NOT NULL, settled boolean NOT NULL DEFAULT false,
+    needs_past_rollup boolean NOT NULL DEFAULT false,
+    PRIMARY KEY(operation_id,date)
+  );
   DO $purge_roles$ DECLARE runtime name; BEGIN
     FOR runtime IN SELECT DISTINCT r.rolname FROM pg_class c
       CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid=a.grantee
@@ -29,6 +37,7 @@ export async function initLifecycleDeletionSchema(db:Pick<pg.Pool,'query'>):Prom
         AND has_table_privilege(r.oid,c.oid,'INSERT') AND has_table_privilege(r.oid,'sessions','DELETE')
     LOOP
       EXECUTE format('GRANT SELECT,INSERT,UPDATE,DELETE ON session_lifecycle_purge_progress TO %I',runtime);
+      EXECUTE format('GRANT SELECT,INSERT,UPDATE ON session_lifecycle_usage_days TO %I',runtime);
       EXECUTE format('GRANT SELECT,UPDATE ON session_lifecycle_purge_control TO %I',runtime);
     END LOOP;
   END $purge_roles$;
