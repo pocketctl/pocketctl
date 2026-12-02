@@ -60,6 +60,12 @@ export async function deletePhysicalPage(db:pg.PoolClient,stage:PhysicalStage,jo
     // A sole accounting source may still hold an FK to its materialized event.
     pageFilter=' AND NOT EXISTS(SELECT 1 FROM event_inbox i WHERE i.materialized_event_id=t.id)'
   }
+  if(stage==='document_versions'){
+    // Keep the referenced version until its document is deleted. After the
+    // historical pages drain, each document cascades at most one version.
+    pageFilter=` AND NOT EXISTS(SELECT 1 FROM session_documents d
+      WHERE d.document_id=t.document_id AND d.latest_version_id=t.version_id)`
+  }
   params.push(limit)
   const keyList=keys.join(',')
   const bound='LIMIT $'+params.length

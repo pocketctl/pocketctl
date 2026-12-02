@@ -169,6 +169,47 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
       expect((await executor.jobs.claim('canary-test',60_000))?.operationId).toBe(job.operationId)
     }finally{await pool.query('UPDATE session_lifecycle_purge_control SET admission_scope=NULL')}
   })
+  test('resumes a document_versions checkpoint with latest versions across page commits', async () => {
+    await pool.query("INSERT INTO sessions(session_id,user_id,daemon_id) VALUES('neighbor',$1,'host')", [userId])
+    await pool.query(`INSERT INTO session_documents(document_id,user_id,session_id,display_name,document_format,state,last_source_turn_id,last_source_event_id,captured_at)
+      SELECT doc,$1,session,doc,'markdown','available','turn','source',now()
+      FROM (VALUES ('doc-a','root'),('doc-b','root'),('keep','neighbor')) docs(doc,session)`, [userId])
+    await pool.query(`INSERT INTO session_document_versions(version_id,user_id,session_id,document_id,source_turn_id,source_event_id,byte_size,sha256,captured_at,content_bytes)
+      SELECT version_id,d.user_id,d.session_id,d.document_id,'turn','source',0,lpad(n::text,64,'0'),now(),''::bytea
+      FROM (VALUES ('doc-a','a-latest',1),('doc-a','b-old',2),('doc-a','c-old',3),
+                   ('doc-b','d-latest',1),('keep','e-latest',1)) versions(doc,version_id,n)
+      JOIN session_documents d ON d.document_id=versions.doc`)
+    await pool.query(`UPDATE session_documents d SET latest_version_id=v.version_id
+      FROM session_document_versions v WHERE v.document_id=d.document_id AND v.version_id LIKE '%-latest'`)
+
+    expect(await acceptOwnedSessionDeletion(pool,userId,'root',{})).toBe(true)
+    const {rows:[job]} = await pool.query("SELECT operation_id FROM session_lifecycle_jobs WHERE session_id='root'")
+    await pool.query(`UPDATE session_lifecycle_purge_progress SET stage='document_versions',page_size=1,consecutive_failures=3
+      WHERE operation_id=$1`, [job.operation_id])
+    const tick = async () => {
+      const claim = await executor.jobs.claimAcceptedPurge('document-purge',300000)
+      expect(claim?.operationId).toBe(job.operation_id)
+      await runAcceptedPurge(pool,claim!)
+      return (await pool.query('SELECT result FROM session_lifecycle_jobs WHERE operation_id=$1',[job.operation_id])).rows[0].result
+    }
+    const remaining = async () => (await pool.query('SELECT version_id FROM session_document_versions ORDER BY version_id')).rows.map(row => row.version_id)
+    expect(await tick()).toMatchObject({reason:'purge_page_pending',stage:'document_versions'})
+    expect(await remaining()).toEqual(['a-latest','c-old','d-latest','e-latest'])
+    expect(await tick()).toMatchObject({reason:'purge_page_pending',stage:'document_versions'})
+    expect(await tick()).toMatchObject({reason:'purge_page_pending',stage:'documents'})
+    expect(await remaining()).toEqual(['a-latest','d-latest','e-latest'])
+    expect(await tick()).toMatchObject({reason:'purge_page_pending',stage:'documents'})
+    expect(await remaining()).toEqual(['d-latest','e-latest'])
+
+    for (let i=0;i<10;i++) {
+      const result = await tick()
+      if (result.reason==='external_cleanup_pending') break
+      expect(result.reason).toBe('purge_page_pending')
+    }
+    expect((await pool.query('SELECT operation_id FROM session_lifecycle_deletions WHERE database_deleted_at IS NOT NULL')).rows).toEqual([job])
+    expect((await pool.query('SELECT document_id,latest_version_id FROM session_documents')).rows).toEqual([{document_id:'keep',latest_version_id:'e-latest'}])
+    expect(await remaining()).toEqual(['e-latest'])
+  })
   test('admitted purges survive page timeouts, concurrent lease loss and a fault before the last page',async()=>{
     const count=5_525
     const boundedPool=new pg.Pool({connectionString:process.env.TEST_DATABASE_URL,options:'-c statement_timeout=1500',max:2})
