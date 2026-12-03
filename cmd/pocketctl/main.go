@@ -3521,7 +3521,11 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 							if publishedAgent == adapter.AgentCodex && sm.CodexAppServerOwnsRolloutEvent(events[i]) {
 								continue
 							}
-							if events[i].Type == "session_status" && !events[i].Resync {
+							if events[i].Type == "session_status" {
+								if events[i].Resync {
+									sm.PublishJSONLHydrationStatus(ctx, events[i])
+									continue
+								}
 								if !observeJSONLLifecycle(sm, events[i]) {
 									continue
 								}

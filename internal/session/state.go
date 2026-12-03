@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -141,6 +142,36 @@ func (sm *SessionManager) SetSessionStatus(sessionID, status string) {
 		SessionID:      sessionID,
 		Status:         status,
 		LastActivityAt: now.UTC().Format(time.RFC3339),
+	}
+}
+
+// PublishJSONLHydrationStatus sends the final status snapshot after historical
+// content only if live session state still agrees with it.
+func (sm *SessionManager) PublishJSONLHydrationStatus(ctx context.Context, event protocol.DaemonEvent) {
+	for ctx.Err() == nil {
+		sm.mu.RLock()
+		ps := sm.sessions[event.SessionID]
+		if ps == nil || ps.Status != event.Status ||
+			(ps.Source != "terminal" && ps.Source != "observer") ||
+			(ps.Agent == adapter.AgentCodex && ps.ControlMode == protocol.ControlManaged) {
+			sm.mu.RUnlock()
+			return
+		}
+
+		// Keep the comparison and enqueue atomic with respect to live status
+		// changes. Release the lock before waiting for a congested event queue.
+		select {
+		case sm.outputCh <- event:
+			sm.mu.RUnlock()
+			return
+		default:
+			sm.mu.RUnlock()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 }
 
