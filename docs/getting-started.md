@@ -25,6 +25,20 @@ homes with repeatable `--codex-home <dir>` flags or the
 `POCKETCTL_CODEX_HOMES` environment variable, then pick the account when
 starting a session from Web or iOS.
 
+### Continue an existing Codex CLI session
+
+1. Sign in to the same PocketCtl account on Web or iOS, select the online host and open your original personal Codex CLI thread. The host must advertise adoption support and allow the original directory and permissions. Codex Desktop and child threads are ineligible.
+2. Select **Manage this session**. If the original terminal holds the thread, wait or cancel the wait and keep working there. When ready, release the thread normally in that terminal. An archived session requires confirmation to unarchive.
+3. Once the composer is ready, send a follow-up in the original session. Verify the thread ID, previous messages and new reply. If the host reports insufficient permissions, check the original sandbox, approval mode and directory authorization, then recheck the session.
+
+On the original host, run the appropriate command below. Substitute the full session ID and use the operation ID from the wait you intend to cancel.
+
+```sh
+pocketctl daemon adopt --wait=2m SESSION_ID
+pocketctl daemon adopt --status --json SESSION_ID
+pocketctl daemon adopt --cancel --operation=OPERATION_ID SESSION_ID
+```
+
 ### OpenCode
 
 ```bash
@@ -139,6 +153,12 @@ is controlled. Neither confirms full-access permissions for the session.
 The daemon startup output `dangerous remote permissions=true` confirms the local
 opt-in; also check the permissions selected when creating the session.
 Run `pocketctl help` for other options.
+
+## Check quota and token usage
+
+Open quota details from agent management on the host or the session actions menu. Refresh reads the balance. If your client lists eligible cards, select the card or window, verify the host and account, then confirm. For an unknown result, check the original receipt. A ZCode API key binding supports balance queries only. Card actions also depend on the Desktop login and provider support. [Codex and ZCode card instructions](https://www.pocketctl.me/docs.html#codex-quota)
+
+In personal Token Usage, select a period and open its chart detail for input, output, cache reads and cache writes. Historical totals can include tokens with an unknown breakdown. [Worked example](https://www.pocketctl.me/docs.html#organize)
 
 ## Essential commands
 

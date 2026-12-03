@@ -6,6 +6,8 @@ Pocketctl 可以让新启动的 Codex 终端会话与 Web/iOS 共享同一个长
 
 > 本文只描述 **Codex CLI** 的受管控制。OpenAI Codex Desktop 创建的 rollout 会由 daemon 自动监听并以独立的 `codex-desktop` Agent 类型同步，但属于只读 Observer：Web/iOS 可查看历史和后续增量，不可输入、审批、中断、终止、恢复或创建 Desktop 会话。PocketCtl 的新建会话入口始终创建 `codex` CLI 会话。
 
+已有原生 CLI 会话可从 Web/iOS 选择「托管此会话」。原端占用时可等待或取消，就绪后按原 ID 续聊。[已有会话托管步骤与 CLI 命令](getting-started.zh-CN.md#继续已有的-codex-cli-会话)
+
 ## daemon 启动与启用
 
 需要 Codex 完全访问（`danger-full-access`）或无需审批（`never`）时，参见

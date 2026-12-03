@@ -6,7 +6,7 @@
 
 用 PocketCtl 查看 Codex、Claude Code、OpenCode 等 Agent 的进度，回答问题、处理审批，或继续发送任务。代码仓库和 Agent 仍在你的开发机上运行，你通过 iPhone 或浏览器接着操作。
 
-**iOS 2.1 已在 App Store 上架，可连接 PocketCtl 线上服务。** 也可直接使用 Web 客户端。
+**在 App Store 下载 iPhone / iPad 客户端，或直接打开 Web 客户端。**
 
 [官网](https://www.pocketctl.me) · [Web 客户端](https://www.pocketctl.me/app) · [iOS App](https://apps.apple.com/cn/app/pocketctl/id6778710005) · [版本发布](https://github.com/pocketctl/pocketctl/releases)
 
@@ -25,7 +25,7 @@
 - **在手机上查看报告** — 从会话中打开 HTML/Markdown 文档，查看 Agent 生成的测试或验收报告，再决定下一步。
 - **整理工作与分享结果** — 按项目组织、置顶和归档会话，查看文档，并生成可撤销的只读分享链接。
 
-会话分享与链接管理已包含在 **iOS 2.1**，Web 端同样支持。分享链接固定有效期为
+Web 和 iOS 都支持分享会话与管理链接。分享链接固定有效期为
 15 分钟，持有链接者无需登录即可读取分享内容；你可以在到期前主动撤销。
 撤销不会收回对方已经加载或保存的内容。
 
@@ -78,6 +78,8 @@ codex
 先在终端发起一个任务，然后在同一 PocketCtl 账号的 Web/iOS 客户端中选择该主机和
 Codex 会话，查看输出并发送后续消息。受管 CLI 会话支持交互；Codex Desktop 会话只读。
 
+**已有 Codex CLI 任务？** 在支持托管的在线主机上，从 Web 或 iOS 打开原会话，点「托管此会话」。原终端仍占用时可以等待或取消。输入框就绪后发送下一条消息，原会话 ID 和历史保留。iOS 2.2.5 已提供此入口。
+
 其他 Agent、停用 Launcher、多账号和诊断命令见[接入指南](docs/getting-started.zh-CN.md)。
 
 ## Agent 支持范围
@@ -93,9 +95,7 @@ Codex 会话，查看输出并发送后续消息。受管 CLI 会话支持交互
 
 发现会话不等于获得控制权。详见[完整能力与限制](docs/agent-support.zh-CN.md)。
 
-Web 与 iOS 客户端源码现已支持只读展示 Codex 账户额度、重置卡详情及 ZCode
-Coding Plan 用量。是否可用取决于主机连接的账户与服务商支持；刷新不会使用重置卡。
-这些客户端变更需要部署对应 Web 版本或更新 iOS App 后才能使用。
+Web 和 iOS 可查看 Codex 账户额度和 ZCode Coding Plan 用量。刷新只查询余额。支持用卡的账户可在额度详情核对主机和账户后确认兑换。v0.5.30 包含 Codex 逐张选卡实现，需要配套的客户端、Daemon 和 Relay；iOS 以所装版本提供的入口为准。[额度与用卡说明](https://www.pocketctl.me/docs.html#codex-quota)
 
 ## 常见问题
 
@@ -103,7 +103,7 @@ Coding Plan 用量。是否可用取决于主机连接的账户与服务商支�
 
 **需要另付 Agent 或模型费用吗？** PocketCtl 不包含 Agent 订阅或模型额度。继续使用你自己的 Agent 账号与模型服务，其费用由相应供应商收取。
 
-**为什么能看到会话，却不能输入？** Codex Desktop 和 ZCode Desktop 会话只读。Codex CLI、OpenCode 的共享交互需要受管接入；其他 Agent 的条件见上方支持表。
+**为什么能看到会话，却不能输入？** Codex Desktop 和 ZCode Desktop 仅供查看。已有的个人 Codex CLI 主会话可按上方步骤检查托管条件。OpenCode 的共享输入需通过 Launcher 接入。
 
 **手机可以查看测试报告吗？** 可以从会话打开已捕获为会话文档的 HTML/Markdown 报告。报告由你的 Agent 或测试工具生成，PocketCtl 提供查看入口。
 
@@ -118,8 +118,9 @@ Coding Plan 用量。是否可用取决于主机连接的账户与服务商支�
 - 只读分享链接允许匿名访问，15 分钟后过期，也可提前撤销；撤销不能收回他人已加载或保存的内容。
 - Team 只共享明确提供的协作内容，不会自动共享原生私人会话日志。
 - 显式执行 `pocketctl memory sync-repo` 会把筛选后的已提交源码上传到配置的 Memory 服务，用于构建代码图谱；`--dry-run` 仅在本地预览。
+- Web 在设备上加密缓存个人会话列表、项目分组和主机名。缓存按用户隔离，7 天到期，退出登录时清除。完整会话正文不进入该缓存，在线与可控制状态需连接后核实。
 
-详见[数据处理与实验性保留策略](docs/security-and-data.zh-CN.md)及[隐私政策](https://www.pocketctl.me/privacy.html)。
+详见[数据处理与个人会话保留期](docs/security-and-data.zh-CN.md)及[隐私政策](https://www.pocketctl.me/privacy.html)。
 
 ## 工作原理
 
@@ -148,16 +149,14 @@ Coding Plan 用量。是否可用取决于主机连接的账户与服务商支�
 
 **Memory** 在 Web 工作台中管理经过评审的项目知识、依赖关系和 Skill 文档，并为后续 Agent 任务提供上下文。模型辅助提炼需要配置服务端模型 Provider。仓库同步可运行 `pocketctl memory --help`，详见[代码图谱使用说明与发布状态](docs/memory-codegraph-guide.md)。
 
-当前源码新增只读查询命令 `pocketctl memory scopes [--json]`，Web「代码图谱 → 同步仓库与使用说明」提供安装 UUID、同步命令复制入口。这些入口需更新 CLI 或 Web 客户端，尚未包含在 v0.5.13 发布包中。更新后的服务配置默认开启代码图谱；上传仍需账号授权和显式执行同步命令。
-
-本轮源码还新增 `pocketctl memory sync-repo --retry-failed`，可显式复用经过完整性校验的已保留正文，重建失败快照。该入口需要配套更新 CLI 与 Memory 服务端；来源不完整或授权失效时拒绝重建，并保留历史失败记录。v0.5.13 发布包不包含此命令参数。
+本地 Agent 可通过 Memory MCP 查询账号获准的知识。代码图谱同步需要显式授权和上传；可用 `pocketctl memory scopes` 查看范围。失败快照可在配套 Memory 服务上用 `--retry-failed` 重建。[本地 Agent 配置与验证](https://www.pocketctl.me/docs.html#memory-mcp)
 
 未确认候选在 14 天后失效。可配置的保留任务能够回收过期 Feed 与来源正文、迁移明细，
 同时保留重放校验并保护仍在使用的证据；运维需在 Memory 部署中启用对应保留策略。
 
 Memory 定期回收与会话生命周期维护统一于每天北京时间 03:00 启动，每位用户每轮收到一条汇总通知；采集和提炼继续按原周期处理。该行为需部署配套的 Relay、Memory 与客户端更新后生效。
 
-**Team** 支持成员、共享任务与会话，以及调用成员明确提供的 Agent。多 Agent 协作和共享 Memory 需要分别启用；加入 Team 不会自动共享私人会话或授予知识访问权限。
+**Team** 支持成员、共享任务与会话，以及调用成员明确提供的 Agent。多 Agent 协作和共享 Memory 需要分别启用；加入 Team 不会自动共享私人会话或授予知识访问权限。开通任务交付的团队可从群聊原帖分工，选择成员授权的 Agent，并回到原帖查看交付结果。
 
 这些能力取决于服务配置与账号权限。自托管的 `TEAM_COLLABORATION`、`TEAM_AUTORUN`、`TEAM_MEMORY_BRIDGE` 默认关闭。详见[实验性功能说明](docs/experimental-features.zh-CN.md)。
 

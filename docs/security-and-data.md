@@ -2,21 +2,20 @@
 
 [Back to README](../README.md)
 
-The retention details below describe an experimental implementation and local acceptance scope, not activation on the hosted service. The current Privacy Policy governs the hosted service.
-
 ## Security and data boundary
 
 PocketCtl keeps repositories and agent processes on the development host, but
 that does **not** mean session content stays local.
 
-Eligible personal sessions archive after more than 7 days of verified inactivity.
-Archived history moves to private cold storage. Cloud session data is permanently
-deleted after more than 3 days from actual archiving, subject to protection checks. Business activity
-restores an inactivity archive; reading a session does not renew its lifetime.
-Lifecycle and system-notification configuration defaults are enabled, but new
-automatic lifecycle actions remain blocked in production pending the storage,
-backup, policy, client-release, and capacity gates. This source release does not
-activate a new retention policy on the hosted service.
+### Cloud retention for personal sessions
+
+- A host-bound personal session archives automatically after more than 7 days without qualifying activity. Its history remains readable under the original permissions for 3 full days from actual archiving. Purge follows expiry and protection checks.
+- When all linked sessions belong to the same verified account and none has a host binding, unarchived members can be purged directly after more than 10 days since the group’s last qualifying activity. Archived members retain their full grace period. The group is purged together after checks pass.
+- New qualifying activity restores an automatic archive. A manually archived session stays archived and receives another 3 days from that activity. Reading, pinning and reconnecting do not renew retention.
+
+Maintenance starts daily at 03:00 Asia/Shanghai. Protections cover Team sessions, unresolved ownership or dependencies, and valid in-flight operations. The formal notice and activation record govern effective dates and transition deadlines for existing data. [Personal session lifecycle notice](https://www.pocketctl.me/session-lifecycle-notice-20261203.txt)
+
+### Transport and sharing
 
 - Production transport uses HTTPS/WSS.
 - Read-only share links allow anonymous access to shared content, expire after 15 minutes, and can be revoked. Review content before sharing.
