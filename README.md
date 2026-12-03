@@ -6,7 +6,7 @@
 
 Use PocketCtl to check on Codex, Claude Code, OpenCode, and other agents, answer questions, handle approvals, or send the next instruction. Your repositories and agents keep running on your development machine while you continue from your iPhone or browser.
 
-**iOS 2.1 is available on the App Store and connects to PocketCtl's hosted service.** You can also use the Web app.
+**Download PocketCtl for iPhone or iPad on the App Store, or open the Web app in your browser.**
 
 [Website](https://www.pocketctl.me) · [Web app](https://www.pocketctl.me/app) · [iOS app](https://apps.apple.com/cn/app/pocketctl/id6778710005) · [Releases](https://github.com/pocketctl/pocketctl/releases)
 
@@ -25,7 +25,7 @@ Workflow demo in a native iOS simulator, with synthetic English conversations; t
 - **Read reports on your phone** — open HTML/Markdown documents from a session to review agent-generated test or acceptance reports before deciding what to do next.
 - **Organize and share results** — group, pin, and archive sessions, browse documents, and create revocable read-only share links.
 
-Session sharing and link management are available on **iOS 2.1** and Web.
+Session sharing and link management are available on iOS and Web.
 Links expire 15 minutes after creation, and anyone with a link can read the shared
 content without signing in. You can revoke a link early; revocation cannot take
 back content someone has already loaded or saved.
@@ -81,6 +81,8 @@ running `codex`. Start a task in the terminal, then sign in to the same PocketCt
 account on Web/iOS, select that host and Codex session, and send a follow-up
 message. Managed CLI sessions support interaction; Codex Desktop sessions are read-only.
 
+**Already have a Codex CLI task in progress?** Open the original session on Web or iOS and select **Manage this session** on a supported online host. If the terminal still owns it, you can wait or cancel. Once input is ready, send a follow-up in the same thread with its history intact. This action is available in iOS 2.2.5.
+
 See the [setup guide](docs/getting-started.md) for other agents, launcher removal,
 multiple accounts, and diagnostic commands.
 
@@ -97,10 +99,7 @@ multiple accounts, and diagnostic commands.
 
 Discovery does not grant control. See the [full capabilities and limitations](docs/agent-support.md).
 
-Web and iOS client source now includes read-only Codex account limits and reset
-credit details, plus ZCode Coding Plan usage. Availability depends on the host's
-connected account and provider support; refreshing does not redeem reset credits.
-These client changes require a corresponding Web deployment or iOS app update.
+Web and iOS can display Codex limits and ZCode Coding Plan usage. Refreshing only reads the balance. Eligible accounts can redeem a card after checking the host and account. The v0.5.30 release includes individual Codex card selection, which requires matching client, daemon and Relay support. On iOS, check the action offered by the installed app. [Quota and reset cards](https://www.pocketctl.me/docs.html#codex-quota)
 
 ## FAQ
 
@@ -108,7 +107,7 @@ These client changes require a corresponding Web deployment or iOS app update.
 
 **Do I pay for agents or models separately?** PocketCtl does not include agent subscriptions or model credits. You use your own agent accounts and model services, with charges handled by their respective providers.
 
-**Why can I see a session but not type into it?** Codex Desktop and ZCode Desktop sessions are read-only. Shared interaction with Codex CLI or OpenCode requires managed integration; see the support table for other agents.
+**Why can I see a session but not type into it?** Codex Desktop and ZCode Desktop sessions are read-only. For an existing personal Codex CLI thread, check whether the management action above is available. OpenCode needs its managed launcher for shared input.
 
 **Can I read test reports on my phone?** You can open HTML/Markdown reports captured as session documents. Your agent or testing tools generate the reports; PocketCtl provides access to them.
 
@@ -123,9 +122,9 @@ Repositories and agent processes stay on your development machine. Session conte
 - Read-only share links allow anonymous access, expire after 15 minutes, and can be revoked early. Revocation cannot retract content already loaded or saved.
 - Teams share explicitly contributed collaboration content, not native private session logs automatically.
 - Explicit `pocketctl memory sync-repo` uploads filtered committed source to the configured Memory service for Code Graph; `--dry-run` stays local.
-- The current source adds encrypted on-device caching of personal session lists, project groups, and host names in the Web client (AES-256-GCM, per-user keys derived through an authenticated Relay cache-key endpoint). Cached entries carry no online, running, or control privileges, never store full session bodies, expire after seven days, and are cleared on sign-out. This requires the updated Relay and Web client and is not included in the v0.5.18 release.
+- The Web app uses encrypted on-device caching for personal session lists, project groups, and host names (AES-256-GCM, per-user keys derived through an authenticated Relay cache-key endpoint). Cached entries carry no online, running, or control privileges, never store full session bodies, expire after seven days, and are cleared on sign-out. This requires a compatible Relay and Web client.
 
-See [data processing and experimental retention](docs/security-and-data.md) and the [Privacy Policy](https://www.pocketctl.me/privacy.html).
+See [data processing and personal session retention](docs/security-and-data.md) and the [Privacy Policy](https://www.pocketctl.me/privacy.html).
 
 ## How it works
 
@@ -156,9 +155,7 @@ See [data processing and experimental retention](docs/security-and-data.md) and 
 
 **Memory** manages reviewed project knowledge, dependencies, and skill documents in the Web workbench, and supplies context for later agent tasks. Model-assisted extraction requires a configured server-side model provider. For repository sync, run `pocketctl memory --help`; see the [Code Graph usage and rollout status](docs/memory-codegraph-guide.md).
 
-The current source adds read-only `pocketctl memory scopes [--json]` discovery and installation UUID and sync-command copy actions under Web **Code Graph → Sync repository and usage**. These additions require an updated CLI or Web client and are not included in the v0.5.13 release. Code Graph defaults to enabled in the updated service configuration; uploads still require account authorization and an explicit sync command.
-
-The current source also adds `pocketctl memory sync-repo --retry-failed` to explicitly rebuild a failed snapshot using verified retained source. It requires the matching updated CLI and Memory service; incomplete or unauthorized sources are rejected, and previous failure records are retained. This command is not included in the v0.5.13 release.
+Local agents can query authorized knowledge through Memory MCP. Code Graph uploads require explicit authorization and a sync command. Use `pocketctl memory scopes` to inspect access and `--retry-failed` with a compatible Memory service to rebuild a failed snapshot. [Configure and verify Memory MCP](https://www.pocketctl.me/docs.html#memory-mcp)
 
 Unconfirmed candidates expire after 14 days. Configurable retention workers can
 reclaim old Feed and source bodies and migration details while preserving replay
@@ -167,7 +164,7 @@ policies in their Memory deployment.
 
 Memory retention and session lifecycle maintenance are scheduled daily at 03:00 Asia/Shanghai. Each user receives one summary for the maintenance run; ingestion and extraction continue on their normal schedules. This behavior requires the matching Relay, Memory, and client updates.
 
-**Teams** support members, shared tasks and sessions, and agents explicitly contributed by members. Multi-agent coordination and shared Memory require separate enablement; joining a Team does not automatically share private sessions or grant knowledge access.
+**Teams** support members, shared tasks and sessions, and agents explicitly contributed by members. Multi-agent coordination and shared Memory require separate enablement; joining a Team does not automatically share private sessions or grant knowledge access. Teams with task delivery enabled can assign work from a group post to member-authorized agents and review deliveries from the original post.
 
 Availability depends on service configuration and account access. For self-hosting, `TEAM_COLLABORATION`, `TEAM_AUTORUN`, and `TEAM_MEMORY_BRIDGE` default to off. See [experimental features](docs/experimental-features.md).
 
