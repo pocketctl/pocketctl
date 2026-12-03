@@ -21,6 +21,10 @@ type CodexDispatchHandoff struct {
 }
 
 type CodexDispatchInput struct {
+	GuardTUIEpoch bool      `json:"guard_tui_epoch,omitempty"`
+	TUIEpoch      string    `json:"tui_epoch,omitempty"`
+	TUI           bool      `json:"tui,omitempty"`
+	TUIItem       string    `json:"tui_item,omitempty"`
 	Session       string    `json:"session"`
 	NativeTurn    string    `json:"native_turn"`
 	RequestID     string    `json:"request_id"`

@@ -467,7 +467,7 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 			return fmt.Errorf("Codex turn/steer: %w", err)
 		}
 		if result.TurnID == turnID {
-			b.emitAcceptedCodexInput(ctx, sessionID, turnID, content, true)
+			b.emitAcceptedCodexInput(ctx, sessionID, turnID, content, true, nil)
 		}
 		// Steering binds to the running turn — never a new turn.
 		if b.sm != nil && b.sm.turnEnabled() {
@@ -613,6 +613,8 @@ func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, 
 		return false, err
 	}
 	defer releaseGeneration()
+	writer, unwatch := b.watchTUIOverlap(threadID)
+	defer unwatch()
 	err = call(ctx, turnMethod, params, &response)
 	busy := turnMethod == idleTurnMethod && codexIdleTurnRejected(err)
 	if busy && (correlation.InputMode == protocol.InputModeNewTurn || correlation.RequireContext) {
@@ -640,7 +642,7 @@ func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, 
 	if response.Turn.ID != "" {
 		b.coord.setActiveTurn(threadID, response.Turn.ID)
 		b.reserveNativeTurn(threadID, response.Turn.ID)
-		b.emitAcceptedCodexInput(ctx, threadID, response.Turn.ID, content, false)
+		b.emitAcceptedCodexInput(ctx, threadID, response.Turn.ID, content, false, writer)
 	}
 	finishMemoryDispatch(true)
 	return evidenceSent, nil
@@ -649,7 +651,7 @@ func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, 
 // A native ACK authenticates this input only. Shared runtimes require the
 // full terminal inventory before any output can be certified. A steer adds
 // another input to the turn, so no individual input can prove the final.
-func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, threadID, nativeTurn, content string, steer bool) {
+func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, threadID, nativeTurn, content string, steer bool, writer *codexTUIDaemonWrite) {
 	correlation := userMessageCorrelationFrom(ctx)
 	if correlation.MsgID == "" || b.sm == nil {
 		return
@@ -672,6 +674,16 @@ func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, thre
 				causalRoot = nativeTurn
 			}
 			b.coord.rememberDialogueInputLocked(input, nativeTurn, turnID, content)
+			if writer != nil {
+				key := codexDialogueKey{threadID, nativeTurn}
+				if in, ok := b.coord.dialogueInputs[key]; ok && !in.guardTUIEpoch {
+					in.guardTUIEpoch, in.tuiEpoch = true, writer.epoch
+					b.coord.dialogueInputs[key] = in
+				}
+			}
+			if flight := b.coord.tuiRequests[threadID]; flight != nil && flight.generation == b.generation || writer != nil && writer.uncertain {
+				b.coord.fenceTUIInputsLocked(threadID, nativeTurn)
+			}
 		}
 		if err := b.coord.persistDialogueLocked(); err != nil {
 			slog.Warn("Codex accepted dispatch handoff unavailable", "session_id", threadID, "error", err)
@@ -696,6 +708,9 @@ func (b *CodexAppServerBackend) fenceDialogueSteer(thread, nativeTurn string) er
 	c := b.coord
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if flight := c.tuiRequests[thread]; flight != nil && flight.generation == b.generation {
+		flight.ambiguous = true
+	}
 	key := codexDialogueKey{thread, nativeTurn}
 	in, ok := c.dialogueInputs[key]
 	if !ok || in.generation != b.generation || c.runtime == nil || c.runtime.Client != b.client {

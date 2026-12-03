@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import {test,expect} from 'vitest'
 import {assertReplayCompatible} from '../materialization/replay-compatibility.js'
 
@@ -59,4 +60,21 @@ test('resync keeps the first observation path and its diagnostic',()=>{
  const malformed={...saved,memory_source:{...saved.memory_source,source_gap_reason:'invalid diagnostic'}}
  expect(()=>assertReplayCompatible(malformed,replay,'codex')).toThrow('replay_provenance_conflict')
  expect(()=>assertReplayCompatible(saved,{...replay,memory_source:{...replay.memory_source,sequence:'2'}},'codex')).toThrow('replay_provenance_conflict')
+})
+
+test('only an exact historical replay may omit live managed TUI correlation',()=>{
+ const digest=(...v:string[])=>createHash('sha256').update(v.join('\0')).digest('hex')
+ const request='codex-tui:'+digest('s','native-turn','msg'), id='input:'+digest('s',request,'msg')
+ const row={type:'user_text',session_id:'s',turn_id:'t',source_turn_id:'native-turn',event_id:'e',part_id:'part',text:'original'}
+ const ack={...observed,event_id:id,invocation_id:id,source_role:'user',source_path:'managed_dispatch',
+   accepted_input_event_id:id,skill_state:'non_skill',lineage_complete:true}
+ const saved={...row,msg_id:'msg',request_id:request,memory_source:ack}
+ const replay={...row,resync:true,memory_source:{...observed,source_role:'user',source_path:'historical_resync',source_gap_reason:'historical_replay'}}
+ expect(()=>assertReplayCompatible(saved,replay,'codex')).not.toThrow()
+ for(const altered of [{text:'other'},{msg_id:'new'},{event_id:'other'},{part_id:'other'},{source_turn_id:'another-turn'},{resync:false},
+   {memory_source:{...replay.memory_source,producer:'claude'}},{memory_source:{...replay.memory_source,skill_state:'non_skill'}}]){
+   expect(()=>assertReplayCompatible(saved,{...replay,...altered},'codex')).toThrow()
+ }
+ expect(()=>assertReplayCompatible({...saved,request_id:'unrelated'},replay,'codex')).toThrow()
+ expect(()=>assertReplayCompatible(replay,saved,'codex')).toThrow()
 })

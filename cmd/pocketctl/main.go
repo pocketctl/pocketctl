@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -87,6 +88,9 @@ func main() {
 		args := codexLauncherArgs(os.Args[0], os.Args[1:])
 		if err := agentcontrol.NewCodexLauncher().Run(context.Background(), args, ""); err != nil {
 			if exitErr, ok := err.(*exec.ExitError); ok {
+				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+					os.Exit(128 + int(status.Signal()))
+				}
 				os.Exit(exitErr.ExitCode())
 			}
 			fmt.Fprintln(os.Stderr, "pocketctl: cannot start Codex:", err)

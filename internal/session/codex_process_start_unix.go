@@ -84,6 +84,7 @@ func stopPersistedCodexAppServer(state *daemon.CodexAppServerState) error {
 	}
 	if state.Endpoint != "" {
 		_ = os.Remove(state.Endpoint)
+		_ = os.Remove(state.Endpoint + ".tui-epoch")
 	}
 	return nil
 }
@@ -174,6 +175,7 @@ func startCodexAppServerWithIdentity(ctx context.Context, binary string, generat
 				}
 			}
 			_ = os.Remove(socketPath)
+			_ = os.Remove(socketPath + ".tui-epoch")
 		})
 		return stopErr
 	}

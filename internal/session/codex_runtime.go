@@ -3,11 +3,13 @@ package session
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
+	"github.com/pocketctl/pocketctl/internal/codexapp"
 	"github.com/pocketctl/pocketctl/internal/daemon"
 )
 
@@ -390,7 +393,15 @@ func (p *CodexRuntimeProvider) registerTerminalLease(ctx context.Context, req ag
 		return agentcontrol.AcquireResult{}, err
 	}
 	leaseID := fmt.Sprintf("codex-%d-%s", req.ClientPID, req.Payload.OperationID)
-	if err := p.sm.leases.Register(agentcontrol.Lease{ID: leaseID, Agent: agentcontrol.AgentCodex, SessionID: req.Payload.SessionID, PID: req.ClientPID, Generation: snapshot.Generation}); err != nil {
+	bridge := req.Payload.TUIBridge && (runtime.GOOS == "darwin" || runtime.GOOS == "linux")
+	lease := agentcontrol.Lease{
+		ID: leaseID, Agent: agentcontrol.AgentCodex, SessionID: req.Payload.SessionID,
+		PID: req.ClientPID, Generation: snapshot.Generation, TUIBridge: bridge,
+	}
+	if bridge {
+		lease.TUIBinary = snapshot.Binary
+	}
+	if err := p.sm.leases.Register(lease); err != nil {
 		return agentcontrol.AcquireResult{}, runtimeProtocolError(err)
 	}
 	if err := coord.persistLocked(); err != nil {
@@ -400,7 +411,7 @@ func (p *CodexRuntimeProvider) registerTerminalLease(ctx context.Context, req ag
 	slog.Info("managed Codex terminal acquired", "home", coord.codexHomeID, "generation", snapshot.Generation, "version", snapshot.Version, "intent", req.Payload.Intent, "operation", req.Payload.OperationID)
 	return agentcontrol.AcquireResult{
 		Mode: string(agentcontrol.LaunchManaged), RemoteURI: snapshot.RemoteURI,
-		RealBinary: snapshot.Binary, LeaseID: leaseID, Generation: snapshot.Generation,
+		TUIBridge: bridge, RealBinary: snapshot.Binary, LeaseID: leaseID, Generation: snapshot.Generation,
 		ResolvedSessionID: req.Payload.SessionID,
 	}, nil
 }
@@ -416,7 +427,14 @@ func (p *CodexRuntimeProvider) BindLease(_ context.Context, req agentcontrol.Lea
 }
 
 func (p *CodexRuntimeProvider) Release(_ context.Context, req agentcontrol.ReleaseRequest) error {
-	coord := p.coordinatorForLease(req.Payload.LeaseID)
+	lease, ok := p.sm.leases.Snapshot()[req.Payload.LeaseID]
+	if !ok {
+		return nil
+	}
+	if lease.TUIBridge && lease.PID != req.ClientPID {
+		return fmt.Errorf("Codex TUI lease belongs to another launcher")
+	}
+	coord := p.coordinatorForGeneration(lease.Generation)
 	p.sm.leases.Release(req.Payload.LeaseID)
 	if coord != nil {
 		return coord.persist()
@@ -502,4 +520,47 @@ func (sm *SessionManager) ShutdownCodex() error {
 		return nil
 	}
 	return provider.shutdownAll()
+}
+
+// BeginTUIObservation resolves the coordinator from the persisted launcher
+// lease. The bridge lives in the launcher, so a daemon restart never interrupts
+// its native websocket or transfers outstanding requests to the new daemon.
+func (p *CodexRuntimeProvider) BeginTUIObservation(sender int, request agentcontrol.TUIObservation) (func(json.RawMessage), error) {
+	lease, ok := p.sm.leases.VerifiedTUILauncherLease(request.LeaseID, sender, request.Generation)
+	if !ok {
+		return nil, fmt.Errorf("unverified Codex TUI lease")
+	}
+	c := p.coordinatorForGeneration(lease.Generation)
+	if c == nil {
+		return nil, fmt.Errorf("missing Codex TUI runtime")
+	}
+	c.mu.Lock()
+	if c.shuttingDown || c.runtime == nil || c.generation != lease.Generation {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("inactive Codex TUI runtime")
+	}
+	remote := c.runtime.RemoteURI
+	c.mu.Unlock()
+	if request.URI == "" || agentcontrol.TUIBridgeURI(remote, lease.ID) != request.URI {
+		return nil, fmt.Errorf("unverified Codex TUI endpoint")
+	}
+	if err := agentcontrol.ValidateTUISender(sender, request, lease.TUIBinary); err != nil {
+		return nil, err
+	}
+	if _, ok := p.sm.leases.VerifiedTUILauncherLease(request.LeaseID, sender, request.Generation); !ok {
+		return nil, fmt.Errorf("Codex TUI launcher lease changed")
+	}
+	if request.Method == codexapp.TUIObservationLost {
+		return c.invalidateTUIObservation(lease.Generation), nil
+	}
+	var target struct {
+		ThreadID string `json:"threadId"`
+	}
+	if json.Unmarshal(request.Params, &target) != nil || target.ThreadID == "" {
+		return nil, fmt.Errorf("missing Codex TUI thread")
+	}
+	if !filepath.IsAbs(request.ThreadCWD) || (lease.SessionID != "" && lease.SessionID != target.ThreadID) || c.isCodexObserverOrSubagent(target.ThreadID) {
+		return c.fenceUntrustedTUIRequest(lease.Generation, request.Method, request.Params), nil
+	}
+	return c.beginTUIRequest(lease.Generation, request.Method, request.Params, request.ThreadCWD), nil
 }

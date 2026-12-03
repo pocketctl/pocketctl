@@ -58,7 +58,7 @@ codex resume <thread-id> --remote unix:///private/path/pocketctl-codex.sock
 
 ### 复制退出提示中的重连命令
 
-Codex 退出终端时打印的 `--remote unix:///.../app-<home-hash>-<generation>.sock` 是某次 app-server 实例的地址。实例重建后，旧地址可能不存在；`No such file or directory` 本身不能证明会话数据丢失。
+Codex 退出终端时打印的 `--remote unix:///...` 可能指向某次启动的 launcher socket，也可能指向 `app-<home-hash>-<generation>.sock`。这些地址都依赖当时的本地进程。实例重建后，旧地址可能不存在；`No such file or directory` 本身不能证明会话数据丢失。
 
 当 `codex` 经过 Pocketctl launcher 时，以下两种复制命令会按当前 `CODEX_HOME` 重新 Acquire daemon 管理的 runtime，再调用官方 Codex：
 
@@ -107,15 +107,15 @@ codex --native resume <thread-id>
 ## 实现原理
 
 ```text
-Official Codex TUI ── --remote ──┐
-                                 ├── one app-server per configured CODEX_HOME
-Pocketctl daemon client ─────────┘                │
+Official Codex TUI ── launcher socket ──┐
+                                        ├── one app-server per configured CODEX_HOME
+Pocketctl daemon client ────────────────┘                │
                                                   └── Codex thread / turn / item authority
 
 Pocketctl daemon ── authenticated Relay ── Web / iOS
 ```
 
-Pocketctl 0.144.1 实机 spike 验证了同一 app-server 上的两个已初始化连接可以观察同一 thread 的待处理请求；Web/iOS 通过 daemon 回答后，app-server 向官方 TUI 发送 `serverRequest/resolved`，原生审批界面随即关闭。daemon 重连并恢复 thread 后，app-server 会重新投递仍待处理的请求。因此首版采用“官方 TUI 与 daemon 各自连接同一 app-server”，不在中间代理或重写官方 TUI 的 JSON-RPC。
+Pocketctl 0.144.1 实机 spike 验证了同一 app-server 上的两个已初始化连接可以观察同一 thread 的待处理请求；Web/iOS 通过 daemon 回答后，app-server 向官方 TUI 发送 `serverRequest/resolved`，原生审批界面随即关闭。daemon 重连并恢复 thread 后，app-server 会重新投递仍待处理的请求。受管 TUI 与 daemon 各有一条连接通往同一个 app-server。在启用终端输入见证的主机上，launcher 转发 TUI 连接，并将经过身份校验的原生请求与回执关联起来。
 
 app-server 是交互结果的最终权威来源。Pocketctl 在本地也做 first-writer-wins 原子收敛，避免同一 daemon 上的多个远端客户端重复写入；跨连接最终以 app-server 接受的第一个响应为准。
 
@@ -227,3 +227,42 @@ make test-codex-managed-release
 官方 CLI smoke 使用 `npm install --global @openai/codex` 安装当前版本，检查最低版本、schema、Unix app-server initialize/second-client 和 runtime acquire。该 smoke 不发起模型 turn，不需要消耗模型调用。
 
 逐项需求、自动化映射与真实环境步骤见 [Codex Managed Terminal Control 测试用例](codex-managed-terminal-test-cases.md)。
+
+## 终端输入如何进入 Memory
+
+在支持的 macOS 和 Linux 主机上，受管 launcher 为新启动或重新连接的 Codex TUI 建立本地 Unix socket。用户仍在原生终端中输入。launcher 将请求发送给同一个 app-server，并将可核验的提交和接收回执传给 daemon。运行中的旧终端可继续使用原连接，下次受管重连后使用新的入口。
+
+对受支持的普通文本输入，可以沿同一会话核对原生消息 ID、Codex 确认的回合 ID，以及 Relay 用户事件中的 `memory_source.accepted_input_event_id`。发布端保留原有的原生消息事件。异常断连时仅凭发送动作无法确认结果，转发层不会代用户再次提交。原生客户端直接连接 app-server 或 daemon 无法验证提交时，对话仍可按观察事件上报。
+
+前台终端的 Ctrl-C 由 Codex 处理。自动化程序只向 launcher PID 发送 SIGINT 时，子进程收不到这个信号。如需结束该受管启动，可向 launcher 发送 SIGTERM。
+
+用户输入与最终回答分别验收。回答还需要已完成回合的完整原生记录、唯一的输入关联和符合 Memory 策略的操作历史。追加指令、混合输入、Skill 与证据不全的操作，均按原有来源规则判断。知识提取可能正常得出零候选，后续 Context 检索与交付有各自的回执。
+
+可在安装了 Codex 的 macOS 或 Linux 开发机上复测原生回车。测试使用临时账户目录、隔离的 app-server 与本机模拟模型服务，在真实终端里连续提交两轮普通文本，逐轮检查一次前台模型调用、一条已确认的用户事件和最终回答凭据。
+
+```sh
+POCKETCTL_CODEX_TUI_SMOKE_BINARY=/absolute/path/to/real/codex \
+  go test -v ./internal/session -run '^TestInstalledCodexTUIEnterMemoryProof$' -count=1
+```
+
+路径填写原生 Codex 安装入口。macOS 与 Linux 均已验证 Codex 0.173.0。遇到无法识别的客户端设置或内置工具声明时，该输入仅作观察记录。
+
+### 复核已有的来源缺口
+
+同一回合可能包含多条输入。按安装、原始会话、回合、编译代次及来源身份固定核查范围，保留原始回执、正文哈希和现有保留期。匹配到终端历史只能说明观察到该输入。只有对应的权威原生凭据已进入正式来源链，复查才可能得到可信成员。
+
+在 Memory 工作目录、已配置该实例的数据库和归档读取环境下，先运行只读检查：
+
+```sh
+npm run dialogue:review -- plan "$INSTALLATION" "$SESSION" "$TURN" "$GENERATION"
+```
+
+- `excluded` 表示现有证据或策略仍不满足准入条件。保留当前结果。
+- `no_current_gap` 表示该代次已不符合复查条件，例如来源已删除、策略已关闭或已有更新代次。先核对当前状态。
+- `verified` 返回成员摘要和准入、排除数量。核实原始来源、授权范围和本次修复权限后，可对该代次执行下一条命令，将只读检查返回的 `members` 原样传入。
+
+```sh
+npm run dialogue:review -- apply "$INSTALLATION" "$SESSION" "$TURN" "$GENERATION" "$MEMBERS"
+```
+
+若返回 `source_changed`，须重新从只读检查开始。返回 `queued` 后，按新代次核对编译及后续处理回执；原有缺口回执保留。用户重新确认某项历史事实时，以本次陈述的身份建立来源。

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -94,7 +95,10 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, l.AcquireTimeout)
 	result, err := acquire(requestCtx, AcquirePayload{
-		GenerationHint: plan.GenerationHint, CWD: plan.CWD, Intent: plan.Intent, SessionID: plan.SessionID, OperationID: newOperationID(), CodexHomeID: codexHomeID,
+		GenerationHint: plan.GenerationHint,
+		TUIBridge:      runtime.GOOS == "linux" || runtime.GOOS == "darwin",
+		CWD:            plan.CWD, Intent: plan.Intent, SessionID: plan.SessionID,
+		OperationID: newOperationID(), CodexHomeID: codexHomeID,
 	})
 	cancel()
 	if err != nil || result.Mode != string(LaunchManaged) {
@@ -157,7 +161,11 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 			return bind(bindCtx, LeaseBindPayload{LeaseID: result.LeaseID, PID: pid})
 		}
 	}
-	err = l.Execute(spec)
+	if result.TUIBridge {
+		err = l.runBridgedTUI(result, plan, spec)
+	} else {
+		err = l.Execute(spec)
+	}
 	if result.LeaseID != "" {
 		release := l.Release
 		if release == nil {

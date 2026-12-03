@@ -11,6 +11,8 @@ import (
 )
 
 var pocketctlCodexSocketName = regexp.MustCompile(`^app-([0-9a-f]{12})-([0-9]+)\.sock$`)
+var pocketctlTUISocketName = regexp.MustCompile(`^t([0-9a-f]{12})([0-9]+)[A-Za-z0-9_-]{9}$`)
+var legacyPocketctlTUISocketName = regexp.MustCompile(`^t[A-Za-z0-9_-]{9}$`)
 var legacyPocketctlCodexSocketName = regexp.MustCompile(`^app-[0-9]+\.sock$`)
 
 // Copied upstream reconnect commands contain a generation-specific URI. Only
@@ -83,7 +85,10 @@ func planCodexReconnect(args []string, cwd string, env []string) (CodexLaunchPla
 	name := filepath.Base(path)
 	match := pocketctlCodexSocketName.FindStringSubmatch(name)
 	if match == nil {
-		if legacyPocketctlCodexSocketName.MatchString(name) {
+		match = pocketctlTUISocketName.FindStringSubmatch(name)
+	}
+	if match == nil {
+		if legacyPocketctlCodexSocketName.MatchString(name) || legacyPocketctlTUISocketName.MatchString(name) {
 			return CodexLaunchPlan{}, true, fmt.Errorf("PocketCtl reconnect address has no account identity; use the original CODEX_HOME and run codex resume <session-id> instead")
 		}
 		return CodexLaunchPlan{}, false, nil

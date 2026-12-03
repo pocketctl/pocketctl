@@ -30,13 +30,15 @@ func TestCodexReconnectPreservesTargetAndArguments(t *testing.T) {
 	old := reconnectURI(t, env)
 	for _, args := range [][]string{
 		{"--remote", old, "resume", "thread-2", "--cd", "/repo with spaces"},
+		{"--remote", TUIBridgeURI(old, "old-lease"), "resume", "thread-2", "--cd", "/repo with spaces"},
+		{"--remote", TUIBridgeURI(old, "old-lease"), "agents"},
 		{"resume", "thread-2", "--remote=" + old, "--cd", "/repo with spaces"},
 		{"resume", "thread-2", "--remote", old, "--", "--remote=prompt text"},
 		{"--remote=" + old, "agents"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			plan, handled, err := planCodexReconnect(args, t.TempDir(), env)
-			if err != nil || !handled || plan.Mode != LaunchManaged {
+			if err != nil || !handled || plan.Mode != LaunchManaged || plan.GenerationHint != 2 {
 				t.Fatalf("plan=%+v handled=%v err=%v", plan, handled, err)
 			}
 			want := []string{"resume", "thread-2", "--cd", "/repo with spaces", "--remote", "unix:///new.sock"}

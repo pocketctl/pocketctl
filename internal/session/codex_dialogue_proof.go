@@ -30,6 +30,10 @@ type codexDialogueInput struct {
 	terminalAt                       time.Time
 	certificateID                    string
 	durableCertificate               bool
+	guardTUIEpoch                    bool
+	tuiEpoch                         string // durable observation continuity at request time
+	tuiItem                          string // exact native record carrying the TUI ACK
+	tuiInput                         bool   // only the authenticated live TUI connection can bind a native item
 }
 
 // Decode only metadata and the two dialogue messages. Tool output and file diffs
@@ -222,12 +226,13 @@ func (c *codexCoordinator) completedDialogueReceiptAt(generation uint64, thread 
 	}
 	var unconfirmed string
 	if !historical && c.sm != nil {
+		c.waitTUIRequest(generation, thread)
 		unconfirmed = c.sm.waitMemoryCodexDispatch(thread)
 	}
 	key := codexDialogueKey{thread: thread, turn: params.Turn.ID}
 	c.mu.Lock()
 	in, ok := c.dialogueInputs[key]
-	if !ok || in.seen || historical && !in.restored || in.generation != generation || c.generation != generation || c.runtime == nil {
+	if !ok || in.seen || historical && !in.restored && !in.tuiInput || in.generation != generation || c.generation != generation || c.runtime == nil {
 		c.mu.Unlock()
 		return nil, time.Time{}
 	}
@@ -240,6 +245,9 @@ func (c *codexCoordinator) completedDialogueReceiptAt(generation uint64, thread 
 	}
 	client := c.runtime.Client
 	c.mu.Unlock()
+	if in.tuiInput && (c.classifyAdmission(thread) != codexAdmissionUserThread || c.isCodexObserverOrSubagent(thread)) {
+		return nil, time.Time{}
+	}
 	if in.restored && !c.recoveredDialogueThread(thread) {
 		return nil, time.Time{}
 	}
@@ -270,7 +278,8 @@ func (c *codexCoordinator) completedDialogueReceiptAt(generation uint64, thread 
 	}
 	in = latest
 	// A steer may have entered the native writer while we read its inventory.
-	if in.uncertain {
+	if in.uncertain || !c.tuiEpochCurrentLocked(in) {
+		in.uncertain = true
 		proof, reason = nil, "dispatch_unconfirmed"
 	} else if in.ambiguous {
 		proof, reason = nil, "codex_input_unconfirmed"

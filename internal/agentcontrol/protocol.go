@@ -24,6 +24,7 @@ const (
 
 	MethodRuntimeAcquire   = "agent.runtime.acquire"
 	MethodRuntimeLeaseBind = "agent.runtime.lease_bind"
+	MethodTUIRequest       = "agent.codex.tui_request"
 	MethodRuntimeStatus    = "agent.runtime.status"
 	MethodRuntimeRelease   = "agent.runtime.release"
 )
@@ -80,9 +81,11 @@ type AcquirePayload struct {
 	Fork           bool   `json:"fork,omitempty"`
 	OperationID    string `json:"operation_id"`
 	CodexHomeID    string `json:"codex_home_id,omitempty"`
+	TUIBridge      bool   `json:"tui_bridge,omitempty"`
 }
 
 type AcquireResult struct {
+	TUIBridge         bool   `json:"tui_bridge,omitempty"`
 	Mode              string `json:"mode"`
 	RemoteURI         string `json:"remote_uri,omitempty"`
 	BaseURL           string `json:"base_url,omitempty"`
@@ -161,7 +164,7 @@ func ValidateRequest(req Request) error {
 		return invalid("request id is required and must be at most %d bytes", maxIDLength)
 	}
 	switch req.Method {
-	case MethodAdopt, MethodAdoptStatus, MethodAdoptCancel:
+	case MethodAdopt, MethodAdoptStatus, MethodAdoptCancel, MethodTUIRequest:
 		if req.Agent != AgentCodex {
 			return invalid("session adoption requires Codex CLI")
 		}

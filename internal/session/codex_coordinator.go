@@ -24,6 +24,11 @@ import (
 )
 
 type codexAppServerRuntime struct {
+	tuiRecent            [][32]byte
+	tuiNext              int
+	tuiOpaqueWrites      int                               // opaque native messages currently crossing a verified bridge
+	tuiDaemonWrites      map[*codexTUIDaemonWrite]struct{} // correlated daemon starts awaiting native ACK
+	tuiInputs            map[[32]byte]struct{}             // client identities acknowledged during this runtime, guarded by coordinator.mu
 	PID                  int
 	ProcessStartIdentity string
 	ProcessExecutable    string
@@ -68,6 +73,7 @@ type codexCoordinator struct {
 	titleMu          sync.Mutex
 	titleTurns       map[string]codexTitleTurn
 	dialogueInputs   map[codexDialogueKey]codexDialogueInput // protected by mu
+	tuiRequests      map[string]*codexTUIFlight              // protected by mu
 	sm               *SessionManager
 
 	teamProject         bool
@@ -1067,6 +1073,10 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 			return
 		}
 	}
+	// Wait for the submit ACK before serializing projection for other threads.
+	if message.Method == "item/completed" {
+		c.waitTUIRequest(projector.generation, id)
+	}
 	// A cold rollout can be large. Resolve usage before serializing the live
 	// and historical publishers so another thread can keep hydrating.
 	isUsage := message.Method == "thread/tokenUsage/updated"
@@ -1097,6 +1107,7 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 		e := &events[i]
 		if e.Type == "user_text" && message.Method == "item/completed" {
 			e.LocalSubmitID = adapter.CodexTUISubmitID(c.codexHome, e.SessionID, e.Text, received)
+			c.attachTUIInput(projector.generation, message.Params, e)
 		}
 	}
 	if dialogueProof != nil {
@@ -1193,6 +1204,9 @@ func (c *codexCoordinator) projectHistorical(projector *codexProjection, message
 	if !c.admissionGenerationCurrent(projector.generation) || !c.admissionAllowed(id) {
 		return
 	}
+	if message.Method == "item/completed" || message.Method == "turn/completed" {
+		c.waitTUIRequest(projector.generation, id)
+	}
 	var proof *protocol.MemorySourceProvenance
 	var at time.Time
 	if message.Method == "turn/completed" {
@@ -1203,6 +1217,13 @@ func (c *codexCoordinator) projectHistorical(projector *codexProjection, message
 	}
 	c.projectionMu.Lock()
 	events := projector.ProjectHistorical(message)
+	if message.Method == "item/completed" {
+		for i := range events {
+			if events[i].Type == "user_text" {
+				c.attachTUIInput(projector.generation, message.Params, &events[i])
+			}
+		}
+	}
 	if proof != nil {
 		events = attachCodexDialogueTerminal(events, projector, message.Params, proof, at)
 	}

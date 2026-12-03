@@ -459,11 +459,21 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 	if c.Generation != b.Generation || a.Generation == b.Generation || a.RemoteURI == b.RemoteURI {
 		t.Fatalf("wrong routing A=%+v B=%+v C=%+v", a, b, c)
 	}
-	resume, err := p.Acquire(ctx, agentcontrol.AcquireRequest{Agent: agentcontrol.AgentCodex, ClientPID: os.Getpid(), Payload: agentcontrol.AcquirePayload{Intent: agentcontrol.IntentResume, SessionID: ida, OperationID: "resume-old", CWD: root}})
-	if err != nil || resume.Generation != a.Generation || resume.RemoteURI != a.RemoteURI {
+	resume, err := p.Acquire(ctx, agentcontrol.AcquireRequest{
+		Agent: agentcontrol.AgentCodex, ClientPID: os.Getpid(),
+		Payload: agentcontrol.AcquirePayload{
+			Intent: agentcontrol.IntentResume, SessionID: ida, OperationID: "resume-old",
+			CWD: root, TUIBridge: true,
+		},
+	})
+	if err != nil || resume.Generation != a.Generation || resume.RemoteURI != a.RemoteURI || !resume.TUIBridge {
 		t.Fatalf("resume old thread: %+v %v", resume, err)
 	}
-	if err := p.Release(ctx, agentcontrol.ReleaseRequest{Payload: agentcontrol.ReleasePayload{LeaseID: resume.LeaseID}}); err != nil {
+	lease, ok := sm.leases.VerifiedTUILauncherLease(resume.LeaseID, os.Getpid(), a.Generation)
+	if !ok || lease.TUIBinary == "" || lease.TUIBinary != resume.RealBinary {
+		t.Fatal("old-generation bridge lease lost the selected Codex executable")
+	}
+	if err := p.Release(ctx, agentcontrol.ReleaseRequest{ClientPID: os.Getpid(), Payload: agentcontrol.ReleasePayload{LeaseID: resume.LeaseID}}); err != nil {
 		t.Fatal(err)
 	}
 

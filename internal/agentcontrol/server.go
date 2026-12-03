@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"time"
 
+	"github.com/pocketctl/pocketctl/internal/codexapp"
 	"github.com/pocketctl/pocketctl/internal/platform"
 )
 
@@ -134,6 +136,18 @@ func (s *Server) handle(conn net.Conn) {
 	if err := ValidateRequest(req); err != nil {
 		resp.Error = asProtocolError(err)
 		s.writeResponse(conn, resp)
+		return
+	}
+	if req.Agent == AgentCodex && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && (req.Method == MethodRuntimeAcquire || req.Method == MethodRuntimeRelease) {
+		peer, err := codexapp.PeerPID(conn)
+		if err != nil || peer != req.ClientPID {
+			resp.Error = protocolError(ErrInvalidRequest, "unverified Codex launcher process")
+			s.writeResponse(conn, resp)
+			return
+		}
+	}
+	if req.Method == MethodTUIRequest {
+		s.handleTUIRequest(conn, req)
 		return
 	}
 	// One request per connection. Losing the launcher must cancel its waiter,
