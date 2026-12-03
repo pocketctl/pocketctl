@@ -120,7 +120,7 @@ export async function initSessionLifecycleSchema(
       operation_id UUID PRIMARY KEY REFERENCES session_lifecycle_jobs(operation_id) ON DELETE CASCADE,
       user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       session_id VARCHAR(128) NOT NULL,
-      daemon_id VARCHAR(64) NOT NULL,
+      daemon_id VARCHAR(64),
       title_snapshot VARCHAR(512) NOT NULL,
       daemon_name_snapshot VARCHAR(255) NOT NULL,
       action TEXT NOT NULL CHECK (action IN ('archive','cool','resume','purge')),
@@ -134,6 +134,7 @@ export async function initSessionLifecycleSchema(
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE session_lifecycle_results ALTER COLUMN daemon_id DROP NOT NULL;
 
     ALTER TABLE session_lifecycle_results ADD COLUMN IF NOT EXISTS notification_id UUID;
     ALTER TABLE session_lifecycle_results ADD COLUMN IF NOT EXISTS notification_revision BIGINT;

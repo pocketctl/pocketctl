@@ -53,8 +53,8 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
         await db.query('BEGIN')
         const row=(await db.query(`SELECT r.*,
           to_char(r.effective_purge_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS purge_time,
-          d.objects_completed_at,d.extensions_completed_at FROM session_lifecycle_deletions d
-          JOIN session_lifecycle_results r ON r.operation_id=d.operation_id WHERE r.action='purge' AND r.state='partial'
+          d.daemon_id AS deletion_daemon,d.objects_completed_at,d.extensions_completed_at FROM session_lifecycle_deletions d
+          JOIN session_lifecycle_results r ON r.operation_id=d.operation_id AND r.user_id=d.user_id AND r.session_id=d.session_id WHERE r.action='purge' AND r.state='partial'
             AND ((d.objects_completed_at IS NOT NULL AND r.stages->>'objects' IS DISTINCT FROM 'succeeded')
               OR (d.extensions_completed_at IS NOT NULL AND r.stages->>'memory' IS DISTINCT FROM 'succeeded')
               OR (d.objects_completed_at IS NOT NULL AND d.extensions_completed_at IS NOT NULL))
@@ -62,8 +62,12 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
         if(!row){await db.query('COMMIT');break}
         const stages={database:'succeeded',objects:row.objects_completed_at?'succeeded':'pending',memory:row.extensions_completed_at?'succeeded':'pending'} as const
         const state=row.objects_completed_at&&row.extensions_completed_at?'succeeded':'partial'
-        const visible=(await db.query(`SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2 AND EXISTS(
-          SELECT 1 FROM attention_notifications WHERE notification_id=$3 AND user_id=$2 AND expires_at>NOW())`,[row.daemon_id,row.user_id,row.notification_id])).rows[0]
+        const visible=(await db.query(`SELECT 1 WHERE
+          (EXISTS(SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2) OR ($1::varchar IS NULL AND $4::varchar IS NULL))
+          AND NOT EXISTS(SELECT 1 FROM sessions live WHERE live.session_id=$5
+            AND (live.user_id IS DISTINCT FROM $2 OR live.daemon_id IS DISTINCT FROM $1))
+          AND EXISTS(
+          SELECT 1 FROM attention_notifications WHERE notification_id=$3 AND user_id=$2 AND expires_at>NOW())`,[row.daemon_id,row.user_id,row.notification_id,row.deletion_daemon,row.session_id])).rows[0]
         if(visible){
           await notices.recordResultInTransaction(db,{operationId:row.operation_id,notificationId:row.notification_id??randomUUID(),userId:row.user_id,sessionId:row.session_id,
             daemonId:row.daemon_id,titleSnapshot:row.title_snapshot,daemonNameSnapshot:row.daemon_name_snapshot,action:'purge',state,
@@ -102,11 +106,17 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
     const runPage=async()=>{
       const inspectionStart=performance.now()
       if(!scanComplete){
-        const due=run.action==='purge'
-          ? "archived_at<NOW()-($2::int*interval '24 hours')"
-          : "(last_activity_at IS NULL OR last_activity_at<NOW()-($2::int*interval '24 hours'))"
-        const rows=(await pool.query(`SELECT id,session_id,user_id,activity_epoch FROM sessions WHERE id>$1 AND ${due}
-          ORDER BY id LIMIT $3`,[afterRowId,run.action==='purge'?config.purgeDays:config.archiveDays,config.batchSessions+1])).rows
+        const cutoff="NOW()-($2::int*interval '24 hours')"
+        const params=[afterRowId,config.archiveDays,config.batchSessions+1]
+        let due=`last_activity_at IS NULL OR last_activity_at<${cutoff}`
+        if(run.action==='purge'){
+          params[1]=config.purgeDays
+          params.push(config.archiveDays+config.purgeDays)
+          due=`archived_at<${cutoff} OR (daemon_id IS NULL AND user_id IS NOT NULL
+            AND (last_activity_at IS NULL OR last_activity_at<NOW()-($4::int*interval '24 hours')))`
+        }
+        const rows=(await pool.query(`SELECT id,session_id,user_id,activity_epoch FROM sessions
+          WHERE id>$1 AND (${due}) ORDER BY id LIMIT $3`,params)).rows
         let inspected=0
         for(const row of rows.slice(0,config.batchSessions)){
           if(stopped||Date.now()-start>=config.runBudgetMs)break

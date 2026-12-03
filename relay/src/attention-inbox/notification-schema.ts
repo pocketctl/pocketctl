@@ -31,7 +31,7 @@ export async function initAttentionNotificationSchema(
       user_id INT NOT NULL,
       operation_id UUID NOT NULL UNIQUE REFERENCES session_lifecycle_results(operation_id) ON DELETE CASCADE,
       session_id VARCHAR(128) NOT NULL,
-      daemon_id VARCHAR(64) NOT NULL,
+      daemon_id VARCHAR(64),
       title_snapshot VARCHAR(512) NOT NULL,
       daemon_name_snapshot VARCHAR(255) NOT NULL,
       action TEXT NOT NULL CHECK (action IN ('archive','cool','resume','purge')),
@@ -42,6 +42,7 @@ export async function initAttentionNotificationSchema(
       reason_code VARCHAR(64) NOT NULL,
       FOREIGN KEY(notification_id,user_id) REFERENCES attention_notifications(notification_id,user_id) ON DELETE CASCADE
     );
+    ALTER TABLE attention_notification_subjects ALTER COLUMN daemon_id DROP NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_notification_subjects_page
       ON attention_notification_subjects(notification_id,subject_id);
     CREATE INDEX IF NOT EXISTS idx_notification_subjects_scope

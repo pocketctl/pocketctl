@@ -60,7 +60,7 @@ function reasonLabel(subject: LifecycleNotificationSubject) {
       return t('attention.notification.reason.archive')
     case 'inactivity_60_days': return t('attention.notification.reason.legacy60')
     case 'inactivity_90_days': return t('attention.notification.reason.legacy90')
-    case 'external_cleanup_pending': case 'cloud_cleanup_completed': case 'database_purge_failed':
+    case 'external_cleanup_pending': case 'detached_session_expired': case 'cloud_cleanup_completed': case 'database_purge_failed':
       return t('attention.notification.reason.purge')
     case 'business_activity': return t('attention.notification.reason.resumed')
     case 'user_requested_zombie_cleanup': return t('attention.notification.reason.zombie')

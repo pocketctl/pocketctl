@@ -25,8 +25,8 @@ export async function sealPurge(db:pg.PoolClient,operation:LifecycleJob,scope:Ac
       AND content_state NOT IN ('deleting','deleted') RETURNING session_id`,
     [scope.sessionId,scope.userId,scope.daemonId,scope.activityEpoch])
   if(!state.rowCount)throw Error('purge scope changed before admission')
-  await db.query(`INSERT INTO session_lifecycle_purge_progress(operation_id,daemon_id,historical_ids,delete_options)
-    VALUES($1,$2,$3,$4::jsonb)`,[operation.operationId,scope.daemonId,scope.historicalIds,
+  await db.query(`INSERT INTO session_lifecycle_purge_progress(operation_id,daemon_id,historical_ids,delete_options,legacy_usage)
+    VALUES($1,$2,$3,$4::jsonb,CASE WHEN $2::varchar IS NULL THEN '{}'::jsonb END)`,[operation.operationId,scope.daemonId,scope.historicalIds,
       JSON.stringify({writeUsageFacts:!!options.writeUsageFacts,usageFactsAuthoritative:!!options.usageFactsAuthoritative,
         extensionMode:options.extensionMode??extensionModeFromEnv()})])
   await recordSessionUsageRevocation(db,scope.sessionId,scope.historicalIds,scope.userId,!!options.writeUsageFacts)

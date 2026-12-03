@@ -81,13 +81,22 @@ export function evaluateLifecycle(
   if (activity !== null) {
     const archive = activity + BigInt(config.archiveDays) * DAY_US
     result.activityAt = microsTimestamp(activity)
-    result.archiveAt = microsTimestamp(archive)
+    result.archiveAt = input.detachedComponent ? null : microsTimestamp(archive)
     let purge: bigint | null = null
     if (input.archiveReason && input.archivedAt) {
       const archived = timestampMicros(input.archivedAt)
       // Manual archives stay archived on new business activity. Give that
       // activity the full retention period as well.
       purge = (archived > activity ? archived : activity) + BigInt(config.purgeDays) * DAY_US
+    } else if (input.detachedComponent) {
+      purge = archive + BigInt(config.purgeDays) * DAY_US
+      // Partially archived components still owe every member its archive grace.
+      if (input.latestMemberArchiveAt) {
+        const grace = timestampMicros(input.latestMemberArchiveAt) + BigInt(config.purgeDays) * DAY_US
+        if (grace > purge) purge = grace
+      }
+    }
+    if (purge !== null) {
       if (input.historical && config.transitionDeadline) {
         const transition = timestampMicros(config.transitionDeadline)
         if (transition > purge) purge = transition
@@ -98,7 +107,7 @@ export function evaluateLifecycle(
       if (purge !== null && current > purge) {
         result.action = 'purge'
         result.dueAt = result.purgeAt
-      } else if (current > archive) {
+      } else if (!input.detachedComponent && current > archive) {
         if (!input.archiveReason) result.action = 'archive'
         else if (input.contentState === 'hot' || input.contentState === 'mixed') result.action = 'cool'
         if (result.action) result.dueAt = result.archiveAt

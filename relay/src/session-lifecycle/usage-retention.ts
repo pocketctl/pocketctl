@@ -65,14 +65,17 @@ export async function initSessionUsageRetentionSchema(db: Pick<pg.Pool,'query'>)
     CREATE TABLE IF NOT EXISTS session_usage_retention_totals (
       user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       session_id VARCHAR(64) NOT NULL,
-      daemon_id VARCHAR(64) NOT NULL,
+      daemon_id VARCHAR(64),
       agent_type VARCHAR(64) NOT NULL,
       total_tokens BIGINT NOT NULL, tok_input BIGINT NOT NULL, tok_output BIGINT NOT NULL,
       tok_cache_read BIGINT NOT NULL, tok_cache_create BIGINT NOT NULL,
       deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY(user_id,session_id)
     );
-    ALTER TABLE session_usage_retention_totals ADD COLUMN IF NOT EXISTS daily_from_facts boolean NOT NULL DEFAULT false;
+    ALTER TABLE session_usage_retention_totals
+      ALTER COLUMN daemon_id DROP NOT NULL,
+      ADD COLUMN IF NOT EXISTS detached_days JSONB,
+      ADD COLUMN IF NOT EXISTS daily_from_facts boolean NOT NULL DEFAULT false;
   `)
 }
 
@@ -318,6 +321,11 @@ export const retainedUsageDaysSQL=`(
   FROM session_usage_retention_daily r
   WHERE NOT r.staged OR EXISTS(SELECT 1 FROM session_usage_retention_totals t
     WHERE t.user_id=r.user_id AND t.session_id=r.session_id)
+  UNION ALL
+  SELECT t.user_id,t.session_id,t.daemon_id,t.agent_type,d.key::date,
+    (d.value->>0)::bigint,(d.value->>1)::bigint,(d.value->>2)::bigint,(d.value->>3)::bigint
+  FROM session_usage_retention_totals t CROSS JOIN LATERAL jsonb_each(t.detached_days) d
+  WHERE t.daemon_id IS NULL
   UNION ALL
   SELECT f.user_id,f.session_id,f.daemon_id,t.agent_type,f.usage_date,f.input,f.output,f.cache_read,f.cache_create
   FROM session_usage_retention_totals t JOIN token_usage_facts f

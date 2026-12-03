@@ -59,7 +59,6 @@ async function eventPage(db:pg.PoolClient,session:string,cursor:string,limit:num
 export async function legacyUsagePage(db:pg.PoolClient,job:LifecycleJob,daemon:string|null,
   progress:LegacyUsageProgress,limit:number,legacyRollups:boolean):Promise<boolean>{
   const op=job.operationId, owner=job.userId, session=job.sessionId
-  if(!daemon)return true
   const checkpoint=async()=>{
     await db.query('UPDATE session_lifecycle_purge_progress SET legacy_usage=$2 WHERE operation_id=$1',[op,progress])
     return false
@@ -78,6 +77,18 @@ export async function legacyUsagePage(db:pg.PoolClient,job:LifecycleJob,daemon:s
     progress.eventCursor=page.cursor??progress.eventCursor
     progress.captured=page.picked<limit
     return checkpoint()
+  }
+  if(daemon===null){
+    // Detached sessions contributed to account-wide live totals only. Publish
+    // their daily snapshot in one transaction before any event page drains.
+    await db.query(`INSERT INTO session_usage_retention_totals(user_id,session_id,daemon_id,agent_type,
+      total_tokens,tok_input,tok_output,tok_cache_read,tok_cache_create,detached_days)
+      SELECT user_id,session_id,NULL,$3,COALESCE(total_tokens,0),COALESCE(tok_input,0),COALESCE(tok_output,0),
+        COALESCE(tok_cache_read,0),COALESCE(tok_cache_create,0),
+        (SELECT jsonb_object_agg(date::text,jsonb_build_array(input,output,cache_read,cache_create))
+         FROM session_lifecycle_usage_days WHERE operation_id=$4)
+      FROM sessions WHERE session_id=$1 AND user_id=$2 ON CONFLICT DO NOTHING`,[session,owner,progress.agent,op])
+    return true
   }
   const {rows:[pending]}=await db.query(`SELECT date::text AS day,ARRAY[${colList}]::text[] AS counts,
     date>(now() AT TIME ZONE 'UTC')::date AS future,date=(now() AT TIME ZONE 'UTC')::date AS today FROM session_lifecycle_usage_days

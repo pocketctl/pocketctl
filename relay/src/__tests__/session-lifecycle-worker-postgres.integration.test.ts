@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import type pg from 'pg'
 import { writeFileSync } from 'node:fs'
-import { initDB } from '../db.js'
+import { getTokenSummary, initDB } from '../db.js'
 import { lifecycleTestPool } from './session-lifecycle-test-database.js'
 import { sessionLifecycleConfig } from '../session-lifecycle/config.js'
 import { createSessionLifecycleWorker } from '../session-lifecycle/worker.js'
@@ -11,6 +11,11 @@ import { LifecycleScanProgress } from '../session-lifecycle/scan-progress.js'
 import { LifecycleJobRepository } from '../session-lifecycle/repository.js'
 import * as eligibility from '../session-lifecycle/eligibility.js'
 import type { ArchiveStorage } from '../session-archive/storage.js'
+
+import { PurgePressure } from '../session-lifecycle/purge-pressure.js'
+import { runAcceptedPurge } from '../session-lifecycle/purge-slices.js'
+import { SessionLifecycleExecutor } from '../session-lifecycle/executor.js'
+import { AttentionNotificationRepository } from '../attention-inbox/notification-repository.js'
 
 const suite = process.env.RUN_SESSION_LIFECYCLE_POSTGRES === '1' ? describe : describe.skip
 suite('bounded lifecycle backlog scheduling and durable scan progress PostgreSQL', () => {
@@ -53,6 +58,81 @@ suite('bounded lifecycle backlog scheduling and durable scan progress PostgreSQL
     await instance.runOnce()
     return instance.report()
   }
+  async function detachedSession(id:string,days:number,owner:number|null=userId) {
+    await pool.query(`INSERT INTO sessions(session_id,user_id,status,created_at,last_activity_at,last_business_activity_at,activity_verified)
+      VALUES($1,$2,'exited',now()-$3::int*interval '1 day',NULL,NULL,false)`,[id,owner,days])
+  }
+  test('purge slot deletes expired detached data, preserves account usage and settles an owner-only receipt', async () => {
+    await detachedSession('detached-expired',12)
+    await detachedSession('detached-young',9)
+    await detachedSession('detached-no-owner',15,null)
+    await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at)
+      SELECT $1,'detached-expired','agent_text','{"usage":{"input_tokens":7,"output_tokens":3}}','completed',now()-interval '12 days'
+      FROM generate_series(1,101)`,[userId])
+    await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT max(id) FROM events)')
+    const before=await getTokenSummary(pool,userId)
+    expect(before.total).toBe(1010)
+    vi.spyOn(PurgePressure.prototype,'allows').mockReturnValue(true)
+    await pool.query("UPDATE session_lifecycle_daily_runs SET action='archive' WHERE action='purge'")
+    await pool.query("UPDATE session_lifecycle_purge_control SET paused=false,next_page_at='-infinity',foreground_busy_until='-infinity',admission_scope=NULL")
+    expect(await run()).toMatchObject({scheduledAction:'purge',executed:1})
+    const receipt=(await pool.query('SELECT * FROM session_lifecycle_results')).rows[0]
+    expect(receipt).toMatchObject({session_id:'detached-expired',daemon_id:null,reason_code:'detached_session_expired',state:'partial'})
+    const jobs=new LifecycleJobRepository(pool)
+    for(let i=0;i<60;i++){
+      const lease=await jobs.claimAcceptedPurge('drain',300_000)
+      if(!lease)break
+      await runAcceptedPurge(pool,lease)
+    }
+    expect((await pool.query('SELECT session_id FROM sessions ORDER BY 1')).rows.map(r=>r.session_id)).toEqual(['detached-no-owner','detached-young'])
+    expect((await pool.query("SELECT 1 FROM events WHERE session_id='detached-expired'")).rowCount).toBe(0)
+    expect(await getTokenSummary(pool,userId)).toEqual(before)
+    expect((await getTokenSummary(pool,userId,'scan-host')).total).toBe(0)
+    await run()
+    expect((await pool.query('SELECT state,stages FROM session_lifecycle_results')).rows[0]).toMatchObject({
+      state:'succeeded',stages:{database:'succeeded',objects:'succeeded',memory:'succeeded'}})
+    // Exercise published visibility independently of the provider-summary clock.
+    await pool.query('UPDATE attention_notifications SET published_at=NOW() WHERE notification_id=$1',[receipt.notification_id])
+    const notices=new AttentionNotificationRepository(pool,'scan-fixture-secret')
+    expect((await notices.get(userId,receipt.notification_id))?.subjects[0]).toMatchObject({sessionId:'detached-expired',state:'succeeded'})
+    expect(await notices.get(userId,receipt.notification_id,'scan-host')).toBeNull()
+    expect(await notices.get(userId+1,receipt.notification_id)).toBeNull()
+  })
+  test('latest activity and actual archive time protect the whole detached component',async()=>{
+    await detachedSession('detached-parent',15)
+    await detachedSession('detached-dependent',15)
+    await pool.query("UPDATE sessions SET parent_session_id='detached-parent' WHERE session_id='detached-dependent'")
+    const action=async()=>(await eligibility.inspectLifecycleEligibility(pool,'detached-parent',config)).prediction.action
+    expect(await action()).toBe('purge')
+    await pool.query("UPDATE sessions SET archived_at=now()-interval '2 days',archive_reason='manual' WHERE session_id='detached-dependent'")
+    expect(await action()).toBeNull()
+    await pool.query("UPDATE sessions SET archived_at=now()-interval '4 days' WHERE session_id='detached-dependent'")
+    expect(await action()).toBe('purge')
+    await pool.query("UPDATE sessions SET last_business_activity_at=now()-interval '6 days' WHERE session_id='detached-dependent'")
+    expect(await action()).toBeNull()
+  })
+  test('a bound child, conflicting event owner or rebind before admission protects the data',async()=>{
+    await detachedSession('detached-root',15)
+    await detachedSession('detached-child',15)
+    await pool.query("UPDATE sessions SET parent_session_id='detached-root',daemon_id='scan-host' WHERE session_id='detached-child'")
+    const inspect=()=>eligibility.inspectLifecycleEligibility(pool,'detached-root',config)
+    expect((await inspect()).prediction.blockedReasons).toContain('owner_unknown')
+    await pool.query("UPDATE sessions SET daemon_id=NULL WHERE session_id='detached-child'")
+    const other=(await pool.query("INSERT INTO users(email,password_hash) VALUES('detached-other@test.invalid','x') RETURNING id")).rows[0].id
+    await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at)
+      VALUES($1,'detached-child','agent_text','{}','completed',now()-interval '15 days')`,[other])
+    expect((await inspect()).prediction.blockedReasons).toContain('owner_unknown')
+    await pool.query("DELETE FROM events WHERE session_id='detached-child'")
+    const snapshot=await inspect()
+    expect(snapshot.prediction.action).toBe('purge')
+    const executor=new SessionLifecycleExecutor(pool,config,storage,'scan-fixture-secret')
+    await executor.jobs.enqueue({userId,sessionId:'detached-root',activityEpoch:snapshot.root!.epoch,action:'purge',policyVersion:config.policyVersion})
+    const lease=await executor.jobs.claim('rebind',300_000)
+    await pool.query("UPDATE sessions SET daemon_id='scan-host' WHERE session_id='detached-root'")
+    expect(await executor.execute(lease!)).toBe('cancelled')
+    expect((await pool.query('SELECT count(*)::int n FROM sessions')).rows[0].n).toBe(2)
+    expect((await pool.query('SELECT 1 FROM deleted_sessions')).rowCount).toBe(0)
+  })
   test('new worker processes resume the next page; only a completed sweep finishes its daily run', async () => {
     await seed(45)
     const first = await run(), second = await run(), last = await run()

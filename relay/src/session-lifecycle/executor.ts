@@ -54,6 +54,8 @@ export class SessionLifecycleExecutor {
       AND lease_token=$2 AND attempt=$3 AND lease_owner=$4 AND lease_until>clock_timestamp() FOR UPDATE`,[lease.operationId,lease.leaseToken,lease.attempt,lease.leaseOwner])).rows[0]
     if(!valid)throw new Superseded()
     const marker=(await db.query('SELECT cooling_operation_id FROM sessions WHERE session_id=$1',[lease.sessionId])).rows[0]?.cooling_operation_id
+    // Drain in-flight ingress before evaluating activity and ownership under the purge fences.
+    if(lease.action==='purge')await lockPurgeIngress(db,aliasSet)
     const current=await inspectLifecycleEligibility(db,lease.sessionId,this.config,{ownCoolingEpochs:marker===lease.operationId?new Map([[lease.sessionId,lease.activityEpoch]]):undefined,lockGrants:lease.action==='purge'})
     if(!current.root||current.root.user_id!==lease.userId||current.root.epoch!==lease.activityEpoch
       ||JSON.stringify(current.sessionIds)!==JSON.stringify(preliminary.sessionIds)
@@ -62,7 +64,7 @@ export class SessionLifecycleExecutor {
     if(current.prediction.blockedReasons.length)throw new Superseded()
     const action=current.prediction.action
     if(action!==lease.action&&!(lease.action==='archive'&&action==='cool'&&current.root.archive_reason==='inactivity'))throw new Superseded()
-    if((await db.query('SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2',[current.root.daemon_id,lease.userId])).rows.length!==1)throw new Superseded()
+    if(!(action==='purge' && current.root.daemon_id===null) && (await db.query('SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2',[current.root.daemon_id,lease.userId])).rows.length!==1)throw new Superseded()
     return current
   }
   private async settleStale(db:pg.PoolClient,lease:LifecycleJob,current:LifecycleEligibility){
@@ -91,7 +93,7 @@ export class SessionLifecycleExecutor {
   private async record(db:pg.PoolClient,lease:LifecycleJob,snapshot:LifecycleEligibility,state:'running'|'succeeded'|'partial'|'failed'|'cancelled',reason:string,stages:Record<string,'pending'|'succeeded'|'failed'|'not_applicable'>,notificationId=randomUUID()){
     const root=snapshot.root!
     await this.notifications.recordResultInTransaction(db,{operationId:lease.operationId,notificationId,userId:lease.userId,
-      sessionId:lease.sessionId,daemonId:root.daemon_id,titleSnapshot:root.title??'',daemonNameSnapshot:root.daemon_name??root.daemon_id,
+      sessionId:lease.sessionId,daemonId:root.daemon_id,titleSnapshot:root.title??'',daemonNameSnapshot:root.daemon_name??root.daemon_id??'已解绑主机',
       action:lease.action,state,activityAt:snapshot.prediction.activityAt!,effectivePurgeAt:snapshot.prediction.purgeAt,
       reasonCode:reason,retentionDays:this.config.notificationRetentionDays,stages})
   }
@@ -250,14 +252,13 @@ export class SessionLifecycleExecutor {
           await jobs.finish(lease,'partial',{reason:'purge_admission_deferred'},60_000)
           return
         }
-        await lockPurgeIngress(db,current.members.flatMap(m=>[m.session_id,...(m.owned_names??[])]))
         await assertNoSourceProcessingPins(db,lease.userId,current.sessionIds)
         await this.settleStale(db,lease,current)
         await closeExpiredLifecycleGrants(db,current.expiredGrants)
         // Preserve the inexpensive atomic path for small components. A missing
         // size estimate selects staged deletion. No usage COUNT is required.
         let atomic=false
-        if(lease.attempt===1){
+        if(lease.attempt===1 && current.root!.daemon_id!==null){
           await db.query('SAVEPOINT purge_size_probe')
           try{
             await db.query("SET LOCAL statement_timeout='200ms'")
@@ -284,7 +285,7 @@ export class SessionLifecycleExecutor {
             await sealPurge(db,operation,{sessionId:member.session_id,userId:lease.userId,daemonId:member.daemon_id,
               activityEpoch:member.epoch,historicalIds:(member.owned_names??[]).filter((id:string)=>id!==member.session_id)},options)
           }
-          await this.record(db,operation,{...current,root:member},'partial','archived_3_days',
+          await this.record(db,operation,{...current,root:member},'partial',member.daemon_id===null?'detached_session_expired':'archived_3_days',
             {database:atomic?'succeeded':'pending',objects:'pending',memory:'pending'},notificationId)
           const result={reason:atomic?'external_cleanup_pending':'purge_page_pending'}
           if(operation.operationId===lease.operationId){

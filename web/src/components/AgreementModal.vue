@@ -8,7 +8,7 @@
         </button>
       </div>
       <div class="modal-body">
-        <div class="update-date">{{ locale === 'zh' ? '更新日期：2026年11月27日' : 'Updated: November 27, 2026' }}</div>
+        <div class="update-date">{{ locale === 'zh' ? '更新日期：2026年12月3日' : 'Updated: December 3, 2026' }}</div>
 
         <!-- Chinese version -->
         <template v-if="locale === 'zh'">
@@ -60,7 +60,7 @@
             <li>基础设施日志、第三方日志和备份按照隐私政策所述的独立周期清理。</li>
           </ol>
           <ol>
-            <li>连续超过 7 天没有有效业务活动的个人会话会自动归档，历史正文迁入私有冷存储。云端会话数据自实际归档起保留 3 天，超过 3 天且通过保护检查后彻底删除。延迟归档的会话从实际归档时刻计时。 有效活动、保护条件、删除范围和 Team 排除范围见隐私政策。</li>
+            <li>绑定主机且连续超过 7 天没有有效业务活动的个人会话会自动归档，历史正文迁入私有冷存储。云端会话数据自实际归档起保留 3 天，超过 3 天且通过保护检查后彻底删除。延迟归档的会话从实际归档时刻计时。如果个人会话及其关联会话均未绑定主机且属于同一可核实账户，整组最后一次有效活动严格超过 10 天后，未归档的会话可直接清除。已归档成员仍享有完整的归档保留期，整组通过保护检查后才一起清除。 有效活动、保护条件、删除范围和 Team 排除范围见隐私政策。</li>
             <li>本规则适用于已有和新增的个人会话。已归档会话沿用实际归档时间。规则生效且适用的历史过渡期结束后，已满足条件的会话可在下一次维护中清除。具体时间以官方网站公告为准。</li>
             <li>生命周期维护由服务端按有效活动和保护条件自动执行，无需您对每次归档或清除另行批准。系统维护通知与 Agent 工具审批是不同功能；通知是否已读不控制维护执行，阅读历史、置顶、改标题也不延长保留期限。</li>
             <li>归档后的历史和文档在清除前仍可按原有权限读取。已清除会话只能查看必要的操作摘要，正文不能通过通知恢复；分阶段清除的完成情况以系统结果为准。请在清除前使用产品支持的方式导出或另行保存需要长期保留的内容。服务端冷存储不替代您对重要项目文件和资料的独立备份。</li>
@@ -122,7 +122,7 @@
             <li>Infrastructure logs, third-party logs, and backups are cleared on the separate cycles described in the Privacy Policy.</li>
           </ol>
           <ol>
-            <li>Personal sessions are automatically archived after more than 7 consecutive days without valid business activity. Archived history moves to private cold storage. Cloud session data is retained for 3 days from the actual time of archiving and permanently deleted after that period once protection checks pass. A delayed archive receives the full 3 days. See the Privacy Policy for qualifying activity, protection checks, deletion scope and Team exclusions.</li>
+            <li>Host-bound personal sessions are automatically archived after more than 7 consecutive days without valid business activity. Archived history moves to private cold storage. Cloud session data is retained for 3 days from the actual time of archiving and permanently deleted after that period once protection checks pass. A delayed archive receives the full 3 days. If a personal session and all linked sessions have no host binding and belong to the same verified account, unarchived sessions can be deleted directly after more than 10 days since the group’s latest activity. Archived members retain their full archive grace period. The group is deleted together once protection checks pass. See the Privacy Policy for qualifying activity, protection checks, deletion scope and Team exclusions.</li>
             <li>This policy applies to existing and new personal sessions. Previously archived sessions keep their original archive time. Once the policy is effective and any applicable transition period has passed, eligible sessions may be purged in the next maintenance batch. The official website notice specifies the dates.</li>
             <li>The server performs lifecycle maintenance automatically according to valid activity and protection conditions, without separate approval for each archive or purge. System maintenance notices and Agent tool approvals are different functions. Notice read status does not control maintenance, and reading history, pinning, or editing titles does not renew retention.</li>
             <li>Archived history and documents remain readable under the existing permissions until purge. Purged sessions expose only necessary operation summaries; notices cannot restore conversation bodies. Completion of staged purge is determined by system results. Before purge, use supported export features or separately save content you need to retain longer. Server-side cold storage does not replace independent backups of important project files and materials.</li>
