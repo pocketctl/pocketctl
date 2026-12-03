@@ -165,13 +165,13 @@ export async function getSessionTokenTrendV2(
        FROM token_session_daily_stats s
        JOIN token_daily_closures c ON c.date = s.date AND c.status = 'sealed'
        CROSS JOIN utc
-       WHERE s.user_id = $1 AND s.session_id = $2 AND s.date < utc.today
+       WHERE s.user_id = $1 AND s.session_id = $2 AND NOT session_usage_revoked(s.user_id,s.session_id) AND s.date < utc.today
      ), live AS (
        SELECT f.usage_date AS date, SUM(f.input) AS input, SUM(f.output) AS output,
               SUM(f.cache_read) AS cache_read, SUM(f.requests) AS requests
        FROM token_usage_facts f CROSS JOIN utc
        WHERE f.user_id = $1 AND f.session_id = $2
-         AND f.session_attribution_revoked = false AND f.usage_date = utc.today
+         AND f.session_attribution_revoked = false AND NOT session_usage_revoked(f.user_id,f.session_id) AND f.usage_date = utc.today
        GROUP BY f.usage_date
      )
      SELECT date, SUM(input) AS input, SUM(output) AS output,

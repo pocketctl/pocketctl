@@ -663,6 +663,37 @@ func TestObserveJSONLSessionStatusDoesNotReviveExitedTerminal(t *testing.T) {
 	}
 }
 
+func TestPublishJSONLHydrationStatusDropsOutdatedSnapshot(t *testing.T) {
+	output := make(chan protocol.DaemonEvent, 8)
+	sm := NewSessionManager(output)
+	const id = "hydrating-terminal"
+	if !sm.RegisterTerminalSession(id, "/work/project", 0, "", protocol.StatusRunning, adapter.AgentClaude) {
+		t.Fatal("terminal session was not registered")
+	}
+	snapshot := protocol.DaemonEvent{Type: "session_status", SessionID: id, Status: protocol.StatusRunning, Resync: true}
+
+	sm.PublishJSONLHydrationStatus(context.Background(), snapshot)
+	select {
+	case got := <-output:
+		if got.Type != snapshot.Type || got.SessionID != id || got.Status != protocol.StatusRunning || !got.Resync {
+			t.Fatalf("unexpected hydration snapshot: %+v", got)
+		}
+	default:
+		t.Fatal("current hydration status was not published")
+	}
+
+	sm.SetSessionExited(id, protocol.ExitReasonNormalExit)
+	if got := <-output; got.Status != protocol.StatusExited {
+		t.Fatalf("expected session exit, got %+v", got)
+	}
+	sm.PublishJSONLHydrationStatus(context.Background(), snapshot)
+	select {
+	case got := <-output:
+		t.Fatalf("stale hydration status was published after exit: %+v", got)
+	default:
+	}
+}
+
 func TestSendMessage_ExitedSession_Allowed(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix sentinel CLI fixture")

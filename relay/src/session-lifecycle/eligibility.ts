@@ -44,6 +44,9 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
     for(const id of frontier) seen.add(id)
     if(seen.size>1000){overflow=true;break}
     const result=await db.query(`SELECT s.*,s.activity_epoch::text AS epoch,
+      to_char(s.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS creation_time,
+      to_char(s.last_business_activity_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS business_time,
+      to_char(s.turn_started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS turn_time,
       to_char(s.last_activity_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS activity_time,
       to_char(s.archived_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS archive_time,d.user_id AS daemon_owner,
       COALESCE(d.alias,d.hostname,s.daemon_id) AS daemon_name,
@@ -66,6 +69,7 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
       if (row.root_session_id) neighbors.add(row.root_session_id)
     }
     const subagents=await db.query(`SELECT b.*,
+      to_char(b.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS creation_time,
       to_char(GREATEST(b.created_at,b.updated_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS latest_bucket_time,
       CASE WHEN b.kind='sdk_session' THEN ARRAY(
         SELECT other.parent_session_id FROM subagents other
@@ -143,20 +147,23 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
     (SELECT COALESCE(sum(byte_size),0)::text FROM session_document_versions
       WHERE session_id=ANY($1::varchar[]) AND body_storage='hot') AS document_bytes
     FROM events WHERE session_id=ANY($1::varchar[])`,[ids])).rows[0]:null
-  const activitySources=[...rows.flatMap(row=>[row.activity_time,row.last_business_activity_at,row.turn_started_at]),
-    ...[...bucketRows.values()].map(row=>row.kind==='sdk_session'?row.latest_bucket_time:row.created_at),p.latest_data_at]
+  const activitySources=[...rows.flatMap(row=>[row.activity_time,row.business_time,row.turn_time]),
+    ...[...bucketRows.values()].map(row=>row.kind==='sdk_session'?row.latest_bucket_time:row.creation_time),p.latest_data_at]
   // Creation is only a fallback for source-less historical rows. It never
   // overwrites verified business activity or makes reconnect time activity.
-  for(const row of rows)if(!row.activity_time||!row.activity_verified)activitySources.push(row.created_at)
+  for(const row of rows)if(!row.activity_time||!row.activity_verified)activitySources.push(row.creation_time)
   const times=activitySources.filter(Boolean).map(value=>timestampMicros(value))
   const latestMicros=times.length?times.reduce((a,b)=>a>b?a:b):null
   const latestAt=latestMicros===null?null:microsTimestamp(latestMicros)
+  // Only an entirely detached, single-account component may use direct expiry.
+  const detached=!!root?.user_id && rows.every(row=>row.daemon_id===null && row.user_id===root.user_id)
   const stale=latestMicros!==null && timestampMicros(clock)-latestMicros>BigInt(config.archiveDays)*DAY_US
-    && !overflow && !!root && rows.every(row=>row.user_id===root.user_id&&row.daemon_owner===root.user_id)
+    && !overflow && !!root && (detached || rows.every(row=>row.user_id===root.user_id&&row.daemon_owner===root.user_id))
     && rows.every(row=>inactive.has(row.status)||active.has(row.status)||['unknown','disconnected','shell'].includes(row.status))
     && [...bucketRows.values()].every(row=>row.kind==='sdk_session'?terminalSdkStatus(row.status):buckets.has(row.kind)&&(inactive.has(row.status)||active.has(row.status)))
   for(const row of rows){
-    if(!root?.user_id||row.user_id!==root.user_id||row.daemon_owner!==root.user_id)blocked.add('owner_unknown')
+    if(detached && row.archive_reason && !row.archive_time)blocked.add('archive_time_unknown')
+    if(!detached && (!root?.user_id||row.user_id!==root.user_id||row.daemon_owner!==root.user_id))blocked.add('owner_unknown')
     if(!stale&&!row.activity_verified)blocked.add('activity_unverified')
     if(!stale&&(row.turn_started_at||active.has(row.status)))blocked.add('session_active')
     else if(!stale&&!inactive.has(row.status))blocked.add('status_unknown')
@@ -182,24 +189,46 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
   const expiredGrants:ExpiredGrantIds={message:[],quota:[]}
   for(const grant of grants){
     const owner=members.get(currentNames.get(grant.session_id)??grant.session_id)
-    if(stale&&grant.expired&&owner&&grant.user_id===owner.user_id&&grant.daemon_id===owner.daemon_id){
+    if(stale&&grant.expired&&owner?.daemon_id&&grant.user_id===owner.user_id&&grant.daemon_id===owner.daemon_id){
       expiredGrants[grant.ledger].push(grant.id)
     }else blocked.add('admission_pending')
   }
   const protections:Record<string,LifecycleBlocker>={inbox:'inbox_pending',indirect_inbox:'inbox_pending',outbox:'outbox_pending',effect:'effect_pending',attention:'attention_pending',uploads:'document_upload_pending',collaboration:'collaboration_pending',tombstone:'session_deleted',extension:'extension_pending',projection:'attention_pending'}
   for(const [flag,reason] of Object.entries(protections))if(p[flag]&&!(stale&&['effect','inbox'].includes(flag)))blocked.add(reason)
   const coolingOwned=root?.content_state==='cooling'&&options.ownCoolingEpochs?.get(sessionId)===root?.epoch
-  // Exclude the whole dependency component so a real root cannot indirectly
-  // archive or purge a demo member. Legacy fixtures may lack their source tag.
+  if(detached){
+    // Deletion covers all names/materialized bodies of a session. An unresolved
+    // rename or contrary ownership evidence must never authorize that sweep.
+    const conflict=await db.query(`SELECT EXISTS(SELECT 1 FROM session_aliases
+      WHERE old_session_id=ANY($1::varchar[]) OR next_session_id=ANY($1::varchar[]))
+      OR EXISTS(SELECT 1 FROM events WHERE session_id=ANY($1::varchar[]) AND (owner_retired OR user_id<>$2))
+      OR EXISTS(SELECT 1 FROM session_documents WHERE session_id=ANY($1::varchar[]) AND (owner_retired OR user_id<>$2))
+      OR EXISTS(SELECT 1 FROM event_inbox WHERE session_id=ANY($1::varchar[]) AND user_id<>$2)
+      OR EXISTS(SELECT 1 FROM event_inbox i JOIN events e ON e.id=i.materialized_event_id
+        WHERE e.session_id=ANY($1::varchar[]) AND (i.user_id<>$2 OR (i.session_id IS NOT NULL AND i.session_id<>e.session_id)))
+      OR EXISTS(SELECT 1 FROM realtime_outbox o JOIN event_inbox i USING(inbox_id)
+        WHERE (o.session_id=ANY($1::varchar[]) OR i.session_id=ANY($1::varchar[])) AND (o.user_id<>$2 OR i.user_id<>$2))
+      OR EXISTS(SELECT 1 FROM events e JOIN realtime_outbox o ON o.event_id=e.id JOIN event_inbox i ON i.inbox_id=o.inbox_id
+        WHERE e.session_id=ANY($1::varchar[]) AND (o.user_id<>$2 OR i.user_id<>$2))
+      OR EXISTS(SELECT 1 FROM events e JOIN event_inbox i ON i.materialized_event_id=e.id JOIN realtime_outbox o ON o.inbox_id=i.inbox_id
+        WHERE i.session_id IS NULL AND e.session_id=ANY($1::varchar[]) AND o.user_id<>$2) AS blocked`,[ids,root!.user_id])
+    if(conflict.rows[0].blocked)blocked.add('owner_unknown')
+  }
   const demo=rows.some(row=>row.source==='app_review_demo'||isAppReviewDemoSession(row.session_id)||isAppReviewDemoDaemon(row.daemon_id))
   // Purge removes the whole dependency component. Every member gets its own
   // full archive window, including children discovered after the root archived.
   const archivedAt=rows.length && rows.every(row=>row.archive_reason && row.archive_time)
     ? rows.map(row=>row.archive_time as string).sort().at(-1)! : null
+  const latestMemberArchiveAt=detached ? rows.map(row=>row.archive_time).filter(Boolean).sort().at(-1) : null
+  const historical=!!config.effectiveAt && rows.some(row=>{
+    const time=row.activity_time??(detached ? row.creation_time : null)
+    return time && timestampMicros(time)<timestampMicros(config.effectiveAt!)
+  })
   const input:LifecycleInput={ownerUserId:root?.user_id??null,scope:demo?'demo':(p.historical_team||rows.some(row=>row.team_bound))?'team':'personal',activityAt:latestAt??root?.activity_time??null,
-    activityVerified:stale||(root?.activity_verified??false),staleSnapshot:stale,status:root?.status??null,turnActive:!!root?.turn_started_at,archivedAt,archiveReason:root?.archive_reason??null,
+    activityVerified:stale||(root?.activity_verified??false),staleSnapshot:stale,status:root?.status??null,turnActive:!!root?.turn_started_at,
+    detachedComponent:detached,archivedAt,latestMemberArchiveAt,archiveReason:root?.archive_reason??null,
     contentState:coolingOwned?'hot':root?.content_state??'hot',dependencyActivityAt:stale?[]:rows.map(row=>row.activity_time??null),
-    historical:!!config.effectiveAt&&rows.some(row=>row.activity_time&&timestampMicros(row.activity_time)<timestampMicros(config.effectiveAt!)),blockers:[...blocked]}
+    historical,blockers:[...blocked]}
   const sdkChildIds=[...new Set<string>([...bucketRows.values()].filter(row=>row.kind==='sdk_session').map(row=>row.agent_id))].sort()
   return {root,members:rows,sessionIds:ids,sdkChildIds,expiredGrants,evaluatedAt:clock,prediction:evaluateLifecycle(input,clock,config),eventCount:statistics?.event_count??null,hotEventBytes:statistics?.event_bytes??null,hotDocumentBytes:statistics?.document_bytes??null,staleEvidence:stale?{activityAt:latestAt!,pendingEffects:p.pending_effects,pendingInbox:p.pending_inbox,states:Object.fromEntries([...rows.map(row=>[row.session_id,row.status]),...[...bucketRows.values()].map(row=>[`${row.parent_session_id}:${row.agent_id}`,row.status])])}:undefined}
 }

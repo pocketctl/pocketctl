@@ -233,6 +233,13 @@ func printAgentStatus(output io.Writer, status agentcontrol.Status) {
 	fmt.Fprintln(output, i18n.T("agent.status_launcher", displayValue(status.ShimPath)))
 	fmt.Fprintln(output, i18n.T("agent.status_path", yesNo(status.PathActive)))
 	fmt.Fprintln(output, i18n.T("agent.status_runtime", yesNo(status.RuntimeReachable)))
+	for _, g := range status.CodexGenerations {
+		key := "agent.status_codex_current"
+		if g.Draining {
+			key = "agent.status_codex_draining"
+		}
+		fmt.Fprintln(output, i18n.T(key, g.HomeID, g.Generation, g.Version, g.Leases))
+	}
 	if status.Error != "" {
 		fmt.Fprintln(output, i18n.T("agent.status_error", status.Error))
 	}

@@ -1,81 +1,94 @@
 import type pg from 'pg'
+import type {LifecycleJob} from './repository.js'
 
-type Stage = 'revoke_usage' | 'delete_events'
-interface PurgePage { cursor: string | null; picked: number; affected: number }
+export const stages=['usage','outbox','inbox','document_chunks','document_uploads','document_versions','documents','events','finish'] as const
+export type Stage=typeof stages[number]
+type PhysicalStage=Exclude<Stage,'usage'|'finish'>
 
-export function isPurgeStatementTimeout(error: unknown): boolean {
-  return error instanceof Error && 'code' in error && error.code === '57014'
-    && /statement timeout/i.test(error.message)
+// Distinct branches have disjoint session identifiers. In particular a NULL
+// owner on an outbox row is not authority to purge another user's inbox.
+const outboxBranches=[
+  'o.session_id=$1',
+  `o.session_id=ANY($2::varchar[]) AND (o.user_id=$3 OR (o.user_id IS NULL AND EXISTS(
+      SELECT 1 FROM event_inbox i JOIN session_aliases a ON a.old_session_id=o.session_id
+      WHERE i.inbox_id=o.inbox_id AND (i.user_id=$3 OR (i.user_id IS NULL AND i.daemon_id=a.original_daemon_id))
+    )))`,
+]
+const inboxBranches=[
+  'inbox.session_id=$1',
+  `inbox.session_id=ANY($2::varchar[]) AND (inbox.user_id=$3 OR (inbox.user_id IS NULL AND EXISTS(
+      SELECT 1 FROM session_aliases a WHERE a.old_session_id=inbox.session_id AND a.original_daemon_id=inbox.daemon_id
+    )))`,
+  'inbox.session_id IS NULL AND inbox.materialized_event_id IN (SELECT id FROM events WHERE session_id=$1)',
+]
+export const purgeInboxScope='('+inboxBranches.join(' OR ')+')'
+export const purgeOutboxScope='('+outboxBranches.join(' OR ')+')'
+
+const selection:Record<PhysicalStage,{table:string;alias:string;keys:string[];branches:string[]}>={
+  outbox:{table:'realtime_outbox',alias:'o',keys:['outbox_id'],branches:outboxBranches},
+  inbox:{table:'event_inbox',alias:'inbox',keys:['inbox_id'],branches:inboxBranches},
+  document_chunks:{table:'session_document_upload_chunks',alias:'t',keys:['version_id','chunk_index'],branches:['t.version_id IN (SELECT version_id FROM session_document_uploads WHERE session_id=$1)']},
+  document_uploads:{table:'session_document_uploads',alias:'t',keys:['version_id'],branches:['t.session_id=$1']},
+  document_versions:{table:'session_document_versions',alias:'t',keys:['version_id'],branches:['t.session_id=$1']},
+  documents:{table:'session_documents',alias:'t',keys:['document_id'],branches:['t.session_id=$1']},
+  events:{table:'events',alias:'t',keys:['id'],branches:['t.session_id=$1']},
 }
 
-export class PurgePageFailure extends Error {
-  readonly code: string | undefined
-  constructor(readonly stage: Stage, readonly pageSize: number, cause: unknown) {
-    super(`Lifecycle purge page failed at ${stage}`, { cause })
-    const sqlstate = (cause as { code?: unknown } | null)?.code
-    this.code = typeof sqlstate === 'string' && /^[0-9A-Z]{5}$/.test(sqlstate) ? sqlstate : undefined
-  }
+// Each branch uses its own route index before merging at most 3 small pages.
+// The first remaining primary key is a durable cursor (also after rollback).
+const unacknowledgedReceipt = `NOT EXISTS(SELECT 1 FROM daemon_ack_checkpoint c WHERE c.daemon_id=r.daemon_id
+  AND c.daemon_generation=r.daemon_generation AND c.ack_seq>=r.seq)`
+
+/** A durable ACK can lag behind an already committed upload. Keep just the
+ * receipt while deleting its body, until the contiguous prefix has caught up. */
+export async function detachUnacknowledgedSessionReceipts(db:pg.PoolClient,routeParams:unknown[]){
+  await db.query(`UPDATE event_inbox_receipt r SET inbox_id=NULL FROM event_inbox inbox
+    WHERE inbox.inbox_id=r.inbox_id AND ${purgeInboxScope} AND ${unacknowledgedReceipt}`,routeParams)
 }
 
-// All pages share the caller's transaction, session fences, usage lock and
-// deletion journal. Only the current page is retried after a statement timeout.
-async function runPurgePages(db: pg.PoolClient, stage: Stage, query: string, parameters: unknown[]) {
-  let cursor: string | null = null
-  let pageSize = 512
-  const sql = query + `
-    SELECT (SELECT max(key)::text FROM page) AS cursor,
-           (SELECT count(*)::int FROM page) AS picked,
-           (SELECT count(*)::int FROM changed) AS affected`
-  for (;;) {
-    await db.query('SAVEPOINT lifecycle_purge_page')
-    try {
-      const result: pg.QueryResult<PurgePage> = await db.query(sql, [...parameters, cursor, pageSize])
-      const page = result.rows[0]
-      if (page.picked !== page.affected) throw new Error('Lifecycle purge page did not process all rows')
-      await db.query('RELEASE SAVEPOINT lifecycle_purge_page')
-      if (page.picked < pageSize) return
-      cursor = page.cursor
-    } catch (error) {
-      if (!isPurgeStatementTimeout(error) || pageSize === 1) throw new PurgePageFailure(stage, pageSize, error)
-      await db.query('ROLLBACK TO SAVEPOINT lifecycle_purge_page')
-      await db.query('RELEASE SAVEPOINT lifecycle_purge_page')
-      pageSize = Math.max(1, Math.floor(pageSize / 2))
-    }
+export async function deletePhysicalPage(db:pg.PoolClient,stage:PhysicalStage,job:LifecycleJob,aliases:string[],limit:number,
+  captureInbox:(ids:string[])=>Promise<void>, inboxCursor:string, protectInboxEvents:boolean){
+  const {table,alias,keys,branches}=selection[stage]
+  const params:unknown[]=[job.sessionId]
+  if(stage==='outbox'||stage==='inbox')params.push(aliases,job.userId)
+  let pageFilter=''
+  if(stage==='inbox'){
+    params.push(inboxCursor)
+    pageFilter=' AND inbox.inbox_id>$4::bigint'
   }
-}
-
-export async function deleteSessionEvents(db: pg.PoolClient, sessionId: string, paged: boolean) {
-  if (!paged) {
-    await db.query('DELETE FROM events WHERE session_id = $1', [sessionId])
-    return
+  if(stage==='events' && protectInboxEvents){
+    // A sole accounting source may still hold an FK to its materialized event.
+    pageFilter=' AND NOT EXISTS(SELECT 1 FROM event_inbox i WHERE i.materialized_event_id=t.id)'
   }
-  await runPurgePages(db, 'delete_events', `
-    WITH page AS MATERIALIZED (
-      SELECT id AS key FROM events
-      WHERE session_id=$1 AND ($2::bigint IS NULL OR id>$2)
-      ORDER BY id LIMIT $3
-    ), changed AS (
-      DELETE FROM events e USING page WHERE e.id=page.key RETURNING e.id
-    )`, [sessionId])
-}
-
-export async function revokeSessionUsageFacts(
-  db: pg.PoolClient, sessionId: string, historicalIds: string[], ownerId: number | null, paged: boolean,
-) {
-  const scope = `(session_id=$1 OR (session_id=ANY($2::varchar[]) AND user_id=$3))
-    AND session_attribution_revoked=false`
-  const binding = [sessionId, historicalIds, ownerId]
-  if (!paged) {
-    await db.query(`UPDATE token_usage_facts SET session_attribution_revoked=true WHERE ${scope}`, binding)
-    return
+  if(stage==='document_versions'){
+    // Keep the referenced version until its document is deleted. After the
+    // historical pages drain, each document cascades at most one version.
+    pageFilter=` AND NOT EXISTS(SELECT 1 FROM session_documents d
+      WHERE d.document_id=t.document_id AND d.latest_version_id=t.version_id)`
   }
-  await runPurgePages(db, 'revoke_usage', `
-    WITH page AS MATERIALIZED (
-      SELECT fact_key AS key FROM token_usage_facts WHERE ${scope}
-        AND ($4::text IS NULL OR fact_key>$4)
-      ORDER BY fact_key LIMIT $5
-    ), changed AS (
-      UPDATE token_usage_facts f SET session_attribution_revoked=true
-      FROM page WHERE f.fact_key=page.key RETURNING f.fact_key
-    )`, binding)
+  params.push(limit)
+  const keyList=keys.join(',')
+  const bound='LIMIT $'+params.length
+  const candidates=branches.map(condition=>
+    `(SELECT ${keyList} FROM ${table} ${alias} WHERE (${condition})${pageFilter} ORDER BY ${keyList} ${bound})`
+  ).join(' UNION ALL ')
+  if(stage==='inbox'){
+    const rows=await db.query(`SELECT i.inbox_id::text AS id FROM event_inbox i JOIN
+      (SELECT * FROM (${candidates}) candidates ORDER BY inbox_id ${bound}) page USING(inbox_id)
+      ORDER BY i.inbox_id FOR UPDATE OF i`,params)
+    const ids:string[]=rows.rows.map(r=>r.id)
+    if(!ids.length)return 0
+    await captureInbox(ids)
+    await db.query(`UPDATE event_inbox_receipt r SET inbox_id=NULL WHERE r.inbox_id=ANY($1::bigint[]) AND ${unacknowledgedReceipt}`,[ids])
+    const removed=await db.query('DELETE FROM event_inbox WHERE inbox_id=ANY($1::bigint[])',[ids])
+    if(removed.rowCount!==ids.length)throw Error('purge inbox page changed while fenced')
+    return ids.length
+  }
+  const {rows:[page]}=await db.query(`WITH page AS MATERIALIZED (
+      SELECT * FROM (${candidates}) candidates ORDER BY ${keyList} ${bound}
+    ), removed AS (
+      DELETE FROM ${table} d USING page p WHERE ${keys.map(k=>`d.${k}=p.${k}`).join(' AND ')} RETURNING 1
+    ) SELECT (SELECT count(*)::int FROM page) AS chosen, (SELECT count(*)::int FROM removed) AS affected`,params)
+  if(page.chosen!==page.affected)throw Error('purge page changed while fenced')
+  return page.affected as number
 }

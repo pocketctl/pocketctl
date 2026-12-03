@@ -1,3 +1,4 @@
+import { retiredIngressSessions } from './deleted-sessions.js';
 import { followsLiveContinuation } from './live-continuation.js'
 import type pg from 'pg'
 import type { AckCheckpoint, IngressEnvelope, PriorityClass } from './types.js'
@@ -232,6 +233,7 @@ async function upsertCanonicalInboxRows(
 async function lockAndFilterExistingReceipts(
   client: pg.PoolClient,
   events: IngressEnvelope[],
+  retired: Set<string>,
 ): Promise<IngressEnvelope[]> {
   const coordinates = new Map<string, IngressEnvelope>()
   for (const event of events) {
@@ -272,7 +274,7 @@ async function lockAndFilterExistingReceipts(
   for (const row of existing.rows) {
     const key = receiptTransportKey(row)
     const event = coordinates.get(key)
-    const matchesReceiptOnly = row.inbox_id === null && event?.receiptOnly === true
+    const matchesReceiptOnly = row.inbox_id === null && (event?.receiptOnly === true || (event?.sessionId != null && retired.has(event.sessionId)))
     const matchesCanonical = row.inbox_id !== null && event?.receiptOnly !== true
       && row.dedup_key !== null
       && canonicalKey(row.user_id, row.dedup_key) === canonicalKey(event?.userId ?? null, event?.dedupKey ?? '')
@@ -371,7 +373,15 @@ export class InboxRepository {
         const checkpoint = checkpoints.get(checkpointKey(event.daemonId, event.daemonGeneration))
         return Boolean(checkpoint && event.seq > checkpoint.ackSeq)
       })
-      const pendingEvents = await lockAndFilterExistingReceipts(client, unackedEvents)
+      const sessionIds = new Set<string>()
+      for (const event of unackedEvents) {
+        if (event.sessionId && !event.receiptOnly) sessionIds.add(event.sessionId)
+      }
+      const retired = await retiredIngressSessions(client, [...sessionIds])
+      const unseen = await lockAndFilterExistingReceipts(client, unackedEvents, retired)
+      // Keep the daemon's contiguous ACK, without storing post-deletion content.
+      const pendingEvents = unseen.map(event => event.sessionId && retired.has(event.sessionId)
+        ? { ...event, receiptOnly: true } : event)
 
       const inboxIds = await upsertCanonicalInboxRows(
         client,

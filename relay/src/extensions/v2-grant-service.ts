@@ -216,7 +216,7 @@ export function createV2GrantService(deps: V2GrantServiceDeps) {
           if(input.callerType==='daemon'&&services.includes('memory.context')){
             if(typeof input.sessionId!=='string'||!input.sessionId.length||input.sessionId.length>64)
               return{ok:false,code:'invalid_request',message:'context session is required'}
-            const session=await database.query('SELECT 1 FROM sessions WHERE session_id=$1 AND user_id=$2',[input.sessionId,input.userId])
+            const session=await database.query("SELECT 1 FROM sessions WHERE session_id=$1 AND user_id=$2 AND content_state NOT IN ('deleting','deleted')",[input.sessionId,input.userId])
             if(!session.rows[0])return{ok:false,code:'not_found',message:'session not found'}
           }
           const ttl = Math.min(

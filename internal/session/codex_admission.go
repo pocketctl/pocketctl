@@ -99,6 +99,9 @@ func (c *codexCoordinator) admissionAllowed(id string) bool {
 	if id == "" {
 		return true
 	}
+	if peer := c.terminalPeer.Load(); peer != nil && peer.ownsTerminalThread(id) {
+		return false
+	}
 	if _, fenced := c.adopting.Load(id); fenced {
 		return false
 	}
@@ -300,6 +303,12 @@ func (c *codexCoordinator) retryAdmissions(ctx context.Context, p *codexProjecti
 func (c *codexCoordinator) dispatchAdmitted(ctx context.Context, message codexapp.Inbound, p *codexProjection, interactions *codexInteractions, received time.Time) {
 	if ctx.Err() != nil || !c.admissionGenerationCurrent(p.generation) {
 		return
+	}
+	if id, _ := codexAdmissionIdentity(message); id != "" {
+		if peer := c.terminalPeer.Load(); peer != nil && peer.ownsTerminalThread(id) {
+			c.rejectUnverifiedRequest(message, interactions)
+			return
+		}
 	}
 	if interactions != nil {
 		interactions.Handle(message)

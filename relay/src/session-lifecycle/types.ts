@@ -1,3 +1,4 @@
+import type { PurgeLimits } from './purge-pressure.js'
 import type { SessionLifecycleRelease } from './release.js'
 
 export type LifecycleMode = 'off' | 'observe' | 'enforce'
@@ -22,6 +23,7 @@ export type LifecycleBlocker =
   | 'owner_unknown'
   | 'scope_excluded'
   | 'demo_excluded'
+  | 'archive_time_unknown'
   | 'activity_unknown'
   | 'activity_invalid'
   | 'activity_future'
@@ -55,6 +57,7 @@ export interface SessionLifecycleConfig {
   batchSessions: number
   batchBytes: number
   runBudgetMs: number
+  purgeLimits?: PurgeLimits
   transferConcurrency: number
   maxChunkBytes: number
   maxCompressedBytes: number
@@ -76,6 +79,8 @@ export interface LifecycleInput {
   staleSnapshot?: boolean
   /** Latest actual archive timestamp in the component, null while any member is unarchived. */
   archivedAt: string | null
+  detachedComponent?: boolean
+  latestMemberArchiveAt?: string | null
   archiveReason: 'manual' | 'inactivity' | null
   contentState: ContentState
   historical?: boolean

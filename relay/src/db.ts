@@ -1,3 +1,4 @@
+import { visibleSubagent } from './session-lifecycle/visibility.js'
 import {consolidatePersonalUsage} from './usage-analytics/machine-consolidation.js';
 import {initUsageTeamHistory} from './usage-analytics/team-history.js';
 import { initUsageAnalyticsSchema } from './usage-analytics/schema.js';
@@ -26,12 +27,13 @@ import { initSessionHistoryBodySchema } from './session-history/schema.js';
 import { EVENT_BODY_COLUMNS, hydratePostgresEventRows } from './session-history/postgres-reader.js';
 import { initArchiveObjectJobSchema } from './session-archive/object-job-schema.js';
 import { initSessionDocumentBodySchema } from './session-documents/body-schema.js';
-import { initSessionUsageRetentionSchema, retainSessionUsageInTransaction } from './session-lifecycle/usage-retention.js';
+import { initSessionUsageRetentionSchema, retainSessionUsageInTransaction, revokeOrDeferSessionUsage, captureUsageBeforePurge, retainedUsageDaysSQL } from './session-lifecycle/usage-retention.js';
 import { initAttentionNotificationSchema } from './attention-inbox/notification-schema.js';
 import { initLifecycleResumeSchema } from './session-lifecycle/resume-schema.js';
+import {detachUnacknowledgedSessionReceipts, purgeInboxScope, purgeOutboxScope} from './session-lifecycle/purge-pages.js';
+import {lockPurgeIngress} from './ingress/deleted-sessions.js';
 import { initLifecycleDeletionSchema } from './session-lifecycle/deletion-schema.js';
 import { initLifecycleDependencyFenceSchema } from './session-lifecycle/dependency-fence-schema.js';
-import { deleteSessionEvents, revokeSessionUsageFacts } from './session-lifecycle/purge-pages.js';
 import { initTeamSchema } from './team/schema.js';
 import { extensionModeFromEnv } from './extensions/config.js';
 import type { ExtensionMode } from './extensions/types.js';
@@ -2731,7 +2733,7 @@ export async function getSessionRuntimePolicy(
   const result = await pool.query(
     `WITH owned_session AS (
        SELECT 1 FROM sessions
-       WHERE session_id = $1 AND user_id = $2 AND session_id NOT LIKE 'pending-%'
+       WHERE session_id = $1 AND user_id = $2 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')
      )
      SELECT s.daemon_id, s.agent_type, s.source, s.control_mode, s.capabilities, s.status
      FROM sessions s
@@ -2815,7 +2817,7 @@ export async function listSessionsWithChildren(pool: pg.Pool, whereUser?: number
             d.status AS daemon_status, d.hostname AS hostname, d.alias AS daemon_alias
      FROM sessions s
      LEFT JOIN daemons d ON s.daemon_id = d.daemon_id
-     WHERE s.session_id NOT LIKE 'pending-%'
+     WHERE s.session_id NOT LIKE 'pending-%' AND s.content_state NOT IN ('deleting','deleted')
        AND s.archived_at IS NULL
        AND COALESCE(s.is_subagent, false) = false ${userClause}
      ORDER BY s.pinned DESC, s.pinned_at DESC NULLS LAST, COALESCE(s.last_activity_at, s.created_at) DESC`,
@@ -2824,7 +2826,7 @@ export async function listSessionsWithChildren(pool: pg.Pool, whereUser?: number
   // 一次查全部 subagents，按 parent 分组（避免 N+1）
   const subs = await pool.query(
     `SELECT parent_session_id, agent_id, kind, agent_type, title, status, token_in, token_out, token_cache, token_cache_create
-     FROM subagents ORDER BY created_at ASC`
+     FROM subagents WHERE ${visibleSubagent} ORDER BY created_at ASC`
   );
   const { byParent, sumChildren } = groupSubagentsByParent(subs.rows);
   return result.rows.map((row: any) => serializeSessionRow(row, byParent, sumChildren));
@@ -2946,7 +2948,7 @@ export async function listSessionsPageByDaemon(pool: pg.Pool, opts: {
             COALESCE(s.last_activity_at, s.created_at) AS sort_activity_at
      FROM sessions s
      LEFT JOIN daemons d ON s.daemon_id = d.daemon_id
-     WHERE s.session_id NOT LIKE 'pending-%'
+     WHERE s.session_id NOT LIKE 'pending-%' AND s.content_state NOT IN ('deleting','deleted')
        AND s.archived_at IS NULL
        AND s.daemon_id = $1
        AND COALESCE(s.is_subagent, false) = false
@@ -2978,7 +2980,7 @@ export async function listSessionsPageByDaemon(pool: pg.Pool, opts: {
     const childrenStartedAt = Date.now();
     const subs = await pool.query(
       `SELECT parent_session_id, agent_id, kind, agent_type, title, status, token_in, token_out, token_cache, token_cache_create
-       FROM subagents WHERE parent_session_id = ANY($1) ORDER BY created_at ASC`,
+       FROM subagents WHERE parent_session_id = ANY($1) AND ${visibleSubagent} ORDER BY created_at ASC`,
       [parentIds]
     );
     if (process.env.SESSION_LIST_DEBUG === '1') {
@@ -3008,7 +3010,7 @@ export async function getSessionTokenBreakdown(pool: pg.Pool, userId: number, se
 } | null> {
   const sess = await pool.query(
     `SELECT total_tokens, tok_input, tok_output, tok_cache_read, tok_cache_create
-     FROM sessions WHERE session_id = $1 AND user_id = $2`,
+     FROM sessions WHERE session_id = $1 AND user_id = $2 AND content_state NOT IN ('deleting','deleted')`,
     [sessionId, userId]
   );
   if ((sess.rowCount ?? 0) === 0) return null;
@@ -3467,7 +3469,7 @@ export async function recordSubagentUsage(pool: pg.Pool, usage: SubagentUsageRec
 export async function listSubagentsByParent(pool: pg.Pool, parentSessionId: string): Promise<any[]> {
   const result = await pool.query(
     `SELECT agent_id, kind, agent_type, title, status, token_in, token_out, token_cache, token_cache_create
-     FROM subagents WHERE parent_session_id = $1 ORDER BY created_at ASC`,
+     FROM subagents WHERE parent_session_id = $1 AND ${visibleSubagent} ORDER BY created_at ASC`,
     [parentSessionId]
   );
   return result.rows.map((r: any) => ({
@@ -4012,53 +4014,27 @@ export async function deleteSession(
   }
 }
 
-/** Caller owns the transaction; shared by manual and lifecycle deletion. */
-export async function deleteSessionInTransaction(
-  client: pg.PoolClient,
-  sessionId: string,
-  options: NonNullable<Parameters<typeof deleteSession>[2]> & { pagedPurge?: boolean } = {},
-): Promise<void> {
-    const aliasIds=await nativeSessionFenceSet(client,[sessionId]);
-    for(const id of aliasIds) await lockSessionMaterializationFence(client,id);
-    const historical=(await client.query('SELECT owner_user_id,original_daemon_id FROM session_aliases WHERE old_session_id=$1',[sessionId])).rows[0];
-    if(historical){
-      const authority=(await client.query('SELECT public.native_session_authority($1,$2,$3) AS authority',[sessionId,historical.owner_user_id,historical.original_daemon_id])).rows[0].authority;
-      if(authority?.state!=='current')throw new UnknownDaemonSessionError();
-      sessionId=authority.sessionId;
-    }
-    if (options.writeUsageFacts) {
-      await client.query(`SELECT pg_advisory_xact_lock(hashtext('token-usage-accounting-global'))`);
-    }
-    const session = (await client.query(
-      'SELECT user_id, daemon_id FROM sessions WHERE session_id = $1 FOR UPDATE', [sessionId],
-    )).rows[0];
-    // The fence spans former owners too. Only authenticated aliases may authorize deletion.
-    let historicalIds: string[] = [];
-    if (session && aliasIds.length > 1) {
-      const { rows } = await client.query(
-        'SELECT public.native_session_authority($1,$2,$3) AS authority', [sessionId, session.user_id, session.daemon_id],
-      );
-      if (rows[0]?.authority?.state === 'current') {
-        historicalIds = rows[0].authority.sessionIds.filter((id: string) => id !== sessionId);
-      }
-    }
-    const routeParams = [sessionId, historicalIds, session?.user_id ?? null];
-    const inboxScope = `(inbox.session_id = $1
-      OR (inbox.session_id = ANY($2::varchar[]) AND (inbox.user_id = $3
-        OR (inbox.user_id IS NULL AND EXISTS (SELECT 1 FROM session_aliases a
-          WHERE a.old_session_id = inbox.session_id AND a.original_daemon_id = inbox.daemon_id))))
-      OR (inbox.session_id IS NULL AND inbox.materialized_event_id IN
-        (SELECT id FROM events WHERE session_id = $1)))`;
-    await retainSessionUsageInTransaction(client,sessionId,!options.usageFactsAuthoritative,historicalIds,session?.user_id);
-    if (options.writeUsageFacts) await client.query(`
-      INSERT INTO token_usage_facts (
-        fact_key, source_event_id, user_id, daemon_id, session_id,
-        agent_type, model, usage_date, recorded_at, input, output,
-        cache_read, cache_create, reasoning, reported_total, requests
-      )
-      SELECT 'inbox:' || inbox_id, NULL, inbox.user_id, inbox.daemon_id, $1,
-             COALESCE(NULLIF(inbox.payload->>'agent', ''), NULLIF(session.agent_type, ''), 'unknown'),
-             COALESCE(NULLIF(inbox.payload->>'model', ''), NULLIF(session.model, ''), 'unknown'),
+export async function captureSessionInboxUsage(client: pg.PoolClient,sessionId: string,historicalIds: string[],ownerId: number|null,{inboxIds}:{inboxIds?:string[]}={}) {
+    const params=inboxIds?[sessionId,historicalIds,ownerId,inboxIds]:[sessionId,historicalIds,ownerId];
+    const eligibleInbox=`
+      FROM event_inbox inbox
+      LEFT JOIN token_usage_accounting_state baseline ON baseline.key = 'baseline-v1'
+      WHERE ${inboxIds?'inbox.inbox_id=ANY($4::bigint[]) AND ':''}${purgeInboxScope}
+        AND (
+          inbox.status IN (0, 1)
+          OR (inbox.status = 2 AND inbox.received_at >= baseline.completed_at)
+          OR (inbox.status = 3 AND inbox.last_error='lifecycle_abandoned_stale')
+        )
+        AND inbox.event_type = 'agent_text'
+        AND inbox.user_id IS NOT NULL AND inbox.payload ? 'usage'`;
+    // Most purged inbox pages contain no billable input. The selected rows
+    // are already locked by the caller, so a negative probe needs no day-close fence.
+    if(inboxIds && !(await client.query(`SELECT 1 ${eligibleInbox} LIMIT 1`,params)).rowCount)return;
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('token-usage-accounting-global'))`);
+    const staged=await captureUsageBeforePurge(client,`
+      SELECT 'inbox:' || inbox_id, inbox.materialized_event_id, inbox.user_id, inbox.daemon_id, $1::varchar,
+             COALESCE(NULLIF(inbox.payload->>'agent', ''), NULLIF((SELECT agent_type FROM sessions WHERE session_id=$1), ''), 'unknown'),
+             COALESCE(NULLIF(inbox.payload->>'model', ''), NULLIF((SELECT model FROM sessions WHERE session_id=$1), ''), 'unknown'),
              (inbox.received_at AT TIME ZONE 'UTC')::date, inbox.received_at,
              GREATEST(COALESCE((inbox.payload->'usage'->>'input_tokens')::bigint, 0), 0),
              GREATEST(COALESCE((inbox.payload->'usage'->>'output_tokens')::bigint, 0), 0),
@@ -4067,28 +4043,24 @@ export async function deleteSessionInTransaction(
              GREATEST(COALESCE((inbox.payload->'usage'->>'reasoning_tokens')::bigint, 0), 0),
              GREATEST(COALESCE((inbox.payload->'usage'->>'total_tokens')::bigint, 0), 0),
              1
-      FROM event_inbox inbox
-      LEFT JOIN sessions session ON session.session_id = $1
-      LEFT JOIN token_usage_accounting_state baseline ON baseline.key = 'baseline-v1'
-      WHERE ${inboxScope}
-        AND (
-          inbox.status IN (0, 1)
-          OR (inbox.status = 2 AND inbox.received_at >= baseline.completed_at)
-        )
-        AND inbox.event_type = 'agent_text'
-        AND inbox.user_id IS NOT NULL AND inbox.payload ? 'usage'
-      ON CONFLICT DO NOTHING
-    `, routeParams);
-    if (options.writeUsageFacts) {
-      await revokeSessionUsageFacts(client,sessionId,historicalIds,session?.user_id??null,options.pagedPurge===true);
-    }
+      ${eligibleInbox}
+    `,params);
+    if(staged)await client.query(`UPDATE session_usage_revocations SET stage=0,retry_after_key=NULL,last_failure_key=NULL,attempts=0,next_attempt_at=clock_timestamp(),last_error='inbox_capture_pending'
+      WHERE source_session=$1 AND scope_owner=0`,[sessionId]);
+}
+
+export async function prepareSessionDeletionUsage(client: pg.PoolClient,sessionId: string,historicalIds: string[],ownerId: number|null,options: NonNullable<Parameters<typeof deleteSession>[2]> & {skipInboxCapture?:boolean;acceptedDaemonId?:string|null}) {
+    await retainSessionUsageInTransaction(client,sessionId,!options.usageFactsAuthoritative,Boolean(options.usageFactsAuthoritative && options.writeUsageFacts),options.acceptedDaemonId);
+    if(options.writeUsageFacts&&!options.skipInboxCapture)await captureSessionInboxUsage(client,sessionId,historicalIds,ownerId);
+    await revokeOrDeferSessionUsage(client,sessionId,historicalIds,ownerId,Boolean(options.writeUsageFacts));
     // Compensate: roll this session's TODAY usage into token_daily_stats before
     // deleting events. Past days are already captured in stats by cron/backfill
     // (independent of events, so deleting them is safe); only today (not yet rolled
     // up) needs compensation — otherwise deleting the session shrinks today's total.
+    const daemon=options.acceptedDaemonId===undefined?'s.daemon_id':'$2::varchar';
     if (!options.usageFactsAuthoritative) await client.query(`
       INSERT INTO token_daily_stats (user_id, daemon_id, date, model, input, output, cache_read, cache_create, requests)
-       SELECT s.user_id, s.daemon_id, (NOW() AT TIME ZONE 'UTC')::date,
+       SELECT s.user_id, ${daemon}, (NOW() AT TIME ZONE 'UTC')::date,
              COALESCE(s.model, 'unknown'),
              SUM(COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'input_tokens')::bigint, 0)),
              SUM(COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'output_tokens')::bigint, 0)),
@@ -4098,45 +4070,79 @@ export async function deleteSessionInTransaction(
       FROM events e JOIN sessions s ON s.session_id = e.session_id
       WHERE e.session_id = $1 AND e.event_type = 'agent_text' AND COALESCE(e.payload,e.body_header) ? 'usage'
          AND (e.created_at AT TIME ZONE 'UTC')::date = (NOW() AT TIME ZONE 'UTC')::date
-        AND s.user_id IS NOT NULL AND s.daemon_id IS NOT NULL
-      GROUP BY s.user_id, s.daemon_id, COALESCE(s.model, 'unknown')
+        AND s.user_id IS NOT NULL AND ${daemon} IS NOT NULL
+      GROUP BY s.user_id, ${daemon}, COALESCE(s.model, 'unknown')
       ON CONFLICT (user_id, daemon_id, date, model) DO UPDATE SET
         input = token_daily_stats.input + EXCLUDED.input,
         output = token_daily_stats.output + EXCLUDED.output,
         cache_read = token_daily_stats.cache_read + EXCLUDED.cache_read,
         cache_create = token_daily_stats.cache_create + EXCLUDED.cache_create,
         requests = token_daily_stats.requests + EXCLUDED.requests
-    `, [sessionId]);
-    await client.query(
-      `DELETE FROM realtime_outbox o WHERE o.session_id = $1
-       OR (o.session_id = ANY($2::varchar[]) AND (o.user_id = $3 OR (o.user_id IS NULL AND EXISTS (
-         SELECT 1 FROM event_inbox i JOIN session_aliases a ON a.old_session_id=o.session_id
-         WHERE i.inbox_id=o.inbox_id AND (i.user_id=$3 OR (i.user_id IS NULL AND i.daemon_id=a.original_daemon_id))
-       ))))`,
-      routeParams,
-    );
-    // The inbox FK cascades its receipts and all deliveries sourced from it.
-    await client.query(`DELETE FROM event_inbox inbox WHERE ${inboxScope}`, routeParams);
+    `, options.acceptedDaemonId===undefined?[sessionId]:[sessionId,options.acceptedDaemonId]);
+}
+
+/** Caller owns the transaction; shared by manual and lifecycle deletion. */
+export async function deleteSessionInTransaction(
+  client: pg.PoolClient,
+  sessionId: string,
+  options: NonNullable<Parameters<typeof deleteSession>[2]> & { completedPurgePages?: { historicalIds: string[] } } = {},
+): Promise<void> {
+    const aliasIds=await nativeSessionFenceSet(client,[sessionId]);
+    for(const id of aliasIds) await lockSessionMaterializationFence(client,id);
+    const historical=(await client.query('SELECT owner_user_id,original_daemon_id FROM session_aliases WHERE old_session_id=$1',[sessionId])).rows[0];
+    if(historical){
+      const authority=(await client.query('SELECT public.native_session_authority($1,$2,$3) AS authority',[sessionId,historical.owner_user_id,historical.original_daemon_id])).rows[0].authority;
+      if(authority?.state!=='current')throw new UnknownDaemonSessionError();
+      sessionId=authority.sessionId;
+    }
+    const session = (await client.query(
+      'SELECT user_id, daemon_id FROM sessions WHERE session_id = $1 FOR UPDATE', [sessionId],
+    )).rows[0];
+    // The fence spans former owners too. Only authenticated aliases may authorize deletion.
+    let historicalIds: string[] = options.completedPurgePages?.historicalIds ?? [];
+    if (!options.completedPurgePages && session && aliasIds.length > 1) {
+      const { rows } = await client.query(
+        'SELECT public.native_session_authority($1,$2,$3) AS authority', [sessionId, session.user_id, session.daemon_id],
+      );
+      if (rows[0]?.authority?.state === 'current') {
+        historicalIds = rows[0].authority.sessionIds.filter((id: string) => id !== sessionId);
+      }
+    }
+    const routeParams = [sessionId, historicalIds, session?.user_id ?? null];
+    if (!options.completedPurgePages) await lockPurgeIngress(client,[sessionId,...historicalIds]);
+    if (!options.completedPurgePages) await prepareSessionDeletionUsage(client,sessionId,historicalIds,session?.user_id??null,options);
     await client.query(`DELETE FROM quota_reservations
       WHERE user_id = $3 AND (session_id = $1 OR session_id = ANY($2::varchar[]))
         AND state = 'settled' AND settled_at <= NOW() - interval '24 hours'`, routeParams);
-    await client.query(
-      `DELETE FROM session_document_upload_chunks
-       WHERE version_id IN (
-         SELECT version_id FROM session_document_uploads WHERE session_id = $1
-       )`,
-      [sessionId],
-    );
-    await client.query(`DELETE FROM session_document_uploads WHERE session_id = $1`, [sessionId]);
-    await client.query(`DELETE FROM session_document_versions WHERE session_id = $1`, [sessionId]);
-    await client.query(`DELETE FROM session_documents WHERE session_id = $1`, [sessionId]);
-    await deleteSessionEvents(client,sessionId,options.pagedPurge===true);
+    // The resumable worker already committed these pages under the deletion
+    // barrier; repeating the broad scans here would monopolize its final slice.
+    if(!options.completedPurgePages){
+      await client.query(
+        `DELETE FROM realtime_outbox o WHERE ${purgeOutboxScope}`,
+        routeParams,
+      );
+      // Only the acknowledged prefix may lose its transport receipts.
+      await detachUnacknowledgedSessionReceipts(client,routeParams);
+      await client.query(`DELETE FROM event_inbox inbox WHERE ${purgeInboxScope}`, routeParams);
+      await client.query(
+        `DELETE FROM session_document_upload_chunks
+         WHERE version_id IN (
+           SELECT version_id FROM session_document_uploads WHERE session_id = $1
+         )`,
+        [sessionId],
+      );
+      await client.query(`DELETE FROM session_document_uploads WHERE session_id = $1`, [sessionId]);
+      await client.query(`DELETE FROM session_document_versions WHERE session_id = $1`, [sessionId]);
+      await client.query(`DELETE FROM session_documents WHERE session_id = $1`, [sessionId]);
+      await client.query('DELETE FROM events WHERE session_id = $1',[sessionId]);
+    }
     await client.query('SELECT remove_session_attention_items($1,$2::varchar[],$3)', routeParams);
     await client.query(`DELETE FROM subagents
       WHERE parent_session_id=ANY($1::varchar[]) OR agent_id=ANY($1::varchar[])`, [[sessionId,...historicalIds]]);
+    const ownedStorageNames=[sessionId,...historicalIds];
     await client.query(`UPDATE session_archive_object_deletions q SET deletion_subject_session_id=$1
-      FROM sessions s WHERE s.session_id=$1 AND q.user_id=s.user_id AND q.session_id=ANY($2::text[])`,[sessionId,aliasIds]);
-    await client.query(`DELETE FROM session_archive_manifests m USING sessions s WHERE s.session_id=$1 AND m.user_id=s.user_id AND m.session_id=ANY($2::text[])`,[sessionId,aliasIds]);
+      FROM sessions s WHERE s.session_id=$1 AND q.user_id=s.user_id AND q.session_id=ANY($2::text[])`,[sessionId,ownedStorageNames]);
+    await client.query(`DELETE FROM session_archive_manifests m USING sessions s WHERE s.session_id=$1 AND m.user_id=s.user_id AND m.session_id=ANY($2::text[])`,[sessionId,ownedStorageNames]);
     // ADR-0003: extension content is purged in the same fenced transaction;
     // shadow/enabled additionally journal a generic provider tombstone.
     const extensionMode = options.extensionMode ?? extensionModeFromEnv();
@@ -4167,7 +4173,7 @@ export async function isSessionDeleted(pool: pg.Pool, sessionId: string): Promis
  * reconnect with stale entries, …). Returns null for unknown / deleted sessions.
  */
 export async function getSessionDaemonId(pool: pg.Pool, sessionId: string): Promise<string | null> {
-  const result = await pool.query(`SELECT daemon_id FROM sessions WHERE session_id = $1`, [sessionId]);
+  const result = await pool.query(`SELECT daemon_id FROM sessions WHERE session_id = $1 AND content_state NOT IN ('deleting','deleted')`, [sessionId]);
   if ((result.rowCount ?? 0) === 0) return null;
   return result.rows[0].daemon_id ?? null;
 }
@@ -4294,7 +4300,7 @@ export async function setSessionPin(pool: pg.Pool, userId: number, sessionId: st
 /** Check if a session belongs to the given user. */
 export async function isSessionOwnedByUser(pool: pg.Pool, userId: number, sessionId: string): Promise<boolean> {
   const result = await pool.query(
-    `SELECT 1 FROM sessions WHERE session_id = $1 AND user_id = $2 AND session_id NOT LIKE 'pending-%'`,
+    `SELECT 1 FROM sessions WHERE session_id = $1 AND user_id = $2 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')`,
     [sessionId, userId]
   );
   return (result.rowCount ?? 0) > 0;
@@ -5070,10 +5076,10 @@ export async function getTokenSummary(
               COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'cache_read_tokens')::bigint, 0) +
               COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'cache_create_tokens')::bigint, 0)) AS delta
       FROM events e JOIN sessions s ON s.session_id = e.session_id
-      WHERE e.event_type = 'agent_text' AND COALESCE(e.payload,e.body_header) ? 'usage' AND s.user_id = $1 ${daemonPredicate}
+      WHERE NOT EXISTS(SELECT 1 FROM session_usage_retention_totals t WHERE t.user_id=s.user_id AND t.session_id=s.session_id) AND e.event_type = 'agent_text' AND COALESCE(e.payload,e.body_header) ? 'usage' AND s.user_id = $1 ${daemonPredicate}
       UNION ALL
       SELECT (date::timestamp AT TIME ZONE 'UTC'),input+output+cache_read+cache_create
-      FROM session_usage_retention_daily WHERE user_id=$1 ${useDaemon ? 'AND daemon_id=$2' : ''}
+      FROM ${retainedUsageDaysSQL} WHERE user_id=$1 ${useDaemon ? 'AND daemon_id=$2' : ''}
     )
     SELECT
       COALESCE(SUM(delta), 0) AS total,
@@ -5145,9 +5151,9 @@ export async function getTokensByDaemon(
               COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'cache_read_tokens')::bigint, 0) +
               COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'cache_create_tokens')::bigint, 0)) AS delta
       FROM events e JOIN sessions s ON s.session_id = e.session_id
-      WHERE e.event_type = 'agent_text' AND COALESCE(e.payload,e.body_header) ? 'usage' AND s.user_id = $1 AND s.daemon_id = $2
+      WHERE NOT EXISTS(SELECT 1 FROM session_usage_retention_totals t WHERE t.user_id=s.user_id AND t.session_id=s.session_id) AND e.event_type = 'agent_text' AND COALESCE(e.payload,e.body_header) ? 'usage' AND s.user_id = $1 AND s.daemon_id = $2
       UNION ALL SELECT (date::timestamp AT TIME ZONE 'UTC'),input+output+cache_read+cache_create
-      FROM session_usage_retention_daily WHERE user_id=$1 AND daemon_id=$2
+      FROM ${retainedUsageDaysSQL} WHERE user_id=$1 AND daemon_id=$2
     )
     SELECT
       COALESCE(SUM(delta), 0) AS total,
@@ -5168,7 +5174,7 @@ export async function getTokensByDaemon(
            COALESCE(status, '') AS status,
            created_at, COALESCE(parent_session_id, '') AS parent_session_id
     FROM sessions
-    WHERE user_id = $1 AND daemon_id = $2 AND session_id NOT LIKE 'pending-%'
+    WHERE user_id = $1 AND daemon_id = $2 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')
     ORDER BY COALESCE(last_activity_at, created_at) DESC
   `, [userId, daemonId]);
 
@@ -5178,8 +5184,8 @@ export async function getTokensByDaemon(
            COALESCE(SUM(COALESCE(tok_cache_read, 0)), 0) AS tok_cache_read,
            COALESCE(SUM(COALESCE(tok_cache_create, 0)), 0) AS tok_cache_create
     FROM (
-      SELECT agent_type,total_tokens,tok_cache_read,tok_cache_create FROM sessions
-      WHERE user_id = $1 AND daemon_id = $2 AND session_id NOT LIKE 'pending-%'
+      SELECT agent_type,total_tokens,tok_cache_read,tok_cache_create FROM sessions s
+      WHERE user_id = $1 AND daemon_id = $2 AND session_id NOT LIKE 'pending-%' AND NOT EXISTS(SELECT 1 FROM session_usage_retention_totals t WHERE t.user_id=s.user_id AND t.session_id=s.session_id)
       UNION ALL SELECT agent_type,total_tokens,tok_cache_read,tok_cache_create FROM session_usage_retention_totals
       WHERE user_id=$1 AND daemon_id=$2
     ) retained_totals
@@ -5196,8 +5202,8 @@ export async function getTokensByDaemon(
         + COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'cache_read_tokens')::bigint,0)
         + COALESCE((COALESCE(e.payload,e.body_header)->'usage'->>'cache_create_tokens')::bigint,0) AS delta
       FROM events e JOIN sessions s ON s.session_id=e.session_id
-      WHERE e.event_type='agent_text' AND COALESCE(e.payload,e.body_header) ? 'usage' AND s.user_id=$1 AND s.daemon_id=$2
-      UNION ALL SELECT agent_type,input+output+cache_read+cache_create FROM session_usage_retention_daily
+      WHERE NOT EXISTS(SELECT 1 FROM session_usage_retention_totals t WHERE t.user_id=s.user_id AND t.session_id=s.session_id) AND e.event_type='agent_text' AND COALESCE(e.payload,e.body_header) ? 'usage' AND s.user_id=$1 AND s.daemon_id=$2
+      UNION ALL SELECT agent_type,input+output+cache_read+cache_create FROM ${retainedUsageDaysSQL}
       WHERE user_id=$1 AND daemon_id=$2
     ) retained_turns GROUP BY COALESCE(agent_type,'')`,[userId,daemonId]);
 
@@ -5244,7 +5250,7 @@ export async function getTokensByDaemon(
       `SELECT parent_session_id, agent_id, kind, agent_type, title, status,
               token_in, token_out, token_cache, token_cache_create
        FROM subagents
-       WHERE parent_session_id = ANY($1::text[])
+       WHERE parent_session_id = ANY($1::text[]) AND ${visibleSubagent}
        ORDER BY created_at ASC`,
       [parentSessionIds],
     )

@@ -17,7 +17,7 @@ interface ResultInput {
   notificationId: string
   userId: number
   sessionId: string
-  daemonId: string
+  daemonId: string | null
   titleSnapshot: string
   daemonNameSnapshot: string
   action: LifecycleAction
@@ -43,7 +43,8 @@ const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
 // read, including cursor pages. Deleted sessions authorize through the original
 // user/daemon subject ledger, rather than requiring the removed session row.
 const visibility = `s.user_id=$1 AND ($2::text IS NULL OR s.daemon_id=$2)
-  AND EXISTS(SELECT 1 FROM daemons d WHERE d.daemon_id=s.daemon_id AND d.user_id=$1)
+  AND (EXISTS(SELECT 1 FROM daemons d WHERE d.daemon_id=s.daemon_id AND d.user_id=$1)
+    OR (s.daemon_id IS NULL AND s.action='purge'))
   AND NOT EXISTS(SELECT 1 FROM sessions live WHERE live.session_id=s.session_id
     AND (live.user_id IS DISTINCT FROM $1 OR live.daemon_id IS DISTINCT FROM s.daemon_id))`
 const noticeVisibility = `(EXISTS(SELECT 1 FROM attention_notification_subjects s
@@ -57,7 +58,7 @@ function subject(row: any): NotificationSubject {
   return {
     id: row.subject_id,
     sessionId: row.session_id,
-    daemonId: row.daemon_id,
+    daemonId: row.daemon_id ?? '',
     title: row.title_snapshot || '未命名会话',
     daemonName: row.daemon_name_snapshot || '主机',
     action: row.action,
@@ -160,7 +161,13 @@ export class AttentionNotificationRepository {
     const bound = await db.query(
       `SELECT j.operation_id,j.maintenance_scheduled_at FROM session_lifecycle_jobs j
       WHERE operation_id=$1 AND user_id=$2 AND session_id=$3 AND action=$4
-        AND EXISTS(SELECT 1 FROM daemons WHERE daemon_id=$5 AND user_id=$2)
+        AND (EXISTS(SELECT 1 FROM daemons WHERE daemon_id=$5 AND user_id=$2)
+          OR ($5::varchar IS NULL AND j.action='purge' AND (
+            EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p JOIN sessions live ON live.session_id=j.session_id
+              WHERE p.operation_id=j.operation_id AND p.daemon_id IS NULL AND live.user_id=j.user_id
+                AND live.daemon_id IS NULL AND live.content_state='deleting')
+            OR EXISTS(SELECT 1 FROM session_lifecycle_deletions d WHERE d.session_id=j.session_id
+              AND d.user_id=j.user_id AND d.daemon_id IS NULL AND d.operation_id=j.operation_id))))
         AND NOT EXISTS(SELECT 1 FROM sessions live WHERE live.session_id=$3
           AND (live.user_id IS DISTINCT FROM $2 OR live.daemon_id IS DISTINCT FROM $5)) FOR UPDATE`,
       [

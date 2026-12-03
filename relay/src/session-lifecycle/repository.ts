@@ -71,13 +71,25 @@ export class LifecycleJobRepository {
   }
 
   async claim(owner: string, leaseMs: number, filter?: { policyVersion: string; action: 'archive' | 'purge' }): Promise<LifecycleJob | null> {
+    return this.claimJob(owner,leaseMs,false,filter)
+  }
+
+  async claimAcceptedPurge(owner:string,leaseMs:number):Promise<LifecycleJob|null>{
+    return this.claimJob(owner,leaseMs,true)
+  }
+
+  private async claimJob(owner:string, leaseMs:number, acceptedOnly:boolean, filter?:{policyVersion:string;action:'archive'|'purge'}):Promise<LifecycleJob|null>{
     if (!owner || owner.length > 128 || milliseconds(leaseMs) === 0)
       throw new Error('invalid lifecycle lease')
     const result = await this.pool.query(
       `
       WITH candidate AS (
         SELECT operation_id FROM session_lifecycle_jobs
-        WHERE ($4::text IS NULL OR policy_version=$4)
+        WHERE (NOT $6::boolean OR EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p WHERE p.operation_id=session_lifecycle_jobs.operation_id))
+          AND (action<>'purge' OR EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p WHERE p.operation_id=session_lifecycle_jobs.operation_id)
+            OR EXISTS(SELECT 1 FROM session_lifecycle_purge_control c WHERE c.singleton
+              AND (c.admission_scope IS NULL OR (c.admission_scope->(user_id::text)) ? session_id::text)))
+          AND ($4::text IS NULL OR policy_version=$4)
           AND ($5::text IS NULL OR action=ANY(CASE WHEN $5='archive' THEN ARRAY['archive','cool'] ELSE ARRAY['purge'] END))
           AND ((state IN ('queued','failed','partial') AND next_attempt_at <= NOW()
           AND NOT EXISTS(SELECT 1 FROM session_lifecycle_deletions d WHERE d.operation_id=session_lifecycle_jobs.operation_id))
@@ -90,7 +102,7 @@ export class LifecycleJobRepository {
           lease_until=NOW()+($3::bigint * interval '1 millisecond'),
           attempt=attempt+1, updated_at=NOW()
       FROM candidate WHERE j.operation_id=candidate.operation_id RETURNING j.*`,
-      [owner, randomUUID(), leaseMs, filter?.policyVersion ?? null, filter?.action ?? null],
+      [owner, randomUUID(), leaseMs, filter?.policyVersion ?? null, filter?.action ?? null,acceptedOnly],
     )
     return result.rows[0] ? job(result.rows[0]) : null
   }
@@ -101,7 +113,7 @@ export class LifecycleJobRepository {
       `UPDATE session_lifecycle_jobs
       SET lease_until=NOW()+($5::bigint * interval '1 millisecond'),updated_at=NOW()
       WHERE operation_id=$1 AND state='running' AND lease_owner=$2 AND lease_token=$3
-        AND attempt=$4 AND lease_until>NOW() RETURNING operation_id`,
+        AND attempt=$4 AND lease_until>clock_timestamp() RETURNING operation_id`,
       [
         lease.operationId,
         lease.leaseOwner,
@@ -128,9 +140,9 @@ export class LifecycleJobRepository {
     const updated = await this.pool.query(
       `UPDATE session_lifecycle_jobs
       SET state=$5,result=$6::jsonb,lease_owner=NULL,lease_token=NULL,lease_until=NULL,
-          next_attempt_at=NOW()+($7::bigint * interval '1 millisecond'),updated_at=NOW()
+          next_attempt_at=clock_timestamp()+($7::bigint * interval '1 millisecond'),updated_at=NOW()
       WHERE operation_id=$1 AND state='running' AND lease_owner=$2 AND lease_token=$3
-        AND attempt=$4 AND lease_until>NOW() RETURNING operation_id`,
+        AND attempt=$4 AND lease_until>clock_timestamp() RETURNING operation_id`,
       [
         lease.operationId,
         lease.leaseOwner,

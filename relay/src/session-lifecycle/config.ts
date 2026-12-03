@@ -1,3 +1,4 @@
+import { defaultPurgeLimits, purgeAckDelayMs } from './purge-pressure.js'
 import { timestampMicros } from './time.js'
 import type { SessionLifecycleConfig } from './types.js'
 import { loadSessionLifecycleRelease } from './release.js'
@@ -32,6 +33,14 @@ export function sessionLifecycleConfig(
       throw new Error(`invalid ${key}`)
     return value
   }
+  const purgeLimits={
+    highCpuPercent:integer('SESSION_LIFECYCLE_PURGE_CPU_HIGH_PERCENT',defaultPurgeLimits.highCpuPercent,100),
+    lowCpuPercent:integer('SESSION_LIFECYCLE_PURGE_CPU_LOW_PERCENT',defaultPurgeLimits.lowCpuPercent,99),
+    dutyPercent:integer('SESSION_LIFECYCLE_PURGE_DUTY_PERCENT',defaultPurgeLimits.dutyPercent,50),
+    ackDelayMs:purgeAckDelayMs(env.SESSION_LIFECYCLE_PURGE_ACK_DELAY_MS),
+    foregroundDelayMs:integer('SESSION_LIFECYCLE_PURGE_FOREGROUND_DELAY_MS',defaultPurgeLimits.foregroundDelayMs,60_000),
+  }
+  if(purgeLimits.lowCpuPercent>=purgeLimits.highCpuPercent)throw new Error('purge CPU recovery threshold must be below stop threshold')
   const archiveDays = integer(
     'SESSION_LIFECYCLE_ARCHIVE_DAYS',
     POLICY.archiveDays,
@@ -71,6 +80,7 @@ export function sessionLifecycleConfig(
   }
   return {
     mode,
+    purgeLimits,
     policyVersion: version,
     archiveDays,
     purgeDays,

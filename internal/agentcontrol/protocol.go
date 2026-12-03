@@ -24,6 +24,7 @@ const (
 
 	MethodRuntimeAcquire   = "agent.runtime.acquire"
 	MethodRuntimeLeaseBind = "agent.runtime.lease_bind"
+	MethodTUIRequest       = "agent.codex.tui_request"
 	MethodRuntimeStatus    = "agent.runtime.status"
 	MethodRuntimeRelease   = "agent.runtime.release"
 )
@@ -38,6 +39,7 @@ const (
 const (
 	ErrUnsupportedVersion = "unsupported_version"
 	ErrAgentDisabled      = "agent_disabled"
+	ErrCodexUpgrade       = "codex_upgrade"
 	ErrRuntimeUnavailable = "runtime_unavailable"
 	ErrSessionBusy        = "session_busy"
 	ErrInvalidRequest     = "invalid_request"
@@ -72,15 +74,18 @@ type Response struct {
 }
 
 type AcquirePayload struct {
-	CWD         string `json:"cwd"`
-	Intent      string `json:"intent"`
-	SessionID   string `json:"session_id,omitempty"`
-	Fork        bool   `json:"fork,omitempty"`
-	OperationID string `json:"operation_id"`
-	CodexHomeID string `json:"codex_home_id,omitempty"`
+	GenerationHint uint64 `json:"generation_hint,omitempty"`
+	CWD            string `json:"cwd"`
+	Intent         string `json:"intent"`
+	SessionID      string `json:"session_id,omitempty"`
+	Fork           bool   `json:"fork,omitempty"`
+	OperationID    string `json:"operation_id"`
+	CodexHomeID    string `json:"codex_home_id,omitempty"`
+	TUIBridge      bool   `json:"tui_bridge,omitempty"`
 }
 
 type AcquireResult struct {
+	TUIBridge         bool   `json:"tui_bridge,omitempty"`
 	Mode              string `json:"mode"`
 	RemoteURI         string `json:"remote_uri,omitempty"`
 	BaseURL           string `json:"base_url,omitempty"`
@@ -128,11 +133,20 @@ type RuntimeStatusRequest struct {
 	Payload   StatusPayload
 }
 
+type CodexGenerationStatus struct {
+	HomeID     string `json:"home_id"`
+	Generation uint64 `json:"generation"`
+	Version    string `json:"version"`
+	Draining   bool   `json:"draining"`
+	Leases     int    `json:"leases"`
+}
+
 type RuntimeStatusResult struct {
-	Mode       string `json:"mode"`
-	BaseURL    string `json:"base_url,omitempty"`
-	Generation uint64 `json:"generation,omitempty"`
-	Reason     string `json:"reason,omitempty"`
+	CodexGenerations []CodexGenerationStatus `json:"codex_generations,omitempty"`
+	Mode             string                  `json:"mode"`
+	BaseURL          string                  `json:"base_url,omitempty"`
+	Generation       uint64                  `json:"generation,omitempty"`
+	Reason           string                  `json:"reason,omitempty"`
 }
 
 func ValidateFrameSize(frame []byte) error {
@@ -150,7 +164,7 @@ func ValidateRequest(req Request) error {
 		return invalid("request id is required and must be at most %d bytes", maxIDLength)
 	}
 	switch req.Method {
-	case MethodAdopt, MethodAdoptStatus, MethodAdoptCancel:
+	case MethodAdopt, MethodAdoptStatus, MethodAdoptCancel, MethodTUIRequest:
 		if req.Agent != AgentCodex {
 			return invalid("session adoption requires Codex CLI")
 		}

@@ -58,7 +58,7 @@ codex resume <thread-id> --remote unix:///private/path/pocketctl-codex.sock
 
 ### 复制退出提示中的重连命令
 
-Codex 退出终端时打印的 `--remote unix:///.../app-<home-hash>-<generation>.sock` 是某次 app-server 实例的地址。实例重建后，旧地址可能不存在；`No such file or directory` 本身不能证明会话数据丢失。
+Codex 退出终端时打印的 `--remote unix:///...` 可能指向某次启动的 launcher socket，也可能指向 `app-<home-hash>-<generation>.sock`。这些地址都依赖当时的本地进程。实例重建后，旧地址可能不存在；`No such file or directory` 本身不能证明会话数据丢失。
 
 当 `codex` 经过 Pocketctl launcher 时，以下两种复制命令会按当前 `CODEX_HOME` 重新 Acquire daemon 管理的 runtime，再调用官方 Codex：
 
@@ -71,7 +71,7 @@ codex --remote unix:///private/tmp/pocketctl-<uid>/codex/app-<home-hash>-2.sock 
 
 自动接管仅适用于当前 OS 用户的 Pocketctl runtime 目录（或同一环境配置的绝对路径 `POCKETCTL_CODEX_RUNTIME_DIR`），且 socket 文件名中的 home hash 必须与当前 `CODEX_HOME` 一致。未知或外部地址、其他用户目录及其他命令继续原样传给 Codex。若 shell 与 daemon 的自定义 runtime 目录不同，需先恢复相同配置。
 
-账户不匹配、旧式无 home hash 地址、缺少明确 thread ID 会给出错误提示；daemon 不可用、集成未启用或 runtime 升级被占用阻止时，不静默回退到 native，也不强制停止现有 runtime。先检查 `pocketctl daemon status` 和 `pocketctl agent codex status`，恢复原账户环境后重试。
+账户不匹配、旧式无 home hash 地址、缺少明确 thread ID 会给出错误提示；daemon 不可用、集成未启用或缺少匹配的重连客户端时，不静默回退到 native，也不强制停止现有 runtime。先检查 `pocketctl daemon status` 和 `pocketctl agent codex status`，恢复原账户环境后重试。
 
 该行为需要运行包含此修复的 Pocketctl launcher；直接执行官方 Codex 二进制或使用 `codex --native --remote ...` 会绕过修复。也可以在原账户环境下使用不带旧 socket 的 `codex resume <thread-id>`；普通启动仍遵循原有的 daemon 不可用时 native fallback 规则。
 
@@ -107,15 +107,15 @@ codex --native resume <thread-id>
 ## 实现原理
 
 ```text
-Official Codex TUI ── --remote ──┐
-                                 ├── one app-server per configured CODEX_HOME
-Pocketctl daemon client ─────────┘                │
+Official Codex TUI ── launcher socket ──┐
+                                        ├── one app-server per configured CODEX_HOME
+Pocketctl daemon client ────────────────┘                │
                                                   └── Codex thread / turn / item authority
 
 Pocketctl daemon ── authenticated Relay ── Web / iOS
 ```
 
-Pocketctl 0.144.1 实机 spike 验证了同一 app-server 上的两个已初始化连接可以观察同一 thread 的待处理请求；Web/iOS 通过 daemon 回答后，app-server 向官方 TUI 发送 `serverRequest/resolved`，原生审批界面随即关闭。daemon 重连并恢复 thread 后，app-server 会重新投递仍待处理的请求。因此首版采用“官方 TUI 与 daemon 各自连接同一 app-server”，不在中间代理或重写官方 TUI 的 JSON-RPC。
+Pocketctl 0.144.1 实机 spike 验证了同一 app-server 上的两个已初始化连接可以观察同一 thread 的待处理请求；Web/iOS 通过 daemon 回答后，app-server 向官方 TUI 发送 `serverRequest/resolved`，原生审批界面随即关闭。daemon 重连并恢复 thread 后，app-server 会重新投递仍待处理的请求。受管 TUI 与 daemon 各有一条连接通往同一个 app-server。在启用终端输入见证的主机上，launcher 转发 TUI 连接，并将经过身份校验的原生请求与回执关联起来。
 
 app-server 是交互结果的最终权威来源。Pocketctl 在本地也做 first-writer-wins 原子收敛，避免同一 daemon 上的多个远端客户端重复写入；跨连接最终以 app-server 接受的第一个响应为准。
 
@@ -131,9 +131,12 @@ pocketctl daemon service install
 
 不支持手工编辑 plist 或 systemd unit 作为修复方式。若 Node/Codex 被移动到了另一个安装前缀，先执行 `pocketctl agent codex enable` 更新 launcher 的真实 binary 记录，再重新安装 daemon service。
 
-每一次正常的 `codex`、`codex "prompt"` 或 `codex resume <thread-id>` 都会走 managed `Acquire`，探测真实 binary、版本与 capability schema；`codex --version` 保持原生查询，不触发 `Acquire`。若 idle app-server 的 binary、版本或 schema 与本次 Acquire 不一致，Pocketctl 会在启动 TUI 前停止旧 generation、保留已记录的 managed thread，并以递增 generation 启动新 app-server。若当前 generation 有活跃 Codex terminal lease，则保持旧 runtime；新的 Acquire 返回 native fallback，不会把新版 TUI 接到旧 app-server，也不会给旧 generation 增加 lease。daemon 重启时仍采用活跃的旧 handoff；最后一条旧 lease 释放后，下一次 Acquire 再完成 managed 收敛。
+通过 PocketCtl launcher 启动 `codex` 或 `codex "prompt"` 时，daemon 会从当前安装读取版本和协议能力。`codex --version` 可查询终端已安装的版本，`pocketctl agent codex status` 可查看各个 Codex Home 正在服务的版本、generation 和终端租约数。
 
-Acquire 是只读协调：不会改写 `agent-launchers.json`、shell profile、shim 或 PATH 文件，也不会执行 Codex/npm 自动升级。
+- 旧运行时空闲时，新终端启动到新版。旧终端、回合或交互仍在使用时，同一 Home 可同时运行两代 app-server。后续新终端使用新版，原终端和远端输入仍连接各自的线程。
+- `codex resume <thread-id>` 和 PocketCtl 端点的重连命令按线程或端点选择对应代。npm 原地更新前，PocketCtl 会在私有目录保存当前代的 TUI 及配套资源，供旧终端重连。旧代退役时释放对应副本。
+- 两代均在使用期间再次换版，新建会话会优先复用当前默认代，并在终端说明暂用版本。升级失败或缺少匹配的客户端时，launcher 会给出原因，可重试或显式选择 `--native`。
+- Codex 0.172.0 的 npm 安装在 TUI 内选择 **Update now** 后会运行 npm，完成时提示重新启动。再次运行原来的 PocketCtl 托管命令（例如已配置的 `codexd`）即可进入新版。此前已经由原生进程创建的线程，仍可按会话详情中的接管流程处理。
 
 ## 支持的交互
 
@@ -169,7 +172,7 @@ Codex app-server 的 native event 是 lifecycle 的唯一输入；Pocketctl 只�
 
 旧的 `codex exec --json` backend 仍保留为功能和版本回退。受管能力不可用时：
 
-- 终端 launcher 快速回退真实 Codex binary，保留 argv、env、cwd 和退出码。
+- 首次启用前和普通 daemon 离线场景保留原生启动路径。已经进入托管升级流程的错误会提示重试。
 - Web/iOS 仍可使用原有 subprocess backend 发起非受管 Codex 工作，但不伪造受管 TUI 的跨端审批能力。
 
 | 情况 | 行为 |
@@ -177,14 +180,14 @@ Codex app-server 的 native event 是 lifecycle 的唯一输入；Pocketctl 只�
 | Codex 未安装 | daemon 提示并继续；Codex launcher 不会自动启用 |
 | Codex `< 0.144.1` | daemon 提示并继续；保持原生 TUI/旧 backend |
 | 版本满足但 schema 缺少核心或 `--remote` 能力 | 不启用受管模式，输出 capability 原因 |
-| daemon/local IPC 不可达 | launcher 在短预算内原生启动 Codex |
+| daemon/local IPC 不可达 | 普通启动沿用原生回退。检测到本 Home 正在托管升级时提示重试，显式重连也会提示重试 |
 | Relay/网络中断 | 本机 TUI 与 app-server 继续运行，远端重连后收敛 |
 | daemon 重启且 TUI 活跃 | 通过 handoff/lease 采用原 app-server，不创建第二份 thread |
 | daemon client 掉线 | 有界重连、恢复 managed thread 和待处理交互 |
 | idle runtime 的 binary/version/schema 已变化 | 下次 managed Acquire 滚动到下一 generation，保留 managed thread registry |
-| runtime identity 已变化但 terminal lease 活跃 | 保持当前 generation；新 Acquire native fallback 且不增加旧 lease；daemon 重启仍采用旧 handoff；待后续 idle Acquire 再收敛 |
+| 安装版本变化，旧终端仍在使用 | 保留原 generation 并启动新版。新终端登记到新版，旧终端退出并完成闲置回收后恢复为单代 |
 
-如果 Codex 在启用后被降级到旧版本，配置可保持“已启用”，但 effective mode 会显示 native fallback；升级回兼容版本后再次执行 `status` 或直接启动即可，无需重启 daemon。
+如果 Codex 在启用后被降级到不支持托管的版本，配置可保持“已启用”。在托管版本切换期间，launcher 会说明失败原因。恢复兼容版本后可以再次从托管命令启动。升级 PocketCtl 时请同时更新提供 launcher 和运行 daemon 的 PocketCtl 二进制。
 
 ## 安全与可观测性
 
@@ -224,3 +227,42 @@ make test-codex-managed-release
 官方 CLI smoke 使用 `npm install --global @openai/codex` 安装当前版本，检查最低版本、schema、Unix app-server initialize/second-client 和 runtime acquire。该 smoke 不发起模型 turn，不需要消耗模型调用。
 
 逐项需求、自动化映射与真实环境步骤见 [Codex Managed Terminal Control 测试用例](codex-managed-terminal-test-cases.md)。
+
+## 终端输入如何进入 Memory
+
+在支持的 macOS 和 Linux 主机上，受管 launcher 为新启动或重新连接的 Codex TUI 建立本地 Unix socket。用户仍在原生终端中输入。launcher 将请求发送给同一个 app-server，并将可核验的提交和接收回执传给 daemon。运行中的旧终端可继续使用原连接，下次受管重连后使用新的入口。
+
+对受支持的普通文本输入，可以沿同一会话核对原生消息 ID、Codex 确认的回合 ID，以及 Relay 用户事件中的 `memory_source.accepted_input_event_id`。发布端保留原有的原生消息事件。异常断连时仅凭发送动作无法确认结果，转发层不会代用户再次提交。原生客户端直接连接 app-server 或 daemon 无法验证提交时，对话仍可按观察事件上报。
+
+前台终端的 Ctrl-C 由 Codex 处理。自动化程序只向 launcher PID 发送 SIGINT 时，子进程收不到这个信号。如需结束该受管启动，可向 launcher 发送 SIGTERM。
+
+用户输入与最终回答分别验收。回答还需要已完成回合的完整原生记录、唯一的输入关联和符合 Memory 策略的操作历史。追加指令、混合输入、Skill 与证据不全的操作，均按原有来源规则判断。知识提取可能正常得出零候选，后续 Context 检索与交付有各自的回执。
+
+可在安装了 Codex 的 macOS 或 Linux 开发机上复测原生回车。测试使用临时账户目录、隔离的 app-server 与本机模拟模型服务，在真实终端里连续提交两轮普通文本，逐轮检查一次前台模型调用、一条已确认的用户事件和最终回答凭据。
+
+```sh
+POCKETCTL_CODEX_TUI_SMOKE_BINARY=/absolute/path/to/real/codex \
+  go test -v ./internal/session -run '^TestInstalledCodexTUIEnterMemoryProof$' -count=1
+```
+
+路径填写原生 Codex 安装入口。macOS 与 Linux 均已验证 Codex 0.173.0。遇到无法识别的客户端设置或内置工具声明时，该输入仅作观察记录。
+
+### 复核已有的来源缺口
+
+同一回合可能包含多条输入。按安装、原始会话、回合、编译代次及来源身份固定核查范围，保留原始回执、正文哈希和现有保留期。匹配到终端历史只能说明观察到该输入。只有对应的权威原生凭据已进入正式来源链，复查才可能得到可信成员。
+
+在 Memory 工作目录、已配置该实例的数据库和归档读取环境下，先运行只读检查：
+
+```sh
+npm run dialogue:review -- plan "$INSTALLATION" "$SESSION" "$TURN" "$GENERATION"
+```
+
+- `excluded` 表示现有证据或策略仍不满足准入条件。保留当前结果。
+- `no_current_gap` 表示该代次已不符合复查条件，例如来源已删除、策略已关闭或已有更新代次。先核对当前状态。
+- `verified` 返回成员摘要和准入、排除数量。核实原始来源、授权范围和本次修复权限后，可对该代次执行下一条命令，将只读检查返回的 `members` 原样传入。
+
+```sh
+npm run dialogue:review -- apply "$INSTALLATION" "$SESSION" "$TURN" "$GENERATION" "$MEMBERS"
+```
+
+若返回 `source_changed`，须重新从只读检查开始。返回 `queued` 后，按新代次核对编译及后续处理回执；原有缺口回执保留。用户重新确认某项历史事实时，以本次陈述的身份建立来源。

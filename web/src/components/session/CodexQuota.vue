@@ -23,7 +23,7 @@
           <div class="quota-card-total"><span>{{ t(stale?'codex_quota.cards_previous':'codex_quota.cards_available') }}</span><strong>{{ cardCount===null?'—':t('codex_quota.card_count',{n:cardCount}) }}</strong></div>
           <p v-if="cardCount===null" class="quota-card-note">{{ t('codex_quota.cards_unknown') }}</p>
           <p v-else-if="!snapshot?.reset_credits?.credits" class="quota-card-note">{{ t('codex_quota.card_details_unknown') }}</p>
-          <details v-else-if="snapshot.reset_credits.credits.length" class="quota-card-details"><summary>{{ t('codex_quota.card_expiries') }}</summary><div v-for="(c,i) in snapshot.reset_credits.credits" :key="i" class="quota-credit"><strong>{{ t('codex_quota.card_name') }}</strong><small>{{ c.expires_at===null?t('codex_quota.card_no_expiry'):t('codex_quota.card_expires')+' '+formatDate(c.expires_at*1000) }}</small></div></details>
+
           <p v-if="cardCount!==null&&snapshot?.reset_credits?.credits&&snapshot.reset_credits.credits.length<cardCount" class="quota-card-note">{{ t('codex_quota.card_details_partial',{n:snapshot.reset_credits.credits.length,total:cardCount}) }}</p>
         </section>
 
@@ -53,7 +53,10 @@ const {snapshot,loading,failed,online,stale,refresh}=useCodexQuota(computed(()=>
 const resetLocked=ref(false)
 const open=ref(false),opener=ref<HTMLElement|null>(null)
 const cardCount=computed(()=>snapshot.value?.reset_credits?.available_count??null)
-const resetChoices=computed(()=>cardCount.value&&cardCount.value>0?[{type:'codex',label:t('codex_quota.card_name'),count:cardCount.value}]:[])
+const resetChoices=computed(()=>(snapshot.value?.reset_credits?.credits??[]).map((card,index)=>({
+ type:'codex', cardRef:card.card_ref, label:t('codex_quota.card_name')+' '+(index+1),
+ count:1, expires:card.expires_at===null?[]:[card.expires_at]
+})))
 const showCards=computed(()=>cardCount.value!==0)
 const title=computed(()=>t(showCards.value?'codex_quota.with_cards':'codex_quota.title'))
 const planLabel=computed(()=>{const p=snapshot.value?.plan_type??'';return p==='plus'?'Plus':['pro','prolite','promax'].includes(p)?'Pro':p==='free'?'Free':['business','team'].includes(p)?'Business':['enterprise','edu','edu_plus','edu_pro'].includes(p)?p==='enterprise'?'Enterprise':'Edu':''})

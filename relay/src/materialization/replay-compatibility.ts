@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type pg from 'pg'
 import { canonicalPayloadHash, parseMemorySourceProvenance } from '@pocketctl/session-source'
@@ -19,6 +20,27 @@ export function replayMemoryProducer(session: {agent_type?: unknown; source?: un
   return session.agent_type === 'codex' || session.agent_type === 'opencode' ? session.agent_type : undefined
 }
 
+/** A native history reader can replay the same item after its live ACK was lost
+ * from process memory. Verify the saved dispatch identity before allowing only
+ * its live correlation fields to be absent. The caller always keeps canonical. */
+function replaysCodexTuiInput(saved: Record<string, unknown>, incoming: Record<string, unknown>, producer?: string): boolean {
+  if (producer !== 'codex' || saved.type !== 'user_text' || incoming.resync !== true
+    || typeof saved.session_id !== 'string' || typeof saved.source_turn_id !== 'string' || !saved.source_turn_id
+    || typeof saved.msg_id !== 'string' || !saved.msg_id
+    || typeof saved.event_id !== 'string' || !saved.event_id || typeof saved.part_id !== 'string' || !saved.part_id
+    || incoming.event_id !== saved.event_id || incoming.msg_id !== undefined || incoming.request_id !== undefined) return false
+  const hash = (parts: string[]) => createHash('sha256').update(parts.join('\0')).digest('hex')
+  const request = 'codex-tui:' + hash([saved.session_id, saved.source_turn_id, saved.msg_id])
+  if (saved.request_id !== request) return false
+  const id = 'input:' + hash([saved.session_id, request, saved.msg_id])
+  const root = parseMemorySourceProvenance(saved.memory_source)
+  return root?.producer === 'codex' && root.session_id === saved.session_id && root.turn_id === saved.turn_id
+    && root.source_path === 'managed_dispatch' && root.source_role === 'user' && root.lineage_complete
+    && root.skill_state === 'non_skill' && root.accepted_input_event_id === id
+    && root.event_id === id && root.invocation_id === id && root.derived_from_event_ids.length === 0
+    && !root.skill_invocation_id && !root.parent_invocation_id
+}
+
 /** Producer metadata never upgrades an existing event's provenance. The only
  * asymmetric migrations accepted are an absent proof or an exact historical
  * producer=unknown placeholder followed by an explicitly unknown, incomplete,
@@ -31,8 +53,9 @@ export function assertReplayCompatible(canonical: Record<string, unknown>, raw: 
   // same source record after restart cannot reproduce (or upgrade) it.
   const omitLocalWitness = canonical.type === 'user_text' && incoming.type === 'user_text'
     && (canonical.local_submit_id === undefined || incoming.local_submit_id === undefined)
+  const replayedTui = replaysCodexTuiInput(canonical, incoming, producer)
   const strip = (p: Record<string, unknown>) => Object.fromEntries(Object.entries(p).filter(([k]) =>
-    k !== 'memory_source' && !(omitLocalWitness && k === 'local_submit_id') && !(stable && (k === 'seq' || k === 'resync'))))
+    k !== 'memory_source' && !(replayedTui && (k === 'msg_id' || k === 'request_id')) && !(omitLocalWitness && k === 'local_submit_id') && !(stable && (k === 'seq' || k === 'resync'))))
   if (!isDeepStrictEqual(strip(canonical), strip(incoming))) throw new ReplayConflictError('replay_payload_conflict')
   if (isDeepStrictEqual(canonical.memory_source, incoming.memory_source)) return
   // Older producers may omit an already-established proof. It stays canonical.
@@ -59,7 +82,8 @@ export function assertReplayCompatible(canonical: Record<string, unknown>, raw: 
   const originalShape = historical && proof ? coreFields({...proof}) : proof
   const legacyPlaceholder = originalShape && (isDeepStrictEqual(comparable, {...originalShape,producer:'unknown'})
     || historical && isDeepStrictEqual(comparable, originalShape))
-  if ((canonical.memory_source !== undefined && !legacyPlaceholder) || !proof
+  const observedTui = replayedTui && historical && proof?.source_path === 'historical_resync' && !proof.accepted_input_event_id
+  if ((canonical.memory_source !== undefined && !legacyPlaceholder && !observedTui) || !proof
     || !isDeepStrictEqual(proof, incoming.memory_source)
     || proof.sequence !== '1' || proof.invocation_id !== proof.turn_id
     || proof.skill_state !== 'unknown' || proof.lineage_complete !== false

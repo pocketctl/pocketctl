@@ -6,13 +6,14 @@ import (
 )
 
 type CodexLaunchPlan struct {
-	Mode       LaunchMode
-	Intent     string
-	CWD        string
-	SessionID  string
-	NativeArgs []string
-	TUIArgs    []string
-	Reason     string
+	GenerationHint uint64
+	Mode           LaunchMode
+	Intent         string
+	CWD            string
+	SessionID      string
+	NativeArgs     []string
+	TUIArgs        []string
+	Reason         string
 }
 
 var codexNativeCommands = map[string]bool{

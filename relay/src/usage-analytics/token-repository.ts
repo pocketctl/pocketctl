@@ -25,7 +25,7 @@ export const adoptedTokenSQL=`WITH windows AS(SELECT * FROM jsonb_to_recordset($
  ),
  p AS (
    SELECT p.*,visible.current_session,parent.current_session AS current_parent,
-     (COALESCE(parent.current_session,visible.current_session) IS NULL) AS identity_revoked
+     (COALESCE(parent.current_session,visible.current_session) IS NULL OR session_usage_revoked(p.owner_user_id,p.source_session)) AS identity_revoked
    FROM projected p
    LEFT JOIN authority visible ON visible.owner_user_id=p.owner_user_id AND visible.daemon_id=p.daemon_id
      AND visible.source_session=p.source_session
@@ -104,7 +104,7 @@ export const historyAdoptedTokenSQL=`WITH ${historyWindowQuery(true)},${historyR
   SELECT p.owner_user_id,p.daemon_id,v.current_session AS source_session,p.agent_type,p.model,
     p.day::timestamp AT TIME ZONE 'UTC' AS occurred_at,p.input,p.output,p.cache_read,p.cache_create,
     p.total,p.request_id,p.verified,
-    (p.attribution_revoked OR COALESCE(parent.current_session,v.current_session) IS NULL) AS attribution_revoked,
+    (p.attribution_revoked OR COALESCE(parent.current_session,v.current_session) IS NULL OR session_usage_revoked(p.owner_user_id,p.source_session)) AS attribution_revoked,
     parent.current_session AS parent_session_id,p.child_agent_id
   FROM projected p
   LEFT JOIN authority v ON v.owner_user_id=p.owner_user_id AND v.daemon_id=p.daemon_id AND v.source_session=p.source_session

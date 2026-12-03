@@ -57,7 +57,8 @@ func TestCodexDispatchHandoffAcrossRestart(t *testing.T) {
 	c := newCodexCoordinator(sm)
 	c.statePath = statePath
 	rpc := newFakeCodexRuntimeClient()
-	runtime := codexAppServerRuntime{PID: pid, ProcessStartIdentity: birth, ProcessExecutable: "/fixture/codex", Endpoint: "/fixture.sock", RemoteURI: "unix:///fixture.sock", Client: rpc}
+	socket := filepath.Join(t.TempDir(), "fixture.sock")
+	runtime := codexAppServerRuntime{PID: pid, ProcessStartIdentity: birth, ProcessExecutable: "/fixture/codex", Endpoint: socket, RemoteURI: "unix://" + socket, Client: rpc}
 	c.start = func(context.Context, string, string, uint64) (*codexAppServerRuntime, error) { return &runtime, nil }
 	snap, err := c.ensureStarted(context.Background(), "/fixture/codex", "1", caps)
 	if err != nil {
@@ -251,8 +252,8 @@ func TestCodexDispatchHandoffWithholdsUnpersistedCertificate(t *testing.T) {
 	b.sm.SetMemoryDispatchOwner("relay", "account", "host")
 	c.mu.Lock()
 	c.runtime.PrivateStdio = false
-	c.runtime.Endpoint = "/fixture.sock"
-	c.runtime.RemoteURI = "unix:///fixture.sock"
+	c.runtime.Endpoint = filepath.Join(t.TempDir(), "fixture.sock")
+	c.runtime.RemoteURI = "unix://" + c.runtime.Endpoint
 	c.mu.Unlock()
 	c.markSubscribed("session")
 	rpc.results["turn/start"] = json.RawMessage(`{"turn":{"id":"turn"}}`)

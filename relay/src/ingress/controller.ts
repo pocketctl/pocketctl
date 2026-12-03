@@ -26,6 +26,7 @@ export interface IngressControllerDependencies {
   now?: () => Date;
   setTimer?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  onAckDelay?(latencyMs:number):void;
   flushDelayMs?: number;
   chunkFlushDelayMs?: number;
   retryDelayMs?: number;
@@ -176,7 +177,13 @@ export class IngressController {
       this.queue.commitBatch(batch);
       ingressQueueDepth.set(this.queue.size)
       const ackedAt = this.now().getTime()
-      for (const event of batch) ackLatency.observe(Math.max(0, (ackedAt - event.receivedAt.getTime()) / 1000))
+      let maxDelayMs=0
+      for(const event of batch){
+        const delayMs=Math.max(0,ackedAt-event.receivedAt.getTime())
+        ackLatency.observe(delayMs/1000)
+        maxDelayMs=Math.max(maxDelayMs,delayMs)
+      }
+      this.dependencies.onAckDelay?.(maxDelayMs)
       if (this.ackEnabled) {
         for (const checkpoint of checkpoints.values()) {
           try {

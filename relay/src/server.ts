@@ -1199,7 +1199,7 @@ async function main() {
     },
     loadLifecycleState:async(userId,sessionId)=>{
       const row=(await pools.query.query(`SELECT s.daemon_id,s.archived_at IS NOT NULL AS archived,s.content_state FROM sessions s
-        JOIN daemons d USING(daemon_id) WHERE s.session_id=$1 AND s.user_id=$2 AND d.user_id=$2`,[sessionId,userId])).rows[0]
+        JOIN daemons d USING(daemon_id) WHERE s.session_id=$1 AND s.user_id=$2 AND d.user_id=$2 AND s.content_state NOT IN ('deleting','deleted')`,[sessionId,userId])).rows[0]
       return row??null
     },
     loadNotification: async (userId, id, revision) => {

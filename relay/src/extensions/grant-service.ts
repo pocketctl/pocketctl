@@ -539,7 +539,7 @@ export function createMemoryContextGrantBroker(deps: MemoryMcpGrantBrokerDeps & 
         SELECT i.installation_id::text, i.status, i.enabled_services,
                EXISTS (
                  SELECT 1 FROM sessions s
-                 WHERE s.session_id = $2 AND s.user_id = $1
+                 WHERE s.session_id = $2 AND s.user_id = $1 AND s.content_state NOT IN ('deleting','deleted')
                ) AS session_owned
         FROM extension_installations i
         WHERE i.owner_user_id = $1 AND i.provider_id = 'pocketctl-memory'
@@ -571,7 +571,7 @@ export function createMemoryContextGrantBroker(deps: MemoryMcpGrantBrokerDeps & 
           return { type: 'memory_context_grant_error', code: 'invalid_request' }
         }
         const owned = await deps.pool.query(
-          `SELECT 1 FROM sessions WHERE session_id = $1 AND user_id = $2`,
+          `SELECT 1 FROM sessions WHERE session_id = $1 AND user_id = $2 AND content_state NOT IN ('deleting','deleted')`,
           [sessionId, daemon.userId],
         )
         if (!owned.rows[0]) return { type: 'memory_context_grant_error', code: 'session_not_owned' }

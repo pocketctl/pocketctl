@@ -299,3 +299,37 @@ func TestResolveLauncherCodexMapsStoredReleaseToCurrent(t *testing.T) {
 		t.Fatalf("launcher binary=%q, want current target %q", got, newRelease)
 	}
 }
+
+func TestCodexLauncherLostUpgradeResponseKeepsCallingHomeManaged(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	home := filepath.Join(root, ".codex")
+	env := []string{"HOME=" + root, "CODEX_HOME=" + home}
+	homeID, err := CodexHomeIDFromEnvironment(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, ".pocketctl")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "codex-app-server.state.draining"), []byte(`{"codex_home_id":"`+homeID+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var executed bool
+	l := CodexLauncher{
+		Environ: func() []string { return env },
+		Acquire: func(context.Context, AcquirePayload) (AcquireResult, error) {
+			return AcquireResult{}, context.DeadlineExceeded
+		},
+		ResolveBinary: func() (string, error) { return "codex", nil },
+		Execute:       func(ExecSpec) error { executed = true; return nil },
+	}
+	if err := l.Run(context.Background(), nil, root); err == nil || !strings.Contains(err.Error(), "retry") || executed {
+		t.Fatalf("lost upgrade response: %v, executed %t", err, executed)
+	}
+	env[1] = "CODEX_HOME=" + filepath.Join(root, "other")
+	if err := l.Run(context.Background(), nil, root); err != nil || !executed {
+		t.Fatalf("ordinary fallback in other home: %v, executed %t", err, executed)
+	}
+}

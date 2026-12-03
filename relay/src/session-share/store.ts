@@ -31,7 +31,7 @@ export async function initSessionShareSchema(pool: Pick<Pool, 'query'>): Promise
   `);
 }
 const projection = `l.*, s.title, clock_timestamp() AS server_time`;
-const owned = `JOIN sessions s ON s.session_id=l.session_id AND s.user_id=l.user_id`;
+const owned = `JOIN sessions s ON s.session_id=l.session_id AND s.user_id=l.user_id AND s.content_state NOT IN ('deleting','deleted')`;
 export function postgresShareStore(pool: Pool): ShareStore {
   const get = async (userId: number, id: string) => {
     const result = await pool.query<ShareRecord>(`SELECT ${projection} FROM session_share_links l ${owned} WHERE l.user_id=$1 AND l.id=$2`, [userId, id]);
@@ -63,7 +63,7 @@ export function postgresShareStore(pool: Pool): ShareStore {
         const result = await client.query<ShareRecord>(`WITH inserted AS (
           INSERT INTO session_share_links(id,user_id,session_id,request_id,created_at,expires_at)
           SELECT $1::uuid,$2::int,$3::varchar(64),$4::uuid,date_trunc('second',statement_timestamp()),date_trunc('second',statement_timestamp())+INTERVAL '15 minutes'
-          FROM sessions WHERE session_id=$3::varchar(64) AND user_id=$2::int AND session_id NOT LIKE 'pending-%'
+          FROM sessions WHERE session_id=$3::varchar(64) AND user_id=$2::int AND content_state NOT IN ('deleting','deleted') AND session_id NOT LIKE 'pending-%'
           RETURNING *)
           SELECT l.*,s.title,clock_timestamp() AS server_time FROM inserted l ${owned}`, [id,userId,sessionId,requestId]);
         if (!result.rows[0]) throw new ShareConflict();
@@ -74,7 +74,7 @@ export function postgresShareStore(pool: Pool): ShareStore {
     },
     async revoke(userId, id) {
       await pool.query(`UPDATE session_share_links l SET revoked_at=COALESCE(l.revoked_at,clock_timestamp())
-        FROM sessions s WHERE l.id=$2 AND l.user_id=$1 AND s.session_id=l.session_id AND s.user_id=l.user_id`, [userId,id]);
+        FROM sessions s WHERE l.id=$2 AND l.user_id=$1 AND s.session_id=l.session_id AND s.user_id=l.user_id AND s.content_state NOT IN ('deleting','deleted')`, [userId,id]);
       return get(userId,id);
     },
   };

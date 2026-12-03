@@ -15,6 +15,8 @@ import (
 // ProcessStartIdentity is the native birth token used by new daemons: unlike
 // gopsutil's Linux epoch estimate it does not drift with wall time or uptime.
 type Lease struct {
+	TUIBinary            string    `json:"tui_binary,omitempty"` // executable selected when the launcher lease was issued
+	TUIBridge            bool      `json:"tui_bridge,omitempty"`
 	ID                   string    `json:"id"`
 	Agent                string    `json:"agent"`
 	SessionID            string    `json:"session_id,omitempty"`
@@ -122,6 +124,9 @@ func (r *LeaseRegistry) Bind(id string, pid int) error {
 	if !ok {
 		return fmt.Errorf("runtime lease %q not found", id)
 	}
+	if lease.TUIBridge {
+		return fmt.Errorf("Codex TUI launcher lease cannot be rebound")
+	}
 	lease.PID = pid
 	lease.ProcessStart = identity
 	lease.ProcessStartIdentity = birth
@@ -223,4 +228,17 @@ func (r *LeaseRegistry) pruneLocked() bool {
 		r.leases[id] = lease
 	}
 	return changed
+}
+
+// VerifiedTUILauncherLease authenticates one launcher without polling every
+// active terminal on each native turn. Legacy leases cannot grant TUI proof.
+func (r *LeaseRegistry) VerifiedTUILauncherLease(id string, pid int, generation uint64) (Lease, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	lease, ok := r.leases[id]
+	if !ok || !lease.TUIBridge || lease.Agent != AgentCodex || lease.Generation != generation || lease.PID != pid || lease.ProcessStartIdentity == "" || r.nativeIdentity == nil {
+		return Lease{}, false
+	}
+	birth, err := r.nativeIdentity(pid)
+	return lease, err == nil && birth == lease.ProcessStartIdentity
 }

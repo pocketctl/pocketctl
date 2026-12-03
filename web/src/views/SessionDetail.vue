@@ -586,7 +586,11 @@
           :key="sessionId" :plan="zcodeTodo" :connected="connected && !isDisconnected"
         />
         <InvocationDialog :value="invocationDialog" @close="invocationDialog=null" @choose="chooseInvocation" />
-        <div v-if="invocationError" class="invocation-hint" role="status">{{ invocationError }} <button v-if="invocationErrorCode !== 'invocations_unsupported'" @click="requestInvocations"> {{ t('memory.git.refresh') }} </button></div>
+        <div v-if="catalogHint && !isDisconnected" class="invocation-hint" role="status">
+          {{ catalogHint }}
+          <button :disabled="!!catalogRequestId" @click="requestInvocations">{{ catalogRefreshLabel }}</button>
+        </div>
+        <div v-if="invocationError" class="invocation-hint" role="status">{{ invocationError }}</div>
         <div v-if="invocationSelection" class="invocation-hint">/{{ invocationSelection.name }} · {{ invocationSelection.display_path || invocationSelection.source }} <button :aria-label="t('workspace.clear_selection')" @click="invocationSelection=null">×</button></div>
         <div v-if="personalTeamBinding && !focusedSubAgentId" class="team-bound-notice">
           <span role="status">{{ t(personalTeamBinding.state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active') }}</span>
@@ -715,11 +719,12 @@
         </template>
         <div v-else-if="isDisconnected" class="host-offline-notice" role="status" aria-live="polite">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18A2 2 0 0 0 3.53 21h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
-          <span>{{ t('session.host_offline_notice') }}</span>
+          <span>{{ catalogConnection === 'unconfirmed' ? t('session.catalog_check_unconfirmed') : t('session.host_offline_notice') }}</span>
+          <button v-if="catalogHint" class="btn" :disabled="!!catalogRequestId" @click="requestInvocations">{{ catalogRefreshLabel }}</button>
         </div>
         <div v-else-if="isSubagent || focusedSubAgentId" class="readonly-hint">{{ t('session.subagent_readonly') }}</div>
         <SessionAdoptionNotice v-else-if="adoptionScope && !adoptionDenied"
-          :state="adoptionState" :actions="adoptionActions" :archive-changed="adoptionReceipt?.archive_changed"
+          :key="adoptionScope" :state="adoptionState" :actions="adoptionActions" :archive-changed="adoptionReceipt?.archive_changed"
           :start-paused="adoptionReceipt?.start_enabled === false" :confirming="adoptionConfirm" @confirm="adoptionConfirm=$event" @act="issueAdoption" @focus-history="focusAdoptedHistory" />
         <div v-else-if="isUnmanagedReadOnlySession" class="unmanaged-readonly-notice" role="note">
           <span class="unmanaged-readonly-icon" aria-hidden="true">
@@ -1158,7 +1163,12 @@ function invalidateConnectionFacts() {
   freshSessionIds.value = new Set()
   freshHostIds.value = new Set()
 }
-watch(connected, online => { if (!online) invalidateConnectionFacts() }, { flush: 'sync' })
+watch(connected, online => {
+  if (!online) {
+    invalidateConnectionFacts()
+    interruptCatalogRequest()
+  }
+}, { flush: 'sync' })
 const allSessions = ref<any[]>([])
 const cachePrivacyBlocked = ref(false)
 const cachedSessions = ref<any[]>([])
@@ -1321,10 +1331,21 @@ const childrenToken = ref<Record<string, { tokenIn: number; tokenOut: number; to
 const invocationEnabled = ref(false)
 const invocationFilter = ref('all')
 const invocationError = ref('')
-const invocationErrorCode = ref('')
+const catalogConnection = ref<'offline' | 'unconfirmed' | null>(null)
+const catalogError = ref('')
+const catalogRequestId = ref('')
+const catalogHint = computed(() => {
+  if (catalogConnection.value === 'offline') return t('session.catalog_disconnected')
+  if (catalogConnection.value === 'unconfirmed') return t('session.catalog_check_unconfirmed')
+  return catalogError.value
+})
+const catalogRefreshLabel = computed(() => t(catalogRequestId.value ? 'session.catalog_checking' : 'memory.git.refresh'))
+let catalogTimer: ReturnType<typeof setTimeout> | undefined
+let retriedCatalogOnRecovery = false
+let recoveredDuringCatalogRequest = false
 const invocationSelection = ref<CommandItem | null>(null)
 const invocationDialog = ref<any>(null)
-let invocationDraft = '', invocationName = '', invocationRequest = '', invocationCatalogRequest = '', invocationCreateRequest = ''
+let invocationDraft = '', invocationName = '', invocationRequest = '', invocationCreateRequest = ''
 const nativeCommandMessages = new Map<string, {draft:string;timer:ReturnType<typeof setTimeout>}>()
 function finishNativeCommand(id: string, error = '') {
   const pending=nativeCommandMessages.get(id);if(!pending)return false
@@ -1333,16 +1354,48 @@ function finishNativeCommand(id: string, error = '') {
   return true
 }
 let invocationTimer: ReturnType<typeof setTimeout> | undefined
+function finishCatalogRequest() {
+  clearTimeout(catalogTimer)
+  catalogRequestId.value = ''
+  recoveredDuringCatalogRequest = false
+}
+function interruptCatalogRequest(state: 'offline' | 'unconfirmed' = 'unconfirmed') {
+  if (catalogRequestId.value) catalogConnection.value = state
+  finishCatalogRequest()
+  retriedCatalogOnRecovery = false
+}
 function requestInvocations() {
-  if(currentSessionAgent.value !== 'codex') return
-  // Read-only (observed terminal) sessions never support invocations; skip the doomed request.
-  if(currentSession.value?.control_mode === 'legacy_read_only') return
-  invocationCatalogRequest = crypto.randomUUID()
-  send({type:'list_invocations',session_id:sessionId.value,request_id:invocationCatalogRequest})
+  if (catalogRequestId.value || currentSessionAgent.value !== 'codex' || currentSession.value?.control_mode === 'legacy_read_only') return
+  const id = crypto.randomUUID()
+  if (!connected.value || !send({ type: 'list_invocations', session_id: sessionId.value, request_id: id })) {
+    catalogConnection.value = 'unconfirmed'
+    return
+  }
+  catalogRequestId.value = id
+  // Relay expires invocation requests after 20s. Also release the button if its reply is lost.
+  catalogTimer = setTimeout(() => {
+    if (!recoveredDuringCatalogRequest) catalogConnection.value = 'unconfirmed'
+    finishCatalogRequest()
+  }, 22_000)
+}
+function applyCatalogHostStatus(daemonId: string, online: boolean, previousOnline?: boolean) {
+  if (!daemonId || daemonId !== currentHostId.value) return
+  if (!online) {
+    if (previousOnline !== false) interruptCatalogRequest('offline')
+    return
+  }
+  if (!catalogConnection.value) return
+  catalogConnection.value = null
+  if (catalogRequestId.value) {
+    recoveredDuringCatalogRequest = true
+  } else if (!retriedCatalogOnRecovery) {
+    retriedCatalogOnRecovery = true
+    requestInvocations()
+  }
 }
 function invokeDraft(text: string, id?: string) {
   if (invocationRequest || !composerState.value.sendEnabled) return
-  invocationDraft = text; invocationName = text.slice(1).split(/\s/)[0]; invocationError.value = ''; invocationErrorCode.value = ''
+  invocationDraft = text; invocationName = text.slice(1).split(/\s/)[0]; invocationError.value = ''
   invocationRequest = crypto.randomUUID()
   if (!send({type:'invoke_command',session_id:sessionId.value,request_id:invocationRequest,content:text,invocation_id:id})) { invocationRequest='';invocationError.value='连接不可用，草稿已保留';return }
   invocationTimer = setTimeout(() => { invocationRequest='';invocationError.value='调用超时，请确认状态后重试' },22000)
@@ -1350,15 +1403,38 @@ function invokeDraft(text: string, id?: string) {
 function chooseInvocation(args: string) { invocationDialog.value=null;messageInput.value='/'+invocationName+(args?' '+args:'');invokeDraft(messageInput.value, invocationSelection.value?.id) }
 function handleInvocationResult(msg: any) {
   if (msg.session_id!==sessionId.value) return
-  if (msg.request_id===invocationCatalogRequest) {
-    // Read-only sessions can never serve invocations; the deterministic error is noise — drop it.
-    if(msg.error){ if(msg.code==='invocations_unsupported') return; invocationError.value=msg.error;invocationErrorCode.value=msg.code||'';return}
-    if (!msg.error && msg.invocation?.kind==='catalog') { invocationEnabled.value=true;invocationError.value='';invocationErrorCode.value='';commandsCache.value=msg.invocation.commands||[] }
+  if (catalogRequestId.value && msg.request_id === catalogRequestId.value) {
+    const recovered = recoveredDuringCatalogRequest
+    finishCatalogRequest()
+    catalogError.value = ''
+    if (msg.code === 'daemon_unreachable' || msg.code === 'invocation_timeout') {
+      if (!recovered) catalogConnection.value = msg.code === 'daemon_unreachable' ? 'offline' : 'unconfirmed'
+      return
+    }
+    catalogConnection.value = null
+    const unsupported = msg.code === 'invocations_unsupported'
+    if (unsupported || (!msg.error && msg.invocation?.kind === 'catalog')) {
+      retriedCatalogOnRecovery = false
+      if (unsupported && invocationEnabled.value) {
+        commandsCache.value = []
+        invocationSelection.value = null
+      }
+      invocationEnabled.value = !unsupported
+      if (!unsupported) commandsCache.value = msg.invocation.commands || []
+      if (currentHostId.value && !confirmedHostOnline.value) setDaemonConnectivity(currentHostId.value, true)
+    } else if (msg.error) {
+      catalogError.value = msg.error
+    }
     return
   }
   if (!invocationRequest || msg.request_id!==invocationRequest) return
   clearTimeout(invocationTimer);invocationRequest=''
-  if(msg.error){ if(msg.code==='invocations_unsupported') return; invocationError.value=msg.error;invocationErrorCode.value=msg.code||'';return}
+  if (msg.error) {
+    if (msg.code !== 'invocations_unsupported') {
+      invocationError.value = msg.code === 'daemon_unreachable' ? t('session.command_unreachable') : msg.error
+    }
+    return
+  }
   if (!composerState.value.sendEnabled) return
   const result=msg.invocation||{}
   if(result.kind==='skill'||result.kind==='turn_command') { if(messageInput.value!==invocationDraft){invocationError.value='草稿已修改，请重新发送';return};if(sendPromptText(invocationDraft,result.entry_id)){messageInput.value='';invocationSelection.value=null};return }
@@ -1381,7 +1457,21 @@ function handleInvocationResult(msg: any) {
   invocationDialog.value=result
   if(!['choose','input'].includes(result.kind)&&messageInput.value===invocationDraft) {messageInput.value='';invocationSelection.value=null}
 }
-watch(sessionId,()=>{for(const pending of nativeCommandMessages.values())clearTimeout(pending.timer);nativeCommandMessages.clear();invocationEnabled.value=false;invocationFilter.value='all';invocationSelection.value=null;invocationDialog.value=null;invocationRequest='';invocationError.value='';clearTimeout(invocationTimer)})
+watch([sessionId, () => user.value?.id], () => {
+  finishCatalogRequest()
+  catalogConnection.value = null
+  catalogError.value = ''
+  retriedCatalogOnRecovery = false
+  for (const pending of nativeCommandMessages.values()) clearTimeout(pending.timer)
+  nativeCommandMessages.clear()
+  invocationEnabled.value = false
+  invocationFilter.value = 'all'
+  invocationSelection.value = null
+  invocationDialog.value = null
+  invocationRequest = ''
+  invocationError.value = ''
+  clearTimeout(invocationTimer)
+})
 const draftOwner = computed(() => String(user.value?.id ?? ''))
 const { draft: messageInput, clearDraft } = useScopedSessionDraft(sessionScope, sessionId, draftOwner)
 const commandsCache = ref<CommandItem[]>([])
@@ -1794,6 +1884,7 @@ function setDaemonConnectivity(daemonId: string, online: boolean, update: any = 
   if (!daemonId) return
   freshHostIds.value.add(daemonId)
   const previous = daemons.value[daemonId] || {}
+  applyCatalogHostStatus(daemonId, online, previous.online)
   const restored = online && (previous.online === false || allSessions.value.some(row => row.daemon_id === daemonId && row.daemon_online === false))
   if (restored) {
     for (const session of allSessions.value) if (session.daemon_id === daemonId) freshSessionIds.value.delete(session.session_id)
@@ -5004,6 +5095,8 @@ onMounted(() => {
     }
     freshHostIds.value = new Set(Object.keys(map).filter(id => typeof map[id].online === 'boolean'))
     hostsFresh = true
+    const host = currentHostId.value
+    if (typeof map[host]?.online === 'boolean') applyCatalogHostStatus(host, map[host].online, daemons.value[host]?.online)
     daemons.value = map
     cachedHosts.value = {}
     void personalReadCache.write('hosts', Object.fromEntries(Object.entries(map).map(([id, host]) => [id, { hostname: host.hostname, daemon_alias: host.daemon_alias, online: false }])))
@@ -5625,6 +5718,7 @@ function saveReadingPositionOnHide() {
 }
 onBeforeUnmount(() => rememberRecentView())
 onUnmounted(() => {
+  finishCatalogRequest()
   cancelReceiptLookup()
   resetLatest()
   historyCacheRequest++; navigationRequest++

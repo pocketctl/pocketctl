@@ -63,7 +63,9 @@ func (sm *SessionManager) CodexAppServerOwnsRolloutEvent(ev protocol.DaemonEvent
 			return false
 		}
 	case "session_status":
-		if ev.Resync || ev.Status != protocol.StatusIdle {
+		// A delayed JSONL turn start can arrive after the server already
+		// published idle and leave remote input queued indefinitely.
+		if ev.Resync || (ev.Status != protocol.StatusIdle && ev.Status != protocol.StatusRunning) {
 			return false
 		}
 	default:

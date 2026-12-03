@@ -134,6 +134,7 @@ Claude Code and Codex: session control and full access:
   POCKETCTL_CLAUDE_CHANNEL_APPROVAL=1 POCKETCTL_CLAUDE_CHANNEL_DEVELOPMENT=1 claude
 
   For Claude Code Bypass permissions (bypassPermissions), or Codex Full access (danger-full-access) / approval never, first allow elevated requests on the daemon, then select the corresponding permissions in New session on Web/iOS. The flag only permits requests; it does not change existing sessions or select a permission mode for you.
+  If adoption reports “Host permission denied”, check the sandbox and approval policy on the original host. The resumed permissions must stay within the original session’s limits. To retain never or danger-full-access, enable the host-wide flag below using the existing daemon startup method and arguments. When the host is online, retry in the original session.
   pocketctl daemon start --allow-dangerous-remote-permissions
   pocketctl daemon service install --allow-dangerous-remote-permissions
   Use the first command for direct startup, or the second to persist arguments for a system service. If a daemon is already running, wait for active work to finish, stop it, and start with the new configuration. Preserve your existing Relay, directory authorization, and account arguments. Elevated modes bypass normal approval or sandbox restrictions; use them for trusted hosts and tasks.
@@ -302,6 +303,7 @@ Claude Code 与 Codex：会话控制与完全访问设置:
   POCKETCTL_CLAUDE_CHANNEL_APPROVAL=1 POCKETCTL_CLAUDE_CHANNEL_DEVELOPMENT=1 claude
 
   需要 Claude Code“跳过权限”（bypassPermissions）或 Codex“完全权限”（danger-full-access）/不审批（never）时，先为 daemon 开放高权限请求，再在 Web/iOS 新建会话的权限选项中选择对应模式。该开关只允许请求，不会自动修改已有会话或替你选择权限。
+  托管已有 Codex 会话遇到「主机权限不足」时，先在原主机核对沙箱和审批策略，恢复时的权限须在原会话范围内。如果原会话使用 never 或 danger-full-access，要保留该模式，需按原启动方式开启下述主机级开关，保留已有参数。主机上线后，在原会话点「重新检查」。
   pocketctl daemon start --allow-dangerous-remote-permissions
   pocketctl daemon service install --allow-dangerous-remote-permissions
   直接启动使用第一条命令；由系统服务托管时使用第二条持久保存参数。已有 daemon 必须在活动任务结束后停止并按新配置启动；请保留原有 Relay、目录授权及账号参数。高权限模式允许越过通常的审批或沙箱限制，仅用于你信任的主机与任务。
@@ -423,20 +425,22 @@ var messages = map[string]msg{
 		"OpenCode was detected. Enable Pocketctl remote continuation for terminal OpenCode sessions? [y/N] ",
 		"检测到 OpenCode，是否为终端 OpenCode 会话启用 Pocketctl 远程接续？[y/N] ",
 	},
-	"agent.prompt_warning":    {"OpenCode setup warning: %v", "OpenCode 设置警告: %v"},
-	"agent.status_agent":      {"Agent: %s", "Agent: %s"},
-	"agent.status_detected":   {"Detected: %s", "已检测: %s"},
-	"agent.status_version":    {"Version: %s", "版本: %s"},
-	"agent.status_state":      {"State: %s", "状态: %s"},
-	"agent.status_effective":  {"Effective mode: %s", "实际模式: %s"},
-	"agent.status_binary":     {"Real binary: %s", "真实 binary: %s"},
-	"agent.status_launcher":   {"Launcher: %s", "Launcher: %s"},
-	"agent.status_path":       {"PATH active: %s", "PATH 已生效: %s"},
-	"agent.status_runtime":    {"Runtime reachable: %s", "Runtime 可连接: %s"},
-	"agent.status_error":      {"Diagnostic: %s", "诊断: %s"},
-	"agent.status_capability": {"Capability: %s", "能力: %s"},
-	"agent.yes":               {"yes", "是"},
-	"agent.no":                {"no", "否"},
+	"agent.prompt_warning":        {"OpenCode setup warning: %v", "OpenCode 设置警告: %v"},
+	"agent.status_agent":          {"Agent: %s", "Agent: %s"},
+	"agent.status_detected":       {"Detected: %s", "已检测: %s"},
+	"agent.status_version":        {"Version: %s", "版本: %s"},
+	"agent.status_state":          {"State: %s", "状态: %s"},
+	"agent.status_effective":      {"Effective mode: %s", "实际模式: %s"},
+	"agent.status_binary":         {"Real binary: %s", "真实 binary: %s"},
+	"agent.status_launcher":       {"Launcher: %s", "Launcher: %s"},
+	"agent.status_path":           {"PATH active: %s", "PATH 已生效: %s"},
+	"agent.status_codex_current":  {"  %s generation %d: Codex %s, accepting terminals (%d leases)", "  %s 第 %d 代：Codex %s，接收新终端（%d 个租约）"},
+	"agent.status_codex_draining": {"  %s generation %d: Codex %s, serving existing terminals (%d leases)", "  %s 第 %d 代：Codex %s，服务已有终端（%d 个租约）"},
+	"agent.status_runtime":        {"Runtime reachable: %s", "Runtime 可连接: %s"},
+	"agent.status_error":          {"Diagnostic: %s", "诊断: %s"},
+	"agent.status_capability":     {"Capability: %s", "能力: %s"},
+	"agent.yes":                   {"yes", "是"},
+	"agent.no":                    {"no", "否"},
 
 	// ---- agent.zcode.* (read-only session content sync) -----------------
 	"agent.zcode_quota_help":          {zcodeQuotaHelpEn, zcodeQuotaHelpZh},
@@ -688,7 +692,7 @@ var messages = map[string]msg{
 
 	// ---- diagnose.* (single-session proxy/control diagnosis) ------------
 	"adopt.cwd_not_authorized":      {"The original working directory is outside the host’s allowed roots.", "原工作目录不在主机允许的路径范围内。"},
-	"adopt.permission_denied":       {"Check the original Codex sandbox, approval policy and host permissions before retrying.", "请核对原会话的 Codex 沙箱、审批策略和当前主机的权限设置后重试。"},
+	"adopt.permission_denied":       {"Check the original Codex sandbox, approval policy and host permissions before retrying. See pocketctl daemon help for the host permission settings.", "请核对原会话的 Codex 沙箱、审批策略和当前主机的权限设置后重试。运行 pocketctl daemon help 查看主机配置方法。"},
 	"adopt.usage":                   {"Usage: pocketctl daemon adopt [--wait=2m] [--unarchive] [--json] <session-id> | --status [--operation=<id>] [--json] <session-id> | --cancel --operation=<id> [--json] <session-id>", "用法：pocketctl daemon adopt [--wait=2m] [--unarchive] [--json] <会话ID> | --status [--operation=<操作ID>] [--json] <会话ID> | --cancel --operation=<操作ID> [--json] <会话ID>"},
 	"adopt.operation":               {"Operation: %s", "操作编号：%s"},
 	"adopt.progress":                {"Operation %s: %s", "操作 %s：%s"},

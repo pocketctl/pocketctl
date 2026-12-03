@@ -129,8 +129,8 @@ describe('Codex host quota private reads',()=>{
   const {router,a,b,d}=fixture(),home='codex-home-aaaaaaaaaaaaaaaaaaaaaaaa'
   await router.handleClientMessage(a,{type:'read_codex_host_rate_limits',daemon_id:'d',codex_home_id:home,request_id:'host',url:'https://invalid.example'})
   expect(d.sent[0]).toEqual({type:'read_codex_host_rate_limits',codex_home_id:home,request_id:expect.any(String)})
-  router.handleDaemonMessage('d',{type:'invocation_result',request_id:d.sent[0].request_id,invocation:{kind:'codex_rate_limits',scope_id:'scope',observed_at:'2026-10-31T00:00:00Z',status:'ok',plan_type:'pro',exhausted:false,usage_notice:{remaining_percent:25,duration_minutes:10080,resets_at:null,private:'secret-notice'},accountId:'secret-account',buckets:[{id:'codex',name:'Codex',plan_type:'pro',exhausted:false,windows:[{remaining_percent:70,duration_minutes:10080,resets_at:null}]}],reset_credits:{available_count:2,credits:[{id:'secret-credit',expires_at:null}]}}})
-  const reply=a.sent.at(-1);expect(reply).toMatchObject({daemon_id:'d',request_id:'host',invocation:{plan_type:'pro',usage_notice:{remaining_percent:25,duration_minutes:10080,resets_at:null},reset_credits:{available_count:2,credits:[{expires_at:null}]}}});expect(JSON.stringify(reply)).not.toMatch(/secret-credit|secret-account|secret-notice/);expect(b.sent).toHaveLength(0)
+  router.handleDaemonMessage('d',{type:'invocation_result',request_id:d.sent[0].request_id,invocation:{kind:'codex_rate_limits',scope_id:'scope',observed_at:'2026-10-31T00:00:00Z',status:'ok',plan_type:'pro',exhausted:false,usage_notice:{remaining_percent:25,duration_minutes:10080,resets_at:null,private:'secret-notice'},accountId:'secret-account',buckets:[{id:'codex',name:'Codex',plan_type:'pro',exhausted:false,windows:[{remaining_percent:70,duration_minutes:10080,resets_at:null}]}],reset_credits:{available_count:2,credits:[{id:'secret-credit',card_ref:'b'.repeat(64),expires_at:null}]}}})
+  const reply=a.sent.at(-1);expect(reply).toMatchObject({daemon_id:'d',request_id:'host',invocation:{plan_type:'pro',usage_notice:{remaining_percent:25,duration_minutes:10080,resets_at:null},reset_credits:{available_count:2,credits:[{card_ref:'b'.repeat(64),expires_at:null}]}}});expect(JSON.stringify(reply)).not.toMatch(/secret-credit|secret-account|secret-notice/);expect(b.sent).toHaveLength(0)
   router.unregisterClient(a);router.unregisterClient(b)
  })
  test('rejects other owners, arbitrary home paths and session references',async()=>{
@@ -158,6 +158,19 @@ describe('quota reset owner commands',()=>{
   expect(a.sent.at(-1)).toMatchObject({request_id:'reset',daemon_id:'d',invocation:{kind:'quota_reset',outcome:'reset'}});expect(JSON.stringify(a.sent)).not.toContain('secret');expect(b.sent).toHaveLength(0)
   await router.handleClientMessage(a,{...command,reset_type:'FIVE_HOUR'});expect(a.sent.at(-1)).toMatchObject({error:'request_id_conflict'})
   router.unregisterClient(a);router.unregisterClient(b);router.unregisterClient(foreign)
+ })
+ test('routes a selected Codex credit only with its original reference',async()=>{
+  const {router,a,d}=fixture()
+  const cmd={type:'consume_selected_codex_reset_credit',daemon_id:'d',request_id:'selected',quota_scope_id:'a'.repeat(32),idempotency_key:'operation-00000001'}
+  await router.handleClientMessage(a,cmd)
+  expect(a.sent.at(-1)).toMatchObject({error:'invalid_request'})
+  expect(d.sent).toHaveLength(0)
+  await router.handleClientMessage(a,{...cmd,card_ref:'b'.repeat(64)})
+  expect(d.sent[0]).toMatchObject({type:cmd.type,card_ref:'b'.repeat(64)})
+  await router.handleClientMessage(a,{...cmd,card_ref:'c'.repeat(64)})
+  expect(a.sent.at(-1)).toMatchObject({error:'request_id_conflict'})
+  expect(d.sent).toHaveLength(1)
+  router.unregisterClient(a)
  })
  test('rejects session references, invalid keys and arbitrary home paths',async()=>{
   const {router,a,d}=fixture()

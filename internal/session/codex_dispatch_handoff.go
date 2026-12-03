@@ -71,11 +71,17 @@ func (c *codexCoordinator) dialogueHandoffLocked(threads []string) *daemon.Codex
 		}
 		// Account-scoped adoptions have their own revocable writer. They do
 		// not participate in ordinary process handoff.
+		if in.scope == "" && in.tuiInput && slices.Contains(threads, key.thread) {
+			// A terminal can submit its first turn before normal subscription
+			// registers its native thread for durable handoff.
+			in.scope = scope
+			c.dialogueInputs[key] = in
+		}
 		if in.scope == "" || !slices.Contains(threads, key.thread) {
 			continue
 		}
 		d := daemon.CodexDispatchInput{
-			Session: key.thread, NativeTurn: key.turn, RequestID: in.requestID, MessageID: in.clientID,
+			Session: key.thread, NativeTurn: key.turn, RequestID: in.requestID, MessageID: in.clientID, TUI: in.tuiInput, GuardTUIEpoch: in.guardTUIEpoch, TUIEpoch: in.tuiEpoch, TUIItem: in.tuiItem,
 			RootID: in.root.EventID, PromptHash: in.promptHash, AcceptedAt: in.recorded,
 			TerminalAt: in.terminalAt, CertificateID: in.certificateID,
 		}
@@ -118,6 +124,9 @@ func (c *codexCoordinator) restoreDialogueInputsLocked(state *daemon.CodexAppSer
 			slog.Warn("Codex dispatch handoff invalidated", "reason", "invalid_identity")
 			return
 		}
+		if d.TUI && (!d.GuardTUIEpoch || d.RequestID != codexTUIRequestID(d.Session, d.NativeTurn, d.MessageID)) || d.TUIItem != "" && (!d.TUI || !dispatchIdentifier.MatchString(d.TUIItem)) {
+			return
+		}
 		if (d.CertificateID == "" && !d.TerminalAt.IsZero()) || d.CertificateID != "" && (!strings.HasPrefix(d.CertificateID, "codex-dialogue-v1:") || len(d.CertificateID) != len("codex-dialogue-v1:")+64 || !d.TerminalAt.IsZero() && d.TerminalAt.Before(d.AcceptedAt) || d.TerminalAt.After(now)) {
 			return
 		}
@@ -135,10 +144,15 @@ func (c *codexCoordinator) restoreDialogueInputsLocked(state *daemon.CodexAppSer
 		}
 		root := memoryInputProvenance(UserMessageInput{SessionID: d.Session, RequestID: d.RequestID, MsgID: d.MessageID}, logicalCodexTurnID(d.Session, d.NativeTurn), "codex")
 		entries[key] = codexDialogueInput{
-			scope: scope, recorded: d.AcceptedAt, root: root, nativeTurn: d.NativeTurn,
+			scope: scope, recorded: d.AcceptedAt, root: root, nativeTurn: d.NativeTurn, tuiInput: d.TUI, guardTUIEpoch: d.GuardTUIEpoch, tuiEpoch: d.TUIEpoch, tuiItem: d.TUIItem,
 			requestID: d.RequestID, clientID: d.MessageID, promptHash: d.PromptHash,
 			generation: c.generation, restored: true, uncertain: d.Gap == "dispatch_unconfirmed", ambiguous: d.Gap == "codex_input_unconfirmed",
 			terminalAt: d.TerminalAt, certificateID: d.CertificateID, durableCertificate: d.CertificateID != "",
+		}
+	}
+	for key, in := range entries {
+		if in.tuiInput {
+			c.runtime.rememberTUIClientID(key.thread, in.clientID)
 		}
 	}
 	c.dialogueInputs = entries

@@ -202,6 +202,8 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
          FROM realtime_outbox o
          JOIN event_inbox i ON i.inbox_id = o.inbox_id
          WHERE o.delivered_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM deleted_sessions t
+             WHERE t.session_id=o.session_id OR t.session_id=i.session_id)
          ORDER BY o.created_at, o.outbox_id
          FOR UPDATE OF o SKIP LOCKED
          LIMIT $1`,

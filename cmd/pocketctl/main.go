@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,7 +58,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.29"
+var version = "0.5.30"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -87,6 +88,9 @@ func main() {
 		args := codexLauncherArgs(os.Args[0], os.Args[1:])
 		if err := agentcontrol.NewCodexLauncher().Run(context.Background(), args, ""); err != nil {
 			if exitErr, ok := err.(*exec.ExitError); ok {
+				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+					os.Exit(128 + int(status.Signal()))
+				}
 				os.Exit(exitErr.ExitCode())
 			}
 			fmt.Fprintln(os.Stderr, "pocketctl: cannot start Codex:", err)
@@ -3517,7 +3521,11 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 							if publishedAgent == adapter.AgentCodex && sm.CodexAppServerOwnsRolloutEvent(events[i]) {
 								continue
 							}
-							if events[i].Type == "session_status" && !events[i].Resync {
+							if events[i].Type == "session_status" {
+								if events[i].Resync {
+									sm.PublishJSONLHydrationStatus(ctx, events[i])
+									continue
+								}
 								if !observeJSONLLifecycle(sm, events[i]) {
 									continue
 								}
@@ -4301,7 +4309,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 				client.SendMsg(event)
 
-			case "consume_codex_reset_credit", "consume_zcode_reset_credit", "read_quota_reset_result":
+			case "consume_selected_codex_reset_credit", "consume_codex_reset_credit", "consume_zcode_reset_credit", "read_quota_reset_result":
 				select {
 				case quotaReadSlots <- struct{}{}:
 					go func(cmd protocol.ClientMessage) {
@@ -4314,8 +4322,12 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 							err = errors.New("invalid_request")
 						} else {
 							switch cmd.Type {
-							case "consume_codex_reset_credit":
-								result, err = sm.ConsumeCodexReset(operationCtx, cmd.CodexHomeID, cmd.QuotaScopeID, cmd.IdempotencyKey, resetStore)
+							case "consume_selected_codex_reset_credit", "consume_codex_reset_credit":
+								if (cmd.Type == "consume_selected_codex_reset_credit" && len(cmd.CardRef) != 64) || (cmd.Type == "consume_codex_reset_credit" && cmd.CardRef != "") {
+									err = errors.New("invalid_request")
+									break
+								}
+								result, err = sm.ConsumeCodexReset(operationCtx, cmd.CodexHomeID, cmd.QuotaScopeID, cmd.IdempotencyKey, cmd.CardRef, resetStore)
 							case "consume_zcode_reset_credit":
 								result, err = zcodeQuotaReader.ConsumeReset(operationCtx, cmd.QuotaScopeID, cmd.ResetType, cmd.IdempotencyKey, resetStore)
 							case "read_quota_reset_result":

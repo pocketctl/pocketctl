@@ -1,3 +1,4 @@
+import { visibleSubagent } from '../session-lifecycle/visibility.js'
 import { randomUUID } from 'crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
@@ -40,7 +41,7 @@ async function project(db: Queryable, userId: number, projectId: string) {
   return row;
 }
 async function session(db: Queryable, userId: number, sessionId: string) {
-  const row = (await db.query(`SELECT * FROM sessions WHERE user_id=$1 AND session_id=$2 AND COALESCE(is_subagent,false)=false`, [userId, sessionId])).rows[0];
+  const row = (await db.query(`SELECT * FROM sessions WHERE user_id=$1 AND content_state NOT IN ('deleting','deleted') AND session_id=$2 AND COALESCE(is_subagent,false)=false`, [userId, sessionId])).rows[0];
   if (!row) missing();
   return row;
 }
@@ -58,7 +59,7 @@ async function bumpBucket(db: Queryable, userId: number, projectId: string | nul
   else await db.query('UPDATE session_organization_settings SET ungrouped_revision=ungrouped_revision+1 WHERE user_id=$1', [userId]);
 }
 async function nextTopRank(db: Queryable, userId: number, projectId: string | null, pinned: boolean): Promise<number> {
-  const result = await db.query(`SELECT MIN(manual_rank) AS rank FROM sessions WHERE user_id=$1 AND ${bucketWhere(projectId)}
+  const result = await db.query(`SELECT MIN(manual_rank) AS rank FROM sessions WHERE user_id=$1 AND content_state NOT IN ('deleting','deleted') AND ${bucketWhere(projectId)}
     AND pinned=$${projectId ? 3 : 2} AND archived_at IS NULL AND COALESCE(is_subagent,false)=false`,
     projectId ? [userId, projectId, pinned] : [userId, pinned]);
   return Number(result.rows[0]?.rank ?? 1024) - 1024;
@@ -72,7 +73,7 @@ function decodeCursor(value: unknown): any {
 async function addChildren(pool: Queryable, rows: any[]): Promise<any[]> {
   if (rows.length === 0) return rows;
   const children = await pool.query(`SELECT parent_session_id,agent_id,kind,agent_type,title,status,token_in,token_out,token_cache,token_cache_create
-    FROM subagents WHERE parent_session_id=ANY($1::varchar[]) ORDER BY created_at ASC`, [rows.map(row => row.session_id)]);
+    FROM subagents WHERE parent_session_id=ANY($1::varchar[]) AND ${visibleSubagent} ORDER BY created_at ASC`, [rows.map(row => row.session_id)]);
   const byParent = new Map<string, any[]>();
   for (const child of children.rows) {
     const list = byParent.get(child.parent_session_id) ?? [];
@@ -103,7 +104,7 @@ async function readSessionRefreshPage(pool: pg.Pool, userId: number, daemonId?: 
     const recent = await client.query(`SELECT recent.*,d.hostname,d.alias AS daemon_alias,
       d.status='online' AS daemon_online FROM daemons d CROSS JOIN LATERAL (
         SELECT ${sessionListColumns},s.membership_changed_at
-        FROM sessions s WHERE s.user_id=$1 AND s.daemon_id=d.daemon_id
+        FROM sessions s WHERE s.user_id=$1 AND s.content_state NOT IN ('deleting','deleted') AND s.daemon_id=d.daemon_id
           AND s.archived_at IS NULL AND NOT COALESCE(s.is_subagent,false) AND s.session_id NOT LIKE 'pending-%'
         ORDER BY COALESCE(s.last_activity_at,s.created_at) DESC,s.session_id DESC LIMIT 3
       ) recent
@@ -118,7 +119,7 @@ async function readSessionRefreshPage(pool: pg.Pool, userId: number, daemonId?: 
     const counts = await client.query(`SELECT daemon_id,project_id,
       COUNT(*) FILTER (WHERE archived_at IS NULL)::int AS count,
       COUNT(*) FILTER (WHERE archived_at IS NOT NULL)::int AS archived
-      FROM sessions WHERE user_id=$1 AND ($2::text IS NULL OR daemon_id=$2)
+      FROM sessions WHERE user_id=$1 AND content_state NOT IN ('deleting','deleted') AND ($2::text IS NULL OR daemon_id=$2)
         AND NOT COALESCE(is_subagent,false) AND session_id NOT LIKE 'pending-%'
       GROUP BY daemon_id,project_id`, params);
     const projects = await client.query('SELECT id,name,order_mode,revision FROM session_projects WHERE user_id=$1 ORDER BY sort_position,id', [userId]);
@@ -172,10 +173,10 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     if (daemonId !== null && (typeof daemonId !== 'string' || daemonId.length > 64)) bad('invalid daemon_id');
     const [projects, counts, archive, currentSettings] = await Promise.all([
       pool.query('SELECT id,name,sort_position,order_mode,revision FROM session_projects WHERE user_id=$1 ORDER BY sort_position,id', [userId]),
-      pool.query(`SELECT project_id,COUNT(*)::int AS count FROM sessions WHERE user_id=$1 AND archived_at IS NULL
+      pool.query(`SELECT project_id,COUNT(*)::int AS count FROM sessions WHERE user_id=$1 AND content_state NOT IN ('deleting','deleted') AND archived_at IS NULL
         AND COALESCE(is_subagent,false)=false AND session_id NOT LIKE 'pending-%' AND ($2::text IS NULL OR daemon_id=$2)
         GROUP BY project_id`, [userId, daemonId]),
-      pool.query(`SELECT COUNT(*)::int AS count FROM sessions WHERE user_id=$1 AND archived_at IS NOT NULL
+      pool.query(`SELECT COUNT(*)::int AS count FROM sessions WHERE user_id=$1 AND content_state NOT IN ('deleting','deleted') AND archived_at IS NOT NULL
         AND COALESCE(is_subagent,false)=false AND ($2::text IS NULL OR daemon_id=$2)`, [userId, daemonId]),
       pool.query('SELECT * FROM session_organization_settings WHERE user_id=$1', [userId]),
     ]);
@@ -226,7 +227,10 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     const daemonId = (req.query as { daemon_id?: string }).daemon_id;
     if (daemonId !== undefined && (typeof daemonId !== 'string' || !daemonId || daemonId.length > 64)) bad('invalid daemon_id');
     reply.header('Cache-Control', 'private, no-store');
-    const key = JSON.stringify([userId, daemonId ?? null]);
+    // Invalidate previously cached pages on every Relay replica as soon as
+    // deletion is accepted, even while physical cleanup is still pending.
+    const revision = await pool.query('SELECT deletion_revision FROM session_organization_settings WHERE user_id=$1', [userId]);
+    const key = JSON.stringify([userId, daemonId ?? null, revision.rows[0]?.deletion_revision ?? '0']);
     const previous = refreshes.get(key);
     if (previous && previous.expires > performance.now()) return previous.result;
     const entry = { expires: Infinity, result: readSessionRefreshPage(pool, userId, daemonId) };
@@ -252,7 +256,7 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     if (cursor && (cursor.v !== 1 || cursor.f !== fingerprint || typeof cursor.id !== 'string' || typeof cursor.p !== 'number' || typeof cursor.key !== 'string'
       || (!archived && modeInfo.mode !== 'manual' && typeof cursor.pinAt !== 'string'))) conflict();
     const params: any[] = [userId];
-    let where = `s.user_id=$1 AND COALESCE(s.is_subagent,false)=false AND s.session_id NOT LIKE 'pending-%'`;
+    let where = `s.user_id=$1 AND s.content_state NOT IN ('deleting','deleted') AND COALESCE(s.is_subagent,false)=false AND s.session_id NOT LIKE 'pending-%'`;
     if (archived) where += ' AND s.archived_at IS NOT NULL';
     else where += ' AND s.archived_at IS NULL';
     if (!archived && !search) { if (bucket) { params.push(bucket); where += ` AND s.project_id=$${params.length}`; } else where += ' AND s.project_id IS NULL'; }
@@ -305,7 +309,7 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     const row = (await pool.query(`SELECT s.*,d.hostname,d.alias AS daemon_alias,p.name AS project_name,
       ${personalTeamBindingSQL} AS team_binding FROM sessions s
       LEFT JOIN daemons d ON d.daemon_id=s.daemon_id LEFT JOIN session_projects p ON p.id=s.project_id
-      WHERE s.user_id=$1 AND s.session_id=$2`, [userId,id])).rows[0];
+      WHERE s.user_id=$1 AND s.session_id=$2 AND s.content_state NOT IN ('deleting','deleted')`, [userId,id])).rows[0];
     if (!row) missing(); return (await addChildren(pool,[row]))[0];
   }));
   // Read-only recovery for client-generated request IDs. Absence of a durable
@@ -320,7 +324,7 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     const result = await pool.query(`
       WITH owned AS (
         SELECT session_id,user_id FROM sessions
-        WHERE user_id=$1 AND session_id=$2 AND COALESCE(is_subagent,false)=false
+        WHERE content_state NOT IN ('deleting','deleted') AND user_id=$1 AND session_id=$2 AND COALESCE(is_subagent,false)=false
       ), matched_events AS MATERIALIZED (
         SELECT e.id, e.event_type, e.payload->>'request_id' AS request_id,
           e.payload->>'msg_id' AS msg_id,
@@ -391,7 +395,7 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     const revision = await transaction(pool,userId,async db => {
       const state = await bucketRevision(db,userId,bucket);
       if (state.revision !== body.expected_revision) conflict();
-      const rows = (await db.query(`SELECT session_id,pinned FROM sessions WHERE user_id=$1 AND ${bucketWhere(bucket)}
+      const rows = (await db.query(`SELECT session_id,pinned FROM sessions WHERE user_id=$1 AND content_state NOT IN ('deleting','deleted') AND ${bucketWhere(bucket)}
         AND archived_at IS NULL AND COALESCE(is_subagent,false)=false AND session_id NOT LIKE 'pending-%'
         ORDER BY pinned DESC,${state.mode === 'manual' ? 'manual_rank ASC NULLS LAST,session_id ASC' : 'pinned_at DESC NULLS LAST,GREATEST(COALESCE(last_activity_at,created_at),created_at,COALESCE(membership_changed_at,created_at)) DESC,session_id DESC'}`,
         bucket ? [userId,bucket] : [userId])).rows;

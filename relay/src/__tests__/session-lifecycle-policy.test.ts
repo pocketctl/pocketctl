@@ -16,6 +16,18 @@ const session: LifecycleInput = {
   blockers: [],
 }
 describe('session lifecycle policy', () => {
+  test('detached direct purge observes ten full days, archive grace and historical transition', () => {
+    const detached = {...session, detachedComponent:true}
+    const at = (now:string) => evaluateLifecycle(detached, now, config).action
+    expect(at('2026-01-09T00:00:00Z')).toBeNull()
+    expect(at('2026-01-11T00:00:00Z')).toBeNull()
+    expect(at('2026-01-11T00:00:00.000001Z')).toBe('purge')
+    const partial = {...detached, latestMemberArchiveAt:'2026-01-10T00:00:00Z'}
+    expect(evaluateLifecycle(partial,'2026-01-13T00:00:00Z',config).action).toBeNull()
+    expect(evaluateLifecycle({...partial,archivedAt:partial.latestMemberArchiveAt,archiveReason:'manual'},'2026-01-13T00:00:00.000001Z',config).action).toBe('purge')
+    expect(evaluateLifecycle({...detached,historical:true},'2026-01-14T00:00:00Z',
+      {...config,transitionDeadline:'2026-01-15T00:00:00Z'}).action).toBeNull()
+  })
   test.each([
     ['2026-03-12T00:00:00Z', null, false],
     ['2026-03-12T00:00:00Z', 'manual', true],

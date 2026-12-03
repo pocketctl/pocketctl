@@ -63,7 +63,10 @@ func adoptCodexAppServer(ctx context.Context, state *daemon.CodexAppServerState)
 	runtime := &codexAppServerRuntime{PID: state.PID, ProcessStartIdentity: identity, ProcessExecutable: owned.ProcessExecutable, Endpoint: state.Endpoint, RemoteURI: state.RemoteURI, Client: client}
 	runtime.Stop = func() error {
 		_ = client.Close()
-		return stopPersistedCodexAppServer(&owned)
+		if err := stopPersistedCodexAppServer(&owned); err != nil {
+			return err
+		}
+		return waitForCodexProcessExit(context.Background(), owned.PID, identity)
 	}
 	return runtime, nil
 }
@@ -72,7 +75,8 @@ func stopPersistedCodexAppServer(state *daemon.CodexAppServerState) error {
 	if state == nil || state.PID <= 0 {
 		return fmt.Errorf("invalid Codex app-server handoff")
 	}
-	if _, matched := codexHandoffProcessIdentity(state); !matched {
+	_, matched := codexHandoffProcessIdentity(state)
+	if !matched {
 		return nil
 	}
 	if err := syscall.Kill(-state.PID, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -80,6 +84,7 @@ func stopPersistedCodexAppServer(state *daemon.CodexAppServerState) error {
 	}
 	if state.Endpoint != "" {
 		_ = os.Remove(state.Endpoint)
+		_ = os.Remove(state.Endpoint + ".tui-epoch")
 	}
 	return nil
 }
@@ -162,7 +167,15 @@ func startCodexAppServerWithIdentity(ctx context.Context, binary string, generat
 				}
 				stopErr = <-wait
 			}
+			// SIGTERM/SIGKILL are expected outcomes of this explicit stop.
+			var exit *exec.ExitError
+			if errors.As(stopErr, &exit) {
+				if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() && (status.Signal() == syscall.SIGTERM || status.Signal() == syscall.SIGKILL) {
+					stopErr = nil
+				}
+			}
 			_ = os.Remove(socketPath)
+			_ = os.Remove(socketPath + ".tui-epoch")
 		})
 		return stopErr
 	}
@@ -259,4 +272,25 @@ func codexRuntimeDir() (string, error) {
 		return "", err
 	}
 	return dir, nil
+}
+
+func codexHandoffProcessIdentity(state *daemon.CodexAppServerState) (string, bool) {
+	return codexUnixHandoffProcessIdentity(state)
+}
+
+func probeCodexTerminalEndpoint(ctx context.Context, runtime *codexAppServerRuntime) error {
+	info, err := os.Stat(runtime.Endpoint)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 {
+		return errors.New("Codex app-server socket must be private (0600)")
+	}
+	client, err := codexapp.DialUnix(ctx, runtime.Endpoint)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	var initialized map[string]any
+	return client.Initialize(ctx, codexInitializeParams(), &initialized)
 }

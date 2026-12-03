@@ -354,7 +354,7 @@ func TestCodexRuntimeAcquireFallsBackWhenDisabledOrOld(t *testing.T) {
 	}
 }
 
-func TestCodexRuntimeAcquireFallsBackWhileIncompatibleRuntimeHasActiveLease(t *testing.T) {
+func TestCodexRuntimeAcquireStartsNewGenerationWhilePreviousHasActiveLease(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg := agentcontrol.DefaultConfig()
 	cfg.Codex.State = agentcontrol.StateEnabled
@@ -385,6 +385,14 @@ func TestCodexRuntimeAcquireFallsBackWhileIncompatibleRuntimeHasActiveLease(t *t
 		t.Fatal(err)
 	}
 
+	provider.coordinatorFactory = func(adapter.CodexHomeProfile) *codexCoordinator {
+		next := newCodexCoordinator(sm)
+		next.start = func(context.Context, string, string, uint64) (*codexAppServerRuntime, error) {
+			return &codexAppServerRuntime{PID: 124, Endpoint: "/tmp/new.sock", RemoteURI: "unix:///tmp/new.sock"}, nil
+		}
+		next.probe = func(context.Context, *codexAppServerRuntime) error { return nil }
+		return next
+	}
 	result, err := provider.Acquire(context.Background(), agentcontrol.AcquireRequest{
 		Agent: agentcontrol.AgentCodex, ClientPID: os.Getpid(),
 		Payload: agentcontrol.AcquirePayload{CWD: "/repo", Intent: agentcontrol.IntentNew, OperationID: "after-upgrade"},
@@ -392,15 +400,15 @@ func TestCodexRuntimeAcquireFallsBackWhileIncompatibleRuntimeHasActiveLease(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Mode != string(agentcontrol.LaunchNative) || result.RealBinary != "/opt/codex" || result.LeaseID != "" {
-		t.Fatalf("result=%+v want native fallback without a new lease", result)
-	}
-	if !strings.Contains(result.Reason, "upgrade is deferred") {
-		t.Fatalf("reason=%q want deferred-upgrade explanation", result.Reason)
+	if result.Mode != string(agentcontrol.LaunchManaged) || result.Generation != 5 || result.RemoteURI != "unix:///tmp/new.sock" || result.LeaseID == "" {
+		t.Fatalf("expected new managed generation, got %+v", result)
 	}
 	leases := sm.leases.Snapshot()
-	if len(leases) != 1 || leases["active-terminal"].Generation != 4 {
-		t.Fatalf("leases=%+v want only the pre-existing active lease", leases)
+	if len(leases) != 2 || leases["active-terminal"].Generation != 4 || leases[result.LeaseID].Generation != 5 {
+		t.Fatalf("misrouted leases: %+v", leases)
+	}
+	if provider.coordinatorForGeneration(4) == nil || provider.coordinatorForGeneration(5) == nil {
+		t.Fatal("both generations must remain addressable")
 	}
 }
 

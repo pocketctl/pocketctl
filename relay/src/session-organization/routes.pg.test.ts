@@ -7,6 +7,7 @@ process.env.JWT_SECRET ||= 'session-organization-test-secret'
 const { initDB, insertEvent, listSessionsWithChildren, setSessionPin, upsertSession } = await import('../db.js')
 const { signAccessToken } = await import('../auth.js')
 const { registerSessionOrganizationRoutes } = await import('./routes.js')
+const { acceptOwnedSessionDeletion } = await import('../session-lifecycle/manual-purge.js')
 const { reserveConcurrentSession } = await import('../quota.js')
 const { attachReservedSessionProject } = await import('./attach.js')
 
@@ -128,8 +129,32 @@ testWithDatabase('session projects, archive, and NEW PostgreSQL contract', () =>
       expect((await request('GET',scoped,tokenB)).json().sessions).toEqual([])
       await new Promise(resolve => setTimeout(resolve, 5050))
       expect((await request('GET',scoped,tokenA)).json().sessions[0].title).toBe('changed')
+      await pool.query("UPDATE sessions SET content_state='deleting' WHERE session_id=$1", [ids[4]])
+      const afterDeletion = (await request('GET',scoped,tokenA)).json()
+      expect(afterDeletion.sessions.map((session: {session_id: string}) => session.session_id)).toEqual(
+        [ids[3], ids[2], ids[1]])
+      await pool.query('DELETE FROM sessions WHERE session_id=$1', [ids[3]])
+      expect((await request('GET',scoped,tokenA)).json().sessions.map((session: {session_id: string}) => session.session_id))
+        .toEqual([ids[2], ids[1], ids[0]])
     } finally { await pool.query('DELETE FROM sessions WHERE session_id=ANY($1)',[ids]) }
   }, 15_000)
+
+  test('refreshes a cached parent as soon as a child deletion is accepted', async () => {
+    const host = `org-child-host-${suffix}`, parent = `org-parent-${suffix}`, child = `org-child-${suffix}`
+    await pool.query('INSERT INTO daemons(daemon_id,user_id) VALUES($1,$2)',[host,userA])
+    await pool.query(`INSERT INTO sessions(session_id,daemon_id,user_id,is_subagent,parent_session_id)
+      VALUES($1,$3,$4,false,NULL),($2,$3,$4,true,$1)`,[parent,child,host,userA])
+    try {
+      await pool.query("INSERT INTO subagents(parent_session_id,agent_id,title) VALUES($1,$2,'child title')",[parent,child])
+      const refresh = () => request('GET','/api/session-list-refresh?daemon_id='+host,tokenA)
+      expect((await refresh()).json().sessions).toMatchObject([{session_id:parent,children:[{agentId:child}]}])
+      expect(await acceptOwnedSessionDeletion(pool,userA,child,{})).toBe(true)
+      expect((await refresh()).json().sessions).toMatchObject([{session_id:parent,children:[],subagent_count:0}])
+    } finally {
+      await pool.query('DELETE FROM sessions WHERE session_id=ANY($1)',[[parent,child]])
+      await pool.query('DELETE FROM daemons WHERE daemon_id=$1',[host])
+    }
+  })
 
   test('project rename rejects stale revisions and hidden project IDs', async () => {
     const initial = (await request('GET','/api/session-projects',tokenA)).json().projects[0]

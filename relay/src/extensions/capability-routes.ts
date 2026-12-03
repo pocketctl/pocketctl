@@ -115,7 +115,7 @@ export function createCapabilityGrantService(
       }>(
         `SELECT provider_id, owner_user_id, status, enabled_services, config_version,
            ($3::text IS NULL OR EXISTS (
-             SELECT 1 FROM sessions s WHERE s.session_id = $3 AND s.user_id = $2
+             SELECT 1 FROM sessions s WHERE s.session_id = $3 AND s.user_id = $2 AND s.content_state NOT IN ('deleting','deleted')
            )) AS session_owned
          FROM extension_installations
          WHERE installation_id = $1 AND owner_user_id = $2`,

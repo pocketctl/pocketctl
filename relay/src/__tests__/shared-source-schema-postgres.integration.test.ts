@@ -22,7 +22,13 @@ suite('R1 Relay runtime verifies while the migrator owns DDL',()=>{
    DO $$ BEGIN IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='relay_r1_runtime') THEN CREATE ROLE relay_r1_runtime LOGIN PASSWORD 'only-test'; END IF; END $$;
    CREATE TABLE memory.private_probe(id int);
    REVOKE TEMPORARY ON DATABASE relay_r1_test FROM PUBLIC;
-   GRANT USAGE ON SCHEMA public,shared TO relay_r1_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA public TO relay_r1_runtime; REVOKE ALL ON public.native_source_publications,public.native_installation_starts,public.native_team_semantic_publications FROM relay_r1_runtime; REVOKE CREATE ON SCHEMA public FROM PUBLIC;`)
+   GRANT USAGE ON SCHEMA public,shared TO relay_r1_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA public TO relay_r1_runtime;
+   GRANT INSERT,UPDATE ON public.session_usage_revocations TO relay_r1_runtime;
+   GRANT INSERT,DELETE ON public.session_usage_pending_facts TO relay_r1_runtime;
+   GRANT INSERT,UPDATE,DELETE ON public.session_lifecycle_purge_progress TO relay_r1_runtime;
+   GRANT INSERT,UPDATE ON public.session_lifecycle_usage_days TO relay_r1_runtime;
+   GRANT UPDATE ON public.session_lifecycle_purge_control TO relay_r1_runtime;
+   REVOKE ALL ON public.native_source_publications,public.native_installation_starts,public.native_team_semantic_publications FROM relay_r1_runtime; REVOKE CREATE ON SCHEMA public FROM PUBLIC;`)
   const {applySharedSourceContract}=await import(new URL('../../../memory/src/migrations/shared-db/contract.ts',import.meta.url).href)
   await applySharedSourceContract(pool)
   await pool.query('GRANT SELECT ON shared.memory_source_contract TO relay_r1_runtime')
