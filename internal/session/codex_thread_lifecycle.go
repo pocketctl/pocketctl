@@ -295,6 +295,14 @@ func (c *codexCoordinator) reapThreads(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			c.reapIdleThreads(ctx, now)
+			c.mu.Lock()
+			provider := c.terminalProvider
+			c.mu.Unlock()
+			if provider != nil {
+				if err := provider.retireDraining(ctx, c); err != nil && ctx.Err() == nil {
+					slog.Warn("Codex previous runtime cleanup", "error", err)
+				}
+			}
 		}
 	}
 }

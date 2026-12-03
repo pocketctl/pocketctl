@@ -127,7 +127,24 @@ func (sm *SessionManager) codexInteractionBroker(sessionIDs ...string) *codexInt
 	if provider == nil || provider.coordinator == nil {
 		return nil
 	}
-	return provider.coordinator.interactionBroker()
+	if len(sessionIDs) > 0 {
+		// During recovery the broker can receive an approval before backend attachment.
+		var match *codexInteractions
+		for _, coord := range provider.terminalCoordinators() {
+			if b := coord.interactionBroker(); b != nil && b.HasPending(sessionIDs[0]) {
+				if match != nil {
+					return nil
+				}
+				match = b
+			}
+		}
+		return match
+	}
+	coord, _, err := provider.coordinatorForHomeID("")
+	if err != nil {
+		return nil
+	}
+	return coord.interactionBroker()
 }
 
 func (c *codexInteractions) Handle(message codexapp.Inbound) {

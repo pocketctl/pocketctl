@@ -38,6 +38,7 @@ const (
 const (
 	ErrUnsupportedVersion = "unsupported_version"
 	ErrAgentDisabled      = "agent_disabled"
+	ErrCodexUpgrade       = "codex_upgrade"
 	ErrRuntimeUnavailable = "runtime_unavailable"
 	ErrSessionBusy        = "session_busy"
 	ErrInvalidRequest     = "invalid_request"
@@ -72,12 +73,13 @@ type Response struct {
 }
 
 type AcquirePayload struct {
-	CWD         string `json:"cwd"`
-	Intent      string `json:"intent"`
-	SessionID   string `json:"session_id,omitempty"`
-	Fork        bool   `json:"fork,omitempty"`
-	OperationID string `json:"operation_id"`
-	CodexHomeID string `json:"codex_home_id,omitempty"`
+	GenerationHint uint64 `json:"generation_hint,omitempty"`
+	CWD            string `json:"cwd"`
+	Intent         string `json:"intent"`
+	SessionID      string `json:"session_id,omitempty"`
+	Fork           bool   `json:"fork,omitempty"`
+	OperationID    string `json:"operation_id"`
+	CodexHomeID    string `json:"codex_home_id,omitempty"`
 }
 
 type AcquireResult struct {
@@ -128,11 +130,20 @@ type RuntimeStatusRequest struct {
 	Payload   StatusPayload
 }
 
+type CodexGenerationStatus struct {
+	HomeID     string `json:"home_id"`
+	Generation uint64 `json:"generation"`
+	Version    string `json:"version"`
+	Draining   bool   `json:"draining"`
+	Leases     int    `json:"leases"`
+}
+
 type RuntimeStatusResult struct {
-	Mode       string `json:"mode"`
-	BaseURL    string `json:"base_url,omitempty"`
-	Generation uint64 `json:"generation,omitempty"`
-	Reason     string `json:"reason,omitempty"`
+	CodexGenerations []CodexGenerationStatus `json:"codex_generations,omitempty"`
+	Mode             string                  `json:"mode"`
+	BaseURL          string                  `json:"base_url,omitempty"`
+	Generation       uint64                  `json:"generation,omitempty"`
+	Reason           string                  `json:"reason,omitempty"`
 }
 
 func ValidateFrameSize(frame []byte) error {

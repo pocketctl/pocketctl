@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -98,7 +99,11 @@ func planCodexReconnect(args []string, cwd string, env []string) (CodexLaunchPla
 	if err != nil {
 		return CodexLaunchPlan{}, true, err
 	}
-	plan := CodexLaunchPlan{Mode: LaunchManaged, Intent: IntentContinue, CWD: cwd,
+	generation, err := strconv.ParseUint(match[2], 10, 64)
+	if err != nil {
+		return CodexLaunchPlan{}, true, fmt.Errorf("invalid PocketCtl generation")
+	}
+	plan := CodexLaunchPlan{GenerationHint: generation, Mode: LaunchManaged, Intent: IntentContinue, CWD: cwd,
 		TUIArgs: stripped, Reason: "PocketCtl runtime reconnect"}
 	if stripped[0] == "resume" {
 		if len(stripped) < 2 || strings.HasPrefix(stripped[1], "-") || strings.TrimSpace(stripped[1]) == "" {

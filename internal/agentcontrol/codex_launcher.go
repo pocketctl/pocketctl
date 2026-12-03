@@ -2,13 +2,17 @@ package agentcontrol
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/pocketctl/pocketctl/internal/config"
 )
 
 const codexOriginatorOverrideEnv = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"
@@ -90,7 +94,7 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, l.AcquireTimeout)
 	result, err := acquire(requestCtx, AcquirePayload{
-		CWD: plan.CWD, Intent: plan.Intent, SessionID: plan.SessionID, OperationID: newOperationID(), CodexHomeID: codexHomeID,
+		GenerationHint: plan.GenerationHint, CWD: plan.CWD, Intent: plan.Intent, SessionID: plan.SessionID, OperationID: newOperationID(), CodexHomeID: codexHomeID,
 	})
 	cancel()
 	if err != nil || result.Mode != string(LaunchManaged) {
@@ -116,6 +120,9 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 		} else if result.Reason != "" {
 			reason = result.Reason
 		}
+		if protocolErr != nil && protocolErr.Code == ErrCodexUpgrade || err != nil && codexUpgradeHandoffExists(codexHomeID) {
+			return fmt.Errorf("PocketCtl managed upgrade: %s (retry, or use --native for a local session)", oneLine(reason))
+		}
 		if reconnect {
 			return fmt.Errorf("PocketCtl reconnect unavailable (%s); check pocketctl daemon status and pocketctl agent codex status, then retry with the original CODEX_HOME; no native fallback was started", oneLine(reason))
 		}
@@ -128,6 +135,9 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 			}
 		}
 		return l.Execute(ExecSpec{Path: binary, Args: args, Env: codexCLIEnvironment(l.Environ()), Dir: plan.CWD})
+	}
+	if result.Reason != "" {
+		fmt.Fprintf(l.Stderr, "pocketctl: %s\n", oneLine(result.Reason))
 	}
 	managedBinary, valid := validatedRealAgentPath(result.RealBinary)
 	if !valid || result.RemoteURI == "" {
@@ -199,4 +209,33 @@ func resolveLauncherCodexWithResolver(resolver BinaryResolver) (string, error) {
 	}
 	path, _, err := resolver.ResolveCodex(cfg.Codex)
 	return path, err
+}
+
+// A lost IPC response during an upgrade must not start a separate native writer.
+// Only this user's handoff for the requested home is evidence of an upgrade.
+func codexUpgradeHandoffExists(homeID string) bool {
+	home, err := config.HomeDir()
+	if err != nil || homeID == "" || filepath.Base(homeID) != homeID {
+		return false
+	}
+	dir := filepath.Join(home, ".pocketctl")
+	for _, name := range []string{filepath.Join(dir, "codex-app-server.state.draining"), filepath.Join(dir, "codex-home-runtimes", homeID+".state.draining")} {
+		info, err := os.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		f, err := os.Open(name)
+		if err != nil {
+			continue
+		}
+		var state struct {
+			HomeID string `json:"codex_home_id"`
+		}
+		err = json.NewDecoder(io.LimitReader(f, 128<<10)).Decode(&state)
+		f.Close()
+		if err == nil && state.HomeID == homeID {
+			return true
+		}
+	}
+	return false
 }

@@ -1,11 +1,15 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +27,8 @@ type CodexRuntimeProvider struct {
 	sharedTeamWriters  sync.Map // binary/version/schema tuples proven to allow a second native writer
 	projectsMu         sync.Mutex
 	projects           map[string]*codexCoordinator
+	acquireLocks       sync.Map                     // full Codex Home ID -> *sync.Mutex
+	draining           map[string]*codexCoordinator // guarded by homesMu
 	homesMu            sync.Mutex
 	homeCoordinators   map[string]*codexCoordinator
 	sm                 *SessionManager
@@ -44,9 +50,10 @@ func (p *CodexRuntimeProvider) Recover(ctx context.Context) error {
 	p.recovering.Add(1)
 	defer p.recovering.Add(-1)
 	projectErr := p.recoverProjects(ctx)
+	drainingErr := p.recoverDraining(ctx)
 	homeErr := p.recoverHomes(ctx)
 	legacyErr := p.recoverLegacy(ctx)
-	return errors.Join(projectErr, homeErr, legacyErr, p.sm.adoptionService().recover())
+	return errors.Join(projectErr, drainingErr, homeErr, legacyErr, p.sm.adoptionService().recover())
 }
 
 func (p *CodexRuntimeProvider) recoverHomes(ctx context.Context) error {
@@ -117,7 +124,11 @@ func (p *CodexRuntimeProvider) recoverLegacy(ctx context.Context) error {
 		_ = agentcontrol.RecordCodexFallback(agentcontrol.CodexFallbackCapabilities)
 		return fmt.Errorf("Codex managed capabilities are incomplete")
 	}
-	_, err = p.coordinator.ensureStarted(ctx, binary, version, capabilities)
+	c, _, err := p.coordinatorForHomeID("")
+	if err != nil {
+		return err
+	}
+	_, err = c.ensureStarted(ctx, binary, version, capabilities)
 	if errors.Is(err, errCodexRuntimeUpgradeDeferred) {
 		return nil
 	}
@@ -159,13 +170,13 @@ func (p *CodexRuntimeProvider) coordinatorForHomeID(homeID string) (*codexCoordi
 	if err != nil {
 		return nil, adapter.CodexHomeProfile{}, err
 	}
-	if selected.Primary {
-		return p.coordinator, selected, nil
-	}
 	p.homesMu.Lock()
 	defer p.homesMu.Unlock()
 	if coord := p.homeCoordinators[selected.ID]; coord != nil {
 		return coord, selected, nil
+	}
+	if selected.Primary {
+		return p.coordinator, selected, nil
 	}
 	if p.homeCoordinators == nil {
 		p.homeCoordinators = make(map[string]*codexCoordinator)
@@ -173,9 +184,7 @@ func (p *CodexRuntimeProvider) coordinatorForHomeID(homeID string) (*codexCoordi
 	coord := p.coordinatorFactory(selected)
 	coord.configureCodexHome(selected)
 	coord.statePath = filepath.Join(codexHomeRuntimeStateDir(), selected.ID+".state")
-	// Generations are global lease identities. A per-home coordinator starting
-	// again at 1 would let one account consume another account's lease state.
-	coord.generation = uint64(time.Now().UnixMilli())*1000 + projectGeneration.Add(1)%1000
+	coord.generation = nextScopedCodexGeneration(0)
 	p.homeCoordinators[selected.ID] = coord
 	return coord, selected, nil
 }
@@ -203,17 +212,9 @@ func (p *CodexRuntimeProvider) profileForHomeID(homeID string) (adapter.CodexHom
 }
 
 func (p *CodexRuntimeProvider) coordinatorForGeneration(generation uint64) *codexCoordinator {
-	p.coordinator.mu.Lock()
-	primaryGeneration := p.coordinator.generation
-	p.coordinator.mu.Unlock()
-	if primaryGeneration == generation {
-		return p.coordinator
-	}
-	p.homesMu.Lock()
-	defer p.homesMu.Unlock()
-	for _, coord := range p.homeCoordinators {
+	for _, coord := range p.terminalCoordinators() {
 		coord.mu.Lock()
-		matches := coord.generation == generation
+		matches := coord.generation == generation && coord.runtime != nil
 		coord.mu.Unlock()
 		if matches {
 			return coord
@@ -248,12 +249,72 @@ func (p *CodexRuntimeProvider) Acquire(ctx context.Context, req agentcontrol.Acq
 		_ = agentcontrol.RecordCodexFallback(agentcontrol.CodexFallbackDisabled)
 		return agentcontrol.AcquireResult{Mode: string(agentcontrol.LaunchNative), RealBinary: cfg.Codex.RealBinary, Reason: "Codex agent integration is not enabled"}, nil
 	}
+	profile, err := p.profileForHomeID(req.Payload.CodexHomeID)
+	if err != nil {
+		return agentcontrol.AcquireResult{}, err
+	}
+	unlock := p.lockHome(profile.ID)
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return agentcontrol.AcquireResult{}, err
+	}
+	drainingErr := p.recoverDrainingHome(ctx, profile)
+	if drainingErr != nil && (req.Payload.Intent != agentcontrol.IntentNew || req.Payload.SessionID != "") {
+		return agentcontrol.AcquireResult{}, upgradeError(drainingErr)
+	}
+	if id := req.Payload.SessionID; id != "" {
+		p.sm.mu.RLock()
+		var owner *CodexAppServerBackend
+		if session := p.sm.sessions[id]; session != nil {
+			owner, _ = session.Backend.(*CodexAppServerBackend)
+		}
+		p.sm.mu.RUnlock()
+		if owner != nil && owner.coord != nil && owner.coord.codexHomeID != "" && owner.coord.codexHomeID != profile.ID {
+			return agentcontrol.AcquireResult{}, upgradeError(errors.New("Codex thread belongs to a different CODEX_HOME"))
+		}
+	}
+	if old := p.drainingForHome(profile.ID); old != nil {
+		snap, live := old.status()
+		if live {
+			owns, err := old.shouldRouteTerminal(ctx, req.Payload, snap.Generation)
+			if err != nil {
+				return agentcontrol.AcquireResult{}, upgradeError(err)
+			}
+			if owns {
+				return p.acquireExisting(ctx, req, old, snap)
+			}
+		}
+	}
+	coord, _, err := p.coordinatorForHomeID(profile.ID)
+	if err != nil {
+		return agentcontrol.AcquireResult{}, err
+	}
+	previous, running := coord.status()
+	if drainingErr != nil {
+		// Recovery verifies the two handoffs independently. A broken old
+		// endpoint must not take a verified current generation offline.
+		if !running {
+			return agentcontrol.AcquireResult{}, upgradeError(drainingErr)
+		}
+		result, err := p.acquireExisting(ctx, req, coord, previous)
+		if err == nil {
+			result.Reason = fmt.Sprintf("Using managed Codex %s while previous generation recovery is pending", previous.Version)
+		}
+		return result, err
+	}
 	binary, version, err := p.resolve()
 	if err != nil {
+		if running || p.drainingForHome(profile.ID) != nil {
+			return agentcontrol.AcquireResult{}, upgradeError(err)
+		}
 		_ = agentcontrol.RecordCodexFallback(agentcontrol.CodexFallbackMissing)
 		return agentcontrol.AcquireResult{Mode: string(agentcontrol.LaunchNative), RealBinary: cfg.Codex.RealBinary, Reason: err.Error()}, nil
 	}
+	upgrading := p.drainingForHome(profile.ID) != nil || running && (previous.Version != version || previous.Binary != binary)
 	if !agentcontrol.SupportsManagedCodexVersion(version) {
+		if upgrading {
+			return agentcontrol.AcquireResult{}, upgradeError(fmt.Errorf("Codex %s does not support managed terminals", version))
+		}
 		_ = agentcontrol.RecordCodexFallback(agentcontrol.CodexFallbackOldVersion)
 		return agentcontrol.AcquireResult{Mode: string(agentcontrol.LaunchNative), RealBinary: binary, Reason: fmt.Sprintf("Codex %s is older than 0.144.1", version)}, nil
 	}
@@ -263,22 +324,67 @@ func (p *CodexRuntimeProvider) Acquire(ctx context.Context, req agentcontrol.Acq
 		if err == nil {
 			err = fmt.Errorf("Codex managed capabilities are incomplete")
 		}
+		if upgrading {
+			return agentcontrol.AcquireResult{}, upgradeError(err)
+		}
 		return agentcontrol.AcquireResult{Mode: string(agentcontrol.LaunchNative), RealBinary: binary, Reason: err.Error()}, nil
 	}
-	coord, _, err := p.coordinatorForHomeID(req.Payload.CodexHomeID)
-	if err != nil {
-		return agentcontrol.AcquireResult{Mode: string(agentcontrol.LaunchNative), RealBinary: binary, Reason: err.Error()}, nil
-	}
+	upgrading = upgrading || running && previous.SchemaHash != capabilities.SchemaHash
 	snapshot, err := coord.ensureStarted(ctx, binary, version, capabilities)
 	if errors.Is(err, errCodexRuntimeUpgradeDeferred) {
-		_ = agentcontrol.RecordCodexFallback(agentcontrol.CodexFallbackRuntime)
-		return agentcontrol.AcquireResult{
-			Mode: string(agentcontrol.LaunchNative), RealBinary: binary, Reason: err.Error(),
-		}, nil
+		owns, routeErr := coord.shouldRouteTerminal(ctx, req.Payload, snapshot.Generation)
+		if routeErr != nil {
+			return agentcontrol.AcquireResult{}, upgradeError(routeErr)
+		}
+		if owns {
+			return p.acquireExisting(ctx, req, coord, snapshot)
+		}
+		if p.drainingForHome(profile.ID) != nil {
+			result, err := p.acquireExisting(ctx, req, coord, snapshot)
+			if err == nil {
+				result.Reason = fmt.Sprintf("Codex %s is installed; both managed generations are still in use, using Codex %s", version, snapshot.Version)
+			}
+			return result, err
+		}
+		coord, err = p.rollTerminalGeneration(profile, coord, snapshot)
+		if err == nil {
+			snapshot, err = coord.ensureStarted(ctx, binary, version, capabilities)
+		}
+		if err != nil {
+			return agentcontrol.AcquireResult{}, upgradeError(err)
+		}
 	}
 	if err != nil {
+		if upgrading || p.drainingForHome(profile.ID) != nil {
+			return agentcontrol.AcquireResult{}, upgradeError(err)
+		}
 		_ = agentcontrol.RecordCodexFallback(agentcontrol.CodexFallbackRuntime)
 		return agentcontrol.AcquireResult{}, runtimeProtocolError(err)
+	}
+	if err := pinTerminalRelease(snapshot, profile.ID); err != nil {
+		slog.Warn("Codex previous-version TUI may require a versioned installation", "home", profile.ID, "generation", snapshot.Generation, "error", err)
+	}
+	if old := p.drainingForHome(profile.ID); running && old == nil && previous.Generation != snapshot.Generation {
+		_ = os.RemoveAll(pinnedTerminalDir(profile.ID, previous.Generation))
+	}
+	if upgrading {
+		selectedBinary, selectedVersion, err := p.resolve()
+		if err != nil || binary != selectedBinary || version != selectedVersion {
+			return agentcontrol.AcquireResult{}, upgradeError(errors.New("Codex installation changed during startup, retry the managed launch"))
+		}
+	}
+	result, err := p.registerTerminalLease(ctx, req, coord, snapshot)
+	if err != nil && upgrading {
+		return result, upgradeError(err)
+	}
+	return result, err
+}
+
+func (p *CodexRuntimeProvider) registerTerminalLease(ctx context.Context, req agentcontrol.AcquireRequest, coord *codexCoordinator, snapshot codexRuntimeSnapshot) (agentcontrol.AcquireResult, error) {
+	coord.mu.Lock()
+	defer coord.mu.Unlock()
+	if coord.shuttingDown || coord.runtime == nil || coord.generation != snapshot.Generation {
+		return agentcontrol.AcquireResult{}, upgradeError(errors.New("Codex runtime changed before lease registration"))
 	}
 	if err := ctx.Err(); err != nil {
 		return agentcontrol.AcquireResult{}, err
@@ -287,10 +393,11 @@ func (p *CodexRuntimeProvider) Acquire(ctx context.Context, req agentcontrol.Acq
 	if err := p.sm.leases.Register(agentcontrol.Lease{ID: leaseID, Agent: agentcontrol.AgentCodex, SessionID: req.Payload.SessionID, PID: req.ClientPID, Generation: snapshot.Generation}); err != nil {
 		return agentcontrol.AcquireResult{}, runtimeProtocolError(err)
 	}
-	if err := coord.persist(); err != nil {
+	if err := coord.persistLocked(); err != nil {
 		p.sm.leases.Release(leaseID)
 		return agentcontrol.AcquireResult{}, runtimeProtocolError(err)
 	}
+	slog.Info("managed Codex terminal acquired", "home", coord.codexHomeID, "generation", snapshot.Generation, "version", snapshot.Version, "intent", req.Payload.Intent, "operation", req.Payload.OperationID)
 	return agentcontrol.AcquireResult{
 		Mode: string(agentcontrol.LaunchManaged), RemoteURI: snapshot.RemoteURI,
 		RealBinary: snapshot.Binary, LeaseID: leaseID, Generation: snapshot.Generation,
@@ -325,12 +432,16 @@ func (p *CodexRuntimeProvider) Status(ctx context.Context, _ agentcontrol.Runtim
 	if cfg.Codex.State != agentcontrol.StateEnabled {
 		return agentcontrol.RuntimeStatusResult{Mode: string(agentcontrol.LaunchNative), Reason: "Codex agent integration is not enabled"}, nil
 	}
-	c := p.coordinator
+	c, _, err := p.coordinatorForHomeID("")
+	if err != nil {
+		return agentcontrol.RuntimeStatusResult{}, err
+	}
+	generations := p.generationStatus()
 	c.mu.Lock()
 	runtime := c.runtime
 	if runtime == nil || c.shuttingDown {
 		c.mu.Unlock()
-		return agentcontrol.RuntimeStatusResult{Mode: string(agentcontrol.LaunchNative), Reason: "runtime has not started"}, nil
+		return agentcontrol.RuntimeStatusResult{CodexGenerations: generations, Mode: string(agentcontrol.LaunchNative), Reason: "runtime has not started"}, nil
 	}
 	snapshot, probe := c.snapshotLocked(), c.probe
 	c.mu.Unlock()
@@ -341,15 +452,42 @@ func (p *CodexRuntimeProvider) Status(ctx context.Context, _ agentcontrol.Runtim
 		return agentcontrol.RuntimeStatusResult{}, err
 	}
 	if probeErr != nil {
-		return agentcontrol.RuntimeStatusResult{Mode: string(agentcontrol.LaunchNative), Reason: probeErr.Error()}, nil
+		return agentcontrol.RuntimeStatusResult{CodexGenerations: generations, Mode: string(agentcontrol.LaunchNative), Reason: probeErr.Error()}, nil
 	}
 	c.mu.Lock()
 	current := c.runtime == runtime && c.generation == snapshot.Generation && !c.shuttingDown
 	c.mu.Unlock()
 	if !current {
-		return agentcontrol.RuntimeStatusResult{Mode: string(agentcontrol.LaunchNative), Reason: "runtime changed during status probe"}, nil
+		return agentcontrol.RuntimeStatusResult{CodexGenerations: generations, Mode: string(agentcontrol.LaunchNative), Reason: "runtime changed during status probe"}, nil
 	}
-	return agentcontrol.RuntimeStatusResult{Mode: string(agentcontrol.LaunchManaged), BaseURL: snapshot.RemoteURI, Generation: snapshot.Generation}, nil
+	result := agentcontrol.RuntimeStatusResult{CodexGenerations: generations, Mode: string(agentcontrol.LaunchManaged), BaseURL: snapshot.RemoteURI, Generation: snapshot.Generation}
+	return result, nil
+}
+
+func (p *CodexRuntimeProvider) generationStatus() []agentcontrol.CodexGenerationStatus {
+	var generations []agentcontrol.CodexGenerationStatus
+	counts := make(map[uint64]int)
+	for _, lease := range p.sm.leases.Active(0) {
+		if lease.Agent == agentcontrol.AgentCodex {
+			counts[lease.Generation]++
+		}
+	}
+	for _, coord := range p.terminalCoordinators() {
+		coord.mu.Lock()
+		if coord.runtime != nil {
+			generations = append(generations, agentcontrol.CodexGenerationStatus{
+				HomeID: coord.codexHomeID, Version: coord.version, Generation: coord.generation, Draining: coord.draining, Leases: counts[coord.generation],
+			})
+		}
+		coord.mu.Unlock()
+	}
+	slices.SortFunc(generations, func(a, b agentcontrol.CodexGenerationStatus) int {
+		if d := strings.Compare(a.HomeID, b.HomeID); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.Generation, b.Generation)
+	})
+	return generations
 }
 
 func (sm *SessionManager) ShutdownCodex() error {

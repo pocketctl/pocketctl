@@ -304,3 +304,228 @@ func TestInstalledCodexUpgradeProtectsRunningTurn(t *testing.T) {
 	}
 	t.Logf("protected PID %d through turn completion, replaced with PID %d", old.PID, next.PID)
 }
+
+// Opt in with two real executables. All processes, the model, rollout state,
+// terminal leases and daemon sockets belong to this temporary test account.
+func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
+	oldBin, newBin := os.Getenv("POCKETCTL_TEST_CODEX_OLD"), os.Getenv("POCKETCTL_TEST_CODEX_NEW")
+	if oldBin == "" || newBin == "" {
+		t.Skip("supply two installed Codex release paths")
+	}
+	root := t.TempDir()
+	home := filepath.Join(root, ".codex")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("POCKETCTL_CODEX_HOMES", "")
+	t.Setenv("POCKETCTL_CODEX_RUNTIME_DIR", shortCodexRuntimeDir(t))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		item := map[string]any{"id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "fixture complete", "annotations": []string{}}}}
+		for _, e := range []map[string]any{
+			{"type": "response.created", "response": map[string]any{"id": "resp_fixture", "status": "in_progress", "output": []any{}}},
+			{"type": "response.output_item.done", "output_index": 0, "item": item},
+			{"type": "response.completed", "response": map[string]any{"id": "resp_fixture", "status": "completed", "output": []any{item}}},
+		} {
+			b, _ := json.Marshal(e)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e["type"], b)
+		}
+	}))
+	defer server.Close()
+	config := fmt.Sprintf("model_provider='fixture'\nmodel='fixture'\n[model_providers.fixture]\nname='local'\nbase_url=%q\nwire_api='responses'\nrequires_openai_auth=false\n", server.URL)
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := agentcontrol.DefaultConfig()
+	cfg.Codex.State = agentcontrol.StateEnabled
+	installed := filepath.Join(root, "codex")
+	switchVersion := func(path string) {
+		t.Helper()
+		tmp := installed + ".new"
+		if err := os.Symlink(path, tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, installed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	switchVersion(oldBin)
+	cfg.Codex.RealBinary = installed
+	if err := agentcontrol.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	sm := NewSessionManager(make(chan protocol.DaemonEvent, 2048))
+	p := sm.CodexRuntimeProvider()
+	var leases []string
+	defer func() {
+		for _, id := range leases {
+			_ = p.Release(context.Background(), agentcontrol.ReleaseRequest{Payload: agentcontrol.ReleasePayload{LeaseID: id}})
+		}
+		_ = sm.ShutdownCodex()
+	}()
+	acquire := func(op string) agentcontrol.AcquireResult {
+		t.Helper()
+		got, err := p.Acquire(ctx, agentcontrol.AcquireRequest{Agent: agentcontrol.AgentCodex, ClientPID: os.Getpid(), Payload: agentcontrol.AcquirePayload{OperationID: op, CWD: root, Intent: agentcontrol.IntentNew}})
+		if err != nil || got.Mode != "managed" {
+			t.Fatalf("acquire %s: %+v %v", op, got, err)
+		}
+		leases = append(leases, got.LeaseID)
+		return got
+	}
+	terminal := func(g agentcontrol.AcquireResult) (*codexapp.Client, string) {
+		t.Helper()
+		c, err := codexapp.DialUnix(ctx, strings.TrimPrefix(g.RemoteURI, "unix://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		if err := c.Initialize(ctx, map[string]any{"clientInfo": map[string]string{"name": "codex-tui", "version": "1"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		var result struct{ Thread struct{ ID string } }
+		if err := c.Call(ctx, "thread/start", map[string]any{"cwd": root, "model": "fixture", "approvalPolicy": "never", "sandbox": "read-only"}, &result); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Call(ctx, "turn/start", map[string]any{"threadId": result.Thread.ID, "input": []any{map[string]string{"type": "text", "text": "local seed"}}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return c, result.Thread.ID
+	}
+	waitTurn := func(c *codexapp.Client, id string) {
+		t.Helper()
+		for {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("no completed turn for %s", id)
+			case msg, ok := <-c.Events():
+				if !ok {
+					t.Fatal("terminal disconnected")
+				}
+				if msg.Method != "turn/completed" {
+					continue
+				}
+				var params struct {
+					ThreadID string
+					Turn     struct{ Status string }
+				}
+				if err := json.Unmarshal(msg.Params, &params); err != nil {
+					t.Fatal(err)
+				}
+				if params.ThreadID == id {
+					if params.Turn.Status != "completed" {
+						t.Fatalf("turn failed: %s", msg.Params)
+					}
+					return
+				}
+			}
+		}
+	}
+	send := func(c *codexapp.Client, id, marker string) {
+		t.Helper()
+		for !slices.Contains(sm.SessionCapabilities(id), CodexTerminalSubmitCapability) {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("thread %s missing terminal capability", id)
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		if err := sm.SendMessageWithInput(ctx, UserMessageInput{TerminalSubmit: true, SessionID: id, RequestID: marker, MsgID: marker, Content: marker}); err != nil {
+			t.Fatal(err)
+		}
+		waitTurn(c, id)
+		var read struct {
+			Thread struct{ Turns []json.RawMessage }
+		}
+		if err := c.Call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": true}, &read); err != nil {
+			t.Fatal(err)
+		}
+		if len(read.Thread.Turns) == 0 || !strings.Contains(string(read.Thread.Turns[len(read.Thread.Turns)-1]), marker) {
+			t.Fatalf("remote marker absent on %s", id)
+		}
+		t.Logf("remote submit %s reached thread %s", marker, id)
+	}
+	a := acquire("a")
+	ca, ida := terminal(a)
+	waitTurn(ca, ida)
+	switchVersion(newBin)
+	b := acquire("b")
+	cb, idb := terminal(b)
+	waitTurn(cb, idb)
+	c := acquire("c")
+	if c.Generation != b.Generation || a.Generation == b.Generation || a.RemoteURI == b.RemoteURI {
+		t.Fatalf("wrong routing A=%+v B=%+v C=%+v", a, b, c)
+	}
+	resume, err := p.Acquire(ctx, agentcontrol.AcquireRequest{Agent: agentcontrol.AgentCodex, ClientPID: os.Getpid(), Payload: agentcontrol.AcquirePayload{Intent: agentcontrol.IntentResume, SessionID: ida, OperationID: "resume-old", CWD: root}})
+	if err != nil || resume.Generation != a.Generation || resume.RemoteURI != a.RemoteURI {
+		t.Fatalf("resume old thread: %+v %v", resume, err)
+	}
+	if err := p.Release(ctx, agentcontrol.ReleaseRequest{Payload: agentcontrol.ReleasePayload{LeaseID: resume.LeaseID}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another installation change while both slots are leased must reuse a
+	// matching TUI with the current server and report the selected version.
+	switchVersion(oldBin)
+	third := acquire("changed-again")
+	if third.Generation != b.Generation || third.RealBinary != b.RealBinary || third.Reason == "" {
+		t.Fatalf("both generations busy: %+v", third)
+	}
+	switchVersion(newBin)
+	send(ca, ida, "old-before-restart")
+	send(cb, idb, "new-before-restart")
+	if err := sm.ShutdownCodex(); err != nil {
+		t.Fatal(err)
+	}
+	sm = NewSessionManager(make(chan protocol.DaemonEvent, 2048))
+	p = sm.CodexRuntimeProvider()
+	if err := p.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []agentcontrol.AcquireResult{a, b} {
+		coord := p.coordinatorForGeneration(g.Generation)
+		if coord == nil {
+			t.Fatalf("lost generation %d", g.Generation)
+		}
+		snap, ok := coord.status()
+		if !ok || snap.RemoteURI != g.RemoteURI {
+			t.Fatal("endpoint changed at restart")
+		}
+	}
+	send(ca, ida, "old-after-restart")
+	send(cb, idb, "new-after-restart")
+	old := p.coordinatorForGeneration(a.Generation)
+	current := p.coordinatorForGeneration(b.Generation)
+	_ = ca.Close()
+	if err := p.Release(ctx, agentcontrol.ReleaseRequest{Payload: agentcontrol.ReleasePayload{LeaseID: a.LeaseID}}); err != nil {
+		t.Fatal(err)
+	}
+	for p.drainingForHome(current.codexHomeID) != nil {
+		now := time.Now()
+		old.reapIdleThreads(ctx, now)
+		old.reapIdleThreads(ctx, now.Add(codexThreadIdleGrace+time.Second))
+		if err := p.retireDraining(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("old generation did not retire")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if _, err := os.Stat(old.runtimeStatePath()); !os.IsNotExist(err) {
+		t.Fatal("draining handoff left behind")
+	}
+	if err := sm.SendMessageWithInput(ctx, UserMessageInput{TerminalSubmit: true, SessionID: ida, RequestID: "after-retire", MsgID: "after-retire", Content: "after-retire"}); err != nil {
+		t.Fatal(err)
+	}
+	// Wait for the daemon to see terminal completion before stopping the fixture.
+	deadline := time.Now().Add(10 * time.Second)
+	for current.currentTurn(ida) != "" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = cb.Close()
+}

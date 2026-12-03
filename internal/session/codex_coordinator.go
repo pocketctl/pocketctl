@@ -106,6 +106,10 @@ type codexCoordinator struct {
 	reconnecting       bool
 	reconnectCancel    context.CancelFunc
 	reconnectDone      chan struct{}
+	terminalPeer       atomic.Pointer[codexCoordinator]
+	terminalProvider   *CodexRuntimeProvider
+	scopedGeneration   bool
+	draining           bool
 	shuttingDown       bool
 	pumpWG             sync.WaitGroup
 	subscriptionWG     sync.WaitGroup
@@ -140,6 +144,7 @@ func (c *codexCoordinator) configureCodexHome(profile adapter.CodexHomeProfile) 
 	c.codexHome = profile.Home
 	c.codexHomeLabel = profile.Label
 	c.codexHomePrimary = profile.Primary
+	c.scopedGeneration = profile.ID != "" && !profile.Primary
 }
 
 func (c *codexCoordinator) ensureStarted(ctx context.Context, binary, version string, capabilities agentcontrol.CodexCapabilities) (codexRuntimeSnapshot, error) {
@@ -154,6 +159,9 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 	}
 	if c.shuttingDown {
 		return codexRuntimeSnapshot{}, errors.New("Codex coordinator is shutting down")
+	}
+	if c.draining && !codexRuntimeCompatible(c.binary, c.version, c.schemaHash, binary, version, capabilities.SchemaHash) {
+		return c.snapshotLocked(), errCodexRuntimeUpgradeDeferred
 	}
 	var restoredThreads []string
 	restoredDetached := c.detachedThreadSnapshot()
@@ -173,7 +181,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 			c.setHiddenContextProofLocked(binary, version, capabilities)
 			return c.snapshotLocked(), nil
 		}
-		turnInUse := c.pendingStarts > 0 || c.hasActiveNativeTurn()
+		turnInUse := c.pendingStarts > 0 || c.hasActiveNativeTurn() || c.pendingInteractionLocked()
 		if !compatible && probeErr != nil && c.runtime.Client != nil && !disconnected {
 			return c.snapshotLocked(), fmt.Errorf("cannot verify idle Codex runtime before upgrade: %w", probeErr)
 		}
@@ -331,6 +339,9 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 		return codexRuntimeSnapshot{}, err
 	}
 	generation := c.generation + 1
+	if c.scopedGeneration {
+		generation = nextScopedCodexGeneration(c.generation)
+	}
 	start := c.start
 	if privateProject {
 		start = c.startPrivateProject
@@ -385,20 +396,7 @@ func probeCodexAppServer(ctx context.Context, runtime *codexAppServerRuntime) er
 	if runtime == nil || runtime.Endpoint == "" {
 		return errors.New("Codex app-server endpoint is empty")
 	}
-	info, err := os.Stat(runtime.Endpoint)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 {
-		return errors.New("Codex app-server socket must be private (0600)")
-	}
-	client, err := codexapp.DialUnix(ctx, runtime.Endpoint)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	var initialized map[string]any
-	return client.Initialize(ctx, codexInitializeParams(), &initialized)
+	return probeCodexTerminalEndpoint(ctx, runtime)
 }
 
 // Only runs during replacement. Include every loaded thread because a live
@@ -406,6 +404,25 @@ func probeCodexAppServer(ctx context.Context, runtime *codexAppServerRuntime) er
 func codexRuntimeHasLoadedWork(parent context.Context, client codexRuntimeClient) (bool, error) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
+	return anyLoadedCodexThread(ctx, client, func(id string) (bool, error) {
+		var result struct {
+			Thread struct{ Status struct{ Type string } }
+		}
+		if err := client.Call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &result); err != nil {
+			return false, fmt.Errorf("check loaded Codex thread %s: %w", id, err)
+		}
+		switch result.Thread.Status.Type {
+		case "idle", "notLoaded", "systemError":
+			return false, nil
+		case "active":
+			return true, nil
+		default:
+			return false, fmt.Errorf("unknown Codex thread status %q", result.Thread.Status.Type)
+		}
+	})
+}
+
+func anyLoadedCodexThread(ctx context.Context, client codexRuntimeClient, match func(string) (bool, error)) (bool, error) {
 	cursor := ""
 	seen := map[string]bool{}
 	for {
@@ -424,18 +441,9 @@ func codexRuntimeHasLoadedWork(parent context.Context, client codexRuntimeClient
 			return false, errors.New("Codex returned no loaded thread inventory")
 		}
 		for _, id := range page.Data {
-			var result struct {
-				Thread struct{ Status struct{ Type string } }
-			}
-			if err := client.Call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &result); err != nil {
-				return false, fmt.Errorf("check loaded Codex thread %s: %w", id, err)
-			}
-			switch result.Thread.Status.Type {
-			case "idle", "notLoaded", "systemError": // Native terminal states, including a failed turn.
-			case "active":
-				return true, nil
-			default:
-				return false, fmt.Errorf("unknown Codex thread status %q", result.Thread.Status.Type)
+			matched, err := match(id)
+			if err != nil || matched {
+				return matched, err
 			}
 		}
 		cursor = page.NextCursor
@@ -558,6 +566,7 @@ func (c *codexCoordinator) backendClient() (codexRuntimeClient, uint64, bool) {
 
 func (c *codexCoordinator) shutdown() error {
 	c.mu.Lock()
+	handoffWork := c.hasActiveNativeTurn() || c.pendingStarts > 0 || c.pendingInteractionLocked()
 	c.shuttingDown = true
 	c.stopEventPumpLocked()
 	if c.reconnectCancel != nil {
@@ -570,14 +579,12 @@ func (c *codexCoordinator) shutdown() error {
 		return nil
 	}
 	if c.sm != nil && !c.runtime.PrivateStdio {
-		for _, lease := range c.sm.leases.Active(c.generation) {
-			if lease.Agent == agentcontrol.AgentCodex {
-				err := c.persistOwnerLocked(0)
-				c.runtime = nil
-				c.mu.Unlock()
-				c.waitForBackgroundWork(reconnectDone)
-				return err
-			}
+		if handoffWork || hasActiveCodexLease(c.sm.leases.Snapshot(), c.generation) {
+			err := c.persistOwnerLocked(0)
+			c.runtime = nil
+			c.mu.Unlock()
+			c.waitForBackgroundWork(reconnectDone)
+			return err
 		}
 	}
 	// Keep ownership even when the idle native process is stopped. Recovery

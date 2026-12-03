@@ -32,6 +32,7 @@ type EnableOptions struct {
 }
 
 type Status struct {
+	CodexGenerations []CodexGenerationStatus
 	Agent            string
 	Detected         bool
 	Version          string
@@ -363,6 +364,7 @@ func (i Installer) StatusAgent(ctx context.Context, agent string) Status {
 	statusCtx, cancel := context.WithTimeout(ctx, DefaultLauncherTimeout)
 	defer cancel()
 	if runtime, runtimeErr := runtimeStatus(statusCtx); runtimeErr == nil {
+		status.CodexGenerations = runtime.CodexGenerations
 		status.RuntimeReachable = runtime.Mode == string(LaunchManaged)
 		if agent == AgentCodex && !status.RuntimeReachable && status.Error == "" {
 			status.Error = runtime.Reason

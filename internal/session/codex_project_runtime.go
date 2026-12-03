@@ -22,6 +22,18 @@ import (
 // never reconfigured or force-migrated to opt an existing thread into skills.
 var projectGeneration atomic.Uint64
 
+// Extra homes and project runtimes share a monotonic namespace. Assign every
+// new process a number here, including replacements started in the same ms.
+func nextScopedCodexGeneration(previous uint64) uint64 {
+	for {
+		last := projectGeneration.Load()
+		next := max(uint64(time.Now().UnixMilli())*1000, last+1, previous+1)
+		if projectGeneration.CompareAndSwap(last, next) {
+			return next
+		}
+	}
+}
+
 func (c *codexCoordinator) privateProjectSupported(caps agentcontrol.CodexCapabilities) bool {
 	return c.projectCwd != "" && c.startPrivateProject != nil && (caps.IdleOnlyContext || c.teamProject && caps.AtomicContext)
 }
@@ -89,6 +101,8 @@ func (p *CodexRuntimeProvider) projectCoordinatorForHome(cwd, homeID string) (*c
 	c := p.coordinatorFactory(profile)
 	c.configureCodexHome(profile)
 	c.projectCwd = canonical
+	c.scopedGeneration = true
+	c.generation = nextScopedCodexGeneration(0)
 	// Reserve this namespace for private, daemon-assigned Team workspaces, including after restart.
 	parent := filepath.Dir(canonical)
 	keyBytes, keyErr := hex.DecodeString(filepath.Base(canonical))
@@ -99,8 +113,6 @@ func (p *CodexRuntimeProvider) projectCoordinatorForHome(cwd, homeID string) (*c
 		c.teamProject = len(roots) > 0 && parent == filepath.Join(roots[0], ".pocketctl", "team")
 	}
 	c.statePath = filepath.Join(projectStateDir(), key+".state")
-	// Safe JSON integer, distinct from the legacy generation and other projects.
-	c.generation = uint64(time.Now().UnixMilli())*1000 + projectGeneration.Add(1)%1000
 	p.projects[key] = c
 	return c, nil
 }
@@ -163,16 +175,9 @@ func (p *CodexRuntimeProvider) shutdownAll() error {
 	for _, c := range coords {
 		errs = append(errs, c.shutdown())
 	}
-	p.homesMu.Lock()
-	homeCoords := make([]*codexCoordinator, 0, len(p.homeCoordinators))
-	for _, c := range p.homeCoordinators {
-		homeCoords = append(homeCoords, c)
-	}
-	p.homesMu.Unlock()
-	for _, c := range homeCoords {
+	for _, c := range p.terminalCoordinators() {
 		errs = append(errs, c.shutdown())
 	}
-	errs = append(errs, p.coordinator.shutdown())
 	return errors.Join(errs...)
 }
 

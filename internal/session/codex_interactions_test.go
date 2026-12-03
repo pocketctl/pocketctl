@@ -980,3 +980,34 @@ func TestTeamReadOnlyDeclinesNativeApprovalWithoutPublishingOwnerAction(t *testi
 		t.Fatal("read-only escalation exposed an actionable owner approval")
 	}
 }
+
+func TestConcurrentCodexGenerationsRouteIdenticalApprovalIDsToOriginalConnections(t *testing.T) {
+	output := make(chan protocol.DaemonEvent, 32)
+	sm := NewSessionManager(output)
+	provider := sm.CodexRuntimeProvider()
+	old, current := provider.coordinator, newCodexCoordinator(sm)
+	a, b := newInteractionCodexClient(), newInteractionCodexClient()
+	old.interactions, current.interactions = newCodexInteractions(sm, 4, a), newCodexInteractions(sm, 5, b)
+	provider.setTerminalPair(old.codexHomeID, current, old)
+	request := func(coord *codexCoordinator, thread string) protocol.DaemonEvent {
+		coord.interactions.Handle(codexServerRequest(t, "1", "item/commandExecution/requestApproval", fmt.Sprintf(`{"threadId":%q,"turnId":"turn","itemId":"cmd","command":"pwd","availableDecisions":["accept","decline"]}`, thread)))
+		return nextCodexEvent(t, output, "approval_request")
+	}
+	x, y := request(old, "old-thread"), request(current, "new-thread")
+	for _, test := range []struct {
+		event  protocol.DaemonEvent
+		action string
+		broker *codexInteractions
+	}{{y, "reject", current.interactions}, {x, "once", old.interactions}} {
+		broker := sm.codexInteractionBroker(test.event.SessionID)
+		if broker != test.broker {
+			t.Fatalf("wrong approval broker for %s", test.event.SessionID)
+		}
+		if err := broker.ResolveApproval(context.Background(), test.event.SessionID, test.event.RequestID, test.action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(a.responses) != 1 || len(b.responses) != 1 || string(a.responses[0].result) != `{"decision":"accept"}` || string(b.responses[0].result) != `{"decision":"decline"}` {
+		t.Fatalf("responses old=%+v new=%+v", a.responses, b.responses)
+	}
+}

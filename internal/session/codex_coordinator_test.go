@@ -1469,6 +1469,7 @@ func TestCodexAppServerOwnsInputAfterWatcherDiscovery(t *testing.T) {
 	live := []protocol.DaemonEvent{
 		{SessionID: id, Type: "agent_text", MessagePhase: "final_answer"},
 		{SessionID: id, Type: protocol.EventTypeTurnStatus, TurnStatus: protocol.TurnStateCompleted},
+		{SessionID: id, Type: "session_status", Status: protocol.StatusRunning},
 		{SessionID: id, Type: "session_status", Status: protocol.StatusIdle},
 	}
 	for _, ev := range live {

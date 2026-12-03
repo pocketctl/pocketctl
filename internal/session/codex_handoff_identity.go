@@ -19,7 +19,7 @@ import (
 // exact listener argv, and bind new handoffs to the kernel process birth token.
 // Legacy handoffs may be adopted only when their full binary/listener identity
 // still matches; an unrelated live PID never authorizes signaling or unlinking.
-func codexHandoffProcessIdentity(state *daemon.CodexAppServerState) (string, bool) {
+func codexUnixHandoffProcessIdentity(state *daemon.CodexAppServerState) (string, bool) {
 	if state == nil || state.PID <= 0 || state.Binary == "" || state.Endpoint == "" || state.RemoteURI != "unix://"+state.Endpoint {
 		return "", false
 	}
@@ -137,35 +137,39 @@ func readCodexNpmPackage(path string) (codexNpmMetadata, bool) {
 // package identities, version, executable path, birth token and listener must
 // all agree. Never run a launcher to discover its native dependency.
 func codexNpmExecutableMatches(script, version, executable string) bool {
+	actual, err := filepath.EvalSymlinks(executable)
+	return err == nil && actual != "" && actual == codexNpmNativePath(script, version)
+}
+
+func codexNpmNativePath(script, version string) string {
 	script, err := filepath.EvalSymlinks(script)
 	if err != nil || filepath.Base(script) != "codex.js" || filepath.Base(filepath.Dir(script)) != "bin" {
-		return false
+		return ""
 	}
 	root := filepath.Dir(filepath.Dir(script))
 	launcher, ok := readCodexNpmPackage(root)
 	version = strings.TrimPrefix(version, "v")
 	if !ok || launcher.Name != "@openai/codex" || version == "" {
-		return false
+		return ""
 	}
 	pkg, triple := codexNpmPlatform(runtime.GOOS, runtime.GOARCH)
 	if pkg == "" {
-		return false
+		return ""
 	}
 	name := "codex"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	actual, err := filepath.EvalSymlinks(executable)
-	if err != nil {
-		return false
-	}
-	matches := func(base string) bool {
-		expected, err := filepath.EvalSymlinks(filepath.Join(base, "vendor", triple, "bin", name))
-		if err != nil || expected != actual {
-			return false
+	nativePath := func(root string) string {
+		expected, err := filepath.EvalSymlinks(filepath.Join(root, "vendor", triple, "bin", name))
+		if err != nil {
+			return ""
 		}
 		info, err := os.Stat(expected)
-		return err == nil && info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode().Perm()&0111 != 0)
+		if err != nil || !info.Mode().IsRegular() || runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0 {
+			return ""
+		}
+		return expected
 	}
 	roots := []string{filepath.Join(root, "node_modules", "@openai", pkg)}
 	for dir := filepath.Dir(root); ; dir = filepath.Dir(dir) {
@@ -182,11 +186,16 @@ func codexNpmExecutableMatches(script, version, executable string) bool {
 		aliasVersion := version + "-" + strings.TrimPrefix(pkg, "codex-")
 		exactPackage := dependency == version && metadata.Name == "@openai/"+pkg && metadata.Version == version
 		exactAlias := dependency == "npm:@openai/codex@"+aliasVersion && metadata.Name == "@openai/codex" && metadata.Version == aliasVersion
-		if ok && (exactPackage || exactAlias) && matches(candidate) {
-			return true
+		if ok && (exactPackage || exactAlias) {
+			if path := nativePath(candidate); path != "" {
+				return path
+			}
 		}
 	}
-	return launcher.Version == version && matches(root) // Legacy packages bundled vendor/ directly.
+	if launcher.Version == version {
+		return nativePath(root)
+	} // Older packages bundled vendor/ directly.
+	return ""
 }
 
 func codexNodeInterpreterMatches(script, executable string) bool {

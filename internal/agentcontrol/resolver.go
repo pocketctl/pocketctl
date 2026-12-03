@@ -355,3 +355,11 @@ func compactPaths(paths []string) []string {
 	}
 	return out
 }
+
+// MatchingCodexBinary validates an exact release path. Resolving through the
+// configured current alias here would accidentally select the upgraded CLI.
+func MatchingCodexBinary(path, want string) (string, bool) {
+	r := NewBinaryResolver()
+	resolved, version, err := r.validate(path, []string{defaultCodexShimPath()}, ErrCodexNotFound, ErrCodexVersion, ErrCodexVersionTimeout)
+	return resolved, err == nil && version == want
+}
