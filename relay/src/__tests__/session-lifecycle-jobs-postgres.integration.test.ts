@@ -62,6 +62,31 @@ suite('session lifecycle jobs PostgreSQL', () => {
       attempt: 1,
     })
   })
+  test('cool discovery reuses the archive, and legacy siblings cannot claim its transfer during backoff', async () => {
+    const archive = await create()
+    const input = { userId, sessionId: archive.sessionId, action: 'cool' as const,
+      policyVersion: archive.policyVersion, activityEpoch: archive.activityEpoch }
+    expect((await jobs.enqueue(input)).operationId).toBe(archive.operationId)
+    await pool.query(`INSERT INTO session_lifecycle_jobs(operation_id,user_id,session_id,action,policy_version,activity_epoch)
+      SELECT gen_random_uuid(),user_id,session_id,'cool',policy_version,activity_epoch
+      FROM session_lifecycle_jobs WHERE operation_id=$1`, [archive.operationId])
+    const claims = await Promise.all([jobs.claim('a',30_000),jobs.claim('b',30_000)])
+    expect(claims.filter(Boolean)).toHaveLength(1)
+    const claimed = claims.find(Boolean)!
+    expect(claimed.operationId).toBe(archive.operationId)
+    await jobs.finish(claimed,'partial',{reason:'cold_transfer_failed'})
+    expect(await jobs.claim('c',30_000)).toBeNull()
+    expect((await jobs.enqueue({...input,activityEpoch:'1'})).action).toBe('cool')
+  })
+
+  test('a running legacy cool keeps ownership through lease recovery', async () => {
+    const cool = await jobs.enqueue({userId,sessionId:'session-1',action:'cool',policyVersion:'session-lifecycle-v2',activityEpoch:'0'})
+    await jobs.claim('first',30_000)
+    await create()
+    expect(await jobs.claim('other',30_000)).toBeNull()
+    await pool.query("UPDATE session_lifecycle_jobs SET lease_until=NOW()-interval '1 second' WHERE operation_id=$1",[cool.operationId])
+    expect(await jobs.claim('replacement',30_000)).toMatchObject({operationId:cool.operationId,attempt:2})
+  })
   test('expired lease takeover rejects stale completion and renewal', async () => {
     await create()
     const old = (await jobs.claim('worker-a', 30_000))!

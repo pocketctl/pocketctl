@@ -11,6 +11,8 @@ import type { ArchiveChunkManifest,ArchiveEventBody } from '../session-archive/m
 import { inspectLifecycleEligibility,type LifecycleEligibility } from './eligibility.js'
 import { LifecycleJobRepository,type LifecycleJob } from './repository.js'
 import type { SessionLifecycleConfig } from './types.js'
+import { remainingHotBodiesSql } from './remaining-hot-bodies.js'
+import { nextMaintenanceAt } from './schedule.js'
 import { sessionLifecycleReadiness } from './readiness.js'
 import { closeExpiredLifecycleGrants } from './expired-grants.js'
 import { acquirePurgePage, purgeRetryDelay, purgeTransaction, runAcceptedPurge, sealPurge } from './purge-slices.js'
@@ -134,7 +136,10 @@ export class SessionLifecycleExecutor {
       }
       const upload=async(encoded:{bytes:Buffer;manifest:ArchiveChunkManifest},data:Omit<StagedChunk,'manifest'>)=>{
         const m=encoded.manifest,key=archiveObjectKey(m.manifestId,m.ordinal)
-        if(chunks.length&&(bytesTransferred+m.rawBytes>this.config.batchBytes||Date.now()>=deadline)){budgetReached=true;return}
+        if(chunks.length&&(bytesTransferred+m.rawBytes>this.config.batchBytes||Date.now()>=deadline)){
+          budgetReached=true
+          return
+        }
         if(m.rawBytes>this.config.batchBytes)throw new Error('chunk exceeds transfer budget')
         await check()
         // Journal the key before upload: an interrupted/account-deleted transfer
@@ -198,10 +203,7 @@ export class SessionLifecycleExecutor {
             if(moved.rowCount!==1)throw new Error('document version changed')
           }
         }
-        const remaining=(await db.query(`SELECT
-          EXISTS(SELECT 1 FROM events WHERE session_id=$1 AND body_storage='hot' AND NOT owner_retired AND (user_id=$2 OR user_id IS NULL))
-          OR EXISTS(SELECT 1 FROM session_document_versions v JOIN session_documents d ON d.document_id=v.document_id AND d.user_id=v.user_id AND d.session_id=v.session_id WHERE v.session_id=$1 AND v.user_id=$2 AND v.body_storage='hot' AND NOT d.owner_retired) AS eligible,
-          EXISTS(SELECT 1 FROM events WHERE session_id=$1 AND body_storage='hot') OR EXISTS(SELECT 1 FROM session_document_versions WHERE session_id=$1 AND body_storage='hot') AS physical`,[lease.sessionId,lease.userId])).rows[0]
+        const remaining=(await db.query(remainingHotBodiesSql,[lease.sessionId,lease.userId])).rows[0]
         const hot=remaining.eligible
         if(hot&&!budgetReached)throw new Superseded()
         publishedPartial=hot
@@ -210,6 +212,12 @@ export class SessionLifecycleExecutor {
         await db.query("UPDATE sessions SET content_state=$2,cooling_operation_id=NULL,updated_at=NOW() WHERE session_id=$1",[lease.sessionId,remaining.physical?'mixed':'cold'])
         await this.record(db,lease,current,hot?'partial':'succeeded',hot?'transfer_budget_reached':'inactivity_7_days',{archive:archived?'succeeded':'not_applicable',cool:hot?'pending':'succeeded'})
         if(!await new LifecycleJobRepository(db).finish(lease,hot?'partial':'succeeded',{reason:hot?'transfer_budget_reached':'inactivity_7_days',chunks:chunks.length,bytes:bytesTransferred}))throw new Superseded()
+        if (!hot && lease.action==='archive') {
+          await db.query(`UPDATE session_lifecycle_jobs SET state='cancelled',result='{"reason":"superseded"}',updated_at=NOW()
+            WHERE user_id=$1 AND session_id=$2 AND activity_epoch=$3 AND policy_version=$4
+              AND action='cool' AND state IN ('queued','failed','partial')`,
+            [lease.userId,lease.sessionId,lease.activityEpoch,lease.policyVersion])
+        }
       })
       return publishedPartial?'partial':'succeeded'
     }catch(error){
@@ -223,7 +231,8 @@ export class SessionLifecycleExecutor {
           OR EXISTS(SELECT 1 FROM session_document_versions v WHERE v.session_id=s.session_id AND body_storage='cold') THEN 'mixed' ELSE 'hot' END,cooling_operation_id=NULL
           WHERE cooling_operation_id=$1 AND content_state='cooling'`,[lease.operationId])
         if(snapshot&&!cancelled)await this.record(db,lease,snapshot,state,'cold_transfer_failed',{archive:archived?'succeeded':'not_applicable',cool:'failed'})
-        await new LifecycleJobRepository(db).finish(lease,state,{reason:cancelled?'superseded':'cold_transfer_failed'})
+        await new LifecycleJobRepository(db).finish(lease,state,{reason:cancelled?'superseded':'cold_transfer_failed'},
+          cancelled ? undefined : nextMaintenanceAt('archive',new Date()))
       })
       // Deferred collector, rather than synchronous remote deletion, is the
       // durable failure path. Published references are never removed here.
