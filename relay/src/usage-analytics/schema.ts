@@ -98,7 +98,19 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
      IF codex_shape='components' THEN inp:=f.input-f.cache_read;outp:=f.output;cr:=f.cache_read;cc:=f.cache_create;END IF;
    END IF;
  END IF;
- INSERT INTO usage_source_metadata(fact_key,owner_user_id,daemon_id,logical_usage_id,metadata,received_at,source_session) VALUES(f.fact_key,f.user_id,f.daemon_id,identity,(CASE WHEN codex_shape IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('codex_fact_shape_v1',codex_shape) END)||jsonb_build_object('event_identity',event_identity,'previous_event_identity',previous_identity,'version',CASE WHEN qual IN('normalized','unknown_cache_semantics','invalid_inclusive_cache') THEN 1 ELSE 0 END,'provider',left(m->>'provider',100),'source_usage_id',CASE WHEN qual IN('normalized','unknown_cache_semantics','invalid_inclusive_cache') THEN identity END,'request_id',CASE WHEN req IS NOT NULL THEN left(m->>'request_id',200) END,'revision',rev,'mode',left(m->>'mode',20),'occurred_at',left(m->>'occurred_at',80),'model',left(m->>'model',200),'agent_type',left(m->>'agent_type',100),'input_semantics',left(m->>'input_semantics',30),'parent_session_id',CASE WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=m->>'parent_session_id' AND s.user_id=f.user_id AND s.daemon_id=f.daemon_id) THEN left(m->>'parent_session_id',100) END,'child_agent_id',COALESCE(left(m->>'child_agent_id',100),CASE WHEN envelope->>'is_subagent'='true' THEN left(envelope->>'agent_id',100) END)),f.recorded_at,source_identity) ON CONFLICT DO NOTHING;
+ INSERT INTO usage_source_metadata(fact_key,owner_user_id,daemon_id,logical_usage_id,metadata,received_at,source_session)
+ VALUES(f.fact_key,f.user_id,f.daemon_id,identity,jsonb_strip_nulls(jsonb_build_object(
+   'codex_fact_shape_v1',codex_shape,
+   'event_identity',event_identity,'previous_event_identity',previous_identity,
+   'version',CASE WHEN qual IN('normalized','unknown_cache_semantics','invalid_inclusive_cache') THEN 1 ELSE 0 END,
+   'provider',left(m->>'provider',100),
+   'source_usage_id',CASE WHEN qual IN('normalized','unknown_cache_semantics','invalid_inclusive_cache') THEN identity END,
+   'request_id',CASE WHEN req IS NOT NULL THEN left(m->>'request_id',200) END,'revision',rev,
+   'mode',left(m->>'mode',20),'occurred_at',left(m->>'occurred_at',80),
+   'model',left(m->>'model',200),'agent_type',left(m->>'agent_type',100),'input_semantics',left(m->>'input_semantics',30),
+   'parent_session_id',CASE WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=m->>'parent_session_id' AND s.user_id=f.user_id AND s.daemon_id=f.daemon_id) THEN left(m->>'parent_session_id',100) END,
+   'child_agent_id',COALESCE(left(m->>'child_agent_id',100),CASE WHEN envelope->>'is_subagent'='true' THEN left(envelope->>'agent_id',100) END)
+ )),f.recorded_at,source_identity) ON CONFLICT DO NOTHING;
  SELECT * INTO prior FROM usage_token_projection WHERE owner_user_id=f.user_id AND daemon_id=f.daemon_id AND source_session=source_identity AND logical_usage_id=identity AND accounting_version='normalized-v1' FOR UPDATE;
  IF FOUND THEN
   -- Replaying the same immutable fact can precede the explicit migration.
