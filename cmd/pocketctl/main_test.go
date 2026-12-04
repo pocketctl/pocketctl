@@ -214,6 +214,26 @@ func TestDeliverUserMessageScopesAcceptanceReceiptToManagedCodex(t *testing.T) {
 	}
 }
 
+func TestDeliverUserMessageRejectsUnavailableSkillMentionWithStableCorrelation(t *testing.T) {
+	sm := promptReceiptSessionStub{
+		agent: adapter.AgentCodex, controlMode: protocol.ControlManaged,
+		sendErr: fmt.Errorf("%w: no longer in catalog", session.ErrCodexSkillMentionUnavailable),
+	}
+	var events []protocol.DaemonEvent
+	err := deliverUserMessage(context.Background(), sm, protocol.ClientMessage{
+		Type: "user_message", SessionID: "skill-session", Content: "$review task", InvocationID: "skill:id",
+		RequestID: "req-skill", MsgID: "msg-skill",
+	}, func(event protocol.DaemonEvent) { events = append(events, event) })
+	if !errors.Is(err, session.ErrCodexSkillMentionUnavailable) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(events) != 1 || events[0].Type != "user_message_receipt" || events[0].Status != "rejected" ||
+		events[0].SessionID != "skill-session" || events[0].MsgID != "msg-skill" || events[0].RequestID != "req-skill" ||
+		events[0].Reason != protocol.ReasonSkillMentionUnavailable || events[0].Retryable == nil || *events[0].Retryable {
+		t.Fatalf("wanted stable correlated skill rejection: %+v", events)
+	}
+}
+
 func TestDeliverUserMessageRejectsUnknownIdentityWithStableCorrelation(t *testing.T) {
 	sessionExists := false
 	sm := promptReceiptSessionStub{

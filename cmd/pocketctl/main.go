@@ -3818,8 +3818,11 @@ func deliverUserMessage(
 	}
 	if err != nil && cmd.MsgID != "" {
 		reason := "dispatch_failed"
-		if errors.Is(err, session.ErrSessionExecutionIdentityUnavailable) {
+		switch {
+		case errors.Is(err, session.ErrSessionExecutionIdentityUnavailable):
 			reason = "session_identity_unavailable"
+		case errors.Is(err, session.ErrCodexSkillMentionUnavailable):
+			reason = protocol.ReasonSkillMentionUnavailable
 		}
 		retryable := false
 		send(protocol.DaemonEvent{
@@ -3895,8 +3898,9 @@ func handleUserMessageCommand(
 				return nil // deliverUserMessage already sent the single typed nack.
 			}
 			var pending *turn.InterruptPendingError
-			if errors.As(err, &pending) || errors.Is(err, session.ErrOpenCodeSessionBusy) || errors.Is(err, session.ErrQueuedSessionBusy) {
-				return nil // correlated retryable receipt is the complete client response
+			if errors.As(err, &pending) || errors.Is(err, session.ErrOpenCodeSessionBusy) || errors.Is(err, session.ErrQueuedSessionBusy) ||
+				(errors.Is(err, session.ErrCodexSkillMentionUnavailable) && cmd.MsgID != "") {
+				return nil // The correlated rejection receipt is the complete client response.
 			}
 			logger.Error("send message failed", "error", err)
 			reason := "dispatch_failed"
@@ -4291,7 +4295,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				if cmd.Type == "list_invocations" {
 					var items []protocol.CommandItem
 					items, invocationErr = sm.CodexInvocations(invocationCtx, cmd.SessionID)
-					result = map[string]any{"kind": "catalog", "commands": items}
+					result = map[string]any{"kind": "catalog", "commands": items, "skill_mentions": invocationErr == nil}
 				} else {
 					result, invocationErr = sm.InvokeCodexCommand(invocationCtx, cmd.SessionID, cmd.Content, cmd.InvocationID)
 				}

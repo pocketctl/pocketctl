@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -22,6 +23,10 @@ import (
 
 type codexInvocationKey struct{}
 
+func usesCodexSkillMention(text, entryID string) bool {
+	return strings.HasPrefix(entryID, "skill:") && !strings.HasPrefix(strings.TrimSpace(text), "/")
+}
+
 // ErrCodexInvocationsUnsupported marks sessions that can never serve remote
 // invocations (terminal/observer sessions without a project runtime backend).
 // Deterministic, so clients hide their retry affordances for this code.
@@ -30,6 +35,8 @@ var ErrCodexInvocationsUnsupported = errors.New("此会话未启用 Codex 远程
 // Recovery can register the daemon before its persisted project backends are
 // attached. Do not cache that temporary absence as a permanent capability loss.
 var ErrCodexRuntimeRecovering = errors.New("Codex 会话正在恢复，请稍后刷新重试")
+
+var ErrCodexSkillMentionUnavailable = errors.New("Codex skill mention could not be resolved")
 
 var codexCommandDescriptions = [][2]string{
 	{"skills", "浏览当前项目技能"}, {"model", "选择模型与推理强度"}, {"permissions", "调整当前会话权限"}, {"review", "审查代码修改"}, {"compact", "压缩会话上下文"}, {"rename", "重命名当前会话"}, {"new", "在当前主机和目录新建会话"}, {"resume", "继续本项目已有会话"}, {"fork", "从当前会话创建分支"}, {"status", "查看会话模型、权限与状态"}, {"pwd", "查看工作目录"}, {"usage", "查看 Codex 账户额度"}, {"copy", "复制最近一条完整回复"}, {"export", "导出完整会话 Markdown"},
@@ -148,6 +155,13 @@ func (sm *SessionManager) CodexInvocations(ctx context.Context, id string) ([]pr
 		items = append(items, protocol.CommandItem{ID: "command:" + pair[0], Name: pair[0], Source: "codex", Kind: "command", Description: pair[1]})
 	}
 	seen := make(map[string]bool)
+	// Global skills can share both their name and scope (for example, user
+	// skills from .codex and .agents). Only expose enough path to tell them apart.
+	type skillSource struct {
+		index int
+		path  string
+	}
+	externalSources := make(map[[2]string][]skillSource)
 	for _, skill := range catalog.Skills {
 		if seen[skill.Path] || skill.Path == "" {
 			continue
@@ -172,7 +186,29 @@ func (sm *SessionManager) CodexInvocations(ctx context.Context, id string) ([]pr
 		if desc == "" {
 			desc = skill.Description
 		}
+		if display == "" {
+			key := [2]string{skill.Name, origin}
+			externalSources[key] = append(externalSources[key], skillSource{len(items), filepath.ToSlash(filepath.Clean(skill.Path))})
+		}
 		items = append(items, protocol.CommandItem{ID: nativeSkillID(id, skill.Path), Name: skill.Name, Source: origin, Kind: "skill", Description: desc, DisplayPath: display, Unavailable: skillUnavailable(skill)})
+	}
+	for _, sources := range externalSources {
+		if len(sources) < 2 {
+			continue
+		}
+		for _, source := range sources {
+			suffix := filepath.Base(source.path)
+			for dir := filepath.Dir(source.path); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+				ambiguous := slices.ContainsFunc(sources, func(other skillSource) bool {
+					return other.index != source.index && strings.HasSuffix(other.path, "/"+suffix)
+				})
+				if !ambiguous {
+					break
+				}
+				suffix = filepath.Base(dir) + "/" + suffix
+			}
+			items[source.index].DisplayPath = suffix
+		}
 	}
 	for _, loadErr := range catalog.Errors {
 		display := loadErr.Path
@@ -200,20 +236,72 @@ func splitInvocation(text string) (string, string, error) {
 	}
 	return name, strings.TrimSpace(args), nil
 }
-func (sm *SessionManager) resolveCodexSkill(ctx context.Context, id, text, entryID string) (codexapp.SkillMetadata, error) {
-	name, _, err := splitInvocation(text)
-	if err != nil {
-		return codexapp.SkillMetadata{}, err
+func skillWordByte(b byte) bool {
+	return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_'
+}
+
+// The catalog is authoritative: plugin namespaces, spaces and punctuation are
+// part of native skill names. Prefer the longest complete match at each marker.
+func mentionedCodexSkills(text string, skills []codexapp.SkillMetadata) map[string]bool {
+	names := make(map[string]bool)
+	for offset := 0; offset < len(text); {
+		next := strings.IndexByte(text[offset:], '$')
+		if next < 0 {
+			break
+		}
+		start := offset + next
+		offset = start + 1
+		if start > 0 && (skillWordByte(text[start-1]) || text[start-1] == '$' || text[start-1] == '\\') {
+			continue
+		}
+		longest := ""
+		for _, skill := range skills {
+			name := skill.Name
+			if len(name) <= len(longest) || !strings.HasPrefix(text[offset:], name) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+				continue
+			}
+			end := offset + len(name)
+			if end < len(text) && (skillWordByte(text[end]) || text[end] == ':' || text[end] == '-') {
+				continue
+			}
+			longest = name
+		}
+		if longest != "" {
+			names[longest] = true
+			offset += len(longest)
+		}
 	}
+	return names
+}
+
+func (sm *SessionManager) resolveCodexSkill(ctx context.Context, id, text, entryID string) (codexapp.SkillMetadata, error) {
 	catalog, err := sm.codexSkillCatalog(ctx, id)
 	if err != nil {
 		return codexapp.SkillMetadata{}, err
 	}
+	var name string
+	if usesCodexSkillMention(text, entryID) {
+		mentions := mentionedCodexSkills(text, catalog.Skills)
+		if len(mentions) > 1 {
+			return codexapp.SkillMetadata{}, errors.New("每条消息可选择一个技能")
+		}
+		for mentioned := range mentions {
+			name = mentioned
+		}
+		if name == "" {
+			return codexapp.SkillMetadata{}, errors.New("技能已失效，请刷新后选择")
+		}
+	} else {
+		name, _, err = splitInvocation(text)
+		if err != nil {
+			return codexapp.SkillMetadata{}, err
+		}
+	}
 	nativePath := ""
 	if entryID != "" {
-		for _, s := range catalog.Skills {
-			if nativeSkillID(id, s.Path) == entryID && s.Name == name {
-				nativePath = s.Path
+		for _, skill := range catalog.Skills {
+			if skill.Name == name && skill.Path != "" && nativeSkillID(id, skill.Path) == entryID {
+				nativePath = skill.Path
 				break
 			}
 		}

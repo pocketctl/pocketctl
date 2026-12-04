@@ -79,18 +79,303 @@ function session(overrides: Record<string, unknown>) {
 
 
 function latest(type:string) {return websocketMock.send.mock.calls.map(([payload])=>payload).filter(p=>p.type===type).at(-1)}
-async function ready() {
+async function ready(skillMentions = false) {
  const wrapper=mountSession()
  setTerminalSession({source:'daemon',status:'idle',control_mode:'managed',capabilities:['message_acceptance_receipt']})
  await nextTick()
  const request=latest('list_invocations')
  expect(request).toBeDefined()
- websocketMock.handlers.get('invocation_result')?.({session_id:'thr_1',request_id:request.request_id,invocation:{kind:'catalog',commands:[
+ websocketMock.handlers.get('invocation_result')?.({session_id:'thr_1',request_id:request.request_id,invocation:{kind:'catalog',...(skillMentions ? { skill_mentions: true } : {}),commands:[
  {id:'skill:a',name:'review-code',kind:'skill',source:'project',display_path:'.claude/skills/review/SKILL.md',description:'Review changes'},
  {id:'skill:b',name:'review-code',kind:'skill',source:'project',display_path:'.codex/skills/review/SKILL.md',description:'Review changes'},
- {id:'command:compact',name:'compact',kind:'command',source:'codex'}]}})
+ {id:'command:compact',name:'compact',kind:'command',source:'codex'},
+ ...(skillMentions ? [
+   {id:'skill:release',name:'release-notes',kind:'skill',source:'user',description:'Summarize a release'},
+   {id:'skill:private',name:'private-skill',kind:'skill',source:'project',unavailable:'Disabled here'},
+   {id:'skill:password',name:'1password',kind:'skill',source:'user'},
+   {id:'skill:pdf',name:'pdf:pdf',kind:'skill',source:'plugin'},
+   {id:'skill:market',name:'Market',kind:'skill',source:'user'},
+   {id:'skill:market-research',name:'Market Research',kind:'skill',source:'user'},
+   {id:'skill:seo',name:'SEO (Site Audit + Content Writer + Competitor Analysis)',kind:'skill',source:'user'},
+ ] : [])]}})
  await nextTick();return wrapper
 }
+
+describe('inline Codex skill mentions', () => {
+  async function draftAt(wrapper: Awaited<ReturnType<typeof ready>>, marked: string) {
+    const textarea = wrapper.get<HTMLTextAreaElement>('.chat-textarea')
+    await textarea.trigger('focus')
+    await textarea.setValue(marked.replace('|', ''))
+    textarea.element.setSelectionRange(marked.indexOf('|'), marked.indexOf('|'))
+    await textarea.trigger('select')
+    return textarea
+  }
+
+  function popover(wrapper: Awaited<ReturnType<typeof ready>>) {
+    return wrapper.findComponent({ name: 'CommandPopover' })
+  }
+
+  test('selects a duplicate source at the caret and sends the untouched draft in a new turn', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, '  用$rev|iew 和这个 API  ')
+    const options = popover(wrapper).props('commands')
+    expect(options.map((item: { id: string }) => item.id)).toEqual(['skill:a', 'skill:b'])
+    await popover(wrapper).vm.$emit('select', options[1])
+    await nextTick()
+    expect(textarea.element.value).toBe('  用$review-code 和这个 API  ')
+    expect(textarea.element.selectionStart).toBe('  用$review-code'.length)
+    expect(popover(wrapper).exists()).toBe(false)
+    expect(wrapper.text()).toContain('.codex/skills/review/SKILL.md')
+    expect(latest('user_message')).toBeUndefined()
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message')).toMatchObject({
+      content: '  用$review-code 和这个 API  ', invocation_id: 'skill:b', input_mode: 'new_turn',
+    })
+    expect(latest('invoke_command')).toBeUndefined()
+    expect(websocketMock.send.mock.calls.filter(([message]) => message.type === 'list_invocations')).toHaveLength(1)
+  })
+
+  test('binds a unique exact name and permits repeating that name', async () => {
+    const wrapper = await ready(true)
+    await draftAt(wrapper, 'compare $release-notes and $release-notes |')
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message')).toMatchObject({
+      content: 'compare $release-notes and $release-notes ', invocation_id: 'skill:release',
+    })
+  })
+
+  test.each([
+    ['check $review-code |', 'session.skill_mention_choose_source'],
+    ['compare $review-code and $release-notes |', 'session.skill_mention_multiple'],
+    ['check $private-skill |', 'session.skill_mention_unavailable'],
+  ])('keeps the draft when %s cannot be bound', async (draft, notice) => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, draft)
+    await wrapper.get('.send-btn').trigger('click')
+    expect(textarea.element.value).toBe(draft.replace('|', ''))
+    expect(wrapper.text()).toContain(notice)
+    expect(latest('user_message')).toBeUndefined()
+  })
+
+  test.each(['cost $100|', 'shell $$release|', 'escape \\$release|', 'joinedx$release|'])(
+    'leaves %s as plain text',
+    async draft => {
+      const wrapper = await ready(true)
+      await draftAt(wrapper, draft)
+      expect(popover(wrapper).exists()).toBe(false)
+      await wrapper.get('.send-btn').trigger('click')
+      expect(latest('user_message').content).toBe(draft.replace('|', ''))
+      expect(latest('user_message').invocation_id).toBeUndefined()
+    },
+  )
+
+  test('does not bind a qualified name with an additional word suffix', async () => {
+    const wrapper = await ready(true)
+    await draftAt(wrapper, '$pdf:pdf_extra|')
+    expect(popover(wrapper).props('commands')).toEqual([])
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message').content).toBe('$pdf:pdf_extra')
+    expect(latest('user_message').invocation_id).toBeUndefined()
+  })
+
+  test('replaces a catalog name prefix across spaces and preserves the following sentence', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, '用$Market Res| 检查这份草稿')
+    const options = popover(wrapper).props('commands')
+    expect(options.map((item: { id: string }) => item.id)).toEqual(['skill:market-research'])
+    await popover(wrapper).vm.$emit('select', options[0])
+    expect(textarea.element.value).toBe('用$Market Research 检查这份草稿')
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message').invocation_id).toBe('skill:market-research')
+  })
+
+  test('does not replace a following word that shares only a partial match', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, '$Market| reports please')
+    const options = popover(wrapper).props('commands')
+    await popover(wrapper).vm.$emit('select', options.find((item: { id: string }) => item.id === 'skill:market-research'))
+    expect(textarea.element.value).toBe('$Market Research reports please')
+  })
+
+  test.each([
+    ['$1|', '$1password ', 'skill:password'],
+    ['$pdf:p|', '$pdf:pdf ', 'skill:pdf'],
+  ])('completes a native skill name from %s', async (draft, completed, id) => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, draft)
+    expect(popover(wrapper).props('commands').map((item: { id: string }) => item.id)).toEqual([id])
+    await textarea.trigger('keydown', { key: 'Enter' })
+    expect(textarea.element.value).toBe(completed)
+    expect(latest('user_message')).toBeUndefined()
+    await textarea.trigger('keydown', { key: 'Enter' })
+    expect(latest('user_message')).toMatchObject({ content: completed, invocation_id: id })
+  })
+
+  test('binds a manually typed punctuated native name exactly', async () => {
+    const wrapper = await ready(true)
+    await draftAt(wrapper, 'Run $SEO (Site Audit + Content Writer + Competitor Analysis), please|')
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message').invocation_id).toBe('skill:seo')
+  })
+
+  test('keeps slash completion authoritative and hides skill mentions on older daemons', async () => {
+    let wrapper = await ready(true)
+    await draftAt(wrapper, '/compact $release|')
+    expect(popover(wrapper).props('commands').map((item: { id: string }) => item.id)).toEqual(['command:compact'])
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('invoke_command').content).toBe('/compact $release')
+    wrapper = await ready()
+    await draftAt(wrapper, 'check $review-code|')
+    expect(popover(wrapper).exists()).toBe(false)
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message').invocation_id).toBeUndefined()
+  })
+
+  test('dismisses the picker with Escape and leaves an empty result available for editing', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, '$missing|')
+    expect(popover(wrapper).props('commands')).toEqual([])
+    await textarea.trigger('keydown', { key: 'Escape' })
+    await textarea.trigger('select')
+    expect(popover(wrapper).exists()).toBe(false)
+    expect(textarea.element.value).toBe('$missing')
+    expect(latest('user_message')).toBeUndefined()
+    await draftAt(wrapper, '$|')
+    expect(popover(wrapper).props('commands').every((item: { kind: string }) => item.kind === 'skill')).toBe(true)
+  })
+
+  test('does not select or submit while composing input or while the turn is active', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, '$release|')
+    await textarea.trigger('compositionstart')
+    expect(popover(wrapper).exists()).toBe(false)
+    await textarea.trigger('keydown', { key: 'Enter', isComposing: true })
+    expect(latest('user_message')).toBeUndefined()
+    await textarea.trigger('compositionend')
+    expect(popover(wrapper).exists()).toBe(true)
+    websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'running' })
+    await nextTick()
+    await draftAt(wrapper, '$release-notes|')
+    expect(popover(wrapper).exists()).toBe(false)
+    await textarea.trigger('keydown', { key: 'Enter' })
+    expect(textarea.element.value).toBe('$release-notes')
+    expect(latest('user_message')).toBeUndefined()
+  })
+
+  test('retains a selected duplicate source after a known rejection', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, 'check $review|')
+    await popover(wrapper).vm.$emit('select', popover(wrapper).props('commands')[1])
+    await wrapper.get('.send-btn').trigger('click')
+    const first = latest('user_message')
+    websocketMock.handlers.get('user_message_nack')?.({ msg_id: first.msg_id, reason: 'quota_exceeded' })
+    await nextTick()
+    expect(textarea.element.value).toBe('check $review-code ')
+    expect(wrapper.text()).toContain('.codex/skills/review/SKILL.md')
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message')).toMatchObject({ content: first.content, invocation_id: 'skill:b' })
+    expect(latest('user_message').msg_id).not.toBe(first.msg_id)
+  })
+
+  test('shows a refresh action when the daemon rejects an outdated skill', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, '$release-notes|')
+    await wrapper.get('.send-btn').trigger('click')
+    const first = latest('user_message')
+    websocketMock.handlers.get('user_message_receipt')?.({
+      session_id: 'thr_1', msg_id: first.msg_id, status: 'rejected', reason: 'skill_mention_unavailable',
+    })
+    await nextTick()
+    expect(textarea.element.value).toBe('$release-notes')
+    expect(wrapper.text()).toContain('session.skill_mention_refresh_needed')
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message').msg_id).toBe(first.msg_id)
+    const catalog = latest('list_invocations')
+    await wrapper.get('.invocation-hint button').trigger('click')
+    expect(latest('list_invocations').request_id).not.toBe(catalog.request_id)
+  })
+
+  test('keeps newer text and restores a rejected duplicate source on request', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, 'check $review|')
+    await textarea.trigger('keydown', { key: 'ArrowDown' })
+    await textarea.trigger('keydown', { key: 'Tab' })
+    expect(textarea.element.value).toBe('check $review-code ')
+    expect(latest('user_message')).toBeUndefined()
+    await wrapper.get('.send-btn').trigger('click')
+    const first = latest('user_message')
+    await textarea.setValue('A newer draft')
+    websocketMock.handlers.get('user_message_nack')?.({ msg_id: first.msg_id, reason: 'quota_exceeded' })
+    await nextTick()
+    expect(textarea.element.value).toBe('A newer draft')
+    const restore = wrapper.get('.message-delivery button')
+    expect(restore.attributes('disabled')).toBeDefined()
+    await textarea.setValue('')
+    await restore.trigger('click')
+    expect(textarea.element.value).toBe(first.content)
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message')).toMatchObject({ content: first.content, invocation_id: 'skill:b' })
+  })
+
+  test('retrying a prior skill prompt preserves the source and waits for an explicit send', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, '$review|')
+    await popover(wrapper).vm.$emit('select', popover(wrapper).props('commands')[1])
+    await wrapper.get('.send-btn').trigger('click')
+    const first = latest('user_message')
+    websocketMock.handlers.get('user_text')?.({
+      type: 'user_text', session_id: 'thr_1', msg_id: first.msg_id, text: first.content, turn_id: 'turn-1',
+    })
+    const vm = wrapper.vm as unknown as { processEvent: (event: any) => void; retryLastPrompt: () => void }
+    vm.processEvent({ type: 'agent_text', text: 'Done', turn_id: 'turn-1' })
+    websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'running' })
+    await nextTick()
+    websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'completed' })
+    await textarea.setValue('A newer draft')
+    vm.retryLastPrompt()
+    expect(textarea.element.value).toBe('A newer draft')
+    expect(latest('user_message').msg_id).toBe(first.msg_id)
+    await textarea.setValue('')
+    vm.retryLastPrompt()
+    await nextTick()
+    expect(textarea.element.value).toBe(first.content)
+    expect(latest('user_message').msg_id).toBe(first.msg_id)
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message')).toMatchObject({
+      content: first.content, invocation_id: 'skill:b', input_mode: 'new_turn',
+    })
+    expect(latest('user_message').retry_of_turn_id).toBeUndefined()
+  })
+
+  test('rechecks the capability after host recovery and never sends a chosen ID to a downgraded daemon', async () => {
+    const wrapper = await ready(true)
+    const textarea = await draftAt(wrapper, '$release|')
+    await textarea.trigger('keydown', { key: 'Enter' })
+    const initialRequest = latest('list_invocations')
+    websocketMock.handlers.get('daemon_status')?.({ daemon_id: 'd1', status: 'offline' })
+    await nextTick()
+    websocketMock.handlers.get('daemon_status')?.({ daemon_id: 'd1', status: 'online' })
+    websocketMock.handlers.get('daemon_status')?.({ daemon_id: 'd1', status: 'online' })
+    setTerminalSession({ source: 'daemon', status: 'idle', control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })
+    await nextTick()
+    const newRequest = latest('list_invocations')
+    expect(newRequest.request_id).not.toBe(initialRequest.request_id)
+    expect(websocketMock.send.mock.calls.filter(([message]) => message.type === 'list_invocations')).toHaveLength(2)
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message')).toBeUndefined()
+    expect(wrapper.get<HTMLTextAreaElement>('.chat-textarea').element.value).toBe('$release-notes ')
+    websocketMock.handlers.get('invocation_result')?.({
+      session_id: 'thr_1', request_id: newRequest.request_id, invocation: { kind: 'catalog', commands: [] },
+    })
+    await nextTick()
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message')).toBeUndefined()
+    expect(wrapper.text()).toContain('session.skill_mention_unavailable')
+    await draftAt(wrapper, 'ordinary draft|')
+    await wrapper.get('.send-btn').trigger('click')
+    expect(latest('user_message').invocation_id).toBeUndefined()
+  })
+})
 describe('new Codex invocation composer',()=>{
  test.each([false,true])('confirmed model settings close without another dialog and preserve newer draft (%s)',async newerDraft=>{
   const wrapper=await ready()

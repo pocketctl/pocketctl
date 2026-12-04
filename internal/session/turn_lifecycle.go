@@ -405,6 +405,14 @@ func (sm *SessionManager) SendMessageWithInput(ctx context.Context, in UserMessa
 		}
 		in.InputMode = protocol.InputModeNewTurn
 	}
+	if agent == adapter.AgentCodex && usesCodexSkillMention(in.Content, in.InvocationID) {
+		// A previously selected skill must never fall through to plain PTY input
+		// if the session no longer has its project-scoped runtime.
+		if _, err := sm.invocationBackend(in.SessionID); err != nil {
+			return fmt.Errorf("%w: %v", ErrCodexSkillMentionUnavailable, err)
+		}
+		in.InputMode = protocol.InputModeNewTurn
+	}
 	ctx = context.WithValue(ctx, codexInvocationKey{}, in.InvocationID)
 	ctx = withUserMessageCorrelation(ctx, userMessageCorrelation{TerminalSubmit: in.TerminalSubmit, RequestID: in.RequestID, MsgID: in.MsgID, InputMode: in.InputMode, RetryOfTurnID: in.RetryOfTurnID, RequireContext: in.SkipMemoryContext && in.HiddenContext != nil})
 	if agent == adapter.AgentCodex && (in.InvocationID == "command:review" || in.InvocationID == "command:compact") {
