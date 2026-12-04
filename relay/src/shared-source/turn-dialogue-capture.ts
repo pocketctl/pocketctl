@@ -38,17 +38,11 @@ export const TURN_DIALOGUE_INDEXES = [
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS events_dialogue_turn ON public.events
    (session_id,(body_header->>'turn_id'),event_type,id)
    WHERE ${turnIndexMember('')} AND body_header->>'actor_scope'='root'`,
-  `CREATE INDEX CONCURRENTLY IF NOT EXISTS events_dialogue_control ON public.events(session_id,(body_header->>'turn_id'),id)
-   WHERE source_classification ? 'memory_source' AND (source_classification#>>'{memory_source,skill_state}' IS DISTINCT FROM 'non_skill'
-    OR source_classification#>>'{memory_source,lineage_complete}' IS DISTINCT FROM 'true' OR source_classification#>>'{memory_source,skill_invocation_id}' IS NOT NULL)`,
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS events_dialogue_operation ON public.events(session_id,(body_header->>'turn_id'),id)
    WHERE body_header ? 'dialogue_operation' OR source_classification ? 'memory_source' AND (
     source_classification#>>'{memory_source,skill_state}'='skill' OR source_classification#>>'{memory_source,skill_invocation_id}' IS NOT NULL)`,
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS events_dialogue_message ON public.events(session_id,(body_header->>'turn_id'),(body_header->>'dialogue_message_id'))
    WHERE event_type='agent_text' AND body_header->>'actor_scope'='root' AND body_header ? 'dialogue_message_id'`,
-  `CREATE INDEX CONCURRENTLY IF NOT EXISTS events_dialogue_stream ON public.events
-   (session_id,(body_header->>'turn_id'),(body_header->>'stream_id'),id)
-   WHERE event_type='agent_text' AND body_header->>'actor_scope'='root'`,
 ] as const
 
 export const TURN_DIALOGUE_CAPTURE_FUNCTION = `CREATE OR REPLACE FUNCTION shared.capture_turn_dialogue() RETURNS TRIGGER
