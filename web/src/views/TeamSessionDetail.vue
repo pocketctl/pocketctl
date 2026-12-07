@@ -12,9 +12,23 @@
         <div class="title-copy"><strong>{{ session?.title || t('common.loading') }}</strong><span>{{ t('workspace.session_summary', {team: teams.find(team => team.id === teamID)?.name || t('team.name'), members: session?.participants.filter(p => p.state === 'active').length || 0, agents: session?.agent_bindings.filter(b => b.state === 'active').length || 0}) }}</span></div>
         <div class="header-actions">
           <span v-if="session" :class="['session-state', session.state]">{{ stateLabel(session.state) }}</span>
-          <div class="session-id-box"><span>{{ sessionID.slice(0,8) }}</span><button type="button" :aria-label="t('session.actions.copy_id')" @click="copySessionID"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></div>
+          <div class="session-id-box">
+            <span>{{ sessionID.slice(0, 8) }}</span>
+            <button type="button" :aria-label="copyLabel" :title="copyLabel" @click="copySessionID">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path v-if="copied" d="M20 6L9 17l-5-5" />
+                <template v-else><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></template>
+              </svg>
+            </button>
+          </div>
           <SessionFullscreenToggle v-model="sessionFullscreen" :escape-blocked="moreOpen" />
-          <div ref="moreRoot" class="session-more" @keydown.esc.stop="moreOpen = false"><button :aria-label="t('workspace.more_session_actions')" :aria-expanded="moreOpen" @click="moreOpen = !moreOpen">···</button><div v-if="moreOpen" class="session-more-menu"><button v-if="isCreator && session" @click="togglePaused(); moreOpen = false">{{ session.state === 'paused' ? t('workspace.resume') : t('workspace.pause') }}</button><button @click="copySessionID(); moreOpen = false"> {{ t('session.actions.copy_id') }} </button></div></div>
+          <button ref="moreTrigger" class="session-more-trigger" type="button" :aria-label="t('workspace.more_session_actions')" :aria-expanded="moreOpen" @click="moreOpen = !moreOpen">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="1.5"/><circle cx="10" cy="10" r="1.5"/><circle cx="16" cy="10" r="1.5"/></svg>
+          </button>
+          <ActionList v-if="moreOpen" :anchor="moreTrigger" :width="248" :title="t('workspace.more_session_actions')" @close="moreOpen=false">
+            <button v-if="isCreator && session" class="action-item" type="button" @click="togglePaused(); moreOpen=false">{{ session.state === 'paused' ? t('workspace.resume') : t('workspace.pause') }}</button>
+            <button class="action-item" type="button" @click="copySessionID"><span aria-live="polite">{{ copyLabel }}</span><small>{{ sessionID.slice(0, 8) }}</small></button>
+          </ActionList>
         </div>
       </header>
       <div v-if="task" class="task-strip"><button @click="showTask = true">{{ task.title }}</button><span>{{ ({open:t('team.task_state.open'),in_progress:t('team.task_state.in_progress'),completed:t('team.task_state.completed'),archived:t('team.task_filter.archived'),deleted:t('workspace.deleted')})[task.state] }}</span></div>
@@ -71,7 +85,7 @@
         <div class="textarea-resize-handle" role="separator" :aria-label="t('workspace.resize_composer')" aria-orientation="horizontal" @pointerdown="beginResize"></div>
         <div v-if="referenceEvent" class="reply-preview"><span>{{ authorLabel(referenceEvent) }} · {{ referenceEvent.content.slice(0,160) }}</span><button type="button" @click="referenceEvent = null">×</button></div>
         <div class="composer-row">
-          <TeamAgentTargetPicker v-model="target" v-model:text="draft" :height="textareaHeight" :disabled="!!readOnlyReason || sending" :placeholder="readOnlyReason || t('workspace.team_composer_placeholder')"
+          <TeamAgentTargetPicker v-model="mentions" v-model:text="draft" :height="textareaHeight" :disabled="!!readOnlyReason || sending" :placeholder="readOnlyReason || t('workspace.team_composer_placeholder')"
             :bindings="session?.agent_bindings ?? []" :members="members" :participant-ids="session?.participants.filter(p=>p.state==='active').map(p=>p.user_id) ?? []" @send="send" />
         </div>
         <div class="composer-controls"><button type="button" class="composer-tool" :disabled="!!readOnlyReason||!session?.agent_bindings.some(b=>b.availability==='online')" @click="openTaskDraft()">分派任务</button><span class="composer-context">Context v{{ session?.current_context_version || 0 }}</span><button class="materials-button" @click="historyContext = null; showContext = true; showParticipants = false; showRun = false"> {{ t('workspace.materials') }} </button>
@@ -86,9 +100,9 @@
 
     <TeamOverlay v-if="messageActions" actions :title="t('workspace.message_actions')" @close="messageActions=null">
       <div class="post-options">
-        <button v-if="session?.group_assignments && messageActions.kind==='member_message'" @click="groupSource=messageActions;messageActions=null">方案与分工</button>
-        <button v-if="messageActions.kind==='agent_message' && !readOnlyReason" @click="openTaskDraft(messageActions);messageActions=null">{{ t('workspace.draft_task') }}</button>
-        <button @click="referenceEvent=messageActions;messageActions=null">{{ t('workspace.references') }}</button>
+        <button class="action-item" v-if="session?.group_assignments && messageActions.kind==='member_message'" @click="groupSource=messageActions;messageActions=null">方案与分工</button>
+        <button class="action-item" v-if="messageActions.kind==='agent_message' && !readOnlyReason" @click="openTaskDraft(messageActions);messageActions=null">{{ t('workspace.draft_task') }}</button>
+        <button class="action-item" @click="referenceEvent=messageActions;messageActions=null">{{ t('workspace.references') }}</button>
       </div>
     </TeamOverlay>
     <TeamGroupAssignment v-if="session && groupSource" :key="groupSource.id" :source="groupSource" :session="session" :members="members" :events="events" :actor="currentUserID" :can-edit="!readOnlyReason" @close="groupSource=null" @task="groupSource=null;deliveryTaskID=$event"/>
@@ -122,6 +136,8 @@
 </template>
 
 <script setup lang="ts">
+import { useSessionIdCopy } from '../composables/useSessionIdCopy'
+import ActionList from '../components/ActionList.vue'
 import TeamTaskAssignPanel from '../components/team/TeamTaskAssignPanel.vue'
 import TeamPrivateApprovalCard from '../components/team/TeamPrivateApprovalCard.vue'
 import {useTeamInteractions} from '../composables/useTeamInteractions'
@@ -145,7 +161,8 @@ import { useSessionDeliveries } from '../composables/useSessionDeliveries'
 import type { SessionDeliveryCard } from '../types/teamDelivery'
 import TeamGroupAssignment from '../components/team/TeamGroupAssignment.vue'
 import TeamOverlay from '../components/team/TeamOverlay.vue'
-import TeamAgentTargetPicker, { type TeamAgentTargetValue } from '../components/team/TeamAgentTargetPicker.vue'
+import { teamMentionTarget, type TeamMention } from '../utils/teamMentions'
+import TeamAgentTargetPicker from '../components/team/TeamAgentTargetPicker.vue'
 import TeamContextPanel from '../components/team/TeamContextPanel.vue'
 import TeamSessionParticipants from '../components/team/TeamSessionParticipants.vue'
 import TeamRunPanel from '../components/team/TeamRunPanel.vue'
@@ -164,8 +181,7 @@ const route = useRoute(), { user } = useAuth(), teamAccess=useTeamAccess()
 const teamID = computed(() => String(route.params.teamId ?? '')), sessionID = computed(() => String(route.params.id ?? ''))
 const scope = computed<SessionScope>(() => ({ type: 'team', teamId: teamID.value }))
 const browseScope = ref<SessionScope>({type:'team',teamId:teamID.value})
-const moreRoot=ref<HTMLElement|null>(null)
-function closeMore(event:MouseEvent){if(!moreRoot.value?.contains(event.target as Node))moreOpen.value=false}
+const moreTrigger = ref<HTMLButtonElement | null>(null)
 const assignTaskOpen=ref(false)
 const messageActions=ref<TeamEvent|null>(null)
 const groupSource=ref<TeamEvent|null>(null)
@@ -177,7 +193,10 @@ function openTaskDraft(event?:TeamEvent) {
 const outsideBrowse = ref(false), moreOpen = ref(false), showTask = ref(false)
 const teamBrowser = ref<InstanceType<typeof TeamSessionBrowser>|null>(null)
 function revealCurrent(){browseScope.value={type:'team',teamId:teamID.value};outsideBrowse.value=false;void nextTick(()=>teamBrowser.value?.revealCurrent())}
-async function copySessionID(){try{await navigator.clipboard.writeText(sessionID.value)}catch{error.value=t('workspace.copy_failed')}}
+const { copiedId, copyId } = useSessionIdCopy(sessionID, () => { error.value = t('workspace.copy_failed') })
+const copied = computed(() => copiedId.value === sessionID.value)
+const copyLabel = computed(() => t(copied.value ? 'common.copied' : 'session.actions.copy_id'))
+function copySessionID() { return copyId(sessionID.value) }
 const {
   pendingMessages,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
   session, events, calls, context, runContext, latestRun, task, draft, loading, sending, runBusy, error, runError,
@@ -188,7 +207,7 @@ const interactions=useTeamInteractions(sessionID,computed(()=>session.value!==nu
 const deliveryTaskID=ref('')
 const deliveryCards=useSessionDeliveries(sessionID,teamID)
 function assignedDelivery(id:string){deliveryTaskID.value=id;void deliveryCards.refresh()}
-watch(sessionID,()=>{deliveryTaskID.value=''})
+watch(sessionID,()=>{deliveryTaskID.value=''; moreOpen.value=false})
 watch(()=>deliveryCards.available.value,available=>{if(!available&&!deliveryCards.loading.value)deliveryTaskID.value=''})
 function deliveryReviewer(id:number){return members.value.find(m=>m.user_id===Number(id))?.display_label || `成员 ${id}`}
 const deliveriesByEvent=computed(()=>{
@@ -219,10 +238,14 @@ onMounted(()=>{if(typeof ResizeObserver!=='undefined'&&composerElement.value){co
 onBeforeUnmount(()=>{composerObserver?.disconnect();resizeCleanup?.()})
 const recipientScope = computed(()=>JSON.stringify([getRelayOrigin(),user.value?.id ?? null,teamID.value,sessionID.value]))
 const {draft:recipientDraft}=useScopedSessionDraft(scope,sessionID,recipientScope,'recipients')
-const target = computed<TeamAgentTargetValue>({
-  get:()=>recipientDraft.value ? JSON.parse(recipientDraft.value) : {mode:'discussion',offerIDs:[]},
-  set:value=>{recipientDraft.value=value.mode==='discussion'?'':JSON.stringify(value)},
+const mentions = computed<TeamMention[]>({
+  get: () => {
+    const saved = recipientDraft.value && JSON.parse(recipientDraft.value)
+    return Array.isArray(saved) ? saved.filter(m => draft.value.startsWith(m.token, m.start)) : []
+  },
+  set: value => { recipientDraft.value = value.length ? JSON.stringify(value) : '' },
 })
+const target = computed(() => teamMentionTarget(mentions.value))
 const messagesElement = ref<HTMLElement | null>(null)
 const targetUnavailableReason = computed(() => {
   if (target.value.mode === 'discussion') return ''
@@ -313,7 +336,7 @@ async function togglePaused(): Promise<void> {
 async function send(): Promise<void> {
   if (targetUnavailableReason.value) return
   const sent = await sendMessage({ targetMode: target.value.mode, targetOfferIDs: target.value.offerIDs, referenceEventID: referenceEvent.value?.id ?? null })
-  if (sent) { target.value = {mode:"discussion",offerIDs:[]}; referenceEvent.value = null; await nextTick(); scrollToBottom() }
+  if (sent) { mentions.value = []; referenceEvent.value = null; await nextTick(); scrollToBottom() }
 }
 function scrollToEvent(eventID: string): void {
   const source = events.value.find(event => event.id === eventID)
@@ -399,8 +422,7 @@ onMounted(() => {
   provider.value = isTeamProvider(route.query.provider) ? route.query.provider : ''
   void loadList()
 })
-onMounted(()=>document.addEventListener('click',closeMore))
-onBeforeUnmount(()=>{document.removeEventListener('click',closeMore);historyGeneration++;saveReadingPosition()})
+onBeforeUnmount(()=>{historyGeneration++;saveReadingPosition()})
 </script>
 
 <style scoped>
@@ -415,7 +437,9 @@ onBeforeUnmount(()=>{document.removeEventListener('click',closeMore);historyGene
 /* Shared conversation layout from team-collaboration.html. */
 .conversation-header { height:62px; min-height:62px; flex:0 0 auto; padding:0 18px; background:var(--bg); }
 .title-copy { gap:2px; }.title-copy strong { font-size:14px; font-weight:650; line-height:19px; letter-spacing:-.01em; }.title-copy span { font:10.5px/14px var(--font-mono); color:var(--fg-tertiary); }
-.session-state { border-radius:999px; padding:4px 10px; font-size:12px; }.session-id-box { display:flex; align-items:center; gap:6px; min-height:32px; padding:3px 5px 3px 9px; border:1px solid var(--border); border-radius:var(--radius-md); color:var(--fg-secondary); font:12px var(--font-mono); }.session-id-box button { border:0; padding:0; width:22px; height:22px; }.session-id-box svg { width:13px; height:13px; fill:none; stroke:currentColor; stroke-width:1.7; }.session-more { position:relative; }.session-more > button { width:32px; height:32px; border-radius:var(--radius-md); font-size:20px; }.session-more-menu { position:absolute; right:0; top:calc(100% + 5px); z-index:40; min-width:160px; display:grid; padding:5px; background:var(--surface); border:1px solid var(--border-light); border-radius:8px; box-shadow:var(--shadow-lg); }.session-more-menu button { border:0; text-align:left; padding:9px 10px; border-radius:5px; }
+.session-state { border-radius:999px; padding:4px 10px; font-size:12px; }.session-id-box { display:flex; align-items:center; gap:6px; min-height:32px; padding:3px 5px 3px 9px; border:1px solid var(--border); border-radius:var(--radius-md); color:var(--fg-secondary); font:12px var(--font-mono); }.session-id-box button { border:0; padding:0; width:22px; height:22px; }.session-id-box svg { width:13px; height:13px; fill:none; stroke:currentColor; stroke-width:1.7; }.header-actions .session-more-trigger { display:grid; place-items:center; width:32px; height:32px; padding:0; border-radius:var(--radius-md); }
+.session-more-trigger svg { width:17px; height:17px; fill:currentColor; }
+.session-more-trigger:hover,.session-more-trigger[aria-expanded=true] { background:var(--surface-hover); }
 .task-strip { min-height:34px; display:flex; align-items:center; gap:8px; padding:5px 20px; border-bottom:1px solid var(--border); color:var(--fg-secondary); font-size:11px; }.task-strip button { color:var(--accent); border:0; background:none; cursor:pointer; font:inherit; }.task-strip > span { padding:3px 7px; background:var(--surface-active); border-radius:5px; font-size:10px; }
 .people-strip { display:flex; flex:0 0 auto; align-items:center; gap:8px; padding:10px 20px; border-bottom:1px solid var(--border); overflow-x:auto; white-space:nowrap; font-size:11px; }.people-strip button { flex:none; border:0; background:none; padding:5px 0; color:var(--accent); font:inherit; cursor:pointer; }.people-strip .agent-chip { display:flex; align-items:center; gap:5px; padding:6px 8px; border:1px solid var(--border); border-radius:5px; color:var(--fg-secondary); background:var(--surface); font-size:10px; }.agent-chip i { width:5px; height:5px; border-radius:50%; background:var(--fg-tertiary); }.agent-chip i.online { background:var(--success); }.participant-avatars { display:flex; gap:3px; }.participant-avatars span { display:grid; place-items:center; width:21px; height:21px; border:1px solid var(--border-light); border-radius:50%; color:var(--accent); background:var(--accent-muted); font-size:10px; }.strip-divider { height:18px; width:1px; flex:none; background:var(--border); margin:0 3px; }.people-strip button.active { color:var(--fg); }.people-strip > button:nth-last-child(3),.people-strip > button:nth-last-child(2) { border:1px solid var(--border); border-radius:6px; padding:8px 12px; color:var(--fg-secondary); }
 .session-filter-notice { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:7px 18px; background:var(--accent-subtle); border-bottom:1px solid var(--border); color:var(--fg-secondary); font-size:11px; }.session-filter-notice button { border:0; background:none; color:var(--accent); cursor:pointer; font:inherit; }
@@ -431,7 +455,7 @@ onBeforeUnmount(()=>{document.removeEventListener('click',closeMore);historyGene
 @media(max-width:768px) { .people-strip { gap:6px; }.people-strip .strip-divider { display:none; }.materials-button { margin-left:auto; } }
 .new-team-messages{position:absolute;bottom:220px;left:50%;z-index:30;padding:8px 16px;border:1px solid var(--border);border-radius:20px;background:var(--surface);color:var(--accent)}
 /* Match the confirmed shared chat: white timeline, own messages on the right. */
-.team-session-layout { height:calc(100dvh - var(--topbar-h, 58px)); }
+
 .conversation,.conversation-header,.messages { background:var(--surface); }
 .event.member_message { padding:16px 0; border-bottom:1px solid var(--border); }
 .event.member_message .event-body { flex:0 1 auto; width:fit-content; max-width:85%; }
@@ -449,5 +473,4 @@ onBeforeUnmount(()=>{document.removeEventListener('click',closeMore);historyGene
   .composer-status.composer-problem { display:block; }
 }
 .event-actions .post-assignment{color:var(--accent);margin-left:0}.event-actions button:last-child{margin-left:0;min-width:32px}
-.post-options{display:grid}.post-options button{min-height:44px;padding:10px 14px;text-align:start;border:0;border-radius:6px;color:var(--fg);background:none}.post-options button:hover{background:var(--surface-hover)}
 </style>

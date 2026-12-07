@@ -826,6 +826,7 @@
 </template>
 
 <script setup lang="ts">
+import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import { personalReadCache } from '../services/personalReadCache'
 import { forgetReceipts, moveReceipts, pendingReceiptIds, rememberReceipt } from '../services/sessionReceiptJournal'
 import { getSessionMessageReceipts, type SessionReceiptStatus } from '../services/sessionOrganization'
@@ -1908,7 +1909,8 @@ function visitNewContent() {
   if (request && messagesEl.value && scrollToRequest(messagesEl.value, request.request_id)) return
   scrollToBottom()
 }
-const copied = ref(false)
+const { copiedId, copyId } = useSessionIdCopy(sessionId)
+const copied = computed(() => copiedId.value === sessionId.value)
 const messagesEl = ref<HTMLDivElement | null>(null)
 const composerEl = ref<HTMLElement | null>(null)
 const composerHeight = ref(0)
@@ -2873,14 +2875,8 @@ const milestones = computed(() => {
   return ms
 })
 
-let copyTimer: ReturnType<typeof setTimeout> | null = null
-function copySessionId() {
-  navigator.clipboard.writeText(sessionId.value).then(() => {
-    copied.value = true
-    if (copyTimer) clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => { copied.value = false }, 2000)
-  }).catch(() => {})
-}
+let resumeCopyTimer: ReturnType<typeof setTimeout> | null = null
+function copySessionId() { return copyId(sessionId.value) }
 
 // session-resume-command: copy `cd "<cwd>" && <agent resume <sid>>` for terminal handoff
 function copyResumeCmd() {
@@ -2897,8 +2893,8 @@ function copyResumeCmd() {
   if (!cmd) return
   navigator.clipboard.writeText(cmd).then(() => {
     resumeCopied.value = true
-    if (copyTimer) clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => { resumeCopied.value = false }, 2000)
+    if (resumeCopyTimer) clearTimeout(resumeCopyTimer)
+    resumeCopyTimer = setTimeout(() => { resumeCopied.value = false }, 2000)
   }).catch(() => {})
 }
 

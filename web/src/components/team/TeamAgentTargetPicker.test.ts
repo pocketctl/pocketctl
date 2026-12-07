@@ -1,11 +1,12 @@
 import { mount } from '@vue/test-utils'
+import { teamMentionTarget, type TeamMention } from '../../utils/teamMentions'
 import { expect, test } from 'vitest'
 import TeamAgentTargetPicker from './TeamAgentTargetPicker.vue'
 import type { TeamSessionAgentBinding, TeamMember } from '../../types/team'
 const agents:TeamSessionAgentBinding[]=[1,2,3].map(id=>({id:'b'+id,offer_id:'o'+id,owner_user_id:id,provider:'codex',daemon_id:'mac-'+id,state:'active',revision:1,native_session_id:null,availability:id===3?'offline':'online',read_only_question:id===1}))
 const members=[1,2,3].map(id=>({user_id:id,display_label:'Lin'+id,state:'active'} as TeamMember))
 function setup(){
-  return mount(TeamAgentTargetPicker,{props:{text:'',modelValue:{mode:'discussion',offerIDs:[]},bindings:agents,members,participantIds:[1,2],height:64,disabled:false,placeholder:'消息'}})
+  return mount(TeamAgentTargetPicker,{props:{text:'',modelValue:[],bindings:agents,members,participantIds:[1,2],height:64,disabled:false,placeholder:'消息'}})
 }
 test('plain text and email stay in group chat, @ lists active participants and callable agents',async()=>{
   const w=setup(), input=w.get('textarea')
@@ -36,23 +37,32 @@ test('composing Chinese never sends or selects until composition completes',asyn
   expect(w.find('[role=listbox]').exists()).toBe(false);expect(w.emitted('send')).toBeUndefined()
   await input.trigger('compositionend');expect(w.find('[role=listbox]').exists()).toBe(true)
 })
-test('readonly mention selects a single offer, removing it restores discussion',async()=>{
-  const w=setup(),input=w.get('textarea')
+test('replacing the read-only mention removes its route',async()=>{
+  const w=setup(), input=w.get('textarea')
   await input.setValue('@mac-1')
   const options=w.findAll('[role=option]')
   expect(options).toHaveLength(2)
-  expect(options[1].find('.agent-badge.codex').exists()).toBe(true)
   await options[1].trigger('click')
-  expect(w.emitted('update:modelValue')?.at(-1)).toEqual([{mode:'readonly_offer',offerIDs:['o1']}])
-  await w.setProps({modelValue:{mode:'readonly_offer',offerIDs:['o1']},text:''})
-  expect(w.get('.mention-chips').text()).toContain('mac-1')
-  await w.get('.mention-chips button').trigger('click')
-  expect(w.emitted('update:modelValue')?.at(-1)).toEqual([{mode:'discussion',offerIDs:[]}])
+  const text=w.emitted<[string]>('update:text')!.at(-1)![0]
+  const mentions=w.emitted<[TeamMention[]]>('update:modelValue')!.at(-1)![0]
+  expect(text).toContain('Codex · Lin1 · mac-1')
+  expect(teamMentionTarget(mentions)).toEqual({mode:'readonly_offer',offerIDs:['o1']})
+  await w.setProps({modelValue:mentions,text})
+  await input.setValue('普通群聊')
+  expect(w.emitted('update:modelValue')?.at(-1)).toEqual([[]])
 })
-test('keeps distinct recipients when mentioning several agents',async()=>{
-  const w=setup()
-  await w.setProps({modelValue:{mode:'offers',offerIDs:['o1']}})
-  await w.get('textarea').setValue('@mac-2')
-  await w.get('[role=option]').trigger('click')
-  expect(w.emitted('update:modelValue')?.at(-1)).toEqual([{mode:'offers',offerIDs:['o1','o2']}])
+test('keeps repeated mentions inline and routes once per selected agent',async()=>{
+  const w=setup(), input=w.get('textarea')
+  let text=''
+  for (const id of [1,2,1]) {
+    await input.setValue(text+'@mac-'+id)
+    await w.get('[data-kind=agent]').trigger('click')
+    text=w.emitted<[string]>('update:text')!.at(-1)![0]
+    const mentions=w.emitted<[TeamMention[]]>('update:modelValue')!.at(-1)![0]
+    await w.setProps({modelValue:mentions,text})
+  }
+  expect(input.element.value).toBe('@Codex · Lin1 · mac-1 @Codex · Lin2 · mac-2 @Codex · Lin1 · mac-1 ')
+  expect(teamMentionTarget(w.props('modelValue')).offerIDs).toEqual(['o1','o2'])
+  await input.setValue(text.replace('@Codex · Lin2 · mac-2 ', ''))
+  expect(teamMentionTarget(w.emitted<[TeamMention[]]>('update:modelValue')!.at(-1)![0]).offerIDs).toEqual(['o1'])
 })
