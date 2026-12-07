@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import type WebSocket from 'ws'
 import { Router } from '../router.js'
 import { getTokenSessionAnalytics, parseTokenSessionQuery } from '../token-usage/session-analytics.js'
-import { initDB, getSessionRuntimePolicy, isSessionOwnedByUser, listSessionsPageByDaemon, listSessionsWithChildren, listSubagentsByParent } from '../db.js'
+import { deleteSession, initDB, getSessionRuntimePolicy, isSessionOwnedByUser, listSessionsPageByDaemon, listSessionsWithChildren, listSubagentsByParent } from '../db.js'
 import { acceptOwnedSessionDeletion } from '../session-lifecycle/manual-purge.js'
 import { runAcceptedPurge } from '../session-lifecycle/purge-slices.js'
 import { postgresShareStore } from '../session-share/store.js'
@@ -18,6 +18,26 @@ suite('manual deletion visibility before physical cleanup', () => {
   let pool: pg.Pool
   beforeAll(async () => { pool = await lifecycleTestPool(); await initDB(pool) }, 30_000)
   afterAll(async () => { await pool?.end() })
+  test.each(['relay', 'trigger'])('%s deletion only rewrites archive records with a different subject', async (path) => {
+    const sid = randomUUID()
+    const owner = (await pool.query("INSERT INTO users(email,password_hash) VALUES($1,'fixture') RETURNING id", [sid+'@test.invalid'])).rows[0].id
+    await pool.query("INSERT INTO sessions(session_id,user_id,status) VALUES($1,$2,'idle')", [sid, owner])
+    const inserted = await pool.query(`INSERT INTO session_archive_object_deletions
+      (storage_namespace, object_key, user_id, session_id, deletion_subject_session_id, state)
+      VALUES ($1::text,'correct',$2,$1,$1,'deleted'), ($1,'missing',$2,$1,NULL,'pending'),
+             ($1,'old',$2,$1,'old-subject','pending')
+      RETURNING xmin::text AS version`, [sid, owner])
+
+    if (path === 'relay') await deleteSession(pool, sid)
+    else await pool.query('DELETE FROM sessions WHERE session_id=$1', [sid])
+
+    const records = await pool.query(`SELECT object_key, deletion_subject_session_id, xmin::text AS version
+      FROM session_archive_object_deletions WHERE storage_namespace=$1 ORDER BY object_key`, [sid])
+    expect(records.rows.map(row => row.deletion_subject_session_id)).toEqual([sid, sid, sid])
+    // An equal-value UPDATE would also create a new PostgreSQL row version.
+    expect(records.rows[0].version).toBe(inserted.rows[0].version)
+    expect((await pool.query('SELECT 1 FROM session_lifecycle_deletions WHERE session_id=$1', [sid])).rowCount).toBe(1)
+  })
   test('an admission racing a committed tombstone preserves the ACK gap without storing its payload', async () => {
     const id=randomUUID(), live=randomUUID()
     const db=await pool.connect()
