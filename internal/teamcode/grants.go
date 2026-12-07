@@ -84,7 +84,11 @@ func readGrants(ctx context.Context, path, provider string, allows func(string) 
 		if err != nil || root != g.Directory || allows(root) != nil {
 			continue
 		}
-		valid := true
+		valid := len(g.DeployEnvironments) <= 2
+		slices.Sort(g.DeployEnvironments)
+		for i, env := range g.DeployEnvironments {
+			valid = valid && (env == "staging" || env == "production") && (i == 0 || env != g.DeployEnvironments[i-1])
+		}
 		for _, p := range g.Paths {
 			valid = valid && safePath(p)
 		}
@@ -134,14 +138,14 @@ func Inventory(ctx context.Context, provider string, allows func(string) error) 
 }
 func Resolve(ctx context.Context, provider string, a *protocol.CollaborationAuthorization, allows func(string) error) (string, error) {
 	c := a.Delivery.Code
-	if len(c.InputHash) != 64 || strings.Trim(c.InputHash, "0123456789abcdef") != "" || c.LeaseGeneration < 1 || !protocol.ValidTeamDeliveryAttemptID(a.Delivery.AttemptID) || a.Delivery.AttemptID == "" || !slices.Contains([]string{"develop", "merge", "verify"}, c.Kind) || len(c.Paths) == 0 {
+	if len(c.InputHash) != 64 || strings.Trim(c.InputHash, "0123456789abcdef") != "" || c.LeaseGeneration < 1 || !protocol.ValidTeamDeliveryAttemptID(a.Delivery.AttemptID) || a.Delivery.AttemptID == "" || !slices.Contains([]string{"develop", "merge", "verify", "staging", "production"}, c.Kind) || len(c.Paths) == 0 {
 		return "", fmt.Errorf("invalid code attempt")
 	}
 	for _, g := range grants(ctx, provider, allows) {
 		if g.TeamID != c.TeamID || g.OfferID != a.OfferID || g.Repository != c.Repository || g.BaseSHA != c.BaseSHA || g.GrantRevision != c.GrantRevision {
 			continue
 		}
-		valid := true
+		valid := c.Kind != "staging" && c.Kind != "production" || slices.Contains(g.DeployEnvironments, c.Kind)
 		for _, p := range c.Paths {
 			valid = valid && safePath(p) && covered(g.Paths, p)
 		}

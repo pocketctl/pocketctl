@@ -185,7 +185,7 @@ export class TeamDeliveryService {
         WHERE current.attempt_id=$1 AND newer.attempt_no>current.attempt_no LIMIT 1`, [this.options.attemptId])).rows[0]
       return { team_id: task.team_id, task_id: taskId, task_state: task.state, specs, revision: Number(head.revision), spec: { ...spec, revision: Number(spec.revision) },
         latest_submission_id: head.latest_submission_id, submissions: submissions.map(s => ({ ...s,
-          ...(s.code_workspace && ['merge','verify'].includes(s.code_workspace.kind) ? {trusted_passed_checks:
+          ...(s.code_workspace && ['merge','verify','staging','production'].includes(s.code_workspace.kind) ? {trusted_passed_checks:
             [...new Map(trustedEvidence.filter(r=>r.submission_id===s.submission_id && r.repository===s.code_workspace.repository && r.code_revision===s.code_revision && Number(r.spec_revision)===Number(s.spec_revision)).map(r=>[r.check_id,r.result])).entries()].filter(([,result])=>result==='passed').map(([id])=>id)}:{}),
           can_revoke_artifacts: task.role !== 'viewer' && (Number(s.submitted_by_user_id) === actor || task.role === 'admin')
             && this.options.writesEnabledForTeam(task.team_id) && (!this.options.attemptId || !!this.options.stepWritesEnabledForTeam?.(task.team_id)) })), trusted_evidence: trustedEvidence, ...(this.options.attemptId ? { attempt_id: this.options.attemptId } : {}),
@@ -411,9 +411,9 @@ export class TeamDeliveryService {
       if(source.code_workspace) {
         if(!/^[a-f0-9]{40}$/.test(input.code_revision??'') || bundle.length!==1 || bundle[0].id!=='team-code-bundle' || !bundle[0].required ||
           !input.artifacts.some(a=>a.id==='team-code-manifest' && a.mime_type==='application/json' && a.required)) throw new TeamRepositoryError('invalid_request','代码交付需要实际提交和完整代码包')
-        if(source.code_workspace.kind==='verify'){
+        if(['verify','staging','production'].includes(source.code_workspace.kind)){
           const frozen=(await client.query('SELECT frozen_inputs FROM team_task_step_attempts WHERE call_id=$1',[input.source_call_id])).rows[0]?.frozen_inputs
-          if(frozen?.length!==1 || frozen[0].code_revision!==input.code_revision) throw new TeamRepositoryError('invalid_request','验证必须使用冻结的合并提交')
+          if(frozen?.length!==1 || frozen[0].code_revision!==input.code_revision) throw new TeamRepositoryError('invalid_request','验证或部署必须使用冻结的上游提交')
         }
       } else if(bundle.length) throw new TeamRepositoryError('invalid_request','代码包仅可由代码步骤交付')
       const count = (await client.query<{ n: number }>('SELECT COUNT(*)::int AS n FROM team_task_submissions WHERE task_id=$1', [taskId])).rows[0].n
@@ -538,7 +538,7 @@ export class TeamDeliveryService {
         const required = spec.required_checks as string[]
         if (input.verified_checks.length !== required.length || required.some(id => !input.verified_checks.includes(id))) throw new TeamRepositoryError('evidence_required', 'reviewer must explicitly verify every required check')
         const code=(await client.query('SELECT code_workspace FROM collaboration_calls WHERE call_id=$1',[submission.source_call_id])).rows[0]?.code_workspace
-        if(code && ['merge','verify'].includes(code.kind)){
+        if(code && ['merge','verify','staging','production'].includes(code.kind)){
           const reports=(await client.query(`SELECT DISTINCT ON (check_id) check_id,result FROM team_trusted_evidence WHERE task_id=$1 AND submission_id=$2 AND spec_revision=$3 AND repository=$4 AND code_revision=$5 ORDER BY check_id,received_at DESC,evidence_id DESC`,[taskId,input.submission_id,head.spec_revision,code.repository,submission.code_revision])).rows
           const missing=required.filter(id=>!reports.some(r=>r.check_id===id && r.result==='passed'))
           if(missing.length) throw new TeamRepositoryError('evidence_required','提交 '+submission.code_revision+' 缺少通过的可信检查：'+missing.join('、'))

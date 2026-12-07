@@ -2008,6 +2008,8 @@
   "workspace.mention_readonly": "Read-only question",
   "workspace.mention_all_agents": "All available agents",
   "workspace.materials": "Materials",
+  "workspace.peer_review": "Ask these Agents to review each other",
+  "workspace.peer_prompt": "Review each other’s responses and identify agreements, disagreements and the plan you recommend implementing.",
   "workspace.discussion_only_hint": "Records the discussion without calling Agents.",
   "workspace.agent_context_hint": "Sends this turn's relevant Context and references to the selected Agents.",
   "workspace.copy_failed": "Copy failed",

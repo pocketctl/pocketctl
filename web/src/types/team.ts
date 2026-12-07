@@ -134,8 +134,8 @@ export interface TeamSessionParticipant {
   revision: number
 }
 
-export interface TeamCodeScope { repository:string; base_sha:string; grant_revision:string; paths:string[]; tools:string[] }
-export interface TeamCodeStep extends TeamCodeScope {kind:'develop'|'merge'|'verify'}
+export interface TeamCodeScope { deploy_environments?: ('staging'|'production')[]; repository:string; base_sha:string; grant_revision:string; paths:string[]; tools:string[] }
+export interface TeamCodeStep extends TeamCodeScope {kind:'develop'|'merge'|'verify'|'staging'|'production'}
 export interface TeamSessionAgentBinding {
   code_workspaces?:TeamCodeScope[]
   id: string

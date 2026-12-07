@@ -1,3 +1,6 @@
+import { TeamStepScheduler } from '../team/step-scheduler.js'
+import { StepWakeupRepository } from '../team/step-wakeup-repository.js'
+import { TeamPlanExecutionService } from '../team/plan-execution-service.js'
 import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { beforeAll,afterAll,describe,test,expect,vi } from 'vitest'
@@ -30,6 +33,19 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && process.env.TEST
     const session=await create('first')
     return {owner,member,offer,session,sessions,configs,create,daemon,capability}
   }
+  test('a Team outside the local pilot cannot read binding options or send a read-only question', async () => {
+    const f = await fixture()
+    vi.stubEnv('TEAM_AGENT_CONFIG_TEAMS', 'another-team')
+    vi.stubEnv('TEAM_DISCUSSIONS_V2', 'on')
+    try {
+      const denied = {code:'team_feature_disabled'}
+      await expect(f.configs.capabilities(f.session.id,f.offer,f.owner)).rejects.toMatchObject(denied)
+      await expect(f.configs.offerCapabilities(f.session.team_id,f.offer,f.owner)).rejects.toMatchObject(denied)
+      await expect(f.sessions.appendMessage({sessionId:f.session.id,actorUserId:f.owner,requestId:randomUUID(),
+        content:'Question',targetMode:'readonly_offer',targetOfferIds:[f.offer],referenceEventId:null,
+        contextVersion:f.session.current_context_version})).rejects.toMatchObject(denied)
+    } finally { vi.unstubAllEnvs() }
+  })
   test('requires review of new replies to frozen discussion before group dispatch', async () => {
     const f = await fixture()
     const queued: string[] = []
@@ -115,6 +131,68 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && process.env.TEST
         requested_config:{permission_profile:'read_only'},binding_id:f.session.agent_bindings[0].id})
       expect((await f.sessions.getSession(f.session.id,f.member)).agent_bindings[0]).toMatchObject({read_only_question:true,
         config:{requested_config:{permission_profile:'request_approval'}}})
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  test('two read-only participants review each other and only the selected implementation Agent gets the frozen plan', async () => {
+    vi.stubEnv('TEAM_DISCUSSIONS_V2', 'on')
+    try {
+      const f = await fixture(), daemon = 'second-' + randomUUID(), offer = 'second-' + randomUUID()
+      const sessions = new TeamSessionService(pool, {}, undefined, undefined, () => true, undefined, () => true)
+      const scope = {repository:'team/project', base_sha:'a'.repeat(40), grant_revision:'b'.repeat(64), paths:['web'], tools:['git']}
+      await pool.query(`UPDATE daemons SET collaboration_capabilities=collaboration_capabilities || '["team_task_delivery_v1","team_task_steps_v1"]' WHERE daemon_id=$1`,[f.daemon])
+      await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities)
+        SELECT $2,$2,status,user_id,agents,collaboration_capabilities FROM daemons WHERE daemon_id=$1`,[f.daemon,daemon])
+      await pool.query(`UPDATE daemons SET agents=jsonb_set(agents,'{0,team_config,code_workspaces}',$2::jsonb) WHERE daemon_id=$1`,
+        [daemon,JSON.stringify([{...scope,offer_id:offer,team_id:(await sessions.getSession(f.session.id,f.owner)).team_id}])])
+      await pool.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider)
+        SELECT $2,team_id,owner_user_id,$3,provider FROM team_agent_offers WHERE offer_id=$1`,[f.offer,offer,daemon])
+      await sessions.changeBinding({sessionId:f.session.id,actorUserId:f.owner,offerId:offer,active:true,expectedRevision:f.session.revision,requestId:'second-agent'})
+      const message = {sessionId:f.session.id,actorUserId:f.member,requestId:'round-one',content:'Design a team feature',targetMode:'readonly_offer' as const,targetOfferIds:[f.offer,offer],referenceEventId:null,contextVersion:0}
+      const first = await sessions.appendMessage(message)
+      expect(first.call_ids).toHaveLength(2)
+      await expect(sessions.appendMessage({...message,requestId:'early-review',referenceEventId:first.event.id})).rejects.toMatchObject({code:'invalid_state'})
+      expect(await sessions.appendMessage(message)).toEqual(first)
+      const dispatcher = new TeamDispatchRepository(pool, undefined, () => true)
+      const transportSeq = [1, 1]
+      const finish = async (call: string, index: number, text: string) => {
+        const machine = index ? daemon : f.daemon
+        const cmd = await dispatcher.claim(call)
+        expect(cmd?.authorization).toMatchObject({execution_mode:'discussion', requested_config:{permission_profile:'read_only'}})
+        const native = cmd!.nativeSessionId ?? 'native-' + randomUUID()
+        const seq = transportSeq[index]
+        transportSeq[index] += 2
+        if (cmd!.authorization.operation === 'create') expect(await dispatcher.bindNativeSession(call,machine,f.owner,native,cmd!.authorization.previous_native_session_id)).toBe(true)
+        const reply = await dispatcher.projectDaemonEvent(machine,f.owner,{type:'agent_text',session_id:native,seq,text})
+        await dispatcher.projectDaemonEvent(machine,f.owner,{type:'turn_status',session_id:native,seq:seq+1,turn_status:'completed'})
+        return reply!.event
+      }
+      await Promise.all(first.call_ids.map((call,index) => finish(call,index,index?'Propose option B':'Propose option A')))
+      const review = await sessions.appendMessage({...message,requestId:'round-two',content:'Compare both proposals',referenceEventId:first.event.id})
+      for (const call of review.call_ids) {
+        const ctx = await new TeamContextDeliveryService(pool).prepare(call)
+        expect(ctx.stable_text).toContain(f.offer + ': Propose option A')
+        expect(ctx.stable_text).toContain(offer + ': Propose option B')
+      }
+      const replies = await Promise.all(review.call_ids.map((call,index) => finish(call,index,'Agree on option B')))
+      const group = sessions.assignments
+      const draft = await group.mutate(f.session.id,f.owner,'open','',{request_id:'open',source_event_id:first.event.id})
+      const item = {item_id:'implement',offer_id:offer,instruction:'Implement in the granted project',acceptance:'Unit tests pass',reviewer_user_id:f.member,
+        code:{...scope,kind:'develop'},required_checks:[],depends_on:[]}
+      const saved = await group.mutate(f.session.id,f.owner,'edit',draft.assignment_id,{request_id:'edit',expected_revision:1,mode:'plan',proposal:'Adopt option B',context_version:0,
+        reference_event_ids:replies.map(reply=>reply.id),reviewed_through_seq:draft.discussion_updates.at(-1)?.event_seq,items:[item]})
+      const confirmed = await group.mutate(f.session.id,f.owner,'confirm',draft.assignment_id,{request_id:'confirm',expected_revision:saved.revision})
+      const task = confirmed.items[0].task_id
+      const controls = new TeamPlanExecutionService(pool,()=>true)
+      await controls.control(task,f.owner,{request_id:'activate',action:'activate',expected_revision:0,plan_revision:1,invocation_limit:1})
+      const lease = await new StepWakeupRepository(pool).claim([(await sessions.getSession(f.session.id,f.owner)).team_id])
+      const reserved = await new TeamStepScheduler(pool,()=>true).process(lease!)
+      const execution = await dispatcher.claim(reserved.call_id!)
+      expect(execution?.authorization).toMatchObject({offer_id:offer,delivery:{code:{repository:scope.repository,kind:'develop'}}})
+      const ctx = await new TeamContextDeliveryService(pool).prepare(reserved.call_id!)
+      expect(ctx.stable_text).toContain('Adopt option B')
+      for (const reply of replies) expect(ctx.stable_text).toContain(reply.id)
+      expect((await pool.query('SELECT offer_id FROM collaboration_calls WHERE task_id=$1',[task])).rows).toEqual([{offer_id:offer}])
     } finally { vi.unstubAllEnvs() }
   })
 

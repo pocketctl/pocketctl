@@ -2008,6 +2008,8 @@
   "workspace.mention_readonly": "只读提问",
   "workspace.mention_all_agents": "所有可用 Agent",
   "workspace.materials": "材料",
+  "workspace.peer_review": "请这些 Agent 互评",
+  "workspace.peer_prompt": "请阅读彼此的意见，说明共识、分歧和建议实施的方案。",
   "workspace.discussion_only_hint": "仅记录讨论，不触发 Agent 调用。",
   "workspace.agent_context_hint": "仅将本轮相关 Context 和引用发送给选中的 Agent",
   "workspace.copy_failed": "复制失败",

@@ -59,8 +59,9 @@ type TeamCodeScope struct {
 }
 type TeamCodeGrant struct {
 	TeamCodeScope
-	TeamID  string `json:"team_id"`
-	OfferID string `json:"offer_id"`
+	DeployEnvironments []string `json:"deploy_environments,omitempty"`
+	TeamID             string   `json:"team_id"`
+	OfferID            string   `json:"offer_id"`
 }
 type TeamCodeDependency struct {
 	StepID       string `json:"step_id"`

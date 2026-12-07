@@ -1,4 +1,9 @@
 {
+  "指定一个 Agent 实施定稿": "Assign one Agent to implement the agreed plan",
+  "请选择实施 Agent 的授权仓库": "Select an authorized repository for the implementing Agent",
+  "部署测试并验收": "Deploy to staging and test",
+  "发布已测试产物到生产": "Release tested artifacts to production",
+  "实际部署的产物": "Deployed artifacts",
   "代码工作区": "Code workspace",
   "仓库与起点": "Repository and base commit",
   "授权版本": "Grant revision",

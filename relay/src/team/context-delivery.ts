@@ -95,6 +95,8 @@ export class TeamContextDeliveryService {
     const call = (await this.pool.query(
       `SELECT call.call_id, call.binding_id, call.native_session_id, call.binding_revision, call.code_workspace, call.context_version, call.context_snapshot_hash,
               call.history_through_event_seq, call.team_session_id, call.run_id,
+              CASE WHEN prompt.target_mode='readonly_offer' AND parent.target_mode='readonly_offer'
+                AND jsonb_array_length(parent.target_offer_ids)>1 THEN parent.event_id END AS peer_question,
               context.goal, context.consensus, context.open_questions, context.context_references, context.content_hash,
               spec.task_id AS delivery_task_id,spec.revision AS delivery_spec_revision,spec.goal AS delivery_goal,
               spec.acceptance AS delivery_acceptance,spec.required_checks,spec.primary_offer_id,spec.reviewer_user_id,
@@ -102,6 +104,8 @@ export class TeamContextDeliveryService {
               draft.references_snapshot,draft.confirmed_by,draft.context_version AS assignment_context_version,draft.context_hash AS assignment_context_hash,
               attempt.attempt_id AS step_attempt_id,attempt.input_hash AS step_input_hash
        FROM collaboration_calls call
+       LEFT JOIN collaboration_events prompt ON prompt.event_id=call.event_id
+       LEFT JOIN collaboration_events parent ON parent.event_id=prompt.reference_event_id AND parent.team_session_id=call.team_session_id
        LEFT JOIN collaboration_context_versions context
          ON context.team_session_id = call.team_session_id AND context.version = call.context_version
        LEFT JOIN team_call_delivery_specs frozen ON frozen.call_id=call.call_id
@@ -148,7 +152,25 @@ export class TeamContextDeliveryService {
         limits: {files: 16, bytes_per_file: 2097152},
       },
     })}\n` : ''
-    const deliveryBytes = Buffer.byteLength(deliveryText, 'utf8')
+    // Explicitly quoting a discussion round gives each reader the same attributed
+    // peer excerpts, even if its native thread already covered some earlier events.
+    let peerText = ''
+    if (call.peer_question) {
+      const peers = (await this.pool.query(`SELECT c.offer_id,
+        left(string_agg(chunk.content,'' ORDER BY chunk.event_seq),2048) AS answer
+        FROM collaboration_calls c CROSS JOIN LATERAL (
+          SELECT left(e.content,2048) AS content,e.event_seq FROM collaboration_events e
+          WHERE e.team_session_id=c.team_session_id AND e.call_id=c.call_id AND e.kind='agent_message'
+            AND e.event_seq <= $3 ORDER BY e.event_seq LIMIT 32
+        ) chunk WHERE c.event_id=$1 AND c.team_session_id=$2 AND c.execution_mode='discussion'
+        GROUP BY c.offer_id ORDER BY c.offer_id`, [call.peer_question,call.team_session_id,Number(call.history_through_event_seq)])).rows
+      if (peers.length) {
+        const perAgent = Math.min(4096, Math.floor(this.budgetBytes / (2 * peers.length)))
+        peerText = '[Referenced discussion — excerpts of Agent responses]\n'
+          + peers.map(row => row.offer_id + ': ' + truncateUtf8(row.answer, perAgent)).join('\n') + '\n'
+      }
+    }
+    const deliveryBytes = Buffer.byteLength(deliveryText + peerText, 'utf8')
     const stepSuffix=call.step_attempt_id ? `\nstep-inputs:${call.step_input_hash}` : ''
     const stepBytes=Buffer.byteLength(stepSuffix,'utf8')
     if (deliveryText && deliveryBytes+stepBytes > this.budgetBytes - 256) throw new TeamContextBudgetError()
@@ -161,7 +183,7 @@ export class TeamContextDeliveryService {
       history: history.rows.slice(0,100),
     }, this.budgetBytes - deliveryBytes - stepBytes,coverage)
     if(history.rows.length>100)coverage.omitted.push(Number(history.rows[100].event_seq))
-    const stableText = deliveryText + built.stableText, truncated = built.truncated || history.rows.length>100
+    const stableText = deliveryText + peerText + built.stableText, truncated = built.truncated || history.rows.length>100
     const payload=stableText+(memoryContext ? `\n${memorySelectionText(memoryContext)}` : '')+stepSuffix
     const contentHash = String(call.content_hash ?? hash(JSON.stringify({ goal: '', consensus: [], open_questions: [], references: [] })))
     const delivery: CollaborationContextDelivery = {

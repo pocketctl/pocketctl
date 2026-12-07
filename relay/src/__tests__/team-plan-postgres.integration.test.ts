@@ -675,28 +675,60 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     expect(await visible()).toEqual({...prepared,result_unknown:true})
   })
 
-  test('code submissions carry real Git bytes and final acceptance follows the latest trusted check for that submission',async()=>{
+  test.each(['merge','same-host release','cross-host release'])('real Git bytes and trusted evidence across %s',async(flow)=>{
+    const release = flow !== 'merge'
     const repo=mkdtempSync(join(tmpdir(),'pocketctl-plan-code-'))
     try {
       const git=(...args:string[])=>execFileSync('git',['-c','core.hooksPath=/dev/null','-c','user.name=Test','-c','user.email=test@localhost','-c','commit.gpgSign=false','-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'}})
       git('init','--quiet','--template=');writeFileSync(join(repo,'README'),'base');git('add','README');git('commit','-qm','base')
       const base=git('rev-parse','HEAD').toString().trim()
       const step={repository:'fixture/repository',base_sha:base,grant_revision:'f'.repeat(64),paths:['web'],tools:['git'],kind:'develop' as const}
-      const f=await schedulerFixture(plan=>{plan.steps[0].code=step;plan.steps[1].code=step;plan.steps[2].code={...step,kind:'merge'}},undefined,6,async f=>{
-        await pool.query('UPDATE daemons SET agents=$2::jsonb WHERE daemon_id=$1',[f.daemon,JSON.stringify([{type:'codex',manageable:true,team_config:{code_workspaces:[{...step,team_id:f.teamId,offer_id:f.offer}]}}])])
+      const stages = release ? ['develop','staging','production'] as const : ['develop','dependent','merge'] as const
+      const hosts: {daemon:string; offer:string}[] = []
+      const pinned = 'registry.example/team/web@sha256:' + '1'.repeat(64)
+      const f=await schedulerFixture(plan=>{
+        stages.forEach((stage,i)=>{
+          plan.steps[i].code = {...step, kind:stage === 'dependent' ? 'develop' : stage}
+          plan.steps[i].review_policy.primary_offer_id = hosts[i].offer
+          if (stage === 'staging' || stage === 'production') plan.steps[i].review_policy.required_checks = ['deploy.' + stage]
+        })
+      },undefined,6,async f=>{
+        const sessions = new TeamSessionService(pool)
+        for (let i=0;i<3;i++) {
+          let daemon = f.daemon, offer = f.offer
+          if (flow === 'cross-host release' && i > 0) {
+            daemon = 'host-' + randomUUID(); offer = 'offer-' + randomUUID()
+            await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities)
+              SELECT $2,$2,status,user_id,agents,collaboration_capabilities FROM daemons WHERE daemon_id=$1`,[f.daemon,daemon])
+            await pool.query("INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')",[offer,f.teamId,f.users[0],daemon])
+            const session = await sessions.getSession(f.session.id,f.users[0])
+            await sessions.changeBinding({sessionId:f.session.id,actorUserId:f.users[0],offerId:offer,active:true,expectedRevision:session.revision,requestId:randomUUID()})
+          }
+          hosts.push({daemon,offer})
+          const grant={...step,team_id:f.teamId,offer_id:offer,deploy_environments:['staging','production']}
+          await pool.query('UPDATE daemons SET agents=$2::jsonb WHERE daemon_id=$1',[daemon,JSON.stringify([{type:'codex',manageable:true,team_config:{code_workspaces:[grant]}}])])
+        }
       })
       let firstInput: {step_id:string;attempt_id:string;submission_id:string;code_revision:string} | undefined
-      for(const kind of ['develop','dependent','merge']){
-        writeFileSync(join(repo,'web'),kind);git('add','web');git('commit','-qm',kind)
+      for(const [index,kind] of stages.entries()){
+        const check = kind === 'staging' || kind === 'production' ? 'deploy.'+kind : 'unit'
+        const host = hosts[index]
+        if (!release || index === 0) {
+        writeFileSync(join(repo,'web'),kind);git('add','web');git('commit','-qm',kind) }
         const head=git('rev-parse','HEAD').toString().trim(),bundle=git('bundle','create','-','HEAD','^'+base)
         const reserved=await f.next(),dispatcher=new TeamDispatchRepository(pool,undefined,()=>true)
         const claim=await dispatcher.claim(reserved.call_id!)
         expect(claim?.authorization.delivery?.code?.kind).toBe(kind === 'dependent' ? 'develop' : kind)
+        if (kind === 'production') {
+          const frozen = await new TeamStepInputService(pool).getManifest(reserved.call_id!,host.daemon,f.users[0])
+          expect(frozen.inputs[0].deployment_artifacts).toEqual([pinned])
+          expect(claim?.content).toContain(pinned)
+        }
         if (kind === 'merge') {
-          const frozen = await new TeamStepInputService(pool).getManifest(reserved.call_id!,f.daemon,f.users[0])
+          const frozen = await new TeamStepInputService(pool).getManifest(reserved.call_id!,host.daemon,f.users[0])
           expect(frozen.inputs[0].code_input_heads).toEqual([firstInput!.code_revision])
         }
-        await dispatcher.bindNativeSession(reserved.call_id!,f.daemon,f.users[0],'test-native-'+randomUUID())
+        await dispatcher.bindNativeSession(reserved.call_id!,host.daemon,f.users[0],'test-native-'+randomUUID())
         await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=NOW() WHERE call_id=$1",[reserved.call_id])
         const spec=claim!.authorization.delivery!.spec_revision,service=new TeamDeliveryService(pool,{writesEnabledForTeam:()=>true,stepWritesEnabledForTeam:()=>true}).forAttempt(reserved.attempt_id!)
         const metadata = {scope:claim!.authorization.delivery!.code,repository:step.repository,base_sha:base,head_sha:head,source_call_id:reserved.call_id,attempt_id:reserved.attempt_id,bundle_sha256:artifactDigest(bundle),bundle_bytes:bundle.length}
@@ -705,7 +737,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
           const files=[{id:'team-code-bundle',data:bundle,name:'code.bundle',mime_type:'application/x-git-bundle'},{id:'team-code-manifest',data:manifest,name:'code.json',mime_type:'application/json'}]
           const prepared=await service.prepare(f.task,f.users[0],{request_id:randomUUID(),expected_revision:1,spec_revision:spec,source_call_id:reserved.call_id!,summary:kind,code_revision:head,publish_scope:'team',contribution_ids:[],
             artifacts:files.map(file=>({id:file.id,name:file.name,mime_type:file.mime_type,byte_size:file.data.length,sha256:artifactDigest(file.data),required:true})),
-            evidence:[{check_id:'unit',result:'passed',source_kind:'agent_claim',artifact_id:'team-code-manifest',code_revision:head}]})
+            evidence:[{check_id:check,result:'passed',source_kind:'agent_claim',artifact_id:'team-code-manifest',code_revision:head}]})
           for(const file of files)await service.uploadArtifact(f.task,f.users[0],prepared.submission_id,file.id,file.data)
           return {prepared,manifest}
         }
@@ -717,13 +749,20 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
         }
         const {prepared,manifest} = await stage(kind === 'dependent' ? {prepared_sha: firstInput!.code_revision, code_inputs:[firstInput]} : {})
         await service.publish(f.task,f.users[0],prepared.submission_id,{request_id:'publish-'+kind,expected_revision:1})
-        const accept=async()=>{const delivery=await service.getDelivery(f.task,f.users[1]);return service.decide(f.task,f.users[1],{request_id:randomUUID(),expected_revision:delivery.revision,spec_revision:spec,submission_id:prepared.submission_id,decision:'accepted',verified_checks:['unit'],reason:''})}
-        if(kind==='merge'){
+        const accept=async()=>{const delivery=await service.getDelivery(f.task,f.users[1]);return service.decide(f.task,f.users[1],{request_id:randomUUID(),expected_revision:delivery.revision,spec_revision:spec,submission_id:prepared.submission_id,decision:'accepted',verified_checks:[check],reason:''})}
+        if(kind==='merge' || kind==='staging' || kind==='production'){
           await expect(accept()).rejects.toMatchObject({code:'evidence_required'})
           const token='test-git-connector-token-0123456789012'
-          const connector={id:randomUUID(),team_id:f.teamId,principal_user_id:f.users[0],kind:'ci' as const,repository:step.repository,checks:['unit'],token_sha256:artifactDigest(Buffer.from(token))}
+          const connector={id:randomUUID(),team_id:f.teamId,principal_user_id:f.users[0],kind:'ci' as const,repository:step.repository,checks:[check],token_sha256:artifactDigest(Buffer.from(token))}
           const evidence=new TeamEvidenceService(pool,[connector],()=>true)
-          const report=(sha:string,result:'passed'|'failed')=>evidence.receive(f.task,connector.id,'Evidence '+token,{submission_id:prepared.submission_id,spec_revision:spec,repository:step.repository,code_revision:sha,run_id:randomUUID(),check_id:'unit',result,report_base64:manifest.toString('base64'),report_sha256:artifactDigest(manifest),publish_scope:'team',expires_at:new Date(Date.now()+60000).toISOString()})
+          const report=(sha:string,result:'passed'|'failed',artifact=pinned)=>{
+            const bytes = release ? Buffer.from(JSON.stringify({environment:kind,artifacts:[artifact],tests:[{name:'smoke',result:'passed'}]})) : manifest
+            return evidence.receive(f.task,connector.id,'Evidence '+token,{submission_id:prepared.submission_id,spec_revision:spec,repository:step.repository,code_revision:sha,run_id:randomUUID(),check_id:check,result,report_base64:bytes.toString('base64'),report_sha256:artifactDigest(bytes),publish_scope:'team',expires_at:new Date(Date.now()+60000).toISOString()})
+          }
+          if (kind === 'production') {
+            await expect(report(head,'passed',pinned.replace('1'.repeat(64),'2'.repeat(64)))).rejects.toMatchObject({code:'evidence_required'})
+            await expect(report(head,'passed','registry.example/team/web:latest')).rejects.toMatchObject({code:'evidence_required'})
+          }
           await expect(report(base,'passed')).rejects.toThrow()
           await report(head,'passed');await report(head,'failed')
           await expect(accept()).rejects.toMatchObject({code:'evidence_required'})

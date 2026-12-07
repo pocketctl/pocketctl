@@ -102,6 +102,7 @@
       <div class="post-options">
         <button class="action-item" v-if="session?.group_assignments && messageActions.kind==='member_message'" @click="groupSource=messageActions;messageActions=null">方案与分工</button>
         <button class="action-item" v-if="messageActions.kind==='agent_message' && !readOnlyReason" @click="openTaskDraft(messageActions);messageActions=null">{{ t('workspace.draft_task') }}</button>
+        <button class="action-item" v-if="messageActions.target_mode==='readonly_offer' && messageActions.target_offer_ids.length>1 && !readOnlyReason" :disabled="!!draft || sending" @click="draftPeerReview(messageActions)">{{ t('workspace.peer_review') }}</button>
         <button class="action-item" @click="referenceEvent=messageActions;messageActions=null">{{ t('workspace.references') }}</button>
       </div>
     </TeamOverlay>
@@ -251,7 +252,7 @@ const targetUnavailableReason = computed(() => {
   if (target.value.mode === 'discussion') return ''
   const callable = session.value?.agent_bindings.filter(binding => binding.state === 'active' && binding.availability === 'online') ?? []
   if (!callable.length) return t('workspace.no_callable_agents')
-  if (target.value.mode === 'readonly_offer' && !callable.some(b => b.offer_id === target.value.offerIDs[0] && b.read_only_question)) return t('workspace.readonly_unavailable')
+  if (target.value.mode === 'readonly_offer' && target.value.offerIDs.some(id => !callable.some(b => b.offer_id === id && b.read_only_question))) return t('workspace.readonly_unavailable')
   if (target.value.mode === 'offers' && (!target.value.offerIDs.length || target.value.offerIDs.some(id => !callable.some(binding => binding.offer_id === id)))) return t('workspace.choose_callable_agent')
   return ''
 })
@@ -332,6 +333,21 @@ async function togglePaused(): Promise<void> {
   if (!session.value || !isCreator.value || !['active', 'paused'].includes(session.value.state)) return
   try { session.value = await updateTeamSession(session.value, { state: session.value.state === 'paused' ? 'active' : 'paused' }) }
   catch (failure) { error.value = failure instanceof Error ? failure.message : t('workspace.state_update_failed') }
+}
+function draftPeerReview(event: TeamEvent) {
+  if (draft.value || !session.value) return
+  const selected: TeamMention[] = []
+  let text = ''
+  for (const id of event.target_offer_ids) {
+    const b = session.value.agent_bindings.find(binding => binding.offer_id === id)
+    const token = '@' + t('workspace.mention_readonly') + ' · ' + (b ? [teamProviderLabel(b.provider), members.value.find(m => m.user_id === b.owner_user_id)?.display_label, b.daemon_id].filter(Boolean).join(' · ') : id)
+    selected.push({id, kind: 'question', token, start: text.length})
+    text += token + ' '
+  }
+  draft.value = text + t('workspace.peer_prompt')
+  mentions.value = selected
+  referenceEvent.value = event
+  messageActions.value = null
 }
 async function send(): Promise<void> {
   if (targetUnavailableReason.value) return

@@ -58,7 +58,14 @@ export function validateTaskPlan(value: unknown): string[] {
   for (const step of steps.values()) for (const dependency of step.depends_on) {
     if (step.code && step.code.kind !== 'develop') {
       const parent=steps.get(dependency)?.code
-      if(!parent || parent.repository!==step.code.repository || parent.base_sha!==step.code.base_sha || (step.code.kind==='verify' && (step.depends_on.length!==1 || parent.kind!=='merge'))) invalid('integration requires compatible code inputs from the same baseline')
+      if (!parent || parent.repository !== step.code.repository || parent.base_sha !== step.code.base_sha) invalid('integration requires code inputs from the same repository and baseline')
+      const kind = step.code.kind
+      if (kind === 'verify' && (step.depends_on.length !== 1 || parent.kind !== 'merge')) invalid('verification requires one merge input')
+      if (kind === 'staging' || kind === 'production') {
+        const compatible = kind === 'production' ? parent.kind === 'staging' : ['develop', 'merge'].includes(parent.kind)
+        if (!compatible || step.depends_on.length !== 1) invalid(kind === 'production' ? '生产发布必须依赖一个测试部署步骤' : '测试部署必须依赖一个开发或合并步骤')
+        if (!step.review_policy.required_checks.includes('deploy.' + kind)) invalid('部署步骤缺少必需检查 deploy.' + kind)
+      }
     }
     if (!steps.has(dependency) || dependency === step.step_id) invalid('dependency must refer to another step in this task plan')
   }

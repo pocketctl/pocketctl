@@ -46,7 +46,7 @@ const options=computed(()=>{
   for(const b of online){
     if(target.value.mode==='discussion' || target.value.mode==='offers')
       roster.push({kind:'agent',key:'a'+b.offer_id,id:b.offer_id,name:identity(b),detail:t('workspace.mention_execute'),provider:b.provider})
-    if(b.read_only_question && (target.value.mode==='discussion' || (target.value.mode==='readonly_offer' && target.value.offerIDs.includes(b.offer_id))))
+    if(b.read_only_question && (target.value.mode==='discussion' || (target.value.mode==='readonly_offer' && (target.value.offerIDs.length < 16 || target.value.offerIDs.includes(b.offer_id)))))
       roster.push({kind:'question',key:'q'+b.offer_id,id:b.offer_id,name:identity(b),detail:t('workspace.mention_readonly'),provider:b.provider})
   }
   if(online.length && (target.value.mode==='discussion' || target.value.mode==='all')) roster.push({kind:'all',key:'all',id:'all',name:t('workspace.mention_all_agents'),detail:t('workspace.mention_execute')})

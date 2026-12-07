@@ -41,8 +41,13 @@ export function configCapabilities(agents: any, provider: string, capabilities: 
   return result
 }
 
-export function readOnlyQuestionsEnabled(): boolean {
-  return process.env.TEAM_AGENT_CONFIG_V2 === 'on' && process.env.TEAM_DISCUSSIONS_V2 === 'on'
+function configTeamAllowed(team: string): boolean {
+  const teams = process.env.TEAM_AGENT_CONFIG_TEAMS
+  return teams === undefined || teams.split(',').some(id => id.trim() === team)
+}
+
+export function readOnlyQuestionsEnabled(team: string): boolean {
+  return configTeamAllowed(team) && process.env.TEAM_AGENT_CONFIG_V2 === 'on' && process.env.TEAM_DISCUSSIONS_V2 === 'on'
 }
 
 export function supportsReadOnlyQuestion(binding: {agents: unknown; provider: string; collaboration_capabilities: unknown}): boolean {
@@ -60,7 +65,7 @@ export class TeamAgentConfigService {
   constructor(private readonly pool: pg.Pool) {}
   private async binding(db: DB, sessionId: string, offerId: string, actor: number, lock = false) {
     await requireTeamAccess(db,actor,lock)
-    const row = (await db.query(`SELECT b.*, o.provider,o.config_policy,o.config_policy_revision,o.state AS offer_state,o.owner_user_id AS offer_owner,
+    const row = (await db.query(`SELECT b.*, s.team_id, o.provider,o.config_policy,o.config_policy_revision,o.state AS offer_state,o.owner_user_id AS offer_owner,
       d.agents,d.collaboration_capabilities,d.status AS daemon_status,m.role,s.state AS session_state
       FROM collaboration_session_agent_bindings b
       JOIN collaboration_sessions s ON s.team_session_id=b.team_session_id
@@ -87,15 +92,18 @@ export class TeamAgentConfigService {
       JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id
       WHERE o.team_id=$1 AND o.offer_id=$2 AND o.state='active'`,[teamId,offerId,actor])).rows[0]
     if (!row) throw new TeamRepositoryError('team_not_found','Agent offer not found')
+    if (!configTeamAllowed(teamId)) throw new TeamRepositoryError('team_feature_disabled','Agent configuration disabled for this Team')
     if (row.status !== 'online') throw new TeamRepositoryError('agent_unavailable','Agent is offline')
     return {...configCapabilities(row.agents,row.provider,row.collaboration_capabilities,row.config_policy),policy_revision:Number(row.config_policy_revision)}
   }
   async capabilities(sessionId: string, offerId: string, actor: number) {
     const row = await this.binding(this.pool,sessionId,offerId,actor)
+    if (!configTeamAllowed(row.team_id)) throw new TeamRepositoryError('team_feature_disabled','Agent configuration disabled for this Team')
     if (row.daemon_status !== 'online' || row.offer_state !== 'active') throw new TeamRepositoryError('agent_unavailable','Agent is offline')
     return {...configCapabilities(row.agents,row.provider,row.collaboration_capabilities,row.config_policy),policy_revision:Number(row.config_policy_revision)}
   }
   async updatePolicy(input:{teamId:string;offerId:string;actorUserId:number;requestId:string;expectedRevision:number;fields:string[]}) {
+    if (!configTeamAllowed(input.teamId)) throw new TeamRepositoryError('team_feature_disabled','Agent configuration disabled for this Team')
     if(!input.fields.every(f=>['model','reasoning_effort'].includes(f))||new Set(input.fields).size!==input.fields.length)throw new TeamRepositoryError('invalid_state','only model and effort can be delegated')
     const fields=[...input.fields].sort(),operation=`team.config-policy:${input.offerId}`,hash=createHash('sha256').update(JSON.stringify({fields,revision:input.expectedRevision})).digest('hex')
     const client=await this.pool.connect()
@@ -119,7 +127,7 @@ export class TeamAgentConfigService {
   }
   async initialize(db: DB, sessionId: string, offerId: string, actor: number, config?: {mode:'default'|'custom';override?:Partial<TeamRuntimeConfig>;capability_revision?:string}) {
     const row = await this.binding(db,sessionId,offerId,actor,true)
-    if(process.env.TEAM_AGENT_CONFIG_V2!=='on'){if(config?.mode==='custom')throw new TeamRepositoryError('team_feature_disabled','Team Agent configuration is disabled');return}
+    if(process.env.TEAM_AGENT_CONFIG_V2!=='on' || !configTeamAllowed(row.team_id)){if(config?.mode==='custom')throw new TeamRepositoryError('team_feature_disabled','Team Agent configuration is disabled');return}
     if (!supportsConfig(row)) {if(config?.mode==='custom'||Object.keys(config?.override??{}).length)throw new TeamRepositoryError('capability_not_supported','provider does not support isolated Team configuration');return}
     const cap = configCapabilities(row.agents,row.provider,row.collaboration_capabilities,row.config_policy)
     if (config?.capability_revision && config.capability_revision !== cap.revision) throw new TeamRepositoryError('revision_conflict','capability revision changed')
@@ -133,7 +141,7 @@ export class TeamAgentConfigService {
   async freeze(db:DB,sessionId:string,offerId:string,actor:number,mode?:import('./types.js').TeamRunMode) {
     let row=await this.binding(db,sessionId,offerId,actor,true)
     if (!supportsProviderContext(row.provider,row.collaboration_capabilities)) throw new TeamRepositoryError('agent_unavailable','Agent cannot accept the required Team Context')
-    if(process.env.TEAM_AGENT_CONFIG_V2!=='on'){if(row.requested_config || mode === 'discussion' || mode === 'review')throw new TeamRepositoryError('team_feature_disabled','Team configuration is disabled');return null}
+    if(process.env.TEAM_AGENT_CONFIG_V2!=='on' || !configTeamAllowed(row.team_id)){if(row.requested_config || mode === 'discussion' || mode === 'review')throw new TeamRepositoryError('team_feature_disabled','Team configuration is disabled');return null}
     if (!row.requested_config && !supportsConfig(row)) {
       if (mode === 'discussion' || mode === 'review') throw new TeamRepositoryError('capability_not_supported','Agent cannot enforce read-only discussion')
       return null
@@ -166,6 +174,7 @@ export class TeamAgentConfigService {
       await client.query('BEGIN')
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',[`team:config:${input.actorUserId}:${input.sessionId}:${input.offerId}:${input.requestId}`])
       const row = await this.binding(client,input.sessionId,input.offerId,input.actorUserId,true)
+      if (!configTeamAllowed(row.team_id)) throw new TeamRepositoryError('team_feature_disabled','Agent configuration disabled for this Team')
       const operation = `team.config:${row.binding_id}`
       const payloadHash = createHash('sha256').update(JSON.stringify({mode:input.mode,override:Object.fromEntries(Object.entries(input.override).sort()),expected:input.expectedRevision,capability:input.capabilityRevision})).digest('hex')
       const prior = (await client.query(`SELECT * FROM collaboration_team_idempotency WHERE user_id=$1 AND operation=$2 AND request_id=$3`,[input.actorUserId,operation,input.requestId])).rows[0]

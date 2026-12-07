@@ -457,9 +457,20 @@ export class TeamSessionService {
       })
       if (prior) return { appended: prior, participantUserIds: [], replayed: true }
       if (input.targetMode === 'readonly_offer') {
-        if (!readOnlyQuestionsEnabled()) throw new TeamRepositoryError('team_feature_disabled', 'Read-only questions are disabled')
-        if (input.targetOfferIds.length !== 1) throw new TeamRepositoryError('invalid_state', 'Select exactly one Agent for a read-only question')
+        if (!readOnlyQuestionsEnabled(session.team_id)) throw new TeamRepositoryError('team_feature_disabled', 'Read-only questions are disabled')
+        if (!input.targetOfferIds.length || input.targetOfferIds.length > 16 || new Set(input.targetOfferIds).size !== input.targetOfferIds.length) throw new TeamRepositoryError('invalid_state', 'Select 1–16 distinct Agents for a read-only question')
         if (input.contextVersion !== Number(session.current_context_version)) throw new TeamRepositoryError('revision_conflict','Group context changed. Review the current version before sending.', Number(session.current_context_version))
+        if (input.referenceEventId && input.targetOfferIds.length > 1) {
+          const prior = (await client.query(`SELECT c.state, EXISTS(
+              SELECT 1 FROM collaboration_events answer WHERE answer.team_session_id=e.team_session_id
+                AND answer.call_id=c.call_id AND answer.kind='agent_message') AS answered
+            FROM collaboration_events e JOIN collaboration_calls c ON c.event_id=e.event_id
+            WHERE e.team_session_id=$1 AND e.event_id=$2 AND e.target_mode='readonly_offer'
+              AND e.target_offer_ids @> $3::jsonb AND e.target_offer_ids <@ $3::jsonb`,
+            [input.sessionId,input.referenceEventId,JSON.stringify(input.targetOfferIds)])).rows
+          if (prior.length && (prior.length !== input.targetOfferIds.length || prior.some(call => call.state !== 'completed' || !call.answered)))
+            throw new TeamRepositoryError('invalid_state','请等上一轮所有参与 Agent 回复完成后再发起互评')
+        }
       }
       const bindingRows = await client.query(
         `SELECT binding.offer_id, offer.*, daemon.hostname, daemon.status, daemon.agents,
@@ -710,7 +721,7 @@ export class TeamSessionService {
       agent_bindings: bindings.rows.map(binding => ({
         config: bindingConfigView(binding),
         code_workspaces: codeGrants(binding.agents,binding.provider,row.team_id,binding.offer_id),
-        ...(readOnlyQuestionsEnabled() ? {read_only_question: supportsReadOnlyQuestion(binding)} : {}),
+        ...(readOnlyQuestionsEnabled(row.team_id) ? {read_only_question: supportsReadOnlyQuestion(binding)} : {}),
         id: binding.binding_id,
         offer_id: binding.offer_id,
         owner_user_id: Number(binding.owner_user_id),

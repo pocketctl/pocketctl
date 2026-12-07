@@ -1,4 +1,5 @@
 import {requireCodeGrant} from './code-step.js'
+import { deploymentInstruction } from './deployment.js'
 import { frozenTaskRequirementsText } from './task-requirements-snapshot.js'
 import { TeamTaskBudgetRepository } from './budget-repository.js'
 import { requireTaskBudgetCapacity } from './budget-service.js'
@@ -179,7 +180,7 @@ export class TeamStepScheduler {
         requireBoundedStepInputs(inputs)
         const attemptId = randomUUID()
         const message = await this.sessions.appendMessage({ sessionId: identity.team_session_id, actorUserId: actor, requestId: `step-${attemptId}`,
-          content: `执行计划步骤：${step.title}\n\n任务目标：\n${step.instruction}\n\n交付与验收：\n${step.acceptance}\n\n这是一次新的步骤调用，交付文件必须写入本次调用指定目录。上游输入仅以本次冻结版本为准。可通过本次 inputs.json 的 task_context 读取任务上下文；旧格式缺少该字段时使用本调用冻结的规格。${retryContext}${frozenTaskRequirementsText(task)}`,
+          content: `执行计划步骤：${step.title}\n\n任务目标：\n${step.instruction}\n\n交付与验收：\n${step.acceptance}\n\n这是一次新的步骤调用，交付文件必须写入本次调用指定目录。上游输入仅以本次冻结版本为准。可通过本次 inputs.json 的 task_context 读取任务上下文；旧格式缺少该字段时使用本调用冻结的规格。${deploymentInstruction(step.code?.kind, inputs)}${retryContext}${frozenTaskRequirementsText(task)}`,
           targetMode: 'offers', targetOfferIds: [offer.offer_id], referenceEventId: null, contextVersion: Number(plan.context_version) }, client)
         if (message.call_ids.length !== 1) throw new Error('step requires exactly one Call')
         selected = { step, offer, inputs, attemptId, message }

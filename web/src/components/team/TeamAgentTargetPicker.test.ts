@@ -66,3 +66,17 @@ test('keeps repeated mentions inline and routes once per selected agent',async()
   await input.setValue(text.replace('@Codex · Lin2 · mac-2 ', ''))
   expect(teamMentionTarget(w.emitted<[TeamMention[]]>('update:modelValue')!.at(-1)![0]).offerIDs).toEqual(['o1'])
 })
+
+test('gathers two read-only choices without offering write execution in the second mention',async()=>{
+  const w=setup(),input=w.get('textarea')
+  await w.setProps({bindings:agents.map(b=>({...b,read_only_question:true}))})
+  let text=''
+  for (const n of [1,2]) {
+    await input.setValue(text+'@mac-'+n)
+    if (n===2) expect(w.find('[data-kind=agent]').exists()).toBe(false)
+    await w.get('[data-kind=question]').trigger('click')
+    text=w.emitted<[string]>('update:text')!.at(-1)![0]
+    await w.setProps({modelValue:w.emitted<[TeamMention[]]>('update:modelValue')!.at(-1)![0],text})
+  }
+  expect(teamMentionTarget(w.props('modelValue'))).toEqual({mode:'readonly_offer',offerIDs:['o1','o2']})
+})

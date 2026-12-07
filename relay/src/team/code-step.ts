@@ -3,11 +3,12 @@ export interface CodeStep {
   repository: string
   base_sha: string
   grant_revision: string
-  kind: 'develop' | 'merge' | 'verify'
+  kind: 'develop' | 'merge' | 'verify' | 'staging' | 'production'
   paths: string[]
   tools: string[]
 }
 export interface CodeGrant {
+  deploy_environments?: Array<'staging' | 'production'>
   team_id: string
   offer_id: string
   repository: string
@@ -43,7 +44,7 @@ export function validCodeStep(raw: unknown): raw is CodeStep {
     token.test(c.repository) &&
     sha.test(c.base_sha) &&
     /^[a-f0-9]{64}$/.test(c.grant_revision) &&
-    ['develop', 'merge', 'verify'].includes(c.kind) &&
+    ['develop', 'merge', 'verify', 'staging', 'production'].includes(c.kind) &&
     Array.isArray(c.paths) &&
     c.paths.length > 0 &&
     c.paths.length <= 32 &&
@@ -79,6 +80,7 @@ export function codeGrants(agents: unknown, provider: string, team: string, offe
       grant_revision: g.grant_revision,
       paths: g.paths,
       tools: g.tools,
+      ...(Array.isArray(g.deploy_environments) ? {deploy_environments: g.deploy_environments.filter((e: unknown) => e === 'staging' || e === 'production')} : {}),
     }))
 }
 export function requireCodeGrant(code: CodeStep, agents: unknown, provider: string, team: string, offer: string) {
@@ -88,6 +90,7 @@ export function requireCodeGrant(code: CodeStep, agents: unknown, provider: stri
         g.repository === code.repository &&
         g.base_sha === code.base_sha &&
         g.grant_revision === code.grant_revision &&
+        ((code.kind !== 'staging' && code.kind !== 'production') || g.deploy_environments?.includes(code.kind)) &&
         code.paths.every((p) => g.paths.some((root) => p === root || p.startsWith(root + '/'))) &&
         code.tools.every((t) => g.tools.includes(t)),
     )

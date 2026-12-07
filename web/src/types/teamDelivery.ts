@@ -16,7 +16,7 @@ export interface TaskSubmission {
 }
 export interface TrustedDeliveryEvidence {
  evidence_id:string;submission_id:string;connector_id:string;principal_user_id:number;connector_kind:'ci'|'review';repository:string;
- run_id:string;check_id:string;spec_revision:number|string;code_revision:string;result:'passed'|'failed'|'unverified';report_sha256:string;received_at:string
+ deployment_artifacts?:string[]|null;run_id:string;check_id:string;spec_revision:number|string;code_revision:string;result:'passed'|'failed'|'unverified';report_sha256:string;received_at:string
 }
 export interface TaskDelivery {
   attempt_id?:string;

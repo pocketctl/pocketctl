@@ -465,7 +465,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     const content=draft.value.trim()
     if(!content||!canSend.value||!user.value||(input.targetMode!=='discussion'&&!callableBindings.value.length))return false
     const question = input.targetMode === 'readonly_offer'
-    if (question && (input.targetOfferIDs?.length !== 1 || !callableBindings.value.some(b => b.offer_id === input.targetOfferIDs?.[0] && b.read_only_question))) return false
+    if (question && (!input.targetOfferIDs?.length || input.targetOfferIDs.length > 16 || input.targetOfferIDs.some(id => !callableBindings.value.some(b => b.offer_id === id && b.read_only_question)))) return false
     sending.value=true;error.value=''
     try{
       const request=crypto.randomUUID(),scope=accountScope.value

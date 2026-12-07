@@ -228,9 +228,9 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
     const referenceEventId = parsed.parsed.reference_event_id === undefined || parsed.parsed.reference_event_id === null ? null : typeof parsed.parsed.reference_event_id === 'string' ? parsed.parsed.reference_event_id : undefined
     if (!content || content.length > 64_000 || !['offers', 'all', 'discussion', 'readonly_offer'].includes(targetMode) || referenceEventId === undefined) return fail(reply, 400, 'invalid_request', 'message content or targets are invalid')
     const contextVersion = parsed.parsed.context_version
-    if (targetMode === 'readonly_offer' && (targetOfferIds.length !== 1 || !targetOfferIds[0]?.trim()
+    if (targetMode === 'readonly_offer' && (targetOfferIds.length < 1 || targetOfferIds.length > 16 || new Set(targetOfferIds).size !== targetOfferIds.length || targetOfferIds.some(id => !id.trim())
       || !Number.isSafeInteger(contextVersion) || Number(contextVersion) < 0)) {
-      return fail(reply, 400, 'invalid_request', 'Read-only questions require one Agent and the current Context version')
+      return fail(reply, 400, 'invalid_request', 'Read-only questions require 1–16 distinct Agents and the current Context version')
     }
     try {
       const result = await deps.service.appendMessage({ sessionId: param(request.params, 'sessionId'), actorUserId: identity.userId, requestId: parsed.requestId, content, targetMode, targetOfferIds, referenceEventId,
