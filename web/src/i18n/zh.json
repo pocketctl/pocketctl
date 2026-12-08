@@ -760,6 +760,7 @@
   "session.tool_timeout": "已超时（未收到结果）",
   "session.tool_result_unknown": "结果未确认",
   "session.opencode_reasoning": "思考过程",
+  "session.reasoning_group": "思考过程 · {{count}} 段",
   "session.opencode_reasoning_live": "思考中",
   "session.opencode_retry": "正在重试请求（第 {{n}} 次）",
   "session.opencode_compaction": "上下文已压缩",
