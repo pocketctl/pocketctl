@@ -151,6 +151,15 @@ func TestCodexAdoptionStrictOriginalThread(t *testing.T) {
 		setup      func(*adoptionTest)
 	}{
 		{"success", "managed", func(*adoptionTest) {}},
+		{"historical-daemon-exec", "managed", func(f *adoptionTest) {
+			f.writeMeta("codex_exec", "exec", "user", "")
+			f.sm.sessions[f.id] = &ProcessState{SessionID: f.id, Agent: adapter.AgentCodex, Source: "daemon", Status: protocol.StatusCompleted}
+		}},
+		{"team-binding", "unsupported_source", func(f *adoptionTest) {
+			if err := persistCollaborationNative(collaborationNativeBinding{Agent: adapter.AgentCodex, NativeSessionID: f.id}, f.cwd); err != nil {
+				f.t.Fatal(err)
+			}
+		}},
 		{"app-server-tui", "managed", func(f *adoptionTest) { f.writeMeta("codex-tui", "vscode", "user", "") }},
 		{"other-id", "unverified", func(f *adoptionTest) { f.resumeResult(uuid.NewString(), f.path, "on-request", "readOnly") }},
 		{"wrong-rollout", "unverified", func(f *adoptionTest) { f.resumeResult(f.id, f.path+".missing", "on-request", "readOnly") }},
@@ -211,6 +220,54 @@ func TestCodexAdoptionStrictOriginalThread(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCodexAdoptionExecWriterSurvivesWatcherAndIDRemap(t *testing.T) {
+	f := newAdoptionTest(t)
+	sm := f.sm
+	f.writeMeta("codex_exec", "exec", "user", "")
+	temporary := uuid.NewString()
+	done := make(chan struct{})
+	child := &ProcessState{SessionID: temporary, Agent: adapter.AgentCodex, Source: "daemon",
+		Cwd: f.cwd, Pid: 321, Status: protocol.StatusIdle, CodexExecDone: done}
+	sm.sessions[temporary] = child
+
+	// The rollout watcher learns the native ID before exec stdout declares it.
+	if !sm.RegisterTerminalSession(f.id, f.cwd, 789, "", protocol.StatusIdle, adapter.AgentCodex) {
+		t.Fatal("expected initial watcher discovery")
+	}
+	if _, _, moved := sm.remapSessionID(temporary, f.id); !moved || sm.sessions[f.id] != child {
+		t.Fatal("lost daemon exec owner while reconciling the watcher row")
+	}
+	if sm.RegisterTerminalSession(f.id, f.cwd, 789, "", protocol.StatusIdle, adapter.AgentCodex) || child.Pid != 321 || child.Source != "daemon" {
+		t.Fatal("later observation replaced the original exec writer")
+	}
+	check := func(want string) {
+		t.Helper()
+		r, err := sm.CodexAdoptionStatus(context.Background(), f.id, "")
+		if err != nil || r.Reason != want {
+			t.Fatalf("wanted %s: %+v %v", want, r, err)
+		}
+	}
+	check("active_writer")
+	if _, err := sm.reserveOwnedResume(f.id, func() {}); !errors.Is(err, errResumeBusy) {
+		t.Fatalf("legacy resume could start while the original exec still holds the thread: %v", err)
+	}
+	close(done)
+	check("eligible")
+
+	// A later legacy exec resume owns its slot even before it has a PID.
+	entry, err := sm.reserveOwnedResume(f.id, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("active_writer")
+	sm.finishOwnedResume(entry, nil)
+	op := f.start("adopt", 0)
+	awaitAdoption(t, sm, f.id, op.OperationID, "managed")
+	if _, err := sm.reserveOwnedResume(f.id, func() {}); !errors.Is(err, errResumeBusy) {
+		t.Fatalf("stale dispatch could start a legacy writer after adoption: %v", err)
 	}
 }
 

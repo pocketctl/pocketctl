@@ -380,6 +380,7 @@ func (sm *SessionManager) createCodexExecSession(ctx context.Context, sessionID,
 	}
 
 	now := time.Now()
+	writerDone := make(chan struct{})
 	ps := &ProcessState{
 		SessionID:      sessionID,
 		Cmd:            cmd,
@@ -396,6 +397,7 @@ func (sm *SessionManager) createCodexExecSession(ctx context.Context, sessionID,
 		WorktreePath:   worktreePath,
 		WorktreeBranch: worktreeBranch,
 		CodexPlanState: adapter.NewCodexPlanState(),
+		CodexExecDone:  writerDone,
 		CodexHomeID:    profile.ID,
 		CodexHomeLabel: profile.Label,
 	}
@@ -417,7 +419,10 @@ func (sm *SessionManager) createCodexExecSession(ctx context.Context, sessionID,
 	if config.Prompt != "" {
 		sm.emitInitialPrompt(sessionID, config.Agent, config.Prompt)
 	}
-	go sm.readOutput(ctx, cmd, stdout, adapter.NewCodexAdapterWithPlanState(ps.CodexPlanState), ps)
+	go func() {
+		defer close(writerDone)
+		sm.readOutput(ctx, cmd, stdout, adapter.NewCodexAdapterWithPlanState(ps.CodexPlanState), ps)
+	}()
 	return sessionID, nil
 }
 

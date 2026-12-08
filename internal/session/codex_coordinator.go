@@ -561,6 +561,13 @@ func (c *codexCoordinator) status() (codexRuntimeSnapshot, bool) {
 	return c.snapshotLocked(), true
 }
 
+func (c *codexCoordinator) usesNativeThreadSettings() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Team turns use the configuration bound to their collaboration receipt.
+	return !c.teamProject && c.runtimeCapabilities.ThreadSettings
+}
+
 func (c *codexCoordinator) backendClient() (codexRuntimeClient, uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1060,6 +1067,9 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 	if !c.admissionGenerationCurrent(projector.generation) || !c.admissionAllowed(id) {
 		return
 	}
+	if message.Method == "thread/settings/updated" && !c.usesNativeThreadSettings() {
+		return
+	}
 	if message.Method == "account/rateLimits/updated" || message.Method == "account/updated" {
 		c.invalidateQuota(message.Method == "account/updated")
 		return
@@ -1123,7 +1133,7 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 		}
 	}
 	c.publishProjectedAt(events, received)
-	if threadID := codexTurnStartedThreadID(message); threadID != "" {
+	if threadID := codexTurnStartedThreadID(message); threadID != "" && !c.usesNativeThreadSettings() {
 		c.refreshManagedThreadModelAsync(threadID)
 	}
 }
@@ -1145,7 +1155,7 @@ func codexTurnStartedThreadID(message codexapp.Inbound) string {
 
 // refreshManagedThreadModelAsync reads the current model from the same
 // thread/resume result already used for managed-session hydration. App-server
-// notifications do not expose a separate model-change frame, so turn start is
+// versions without thread/settings/updated use turn start as
 // the first authoritative point after a GUI selection takes effect.
 func (c *codexCoordinator) refreshManagedThreadModelAsync(threadID string) {
 	client, generation, ok := c.backendClient()
@@ -1580,6 +1590,9 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 		ps.ControlMode = protocol.ControlManaged
 		if resumed.Model != "" {
 			ps.Model = resumed.Model
+			if resumed.ReasoningEffort != nil {
+				ps.Effort = *resumed.ReasoningEffort
+			}
 		}
 		if ps.Cwd == "" && resumed.Cwd != "" {
 			ps.Cwd = resumed.Cwd
@@ -1589,7 +1602,11 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 	c.sm.mu.Unlock()
 	c.mu.Unlock()
 	if resumed.Model != "" {
-		c.sm.outputCh <- c.sm.codexSessionMetadata(protocol.DaemonEvent{Type: "session_meta", SessionID: threadID, Model: resumed.Model, Resync: true})
+		meta := protocol.DaemonEvent{Type: "session_meta", SessionID: threadID, Model: resumed.Model, Resync: true}
+		if resumed.ReasoningEffort != nil {
+			meta.Effort = *resumed.ReasoningEffort
+		}
+		c.sm.outputCh <- c.sm.codexSessionMetadata(meta)
 	}
 	if readOnly {
 		c.finishSubscription(threadID, false, client, generation)

@@ -11,7 +11,8 @@ const adoptionScenario = new URLSearchParams(location.search).get('adoption')
 let adoptionPhase = 'available', adoptionReason = 'eligible', adoptionActions = ['adopt'], revision = 0, archiveChanged = false
 const adoptionCommands: any[] = []
 if (adoptionScenario) {
-  Object.assign(session,{control_mode:'legacy_read_only',source:'terminal',capabilities:['history_sync']})
+  const source = new URLSearchParams(location.search).has('daemonExec') ? 'daemon' : 'terminal'
+  Object.assign(session,{control_mode:'legacy_read_only',source,capabilities:['history_sync']})
   Object.assign(window,{adoptionCommands,adoptionProofReady:false})
 }
 let socket: LocalSocket

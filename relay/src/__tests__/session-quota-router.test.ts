@@ -296,7 +296,7 @@ describe('Router active-session quota', () => {
 
     expect(daemon._sent.some((event: any) => event.type === 'session_create')).toBe(false)
     expect(client._sent).toContainEqual({
-      type: 'session_create_pending', request_id: 'request-reused',
+      type: 'session_create_pending', request_id: 'request-reused', daemon_id: 'd1',
       reason: 'request_in_progress', retryable: true,
     })
     expect((router as any).materializationContext('d1', {
@@ -450,9 +450,9 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     }), 'grant_timeout'))
     expect(settleQuotaReservation).not.toHaveBeenCalled()
     expect(client._sent).toContainEqual(expect.objectContaining({
-      type: 'session_create_failed',
+      type: 'session_create_pending',
       request_id: 'request-m4',
-      reason: 'timeout',
+      reason: 'request_in_progress',
     }))
   })
 
@@ -466,8 +466,8 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     expect(settleQuotaReservation).not.toHaveBeenCalled()
     expect(settleQuotaReservation).not.toHaveBeenCalled()
     expect(client._sent).toContainEqual(expect.objectContaining({
-      type: 'session_create_failed',
-      reason: 'daemon_offline',
+      type: 'session_create_pending',
+      reason: 'request_in_progress',
     }))
   })
 

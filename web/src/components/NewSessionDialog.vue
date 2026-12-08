@@ -16,7 +16,21 @@
           <button v-if="quotaLoadFailed" class="quota-retry" :disabled="quotaLoading" @click="refreshQuota">{{ t('directory.retry') }}</button>
           <span v-if="sessionQuotaReached">{{ t('quota.session_reached_hint') }}</span>
         </div>
-      <div class="modal-body">
+      <div v-if="currentRequestId" class="modal-body" role="status">
+        <h3>{{ t(creating ? (checking ? 'new_session.checking' : 'new_session.creating') : 'new_session.result_pending') }}</h3>
+        <p>{{ selectedDaemonName }} · {{ t('new_session.result_hint') }}</p>
+        <div class="modal-footer">
+          <button class="btn btn-cancel" :disabled="creating" @click="forgetRequest">{{ t('new_session.separate') }}</button>
+          <button class="btn btn-start" :disabled="creating" @click="checkResult">{{ t('new_session.check_result') }}</button>
+        </div>
+      </div>
+      <div v-else class="modal-body">
+        <div v-if="recoveryChoices.length" class="form-group">
+          <div class="field-label">{{ t('new_session.result_pending') }}</div>
+          <button v-for="choice in recoveryChoices" :key="choice.key" type="button" class="btn" @click="selectRecovery(choice)">
+            {{ choice.hostName }} · {{ availableProjects.find(project => project.id === choice.project)?.name || choice.project || t('workspace.ungrouped') }}
+          </button>
+        </div>
         <div class="creation-destination">
         <div class="creation-host">
         <!-- Host Selector -->
@@ -221,14 +235,10 @@
         <!-- Footer Actions -->
         <div class="modal-footer">
           <button class="btn btn-cancel" :disabled="creating" @click="$emit('close')">{{ t('common.cancel') }}</button>
-          <button class="btn btn-start" :class="{ 'is-loading': creating }" :disabled="!canStart || creating" @click="startSession">
+          <button class="btn btn-start" :disabled="!canStart || creating" @click="startSession">
             <span class="btn-content">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>
               {{ t('new_session.start_btn') }}
-            </span>
-            <span v-if="creating" class="btn-loading">
-              <span class="spinner"></span>
-              {{ phase === 'connecting' ? t('new_session.connecting_phase') : t('new_session.creating') }}
             </span>
           </button>
         </div>
@@ -252,6 +262,7 @@ import { useRouter } from 'vue-router'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useLocale } from '../composables/useLocale'
 import { useQuota } from '../composables/useQuota'
+import { getRelayWs } from '../composables/useEnv'
 import { createClientId } from '../utils/clientId'
 import { defaultPermission, expandCodexPreset, permissionOptions, type AgentType, type ClaudeMode, type CodexPreset, type PermissionConfig } from '../types/permission'
 
@@ -263,10 +274,10 @@ const availableProjects = ref<Pick<SessionProject, 'id' | 'name'>[]>(props.proje
 watch(() => props.projects, value => { if (value) availableProjects.value = value })
 
 const router = useRouter()
-const { connect, send, onEvent } = useWebSocket()
+const { connect, send, onEvent, connected } = useWebSocket()
 const { t } = useLocale()
 const { concurrentSessions, quotaReached, applyQuotaPayload } = useQuota()
-const { apiGetAuth } = useAuth()
+const { apiGetAuth, user } = useAuth()
 const quotaLoading = ref(false)
 const quotaLoadFailed = ref(false)
 let quotaDisposed = false
@@ -353,7 +364,6 @@ function effortLabel(effort: string) { const key = `session.effort.${effort}`; c
 watch([() => form.model, () => form.agent, () => form.codexHomeId], () => { form.effort = '' }, {flush:'sync'})
 const modelsLoaded = ref(false)  // true once model_list response received (even if empty)
 const creating = ref(false)
-const phase = ref<'submitting' | 'connecting'>('submitting')
 const errorTitle = ref('')
 const errorDesc = ref('')
 const charCount = ref(0)
@@ -423,7 +433,6 @@ function showError(reason: string, err?: string) {
     bad_cwd: { title: t('new_session.error_title', { host }), desc: err ? `${t('new_session.failed_bad_cwd_desc', { cwd: form.cwd || '/' })}\n${err}` : t('new_session.failed_bad_cwd_desc', { cwd: form.cwd || '/' }) },
     cwd_in_use: { title: t('new_session.error_title', { host }), desc: err || t('new_session.failed_cwd_in_use_desc', { cwd: form.cwd || '/' }) },
     start_fail: { title: t('new_session.error_title', { host }), desc: t('new_session.failed_start_desc', { error: err || t('dashboard.unknown_error') }) },
-    timeout: { title: t('new_session.error_title', { host }), desc: t('new_session.failed_timeout_desc') },
     daemon_offline: { title: t('new_session.error_title', { host }), desc: t('new_session.failed_offline_desc') },
     concurrent_session_quota_exceeded: { title: t('quota.session_reached_title'), desc: t('quota.session_reached_desc') },
     cwd_not_authorized: { title: t('new_session.error_title', { host }), desc: t('new_session.failed_cwd_not_authorized_desc') },
@@ -440,80 +449,95 @@ function showError(reason: string, err?: string) {
 let cleanupFns: (() => void)[] = []
 let timeoutTimer: ReturnType<typeof setTimeout> | null = null
 let pendingSessionId = ''
-let done = false
-let currentRequestId = ''
-
-function startSession() {
-  if (!isCreateCapableAgent(form.agent)) return
-  if (!canStart.value || creating.value) return
-  if (sessionQuotaReached.value) {
-    showError('concurrent_session_quota_exceeded')
-    return
-  }
-  currentRequestId = createClientId()
+const currentRequestId = ref('')
+const project = computed(() => selectedProjectId.value || '')
+const checking = ref(false)
+function storagePrefix() {
+  const endpoint = new URL(getRelayWs(), location.href)
+  return 'pocketctl-create:' + JSON.stringify([endpoint.origin + endpoint.pathname, user.value?.id]) + ':'
+}
+function scopeKey() {
+  return user.value?.id && form.daemonId ? storagePrefix() + JSON.stringify([form.daemonId, project.value]) : ''
+}
+type RecoveryChoice = { key: string; host: string; hostName: string; project: string }
+const recoveryChoices = ref<RecoveryChoice[]>([])
+function findRecoveries() {
+  const prefix = storagePrefix()
+  const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index))
+  recoveryChoices.value = keys.flatMap(key => {
+    if (!user.value?.id || !key?.startsWith(prefix)) return []
+    try {
+      const [host, projectId] = JSON.parse(key.slice(prefix.length))
+      const daemon = props.daemons?.find(d => d.daemon_id === host)
+      if (!daemon || (props.preSelectedDaemonId && props.preSelectedDaemonId !== host)
+        || (props.projectId && props.projectId !== projectId)) return []
+      return [{ key, host, hostName: daemon.daemon_alias || daemon.hostname || host, project: projectId }]
+    } catch { return [] }
+  })
+}
+function selectRecovery(choice: RecoveryChoice) {
+  form.daemonId = choice.host
+  selectedProjectId.value = choice.project
+  restoreRequest()
+}
+let requestScope = ''
+function stopWaiting() {
+  if (timeoutTimer) clearTimeout(timeoutTimer)
+  timeoutTimer = null
+  creating.value = false
+}
+function waitForResult() {
+  stopWaiting()
   creating.value = true
-  phase.value = 'submitting'
+  timeoutTimer = setTimeout(stopWaiting, 15000)
+}
+function forgetRequest() {
+  if (requestScope && localStorage.getItem(requestScope) === currentRequestId.value) localStorage.removeItem(requestScope)
+  stopWaiting()
+  currentRequestId.value = requestScope = pendingSessionId = ''
+  findRecoveries()
+}
+function checkResult() {
+  if (!currentRequestId.value || requestScope !== scopeKey()) return
+  checking.value = true
+  waitForResult()
+  if (send({ type: 'session_create_status', request_id: currentRequestId.value, daemon_id: form.daemonId, project_id: project.value || undefined }) === false) stopWaiting()
+}
+function restoreRequest() {
+  stopWaiting()
+  pendingSessionId = ''
+  requestScope = scopeKey()
+  currentRequestId.value = requestScope ? localStorage.getItem(requestScope) || '' : ''
+  if (currentRequestId.value) checkResult()
+}
+function matchesRequest(msg: any) {
+  return !!currentRequestId.value && requestScope === scopeKey() && msg.request_id === currentRequestId.value
+    && (!msg.daemon_id || msg.daemon_id === form.daemonId)
+}
+function completeRequest(sid: string) {
+  if (!sid) return
+  if (sid.startsWith('pending')) { pendingSessionId = sid; return }
+  forgetRequest()
+  router.push({ path: `/session/${sid}`, query: { host: form.daemonId } })
+  emit('close')
+}
+function startSession() {
+  if (!canStart.value || creating.value || !isCreateCapableAgent(form.agent) || !scopeKey()) return
+  if (currentRequestId.value || localStorage.getItem(scopeKey())) { restoreRequest(); return }
+  if (sessionQuotaReached.value) { showError('concurrent_session_quota_exceeded'); return }
+  requestScope = scopeKey()
+  checking.value = false
+  currentRequestId.value = createClientId()
+  localStorage.setItem(requestScope, currentRequestId.value)
   hideError()
   cwdInUse.value = false
-  done = false
-
-  // Save working directory for next time
   if (form.cwd) localStorage.setItem(cwdKey(form.daemonId, form.agent), form.cwd)
-
-  // ① session_created: redirect immediately, SessionDetail loading handles the wait
-  cleanupFns.push(onEvent('session_created', (msg: any) => {
-    if (done) return
-    if (msg.request_id && msg.request_id !== currentRequestId) return
-    const sid = msg.session_id as string
-    if (!sid || sid.startsWith('pending')) { phase.value = 'connecting'; return }
-    done = true
-    pendingSessionId = sid
-    if (timeoutTimer) clearTimeout(timeoutTimer)
-    creating.value = false
-    const daemonId = msg.daemon_id || form.daemonId
-    const query = daemonId ? { host: daemonId } : {}
-    router.push({ path: `/session/${sid}`, query })
-    emit('close')
-  }))
-
-  // ② session_id_changed(real): for discovered sessions
-  cleanupFns.push(onEvent('session_id_changed', (msg: any) => {
-    if (done) return
-    if (msg.old_session_id && msg.old_session_id !== pendingSessionId) return
-    done = true
-    if (timeoutTimer) clearTimeout(timeoutTimer)
-    creating.value = false
-    const daemonId = msg.daemon_id || form.daemonId
-    const query = daemonId ? { host: daemonId } : {}
-    router.push({ path: `/session/${msg.session_id}`, query })
-    emit('close')
-  }))
-
-  // ③ session_create_failed: 显示失败 banner
-  cleanupFns.push(onEvent('session_create_failed', (msg: any) => {
-    if (done) return
-    if (msg.request_id && msg.request_id !== currentRequestId) return
-    done = true
-    if (timeoutTimer) clearTimeout(timeoutTimer)
-    creating.value = false
-    showError(msg.reason || 'start_fail', msg.error)
-  }))
-
-  // ④ error (兜底): 显示失败
-  cleanupFns.push(onEvent('error', (msg: any) => {
-    if (done || !creating.value) return
-    done = true
-    if (timeoutTimer) clearTimeout(timeoutTimer)
-    creating.value = false
-    showError('start_fail', msg.error)
-  }))
-
-  // Send create command with daemon_id
-  send({
+  waitForResult()
+  const sent = send({
     type: 'session_create',
-    request_id: currentRequestId,
+    request_id: currentRequestId.value,
     daemon_id: form.daemonId,
-    project_id: (isMobile.value ? selectedProjectId.value : props.projectId) || undefined,
+    project_id: project.value || undefined,
     agent: form.agent,
     cwd: form.cwd || undefined,
     prompt: form.prompt || undefined,
@@ -526,15 +550,10 @@ function startSession() {
     force: form.force || undefined,
   })
 
-  // Timeout 15s: abort + show failure
-  timeoutTimer = setTimeout(() => {
-    if (done) return
-    done = true
-    creating.value = false
-    // 发送 abort_create 清理 daemon 上已启动的 claude 进程
-    if (pendingSessionId) send({ type: 'abort_create', session_id: pendingSessionId })
-    showError('timeout')
-  }, 15000)
+  if (sent === false) {
+    forgetRequest()
+    showError('daemon_offline')
+  }
 }
 
 // Auto-select daemon: ① 若传入 preSelectedDaemonId（从某主机跳来带 host filter）则预选它；
@@ -568,6 +587,35 @@ onMounted(() => {
   if (isMobile.value && !props.projects) void listProjects().then(result => { if (!quotaDisposed) availableProjects.value = result.projects }).catch(() => {})
   void refreshQuota()
   connect()
+  cleanupFns.push(onEvent('session_created', (msg: any) => {
+    if (matchesRequest(msg)) completeRequest(msg.session_id)
+  }))
+  cleanupFns.push(onEvent('session_id_changed', (msg: any) => {
+    const knownPending = !msg.request_id && pendingSessionId && msg.old_session_id === pendingSessionId
+      && msg.daemon_id === form.daemonId && requestScope === scopeKey()
+    if (matchesRequest(msg) || knownPending) completeRequest(msg.session_id)
+  }))
+  cleanupFns.push(onEvent('session_create_pending', (msg: any) => { if (matchesRequest(msg)) stopWaiting() }))
+  cleanupFns.push(onEvent('session_create_failed', (msg: any) => {
+    if (!matchesRequest(msg)) return
+    if (msg.dispatched !== false && ['timeout', 'daemon_offline', 'quota_request_already_finalized', 'native_session_create_uncertain', 'duplicate_request'].includes(msg.reason)) { stopWaiting(); return }
+    forgetRequest()
+    showError(msg.reason || 'start_fail', msg.error)
+  }))
+  const recoverOnOpen = () => {
+    findRecoveries()
+    if (recoveryChoices.value.length === 1) selectRecovery(recoveryChoices.value[0]!)
+    else restoreRequest()
+  }
+  cleanupFns.push(watch([() => user.value?.id, () => props.daemons?.map(d => d.daemon_id).join(',')], () => {
+    if (!currentRequestId.value) recoverOnOpen()
+    else findRecoveries()
+  }))
+  cleanupFns.push(watch(scopeKey, (key) => { if (key !== requestScope) restoreRequest() }))
+  cleanupFns.push(watch(connected, online => {
+    if (currentRequestId.value) { if (online) checkResult(); else stopWaiting() }
+  }))
+  recoverOnOpen()
   // Receive available models for the selected host (model picker)
   cleanupFns.push(onEvent('model_list', (msg: any) => {
     if (msg.daemon_id !== form.daemonId || msg.agent !== form.agent) return
@@ -803,13 +851,7 @@ onUnmounted(() => {
 }
 .btn-start:hover:not(:disabled) { background: var(--primary-btn-hover); }
 .btn-start:disabled { opacity: 0.4; cursor: not-allowed; }
-.btn-start.is-loading { opacity: 0.9; cursor: wait; background: var(--primary-btn-hover); }
-.btn-content, .btn-loading { display: inline-flex; align-items: center; gap: 6px; }
-.btn-start.is-loading .btn-content { display: none; }
-.btn-start .btn-loading { display: none; }
-.btn-start.is-loading .btn-loading { display: inline-flex; }
-.spinner { width: 16px; height: 16px; border: 2px solid rgba(255,255,255,0.35); border-top-color: #fff; border-radius: 50%; animation: spin 0.7s linear infinite; display: inline-block; }
-@keyframes spin { to { transform: rotate(360deg); } }
+.btn-content { display: inline-flex; align-items: center; gap: 6px; }
 
 .configuration-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px;grid-template-areas:"model permission" "effort effort" "cwd cwd"}.model-field{grid-area:model;min-width:0}.permission-field{grid-area:permission;min-width:0}.codex-effort-field{grid-area:effort;min-width:0}.cwd-field{grid-area:cwd;min-width:0}
 .host-summary { display:flex; justify-content:space-between; gap:12px; width:100%; margin-bottom:16px; padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg); color:var(--fg); cursor:pointer; text-align:left; }

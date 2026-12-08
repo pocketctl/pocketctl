@@ -365,6 +365,8 @@ func (sm *SessionManager) codexAdoptionAvailability(id string) protocol.Adoption
 		setAdoptionState(&r, "failed", "unverified")
 	case cfg.Codex.State != agentcontrol.StateEnabled:
 		setAdoptionState(&r, "blocked", "managed_disabled")
+	case sm.codexExecWriterActive(id):
+		setAdoptionState(&r, "blocked", "active_writer")
 	case src.archived:
 		setAdoptionState(&r, "blocked", "archived")
 	default:

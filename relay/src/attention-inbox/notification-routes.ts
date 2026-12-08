@@ -1,3 +1,4 @@
+import { readSessionMetadata } from '../session-create-result.js'
 import { personalTeamBindingSQL } from '../team/personal-session-binding.js'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type pg from 'pg'
@@ -98,15 +99,15 @@ export function registerAttentionNotificationRoutes(
     if (!access) return
     const { sessionId } = req.params as { sessionId: string }
     if (!sessionId || sessionId.length > 64) return error(reply, 404, 'session_not_found')
-    const result = await deps.pool.query(`SELECT s.session_id,s.daemon_id,s.agent_type,s.cwd,s.title,s.source,s.status,
+    const session = await readSessionMetadata(deps.pool, access.userId, sessionId, async id => (await deps.pool.query(`SELECT s.session_id,s.daemon_id,s.agent_type,s.cwd,s.title,s.source,s.status,
       s.created_at,s.updated_at,s.last_activity_at,s.model,s.pinned,s.archived_at,s.control_mode,s.capabilities,
       s.codex_home_id,s.codex_home_label,s.parent_session_id,s.root_session_id,s.is_subagent,
       ${personalTeamBindingSQL} AS team_binding
       FROM sessions s JOIN daemons d ON d.daemon_id=s.daemon_id
       WHERE s.session_id=$1 AND s.user_id=$2 AND s.content_state NOT IN ('deleting','deleted') AND d.user_id=$2
         AND s.content_state NOT IN ('deleting','deleted')
-        AND NOT EXISTS (SELECT 1 FROM deleted_sessions ds WHERE ds.session_id=s.session_id)`, [sessionId, access.userId])
-    return result.rows[0] ? { session: result.rows[0] } : error(reply, 404, 'session_not_found')
+        AND NOT EXISTS (SELECT 1 FROM deleted_sessions ds WHERE ds.session_id=s.session_id)`, [id, access.userId])).rows[0])
+    return session ? { session } : error(reply, 404, 'session_not_found')
   })
   app.get('/api/attention/notifications', async (req, reply) => {
     const access = await authenticate(req, reply)

@@ -4108,15 +4108,14 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 				continue
 			case "session_create":
-				duplicate, grantErr := quotaGrants.Validate(cmd.RequestID, cmd.QuotaGrant, "create", time.Now())
-				if grantErr != nil || duplicate {
-					reason := "quota_grant_invalid"
-					errText := "invalid quota grant"
-					if duplicate {
-						reason, errText = "duplicate_request", "session create request already processed"
-					} else if grantErr != nil {
-						errText = grantErr.Error()
-					}
+				duplicate, grantErr := quotaGrants.ClaimPersonalCreate(cmd.RequestID, cmd.QuotaGrant, time.Now())
+				if duplicate {
+					// The first command owns the receipt. A second rejection could
+					// race its session_created event and incorrectly release quota.
+					continue
+				}
+				if grantErr != nil {
+					reason, errText := "quota_grant_invalid", grantErr.Error()
 					client.SendMsg(protocol.DaemonEvent{
 						Type: "session_create_failed", RequestID: cmd.RequestID,
 						ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: reason, Error: errText,
@@ -4149,6 +4148,9 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				if err != nil {
 					logger.Error("create session failed", "error", err)
 					reason := classifyCreateError(err.Error())
+					if session.IsNativeSessionCreateUncertain(err) {
+						reason = "native_session_create_uncertain"
+					}
 					client.SendMsg(protocol.DaemonEvent{
 						Type: "session_create_failed", RequestID: cmd.RequestID,
 						ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: reason, Error: err.Error(),

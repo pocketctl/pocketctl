@@ -5,6 +5,7 @@ import type { Entitlements } from './entitlements.js'
 export type QuotaOperation = 'create' | 'resume'
 
 export interface QuotaReservationBinding {
+  failureReason?: string
   reservationId: string
   userId: number
   daemonId: string
@@ -198,7 +199,7 @@ export async function settleQuotaReservation(
                AND (reservation.session_id IS NULL OR reservation.session_id = $6)
                AND EXISTS (
                  SELECT 1 FROM sessions session
-                 WHERE session.session_id = $6
+                 WHERE (session.session_id = $6 OR session.session_id = public.native_session_authority($6,$2,$3)->>'sessionId')
                    AND session.user_id = $2
                    AND session.daemon_id = $3
                    AND session.created_at >= reservation.created_at
@@ -222,7 +223,7 @@ export async function settleQuotaReservation(
        SET state = 'settled',
            session_id = COALESCE(reservation.session_id, $6),
            settled_at = NOW(),
-           settlement_reason = $7
+           settlement_reason = $7, create_failure_reason = CASE WHEN $7='session_create_failed' THEN $8 ELSE NULL END
        FROM target
        WHERE reservation.id = target.id AND reservation.state <> 'settled'
        RETURNING reservation.id
@@ -231,7 +232,7 @@ export async function settleQuotaReservation(
             EXISTS (SELECT 1 FROM updated) AS changed`,
     [
       binding.reservationId, binding.userId, binding.daemonId, binding.requestId,
-      binding.operation, binding.sessionId, reason,
+      binding.operation, binding.sessionId, reason, binding.failureReason ?? null,
     ],
   )
   return transitionResult(result.rows[0])
@@ -479,7 +480,7 @@ export async function reserveConcurrentSessionInTransaction(
   await client.query(
     `DELETE FROM quota_reservations
      WHERE user_id = $1 AND state = 'settled'
-       AND settled_at <= $2::timestamptz - interval '24 hours'`,
+       AND (operation <> 'create' OR command_hash IS NULL) AND settled_at <= $2::timestamptz - interval '24 hours'`,
     [input.userId, now],
   )
 

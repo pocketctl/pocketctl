@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -48,6 +49,12 @@ func (c adoptionPermissionCapture) Call(ctx context.Context, method string, para
 // Exercise the public manager API with an independent native writer, no
 // credentials, a private Codex home and a loopback-only Responses provider.
 func TestInstalledNativeCodexAdoption(t *testing.T) {
+	for _, origin := range []string{"external", "daemon-exec"} {
+		t.Run(origin, func(t *testing.T) { runInstalledNativeCodexAdoption(t, origin == "daemon-exec") })
+	}
+}
+
+func runInstalledNativeCodexAdoption(t *testing.T, fallback bool) {
 	cli := os.Getenv("POCKETCTL_CODEX_ADOPTION_SMOKE_BINARY")
 	if cli == "" {
 		t.Skip("set POCKETCTL_CODEX_ADOPTION_SMOKE_BINARY to a real Codex CLI")
@@ -129,16 +136,26 @@ func TestInstalledNativeCodexAdoption(t *testing.T) {
 		return sm
 	}
 	sm := newManager()
-	cmd := exec.CommandContext(ctx, cli, "exec", "--skip-git-repo-check", "--json", first)
-	cmd.Dir = work
 	var terminal bytes.Buffer
-	cmd.Stdout = &terminal
-	cmd.Stderr = &terminal
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	var provisional string
+	if fallback {
+		provisional = "11111111-1111-4111-8111-111111111111"
+		if _, err := sm.createCodexExecSession(ctx, provisional, cli, work, protocol.SessionConfig{
+			Agent: adapter.AgentCodex, Prompt: first,
+		}, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		cmd := exec.CommandContext(ctx, cli, "exec", "--skip-git-repo-check", "--json", first)
+		cmd.Dir = work
+		cmd.Stdout = &terminal
+		cmd.Stderr = &terminal
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		go func() { done <- cmd.Wait() }()
+	}
 	select {
 	case <-entered:
 	case err := <-done:
@@ -155,6 +172,18 @@ func TestInstalledNativeCodexAdoption(t *testing.T) {
 		t.Fatal("no native session_meta")
 	}
 	id := meta.ID
+	if fallback {
+		for sm.SessionControlMode(id) == "" && ctx.Err() == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if sm.SessionControlMode(provisional) != "" || sm.SessionControlMode(id) != protocol.ControlLegacyReadOnly {
+			t.Fatal("exec did not remap the provisional session to its real read-only thread")
+		}
+		status, err := sm.CodexAdoptionStatus(ctx, id, "")
+		if err != nil || status.Reason != "active_writer" || !slices.Contains(status.AllowedActions, "wait") {
+			t.Fatalf("live fallback writer: %+v, %v", status, err)
+		}
+	}
 	start := func(request string, ms int64) protocol.AdoptionReceipt {
 		r, err := sm.AdoptCodex(ctx, protocol.AdoptionRequest{SessionID: id, RequestID: request, WaitMS: ms})
 		if err != nil {
@@ -197,8 +226,10 @@ func TestInstalledNativeCodexAdoption(t *testing.T) {
 		t.Fatal("cross-client request did not join")
 	}
 	releaseModel()
-	if err := <-done; err != nil {
-		t.Fatalf("native writer: %v %s", err, &terminal)
+	if !fallback {
+		if err := <-done; err != nil {
+			t.Fatalf("native writer: %v %s", err, &terminal)
+		}
 	}
 	managed := wait(waiting, "managed")
 	if !managed.LocalManaged || managed.RemoteReady || managed.ArchiveChanged {
@@ -228,6 +259,10 @@ func TestInstalledNativeCodexAdoption(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("second native turn incomplete")
 		}
+	}
+	if fallback {
+		t.Logf("daemon exec remapped %s to %s, waited for the writer, adopted with one completed turn, then continued the same rollout", provisional, id)
+		return
 	}
 	// A second native history is archived by the source app. Ordinary adoption
 	// returns consent-required and leaves it archived. Explicit consent moves

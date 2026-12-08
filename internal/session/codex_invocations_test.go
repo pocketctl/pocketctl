@@ -326,6 +326,24 @@ func TestCodexInvocationModelDefaultReplacesPreviousEffort(t *testing.T) {
 	}
 }
 
+func TestCodexModelSwitchUsesNativeThreadSettings(t *testing.T) {
+	sm, coord, rpc, _ := invocationFixture(t)
+	coord.runtimeCapabilities.ThreadSettings = true
+	rpc.results["model/list"] = json.RawMessage(`{"data":[{"model":"sol","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}`)
+	if _, err := sm.InvokeCodexCommand(context.Background(), "s", "/model sol high", ""); err != nil {
+		t.Fatal(err)
+	}
+	var params map[string]string
+	if err := json.Unmarshal(rpc.lastCall(t, "thread/settings/update").params, &params); err != nil ||
+		params["threadId"] != "s" || params["model"] != "sol" || params["effort"] != "high" {
+		t.Fatalf("native settings update: %+v, %v", params, err)
+	}
+	rpc.errs["thread/settings/update"] = errors.New("native rejection")
+	if _, err := sm.InvokeCodexCommand(context.Background(), "s", "/model sol high", ""); err == nil || len(sm.outputCh) != 0 {
+		t.Fatal("a model change must be confirmed by the native thread")
+	}
+}
+
 func TestCodexModelSwitchPublishesConfirmedTransitionOnce(t *testing.T) {
 	sm, _, rpc, _ := invocationFixture(t)
 	sm.sessions["s"].Model = "old-model"

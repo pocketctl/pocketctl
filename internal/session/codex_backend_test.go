@@ -804,6 +804,37 @@ func TestCodexNextTurnKeepsRootModelAfterChildOutput(t *testing.T) {
 	}
 }
 
+func TestCodexFollowupInheritsNativeModelWithStaleDaemonCache(t *testing.T) {
+	for _, viaContext := range []bool{false, true} {
+		t.Run(fmt.Sprintf("context=%t", viaContext), func(t *testing.T) {
+			b, rpc := nativeMemoryCodexBackend(t)
+			b.coord.runtimeCapabilities.ThreadSettings = true
+			b.sm.sessions["thread"] = &ProcessState{
+				SessionID: "thread", Cwd: "/repo", Model: "old-model", Effort: "xhigh",
+				Permission: &protocol.PermissionConfig{ApprovalPolicy: "on-request", SandboxMode: "read-only"},
+			}
+			var err error
+			if viaContext {
+				err = b.SendWithContext(context.Background(), "thread", "next", nil)
+			} else {
+				err = b.Send(context.Background(), "thread", "next")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var params map[string]any
+			if err := json.Unmarshal(rpc.lastCall(t, "turn/start").params, &params); err != nil {
+				t.Fatal(err)
+			}
+			_, model := params["model"]
+			_, effort := params["effort"]
+			if model || effort || params["cwd"] != "/repo" || params["approvalPolicy"] != "on-request" {
+				t.Fatalf("follow-up overrides: %v", params)
+			}
+		})
+	}
+}
+
 func TestCodexAppServerBackendAppliesCurrentPermissionToNextTurn(t *testing.T) {
 	sm := NewSessionManager(make(chan protocol.DaemonEvent, 4))
 	coord := newVerifiedTestCodexCoordinator(sm)

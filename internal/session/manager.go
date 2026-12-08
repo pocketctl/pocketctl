@@ -65,6 +65,7 @@ type ProcessState struct {
 	Backend                 SessionBackend      // non-nil only for server-kind agents (opencode); subprocess agents drive via the fields above
 	ControlMode             string              // managed | unmanaged_active | legacy_read_only
 	CodexPlanState          *adapter.CodexPlanState
+	CodexExecDone           <-chan struct{} // original exec writer has exited and published its final status
 	CodexHomeID             string
 	CodexNativePermission   *protocol.PermissionConfig // exact display metadata; native turn defaults remain authoritative
 	CodexHomeLabel          string

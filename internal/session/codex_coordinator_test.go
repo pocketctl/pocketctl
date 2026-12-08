@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -363,6 +364,26 @@ func TestCodexCoordinatorResumedThreadStatusWinsHistoricalHydration(t *testing.T
 				t.Fatal("restored thread did not emit session_discovered")
 			}
 		})
+	}
+}
+
+func TestCodexNativeThreadSettingsProjectEffortOnlyAndDeduplicate(t *testing.T) {
+	sm := NewSessionManager(make(chan protocol.DaemonEvent, 8))
+	sm.sessions["root"] = &ProcessState{Model: "astra", Effort: "xhigh"}
+	projection := newCodexProjection(1)
+	for _, change := range []struct {
+		model, effort string
+		wantEvents    int
+	}{{"sol", "xhigh", 1}, {"sol", "high", 1}, {"sol", "high", 0}} {
+		frame := codexNotification("thread/settings/updated", fmt.Sprintf(`{"threadId":"root","threadSettings":{"model":%q,"effort":%q}}`, change.model, change.effort))
+		events := projection.Project(frame)
+		if len(events) != 1 {
+			t.Fatalf("settings projection: %+v", events)
+		}
+		got := sm.ProjectSessionModel(events[0], slog.Default())
+		if len(got) != change.wantEvents || sm.GetSessionEffort("root") != change.effort || sm.sessions["root"].Model != change.model {
+			t.Fatalf("settings change %+v: events=%+v state=%+v", change, got, sm.sessions["root"])
+		}
 	}
 }
 

@@ -426,6 +426,9 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS agent_type VARCHAR(64)`);
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS cwd TEXT`);
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS command_hash TEXT`);
+  await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS create_failure_reason VARCHAR(64)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_quota_reservations_expiring_receipts
+    ON quota_reservations(user_id,settled_at) WHERE state='settled' AND (operation <> 'create' OR command_hash IS NULL)`);
   // Versioned cutover: legacy rows have no trustworthy outcome, so the first
   // strong-binding deployment keeps them counted as uncertain. The marker and
   // transition share the schema-init transaction, making this truly one-time
@@ -1338,6 +1341,7 @@ export async function withSessionMaterializationFence<T>(
   sessionId: string,
   work: (client: pg.PoolClient) => Promise<T>,
   additionalSessionIds: string[] = [],
+  lockTimeoutMs?: number,
 ): Promise<T> {
   // Lightweight unit fakes intentionally expose query only.
   if (typeof pool.connect !== 'function') return work(pool as unknown as pg.PoolClient)
@@ -1345,6 +1349,7 @@ export async function withSessionMaterializationFence<T>(
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
+    if (lockTimeoutMs) await client.query("SELECT set_config('lock_timeout',$1,true)", [String(lockTimeoutMs)])
     for (const id of prepared) await lockSessionMaterializationFence(client, id)
     const fresh = await nativeSessionFenceSet(client, [sessionId, ...additionalSessionIds])
     if (JSON.stringify(prepared) !== JSON.stringify(fresh)) throw Object.assign(new Error('native_alias_set_changed'), {code:'55P03'})
@@ -4113,7 +4118,7 @@ export async function deleteSessionInTransaction(
     if (!options.completedPurgePages) await prepareSessionDeletionUsage(client,sessionId,historicalIds,session?.user_id??null,options);
     await client.query(`DELETE FROM quota_reservations
       WHERE user_id = $3 AND (session_id = $1 OR session_id = ANY($2::varchar[]))
-        AND state = 'settled' AND settled_at <= NOW() - interval '24 hours'`, routeParams);
+        AND state = 'settled' AND (operation <> 'create' OR command_hash IS NULL) AND settled_at <= NOW() - interval '24 hours'`, routeParams);
     // The resumable worker already committed these pages under the deletion
     // barrier; repeating the broad scans here would monopolize its final slice.
     if(!options.completedPurgePages){

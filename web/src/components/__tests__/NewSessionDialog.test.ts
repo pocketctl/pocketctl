@@ -6,8 +6,8 @@ import NewSessionDialog from '../NewSessionDialog.vue'
 const mobile = vi.hoisted(() => ({ enabled: false }))
 vi.mock('../../composables/useResponsiveLayout', () => ({ useResponsiveLayout: () => ({ isMobile: { value: mobile.enabled } }) }))
 
-const quota = vi.hoisted(() => ({ value: undefined as any, current: undefined as any, api: vi.fn(async () => ({ ok: false, data: null as any })) }))
-vi.mock('../../composables/useAuth', () => ({ useAuth: () => ({ apiGetAuth: quota.api }) }))
+const quota = vi.hoisted(() => ({ account: 1, value: undefined as any, current: undefined as any, api: vi.fn(async () => ({ ok: false, data: null as any })) }))
+vi.mock('../../composables/useAuth', () => ({ useAuth: () => ({ apiGetAuth: quota.api, user: { value: { id: quota.account } } }) }))
 
 const ws = vi.hoisted(() => ({
   send: vi.fn(),
@@ -17,6 +17,7 @@ const ws = vi.hoisted(() => ({
 
 vi.mock('../../composables/useWebSocket', () => ({
   useWebSocket: () => ({
+    connected: () => true,
     connect: ws.connect,
     send: ws.send,
     onEvent: (type: string, handler: (message: any) => void) => {
@@ -147,6 +148,91 @@ describe('NewSessionDialog permission serialization', () => {
   })
 
   afterEach(() => vi.unstubAllGlobals())
+
+  test('keeps the original request after timeout and dialog reopen, and ignores unrelated receipts', async () => {
+    vi.useFakeTimers()
+    const props = { daemons: [{ daemon_id: 'daemon-1', daemon_online: true }], projectId: 'p1' }
+    let wrapper = mount(NewSessionDialog, { props })
+    try {
+      await wrapper.get('textarea').setValue('private initial prompt')
+      await wrapper.get('.btn-start').trigger('click')
+      const command = ws.send.mock.calls.find(([m]) => m.type === 'session_create')![0]
+      ws.handlers.get('session_created')?.({ session_id: 'unrelated', daemon_id: 'daemon-1' })
+      ws.handlers.get('session_created')?.({ session_id: 'other-host', request_id: command.request_id, daemon_id: 'daemon-2' })
+      ws.handlers.get('session_id_changed')?.({ session_id: 'other-session' })
+      ws.handlers.get('error')?.({ error: 'unrelated failure' })
+      expect(routerPush).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(wrapper.text()).toContain('new_session.result_pending')
+      expect(ws.send.mock.calls.some(([m]) => m.type === 'abort_create')).toBe(false)
+      const stored = () => Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)!)
+      expect(stored().map(key => localStorage.getItem(key)).join()).not.toContain('private initial prompt')
+      wrapper.unmount()
+
+      quota.account = 2
+      wrapper = mount(NewSessionDialog, { props })
+      expect(wrapper.find('textarea').exists()).toBe(true)
+      wrapper.unmount()
+      quota.account = 1
+      wrapper = mount(NewSessionDialog, { props: { ...props, projectId: 'p2' } })
+      expect(wrapper.find('textarea').exists()).toBe(true)
+      wrapper.unmount()
+      wrapper = mount(NewSessionDialog, { props })
+      expect(ws.send).toHaveBeenCalledWith({
+        type: 'session_create_status', request_id: command.request_id, daemon_id: 'daemon-1', project_id: 'p1'
+      })
+      ws.handlers.get('session_create_pending')?.({ request_id: command.request_id, reason: 'request_unknown' })
+      await nextTick()
+      await wrapper.get('.btn-start').trigger('click')
+      expect(ws.send.mock.calls.filter(([m]) => m.type === 'session_create')).toHaveLength(1)
+      ws.handlers.get('session_created')?.({ request_id: command.request_id, daemon_id: 'daemon-1', session_id: 'real' })
+      expect(routerPush).toHaveBeenCalledWith({ path: '/session/real', query: { host: 'daemon-1' } })
+      expect(stored().some(key => key.startsWith('pocketctl-create:'))).toBe(false)
+    } finally {
+      quota.account = 1
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  test('reopens a multi-host workspace on the original offline host and project', async () => {
+    const hosts = [{ daemon_id: 'first', daemon_online: true }, { daemon_id: 'second', daemon_online: true }]
+    localStorage.setItem('pocketctl_relay_url', 'ws://localhost/primary')
+    let wrapper = mount(NewSessionDialog, { props: { daemons: hosts, preSelectedDaemonId: 'second', projectId: 'p2' } })
+    await wrapper.get('.btn-start').trigger('click')
+    const command = ws.send.mock.calls.find(([msg]) => msg.type === 'session_create')![0]
+    wrapper.unmount()
+    localStorage.setItem('pocketctl_relay_url', 'ws://localhost/another-relay')
+    wrapper = mount(NewSessionDialog, { props: { daemons: hosts, preSelectedDaemonId: 'second', projectId: 'p2' } })
+    expect(wrapper.find('textarea').exists()).toBe(true)
+    wrapper.unmount()
+    localStorage.setItem('pocketctl_relay_url', 'ws://localhost/primary')
+    ws.send.mockClear()
+    wrapper = mount(NewSessionDialog, { props: { daemons: [hosts[0], { ...hosts[1], daemon_online: false }] } })
+    expect(ws.send).toHaveBeenCalledWith({ type: 'session_create_status', request_id: command.request_id, daemon_id: 'second', project_id: 'p2' })
+    ws.handlers.get('session_create_failed')?.({ request_id: command.request_id, daemon_id: 'second', reason: 'daemon_offline', dispatched: false })
+    await nextTick()
+    expect(wrapper.text()).toContain('new_session.failed_offline_desc')
+    expect(wrapper.find('textarea').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  test('requires a separate intent after an ambiguous legacy failure', async () => {
+    let serial = 0
+    vi.stubGlobal('crypto', { randomUUID: () => `request-${++serial}` })
+    const wrapper = mount(NewSessionDialog, { props: { daemons: [{ daemon_id: 'host', daemon_online: true }] } })
+    await wrapper.get('.btn-start').trigger('click')
+    const first = ws.send.mock.calls.find(([msg]) => msg.type === 'session_create')![0]
+    ws.handlers.get('session_create_failed')?.({ request_id: first.request_id, reason: 'timeout' })
+    await nextTick()
+    expect(wrapper.text()).toContain('new_session.result_pending')
+    await wrapper.get('.btn-cancel').trigger('click')
+    await wrapper.get('.btn-start').trigger('click')
+    const requests = ws.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'session_create')
+    expect(requests).toHaveLength(2)
+    expect(requests[1].request_id).not.toBe(first.request_id)
+    wrapper.unmount()
+  })
 
   test('mobile project selection is included in the existing create command', async () => {
     mobile.enabled = true
@@ -301,7 +387,7 @@ test('host and agent model replies cannot cross tabs; host-scoped cwd and offlin
  await nextTick();expect(w.text()).not.toContain('Wrong')
  vm.form.cwd='/home/one';vm.startSession()
  expect(localStorage.getItem('pocketctl_cwd:d1:claude-code')).toBe('/home/one')
- ws.handlers.get('session_create_failed')?.({reason:'start_fail'});await nextTick()
+ ws.handlers.get('session_create_failed')?.({request_id:ws.send.mock.calls.find(([m])=>m.type==='session_create')![0].request_id,reason:'start_fail'});await nextTick()
  vm.selectHost(hosts[1]);await nextTick();expect(vm.form.cwd).toBe('~/');expect(vm.form.model).toBe('')
  await w.setProps({daemons:[hosts[0],{...hosts[1],daemon_online:false}]})
  expect(w.get('button.btn-start').attributes('disabled')).toBeDefined();w.unmount()

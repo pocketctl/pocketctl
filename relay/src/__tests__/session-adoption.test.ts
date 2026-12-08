@@ -8,7 +8,7 @@ function socket(): any {
 }
 function fixture() {
   let owner = true, team = false
-  const row = { daemon_id:'host', agent_type:'codex', source:'terminal', parent_session_id:null, is_subagent:false }
+  const row = { daemon_id:'host', agent_type:'codex', source:'terminal', control_mode:'', capabilities:[] as string[], parent_session_id:null, is_subagent:false }
   const query = vi.fn(async (sql:string, values:unknown[]) => ({
     rows: sql.includes('JOIN daemons') ? (owner && values[0] === 'session' && values[1] === 9 ? [{...row,has_team_binding:team}] : []) : [],
   }))
@@ -49,6 +49,34 @@ describe('native session adoption routing',()=>{
     f.row.is_subagent=false;f.makeTeam();await f.command()
     expect(f.client.sent.map((x:any)=>x.error)).toEqual(Array(4).fill('unsupported_source'))
     expect(f.host.sent).toHaveLength(0)
+  })
+  it('routes history-only daemon exec adoption and reconciles the receipt after promotion', async () => {
+    const f = fixture()
+    f.row.source = 'daemon'
+    for (const [mode, caps] of [['', []], ['legacy_read_only', []], ['managed', ['history_sync']]] as const) {
+      f.row.control_mode = mode
+      f.row.capabilities = [...caps]
+      await f.command('session_adopt')
+    }
+    expect(f.host.sent).toHaveLength(0)
+    f.row.control_mode = 'legacy_read_only'
+    f.row.capabilities = ['history_sync']
+    await f.command('session_adopt', {wait_ms:120000})
+    expect(f.host.sent[0]).toMatchObject({type:'session_adopt', session_id:'session', wait_ms:120000})
+    f.row.control_mode = 'managed'
+    f.row.capabilities = ['message_acceptance_receipt']
+    f.router.handleDaemonMessage('host', {type:'session_adoption_result', request_id:f.host.sent[0].request_id,
+      session_id:'session', adoption:{version:1, session_id:'session', operation_id:'op', revision:3,
+        phase:'managed', reason:'managed', local_managed:true, remote_ready:true}})
+    await vi.waitFor(() => expect(f.client.sent.at(-1).adoption?.remote_ready).toBe(true))
+    await f.command('session_adopt_status', {operation_id:'op'})
+    expect(f.host.sent.at(-1)).toMatchObject({type:'session_adopt_status', operation_id:'op'})
+    await f.command('session_adopt')
+    expect(f.client.sent.at(-1).error).toBe('unsupported_source')
+    f.makeTeam()
+    await f.command()
+    expect(f.client.sent.at(-1).error).toBe('unsupported_source')
+    expect(f.host.sent).toHaveLength(2)
   })
   it('returns only the sanitized receipt to its requester and rechecks revocation',async()=>{
     const f=fixture()

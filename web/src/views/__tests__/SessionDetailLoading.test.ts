@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { reactive, ref } from 'vue'
 import { personalReadCache } from '../../services/personalReadCache'
 import SessionDetail from '../SessionDetail.vue'
+import { useAuth } from '../../composables/useAuth'
 import * as organization from '../../services/sessionOrganization'
 import { resetAgentPlanProgressForTests } from '../../composables/useAgentPlanProgress'
 
@@ -135,6 +136,40 @@ describe('SessionDetail history loading', () => {
     expect(wrapper.text()).toContain('session.access_unavailable')
     expect(vm.messageInput).toBe('')
     wrapper.unmount()
+  })
+
+  test('opens daemon exec history for guarded adoption and waits for the managed receipt', async () => {
+    const { user } = useAuth()
+    const previous = user.value
+    user.value = {id:9, email:null, phone:null, display_name:null}
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      const sid = 'session-http-lan'
+      const row = {session_id:sid, daemon_id:'host', agent_type:'codex', source:'daemon', daemon_online:true}
+      const list = (mode:string, caps:string[]) => websocketMock.handlers.get('session_list')?.({
+        sessions:[{...row, control_mode:mode, capabilities:caps}]})
+      list('legacy_read_only', ['history_sync'])
+      await flushPromises()
+      const status = () => websocketMock.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'session_adopt_status').at(-1)
+      expect(status()?.session_id).toBe(sid)
+      const reply = (phase:string, ready:boolean) => websocketMock.handlers.get('session_adoption_result')?.({
+        session_id:sid, request_id:status()?.request_id, adoption:{version:1, revision:1, session_id:sid,
+          phase, reason:phase === 'managed' ? 'managed' : 'active_writer', allowed_actions:ready ? [] : ['wait'],
+          remote_ready:ready, local_managed:ready}})
+      reply('blocked', false)
+      await wrapper.vm.$nextTick()
+      expect((wrapper.vm as any).adoptionActions).toEqual(['wait'])
+      list('managed', ['message_acceptance_receipt'])
+      await flushPromises()
+      expect(wrapper.find('.chat-textarea').exists()).toBe(false)
+      reply('managed', true)
+      await flushPromises()
+      expect(wrapper.find('.chat-textarea').exists()).toBe(true)
+      expect(websocketMock.send.mock.calls.some(([msg]) => msg.type === 'user_message')).toBe(false)
+    } finally {
+      wrapper.unmount()
+      user.value = previous
+    }
   })
 
   test('a cached writable hint enables drafting with a missing host but never authorizes sending', async () => {

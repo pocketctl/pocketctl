@@ -421,7 +421,7 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 		if b.freshTeamRuntime() {
 			return nil, ErrCollaborationBinding
 		}
-		current, release, opErr := b.beginThreadOperation(ctx, id, false)
+		current, release, opErr := b.beginThreadOperation(ctx, id, name == "model" && b.coord.usesNativeThreadSettings())
 		if opErr != nil {
 			return nil, opErr
 		}
@@ -429,20 +429,14 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 		client = current.client
 	}
 	if executeTurn {
-		// review/start and compact/start inherit loaded thread settings instead
-		// of accepting turn/start overrides. Apply the authoritative next-turn
-		// configuration first, including edits made by the existing UI picker.
-		sm.mu.RLock()
-		ps := sm.sessions[id]
-		permission, model, effort := clonePermission(ps.Permission), ps.Model, ps.Effort
-		sm.mu.RUnlock()
+		config := b.followupConfig(id)
 		params := map[string]any{"threadId": id}
-		applyCodexPermissionParams(params, permission)
-		if model != "" {
-			params["model"] = model
+		applyCodexPermissionParams(params, config.Permission)
+		if config.Model != "" {
+			params["model"] = config.Model
 		}
-		if effort != "" {
-			params["config"] = map[string]any{"model_reasoning_effort": effort}
+		if config.Effort != "" {
+			params["config"] = map[string]any{"model_reasoning_effort": config.Effort}
 		}
 		var resumed codexNativeConfigFields
 		if err := client.Call(ctx, "thread/resume", params, &resumed); err != nil {
@@ -520,6 +514,16 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 				return choices("请选择推理强度", filterEffortChoices(options, model)), nil
 			}
 		}
+		resultText := textResult("后续回合使用 " + args)
+		resultText["model"], resultText["effort"] = model, effort
+		if b.coord.usesNativeThreadSettings() {
+			// The resulting notification is shared by all clients, including this daemon.
+			err := client.Call(ctx, "thread/settings/update", map[string]any{"threadId": id, "model": model, "effort": effort}, nil)
+			if err != nil {
+				return nil, err
+			}
+			return resultText, nil
+		}
 		params := map[string]any{"threadId": id, "model": model}
 		if effort != "" {
 			params["config"] = map[string]any{"model_reasoning_effort": effort}
@@ -542,8 +546,6 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 				PreviousModel: previousModel, PreviousEffort: previousEffort, Reason: protocol.TurnReasonUserRequested,
 			}
 		}
-		resultText := textResult("后续回合使用 " + args)
-		resultText["model"], resultText["effort"] = model, effort
 		return resultText, nil
 	case "permissions":
 		if args == "" {

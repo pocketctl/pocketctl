@@ -2555,10 +2555,13 @@ const composerState = computed(() => ({
 }))
 const adoptionScope = computed(() => {
   const row = currentSession.value
-  if (!row || !user.value?.id || !currentHostId.value
+  const daemonSource = row?.source === 'daemon' && (
+    (row.control_mode === 'legacy_read_only' && row.capabilities?.length === 1 && row.capabilities[0] === 'history_sync')
+    || sessionComposerAccess(row) === 'writable')
+  if (!row || !user.value?.id || !currentHostId.value || personalTeamBinding.value || isPendingSession.value
     || cachePrivacyBlocked.value || accessDenied.value || focusedSubAgentId.value || isSubagent.value
     || returnTeamSessionID.value || returnTeamID.value || row.parent_session_id
-    || currentSessionAgent.value !== 'codex' || (row.source && row.source !== 'terminal')) return ''
+    || currentSessionAgent.value !== 'codex' || (row.source && row.source !== 'terminal' && !daemonSource)) return ''
   const endpoint = new URL(getRelayWs(), location.href)
   return JSON.stringify([endpoint.origin + endpoint.pathname, user.value.id, currentHostId.value, sessionId.value])
 })

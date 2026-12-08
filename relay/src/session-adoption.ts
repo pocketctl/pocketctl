@@ -26,16 +26,22 @@ export function validAdoptionCommand(msg: Record<string, unknown>): boolean {
 
 // Each lookup covers both owners and the exact native identity. The caller
 // holds the session fence during admission and rechecks before delivering.
-export async function adoptionTarget(db: pg.PoolClient, userId: number, sessionId: string) {
-  const { rows } = await db.query(`SELECT s.daemon_id, s.agent_type, s.source, s.is_subagent, s.parent_session_id,
+export async function adoptionTarget(db: pg.PoolClient, userId: number, sessionId: string, allowManagedStatus: boolean) {
+  const { rows } = await db.query(`SELECT s.daemon_id, s.agent_type, s.source, s.control_mode, s.capabilities, s.is_subagent, s.parent_session_id,
       EXISTS (SELECT 1 FROM collaboration_session_agent_bindings b
         WHERE b.native_session_id=s.session_id AND b.owner_user_id=s.user_id) AS has_team_binding
     FROM sessions s JOIN daemons d ON d.daemon_id=s.daemon_id AND d.user_id=s.user_id
     WHERE s.session_id=$1 AND s.user_id=$2 AND s.content_state NOT IN ('deleting','deleted') FOR SHARE OF s,d`, [sessionId, userId])
   const row = rows[0]
   if (!row) return { error: 'forbidden' }
-  if (row.agent_type !== 'codex' || (row.source != null && row.source !== '' && row.source !== 'terminal') || row.is_subagent || row.parent_session_id
-    || row.has_team_binding) return { error: 'unsupported_source' }
+  const caps = Array.isArray(row.capabilities) ? row.capabilities : []
+  // A daemon-owned exec fallback has native history but no managed writer.
+  // Once bound, only reconciliation needs to pass through the managed row.
+  const daemonSource = row.source === 'daemon' && (
+    (row.control_mode === 'legacy_read_only' && caps.length === 1 && caps[0] === 'history_sync')
+    || (allowManagedStatus && row.control_mode === 'managed' && caps.includes('message_acceptance_receipt')))
+  if (row.agent_type !== 'codex' || (row.source && row.source !== 'terminal' && !daemonSource)
+    || row.is_subagent || row.parent_session_id || row.has_team_binding) return { error: 'unsupported_source' }
   return { daemonId: String(row.daemon_id) }
 }
 

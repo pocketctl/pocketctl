@@ -29,6 +29,7 @@ type CodexCapabilities struct {
 	Approvals       bool
 	UserInput       bool
 	MCPElicitation  bool
+	ThreadSettings  bool
 	ThreadInjection bool
 	HiddenContext   bool
 	AtomicContext   bool
@@ -79,6 +80,7 @@ func (p CodexProbe) Probe(ctx context.Context, binary, version string) (CodexCap
 	)
 	caps.UserInput = containsAll(schemaText, "item/tool/requestUserInput")
 	caps.MCPElicitation = containsAll(schemaText, "mcpServer/elicitation/request")
+	caps.ThreadSettings = containsAll(schemaText, `"thread/settings/update"`, `"thread/settings/updated"`)
 	caps.ThreadInjection = containsAll(schemaText, "thread/inject_items")
 	caps.HiddenContext = supportsCodexHiddenContextSchema(schema)
 	caps.AtomicContext = caps.HiddenContext && supportsCodexAtomicContextSchema(schema)
