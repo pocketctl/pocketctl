@@ -30,7 +30,7 @@ function appFor(overrides: Record<string, unknown>, writes = true) {
 }
 
 describe('Team shared session routes', () => {
-  test('read-only mode requires exactly one named recipient and an explicit Context version', async () => {
+  test('read-only mode requires distinct named recipients and an explicit Context version', async () => {
     const appendMessage = vi.fn(async () => ({event:{id:'event'}, call_ids:['call']}))
     const {app} = appFor({appendMessage})
     const post = (overrides: Record<string, unknown>) => app.inject({method:'POST', url:'/api/team/sessions/s/events', headers:{authorization:'Bearer valid'},
@@ -41,6 +41,8 @@ describe('Team shared session routes', () => {
     expect(appendMessage).not.toHaveBeenCalled()
     expect((await post({})).statusCode).toBe(201)
     expect(appendMessage).toHaveBeenCalledWith(expect.objectContaining({actorUserId:23,targetMode:'readonly_offer',targetOfferIds:['o'],contextVersion:0}))
+    expect((await post({target_offer_ids:['o','other']})).statusCode).toBe(201)
+    expect(appendMessage).toHaveBeenLastCalledWith(expect.objectContaining({targetOfferIds:['o','other']}))
     await app.close()
   })
   test('looks up only the authenticated actor assignment receipt and distinguishes absence from denied access', async () => {

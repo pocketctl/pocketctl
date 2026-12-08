@@ -69,6 +69,10 @@ small human-and-Agent workspace. In the Web and iOS clients you can:
   between Web and iOS, and unsent messages survive reloads or offline periods
   in a per-device outbox.
 
+### From a group post to an accepted delivery
+
+Open a shared Team session on Web or iOS. Members first offer authorized agents to that session. Open the assignment action on the original request, select the executor, deliverable and reviewer, and choose an authorized repository directory on the execution host for code steps. After confirming the plan, follow progress from the post and inspect the submitted version and check receipts. The reviewer can accept it or request rework with a reason. The service must enable task delivery and the required step capabilities for that team. A bound personal session offers a return link while its owner retains group access.
+
 Shared Memory is a separate opt-in bridge to an existing governed installation;
 Team membership never grants knowledge access by itself — every participant and
 receiver is revalidated, and only exact published Memory references are used.

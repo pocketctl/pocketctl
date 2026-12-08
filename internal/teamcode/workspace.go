@@ -165,12 +165,16 @@ func Head(ctx context.Context, dir string) (string, error) {
 	}
 	return head, nil
 }
+func fixedRevision(kind string) bool {
+	return kind == "verify" || kind == "staging" || kind == "production"
+}
+
 func CheckPrepared(ctx context.Context, dir, prepared, kind string) error {
 	head, e := Head(ctx, dir)
 	if e != nil {
 		return e
 	}
-	if !sha.MatchString(prepared) || kind == "verify" && prepared != head {
+	if !sha.MatchString(prepared) || fixedRevision(kind) && prepared != head {
 		return fmt.Errorf("code differs from the prepared revision")
 	}
 	_, e = git(ctx, dir, "merge-base", "--is-ancestor", prepared, head)
@@ -277,7 +281,7 @@ func Prepare(ctx context.Context, dir, repo string, a *protocol.CollaborationAut
 	if c.Kind == "develop" && len(sources) == 0 {
 		return nil
 	}
-	if len(sources) == 0 || c.Kind == "verify" && len(sources) != 1 {
+	if len(sources) == 0 || fixedRevision(c.Kind) && len(sources) != 1 {
 		return fmt.Errorf("code step input count invalid")
 	}
 	temp, err := os.MkdirTemp("", "pocketctl-code-import-")
@@ -375,7 +379,7 @@ func Prepare(ctx context.Context, dir, repo string, a *protocol.CollaborationAut
 		if e = checkHistory(ctx, dir, c.BaseSHA, s.Head, c.Paths); e != nil {
 			return fmt.Errorf("upstream changes exceed this machine's grant: %w", e)
 		}
-		if c.Kind == "verify" {
+		if fixedRevision(c.Kind) {
 			_, e = git(ctx, dir, "checkout", "--detach", s.Head)
 		} else {
 			_, e = git(ctx, dir, "merge", "--no-ff", "--no-edit", s.Head)

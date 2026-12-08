@@ -22,6 +22,7 @@
           <label>怎样实施<ActionSelect teleport-to=".group-form"><select aria-label="怎样实施" v-model="mode" @change="originalAgent">
             <option v-if="saved.source_binding_id" value="original" :disabled="items.length>1">交给原讨论 Agent</option>
             <option value="independent">分别派工</option>
+            <option value="single" :disabled="session.group_plans === false || items.length > 1">{{ copyText('指定一个 Agent 实施定稿') }}</option>
             <option value="plan" :disabled="session.group_plans === false">共同交付（步骤计划）</option>
           </select></ActionSelect></label>
           <details><summary>引用群内回答（{{ refs.length }}）</summary>
@@ -29,12 +30,12 @@
           </details>
         </fieldset>
         <div v-else>
-          <p class="mode-summary">实施方式 · {{ mode === 'plan' ? '共同交付（步骤计划）' : mode === 'original' ? '交给原讨论 Agent' : '分别派工' }}</p>
+          <p class="mode-summary">实施方式 · {{ mode === 'single' ? copyText('指定一个 Agent 实施定稿') : isPlan ? '共同交付（步骤计划）' : mode === 'original' ? '交给原讨论 Agent' : '分别派工' }}</p>
           <details v-if="saved.references_snapshot.length"><summary>引用群内回答（{{ saved.references_snapshot.length }}）</summary><blockquote v-for="r in saved.references_snapshot" :key="r.event_id">{{ r.content }}</blockquote></details>
         </div>
         <section class="work-list">
           <header><h3>工作分工 <small>{{ items.length }}</small></h3>
-            <button v-if="editing && mode!=='original' && items.length<16" class="add" :disabled="busy" @click="add">＋ 添加分工</button>
+            <button v-if="editing && mode!=='original' && mode!=='single' && items.length<16" class="add" :disabled="busy" @click="add">＋ 添加分工</button>
           </header>
           <article v-for="item in items" :key="item.item_id">
             <button v-if="editing" class="item-toggle" :aria-expanded="expanded===item.item_id" @click="expanded=expanded===item.item_id?'':item.item_id">
@@ -54,12 +55,12 @@
                 </option>
               </select></ActionSelect></label
             >
-            <template v-if="mode === 'plan'">
+            <template v-if="isPlan">
               <label
                 >执行工作区<ActionSelect teleport-to=".group-form"><select aria-label="执行工作区" :value="item.code?.grant_revision ?? ''"
                   @change="chooseWorkspace(item, ($event.target as HTMLSelectElement).value)"
                 >
-                  <option value="">普通步骤</option>
+                  <option value="" :disabled="mode==='single'">普通步骤</option>
                   <option v-for="g in grants(item)" :key="g.grant_revision" :value="g.grant_revision">
                     {{ g.repository }} · {{ g.base_sha.slice(0, 12) }} · {{ g.tools.join('、') }}
                   </option>
@@ -68,10 +69,11 @@
               <small v-if="!grants(item).length">这台机器尚未提供已授权的代码仓库。</small>
               <template v-if="item.code">
                 <label
-                  >代码步骤<ActionSelect teleport-to=".group-form"><select aria-label="代码步骤" v-model="item.code.kind">
+                  >代码步骤<ActionSelect teleport-to=".group-form"><select aria-label="代码步骤" :value="item.code.kind" :disabled="mode==='single'" @change="changeKind(item, ($event.target as HTMLSelectElement).value as TeamCodeStep['kind'])">
                     <option value="develop">开发</option>
                     <option value="merge">合并已验收的提交</option>
                     <option value="verify">复验合并提交</option>
+                    <option v-for="stage in grants(item).find(g => g.grant_revision === item.code?.grant_revision)?.deploy_environments" :key="stage" :value="stage">{{ copyText(stage === 'staging' ? '部署测试并验收' : '发布已测试产物到生产') }}</option>
                   </select></ActionSelect></label
                 >
                 <label
@@ -96,7 +98,7 @@
                 @input="item.required_checks = ($event.target as HTMLTextAreaElement).value.split('\n')"
               />
             </label>
-            <div v-if="mode === 'plan' && items.length > 1">
+            <div v-if="isPlan && items.length > 1">
               等待哪些分工先通过验收
               <label v-for="(other, n) in items" :key="other.item_id"
                 ><template v-if="other !== item"
@@ -112,8 +114,8 @@
               <dl><dt>验收人</dt><dd>{{ memberName(item.reviewer_user_id) }}</dd>
               <dt>验收条件</dt><dd>{{ item.acceptance || '尚未填写' }}</dd>
               <template v-if="item.required_checks.length"><dt>必需检查</dt><dd>{{ item.required_checks.join('、') }}</dd></template>
-              <template v-if="mode==='plan' && item.code"><dt>工作区</dt><dd>{{ item.code.repository }} · {{ item.code.base_sha }} · {{ item.code.kind }} · {{ item.code.paths.join('、') }} · {{ item.code.tools.join('、') }}</dd></template>
-              <template v-if="mode==='plan' && item.depends_on.length"><dt>先验收</dt><dd>{{ item.depends_on.map(id=>items.find(i=>i.item_id===id)?.instruction || id).join('、') }}</dd></template>
+              <template v-if="isPlan && item.code"><dt>工作区</dt><dd>{{ item.code.repository }} · {{ item.code.base_sha }} · {{ item.code.kind }} · {{ item.code.paths.join('、') }} · {{ item.code.tools.join('、') }}</dd></template>
+              <template v-if="isPlan && item.depends_on.length"><dt>先验收</dt><dd>{{ item.depends_on.map(id=>items.find(i=>i.item_id===id)?.instruction || id).join('、') }}</dd></template>
               </dl>
               <span v-if="saved.confirmed_by">{{ item.delivery_state ? deliveryName(item.delivery_state) : stateName(item.step_state || item.call_state || item.task_state) }}<template v-if="item.submission_version"> · v{{ item.submission_version }}</template></span>
               <button class="btn" v-if="item.task_id" @click="emit('task', item.task_id)">查看任务</button>
@@ -121,7 +123,7 @@
           </article>
         </section>
         <button v-if="saved.confirmed_by" class="btn" :disabled="busy" @click="load">{{ copyText('刷新分工状态') }}</button>
-        <p v-if="saved.confirmed_by">{{ memberName(saved.confirmed_by) }} 已确认<span v-if="mode==='plan'"> · 打开任务的执行步骤，核对并激活计划。</span></p>
+        <p v-if="saved.confirmed_by">{{ memberName(saved.confirmed_by) }} 已确认<span v-if="isPlan"> · 打开任务的执行步骤，核对并激活计划。</span></p>
       </template>
       <p v-else-if="!busy && !error">这条消息还没有共享委托。</p>
       <p v-if="busy" role="status">正在核对…</p>
@@ -248,7 +250,16 @@ function memberName(id: number) {
 }
 const editing = computed(()=>props.canEdit && !saved.value?.confirmed_by && !reviewed.value)
 const expanded = ref('')
+const isPlan = computed(() => mode.value === 'plan' || mode.value === 'single')
+function changeKind(item: Item, kind: TeamCodeStep['kind']) {
+  if (!item.code) return
+  const old = 'deploy.' + item.code.kind
+  item.required_checks = item.required_checks.filter(c => c !== old)
+  item.code.kind = kind
+  if (kind === 'staging' || kind === 'production') item.required_checks.push('deploy.' + kind)
+}
 function originalAgent() {
+  if (mode.value === 'single' && items.value[0]?.code) changeKind(items.value[0], 'develop')
   if(mode.value === 'original' && saved.value?.source_offer_id && items.value.length === 1) {
     const item=items.value[0]
     if(item.offer_id!==saved.value.source_offer_id) delete item.code
@@ -305,18 +316,18 @@ function remove(id: string) {
   for (const i of items.value) i.depends_on = i.depends_on.filter((d) => d !== id)
 }
 const payload = computed(() => ({
-  mode: mode.value,
+  mode: isPlan.value ? 'plan' : mode.value,
   proposal: proposal.value,
   reference_event_ids: refs.value,
   items: items.value.map((i) => ({
-    ...(mode.value === 'plan' && i.code ? { code: i.code } : {}),
+    ...(isPlan.value && i.code ? { code: i.code } : {}),
     item_id: i.item_id,
     offer_id: i.offer_id,
     instruction: i.instruction,
     acceptance: i.acceptance,
     reviewer_user_id: i.reviewer_user_id,
     required_checks: i.required_checks.map(check => check.trim()).filter(Boolean),
-    depends_on: mode.value === 'plan' ? i.depends_on : [],
+    depends_on: isPlan.value ? i.depends_on : [],
   })),
 }))
 const edited = computed(() => JSON.stringify(payload.value) !== baseline.value)
@@ -324,7 +335,7 @@ function apply(a: Assignment | null) {
   saved.value = a
   reviewed.value = false
   if (!a) return
-  mode.value = a.mode
+  mode.value = a.mode === 'plan' && a.items.length === 1 && a.items[0].code?.kind === 'develop' ? 'single' : a.mode
   proposal.value = a.proposal
   refs.value = a.references_snapshot.map((r) => r.event_id)
   items.value = a.items.length
@@ -382,6 +393,7 @@ function load() {
 function save() {
   return run(async () => {
     if (!saved.value) return
+    if (mode.value === 'single' && (items.value.length !== 1 || items.value[0].code?.kind !== 'develop')) throw new Error(copyText('请选择实施 Agent 的授权仓库'))
     if (
       saved.value.discussion_updates?.length ||
       edited.value ||

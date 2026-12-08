@@ -1,22 +1,29 @@
 <template>
-  <div class="cmd-popover" v-if="commands.length || filter !== undefined">
+  <div
+    v-if="commands.length || filter !== undefined || skillMentions"
+    class="cmd-popover"
+    :id="skillMentions ? 'codex-skill-mentions' : undefined"
+    :role="skillMentions ? 'listbox' : undefined"
+    :aria-label="skillMentions ? t('session.skill_mentions') : undefined"
+  >
     <div v-if="filter !== undefined" class="cmd-filters" @mousedown.prevent>
       <button v-for="tab in filters" :key="tab.id" :aria-pressed="filter === tab.id" @click="$emit('filter',tab.id)">{{ tab.label }}</button>
       <button aria-label="刷新命令与技能" @click="$emit('refresh')">刷新</button>
     </div>
-    <p v-if="!commands.length" class="cmd-empty">没有匹配的命令或技能</p>
+    <p v-if="!commands.length" class="cmd-empty" :role="skillMentions ? 'status' : undefined">{{ skillMentions ? t('session.skill_mention_no_results') : '没有匹配的命令或技能' }}</p>
     <div
       v-for="(c, i) in commands"
       :key="c.id || c.name"
+      :id="skillMentions ? 'codex-skill-mention-' + i : undefined"
       :class="['cmd-item', { active: i === activeIndex }]"
       role="option" :aria-selected="i === activeIndex" :aria-disabled="!!c.unavailable"
       @mousedown.prevent
-      @click="$emit('select', c)"
+      @click="(!skillMentions || !c.unavailable) && $emit('select', c)"
       @mouseenter="$emit('hover', i)"
     >
       <span class="cmd-icon" v-html="commandIcon(c)"></span>
-      <span class="cmd-copy"><span class="cmd-name">/{{ c.name }}</span>
-      <span class="cmd-arg" v-if="commandHint(c)">{{ commandHint(c) }}</span>
+      <span class="cmd-copy"><span class="cmd-name">{{ skillMentions ? '$' : '/' }}{{ c.name }}</span>
+      <span class="cmd-arg" v-if="!skillMentions && commandHint(c)">{{ commandHint(c) }}</span>
       <span class="cmd-desc" v-if="c.description">{{ c.description }}</span>
       <small v-if="c.display_path" class="cmd-path">{{ c.display_path }}</small><small v-if="c.unavailable" class="cmd-path">{{ c.unavailable }}</small></span>
       <span class="cmd-source" v-if="c.id || c.source === 'plugin' || c.source === 'skill'">{{ c.id ? ((c.kind === 'skill' ? 'Skill' : '命令') + ' · ' + c.source) : (c.source === 'plugin' ? c.namespace : 'skill') }}</span>
@@ -26,11 +33,15 @@
 
 <script setup lang="ts">
 import type { CommandItem } from '../composables/useWebSocket'
+import { useLocale } from '../composables/useLocale'
+
+const { t } = useLocale()
 
 defineProps<{
   commands: CommandItem[]
   activeIndex: number
   filter?: string
+  skillMentions?: boolean
 }>()
 
 defineEmits<{
@@ -94,6 +105,13 @@ function commandHint(c: CommandItem): string {
 .cmd-item:hover,
 .cmd-item.active {
   background: var(--surface-hover);
+}
+#codex-skill-mentions .cmd-item[aria-disabled="true"] {
+  cursor: not-allowed;
+  background: none;
+}
+#codex-skill-mentions .cmd-item[aria-disabled="true"] .cmd-name {
+  color: var(--fg-secondary);
 }
 .cmd-icon {
   flex-shrink: 0;

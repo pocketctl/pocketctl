@@ -12,7 +12,7 @@ Feature flags default to `off` and accept only `on` or `off`.
 | C — bounded autorun | B plus `TEAM_AUTORUN=on` on Relay and event worker | Coordinator/worker runs with frozen call, concurrency and wall-time budgets | Phase B evidence plus R05–R08 fault drills |
 | D — shared Memory | B/C plus `TEAM_MEMORY_BRIDGE=on`, `RELAY_EXTENSIONS=enabled`, `RELAY_EXTENSION_V2=enabled` | Existing shared installation binding, exact published references, per-receiver injection | Phase B evidence plus M01–M04 and Memory/provider health |
 
-At this repository checkpoint, automated unit, integration and build evidence can make a phase a **release candidate** only. Keep all three flags off until the browser and live evidence files are completed and hashed into a release report. iOS has no Team UI in this release.
+At this repository checkpoint, automated unit, integration and build evidence can make a phase a **release candidate** only. Keep all three flags off until the browser and live evidence files are completed and hashed into a release report. Check the [client capability matrix](../team-collaboration-feature-matrix.md) for Web and iOS coverage.
 
 ## Preflight
 

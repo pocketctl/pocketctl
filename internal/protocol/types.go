@@ -81,7 +81,8 @@ const (
 	ReasonTurnInterruptPending = "turn_interrupt_pending"
 	// Typed nack reason for backends that cannot accept another input while the
 	// current native turn is still generating.
-	ReasonSessionBusy = "session_busy"
+	ReasonSessionBusy             = "session_busy"
+	ReasonSkillMentionUnavailable = "skill_mention_unavailable"
 	// SessionHistoryToolName is shared by the stdio MCP server and Codex
 	// app-server dynamic-tool adapter.
 	SessionHistoryToolName = "pocketctl_read_session_history"

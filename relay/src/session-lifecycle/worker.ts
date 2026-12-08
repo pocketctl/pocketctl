@@ -13,7 +13,7 @@ import { nextMaintenanceAt } from './schedule.js'
 import { DailyMaintenanceSchedule } from './schedule.js'
 import { maintenanceLoop } from './maintenance-loop.js'
 import { hostCpuCounters, PurgePressure, withPurgeTicket } from './purge-pressure.js'
-import { LifecycleJobRepository } from './repository.js'
+import { LifecycleJobRepository, transferJobClaimable } from './repository.js'
 import { purgeTransaction, runAcceptedPurge } from './purge-slices.js'
 import { runSessionUsageRevocationRepair } from './usage-retention.js'
 
@@ -163,6 +163,7 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
       // Active leases must also finish before this run can be declared complete.
       const pending=(await pool.query(`SELECT min(CASE WHEN state='running' THEN lease_until ELSE next_attempt_at END) AS wake_at
         FROM session_lifecycle_jobs j WHERE policy_version=$1 AND action=ANY($2::text[])
+          AND ${transferJobClaimable}
           AND ((state IN ('queued','failed','partial') AND next_attempt_at<=NOW()) OR state='running'
             OR (state='partial' AND result->>'reason' IN ('transfer_budget_reached','purge_page_pending','purge_page_busy'))
             OR (j.maintenance_scheduled_at=$3 AND j.state='partial' AND j.result->>'reason'='database_purge_failed')

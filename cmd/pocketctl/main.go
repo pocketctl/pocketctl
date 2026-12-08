@@ -58,7 +58,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.30"
+var version = "0.5.31"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -2817,6 +2817,9 @@ func renderVerifiedDaemonStatus(
 	verify func(int, string) (bool, error),
 	limits ...int,
 ) bool {
+	// Read the startup policy before the final identity check so a replacement
+	// daemon's policy cannot be displayed alongside its predecessor's state.
+	policy, policyErr := config.LoadDaemonSecurityPolicy()
 	running, err := verify(state.PID, state.RuntimeInstanceToken)
 	if err != nil {
 		renderDaemonStatusUncertainty(out, err)
@@ -2838,15 +2841,15 @@ func renderVerifiedDaemonStatus(
 		)
 		return false
 	}
-	renderDaemonStatus(out, state, pidfilePID, func(int) bool { return true }, limits...)
+	var effectivePolicy *config.DaemonSecurityPolicy
+	if policyErr == nil {
+		effectivePolicy = &policy
+	}
+	renderDaemonStatus(out, state, effectivePolicy, limits...)
 	return true
 }
 
-func renderDaemonStatus(out io.Writer, state daemon.DaemonState, pidfilePID int, isAlive func(int) bool, limits ...int) {
-	if pidfilePID <= 0 || state.PID != pidfilePID || !isAlive(pidfilePID) {
-		fmt.Fprintln(out, i18n.T("daemon.not_running"))
-		return
-	}
+func renderDaemonStatus(out io.Writer, state daemon.DaemonState, policy *config.DaemonSecurityPolicy, limits ...int) {
 	fmt.Fprintln(out, i18n.T("status.daemon", state.DaemonID))
 	renderDaemonAuthNotice(out, state)
 	ver := state.Version
@@ -2872,6 +2875,7 @@ func renderDaemonStatus(out io.Writer, state daemon.DaemonState, pidfilePID int,
 		fmt.Fprintln(out, i18n.T("status.updated", state.UpdatedAt.Format(time.RFC3339)))
 	}
 	fmt.Fprintln(out, i18n.T("status.started", state.StartedAt.Format(time.RFC3339)))
+	renderDaemonStatusPolicy(out, policy)
 	fmt.Fprintf(out, "Ingress spool: %d events, %d bytes\n", state.SpoolEvents, state.SpoolBytes)
 	fmt.Fprintf(out, "Ingress window: %s\n", diagnosticCount(state.EventWindow))
 	fmt.Fprintf(out, "Ingress unacked: %s\n", diagnosticCount(state.UnackedEvents))
@@ -3818,8 +3822,11 @@ func deliverUserMessage(
 	}
 	if err != nil && cmd.MsgID != "" {
 		reason := "dispatch_failed"
-		if errors.Is(err, session.ErrSessionExecutionIdentityUnavailable) {
+		switch {
+		case errors.Is(err, session.ErrSessionExecutionIdentityUnavailable):
 			reason = "session_identity_unavailable"
+		case errors.Is(err, session.ErrCodexSkillMentionUnavailable):
+			reason = protocol.ReasonSkillMentionUnavailable
 		}
 		retryable := false
 		send(protocol.DaemonEvent{
@@ -3895,8 +3902,9 @@ func handleUserMessageCommand(
 				return nil // deliverUserMessage already sent the single typed nack.
 			}
 			var pending *turn.InterruptPendingError
-			if errors.As(err, &pending) || errors.Is(err, session.ErrOpenCodeSessionBusy) || errors.Is(err, session.ErrQueuedSessionBusy) {
-				return nil // correlated retryable receipt is the complete client response
+			if errors.As(err, &pending) || errors.Is(err, session.ErrOpenCodeSessionBusy) || errors.Is(err, session.ErrQueuedSessionBusy) ||
+				(errors.Is(err, session.ErrCodexSkillMentionUnavailable) && cmd.MsgID != "") {
+				return nil // The correlated rejection receipt is the complete client response.
 			}
 			logger.Error("send message failed", "error", err)
 			reason := "dispatch_failed"
@@ -4291,7 +4299,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				if cmd.Type == "list_invocations" {
 					var items []protocol.CommandItem
 					items, invocationErr = sm.CodexInvocations(invocationCtx, cmd.SessionID)
-					result = map[string]any{"kind": "catalog", "commands": items}
+					result = map[string]any{"kind": "catalog", "commands": items, "skill_mentions": invocationErr == nil}
 				} else {
 					result, invocationErr = sm.InvokeCodexCommand(invocationCtx, cmd.SessionID, cmd.Content, cmd.InvocationID)
 				}

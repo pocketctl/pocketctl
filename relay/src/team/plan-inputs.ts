@@ -6,6 +6,7 @@ import { TeamRepositoryError } from './repository.js'
 export interface PlanInputSelection { step_id: string; attempt_id: string; submission_id: string }
 export interface FrozenPlanInput extends PlanInputSelection {
   code?: TaskPlanStep["code"]
+  deployment_artifacts?: string[]
   code_input_heads?: string[]
   plan_revision: number
   source_call_id: string
@@ -71,7 +72,17 @@ export async function freezeAcceptedPlanInputs(db: Pick<pg.PoolClient, 'query'>,
     if (!inputHeads.every((sha): sha is string => typeof sha === 'string' && /^[0-9a-f]{40}$/.test(sha))) {
       throw new TeamRepositoryError('artifact_integrity', 'accepted code dependency lacks a frozen commit')
     }
-    result.push({ ...selected, ...(definition.code ? {code:definition.code}:{}), ...(inputHeads.length ? {code_input_heads: inputHeads} : {}), plan_revision: Number(row.plan_revision), source_call_id: row.call_id,
+    let deploymentArtifacts: string[] | undefined
+    if (definition.code?.kind === 'staging' || definition.code?.kind === 'production') {
+      const receipt = (await db.query(`SELECT result,receipt FROM team_trusted_evidence
+        WHERE task_id=$1 AND submission_id=$2 AND repository=$3 AND code_revision=$4 AND spec_revision=$5 AND check_id=$6
+        ORDER BY received_at DESC,evidence_id DESC LIMIT 1`, [taskId, selected.submission_id, definition.code.repository,
+        row.code_revision, row.spec_revision, 'deploy.' + definition.code.kind])).rows[0]
+      if (receipt?.result !== 'passed' || !receipt.receipt.deployment_artifacts?.length)
+        throw new TeamRepositoryError('evidence_required', '缺少已通过的部署回执')
+      deploymentArtifacts = receipt.receipt.deployment_artifacts
+    }
+    result.push({ ...selected, ...(deploymentArtifacts ? {deployment_artifacts: deploymentArtifacts} : {}), ...(definition.code ? {code:definition.code}:{}), ...(inputHeads.length ? {code_input_heads: inputHeads} : {}), plan_revision: Number(row.plan_revision), source_call_id: row.call_id,
       submission_version: Number(row.version), spec_revision: Number(row.spec_revision), context_version: Number(row.context_version), context_hash: row.context_hash,
       decision_id: row.decision_id, reviewer_user_id: Number(row.reviewer_user_id), verified_checks: row.verified_checks, code_revision: row.code_revision,
       manifest_sha256: row.manifest_sha256, evidence_sha256: stableDigest(row.evidence), artifacts: row.manifest, evidence: row.evidence,

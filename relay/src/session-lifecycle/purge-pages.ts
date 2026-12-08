@@ -46,6 +46,26 @@ export async function detachUnacknowledgedSessionReceipts(db:pg.PoolClient,route
     WHERE inbox.inbox_id=r.inbox_id AND ${purgeInboxScope} AND ${unacknowledgedReceipt}`,routeParams)
 }
 
+// Queue the physical objects in the same transaction that removes their chunk
+// metadata. A live event/document FK rejects the DELETE and rolls back the queue.
+export async function drainArchiveChunkPage(db:pg.PoolClient,manifestId:string,subject:string,limit:number):Promise<number>{
+  const result=await db.query(`WITH page AS MATERIALIZED (
+      SELECT ordinal FROM session_archive_chunks WHERE manifest_id=$1 ORDER BY ordinal LIMIT $3
+    ), removed AS (
+      DELETE FROM session_archive_chunks c USING page
+      WHERE c.manifest_id=$1 AND c.ordinal=page.ordinal RETURNING c.object_key
+    ), queued AS (
+      INSERT INTO session_archive_object_deletions AS q
+        (storage_namespace,object_key,user_id,session_id,state,deletion_subject_session_id)
+      SELECT COALESCE(m.storage_namespace,'legacy-unknown'),r.object_key,m.user_id,m.session_id,
+        CASE WHEN m.storage_namespace IS NULL THEN 'blocked' ELSE 'pending' END,$2
+      FROM removed r CROSS JOIN session_archive_manifests m WHERE m.manifest_id=$1
+      ON CONFLICT(storage_namespace,object_key) DO UPDATE SET deletion_subject_session_id=EXCLUDED.deletion_subject_session_id
+      WHERE q.deletion_subject_session_id IS DISTINCT FROM EXCLUDED.deletion_subject_session_id
+    ) SELECT count(*)::int AS removed FROM removed`,[manifestId,subject,limit])
+  return result.rows[0].removed
+}
+
 export async function deletePhysicalPage(db:pg.PoolClient,stage:PhysicalStage,job:LifecycleJob,aliases:string[],limit:number,
   captureInbox:(ids:string[])=>Promise<void>, inboxCursor:string, protectInboxEvents:boolean){
   const {table,alias,keys,branches}=selection[stage]

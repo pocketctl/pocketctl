@@ -10,7 +10,7 @@ export function matchingCodeGrant(code: TeamCodeStep, grants: TeamCodeScope[]) {
 
 export function validStepGrant(code: TeamCodeStep, grants: TeamCodeScope[]) {
   const grant = matchingCodeGrant(code, grants)
-  return !!grant && code.paths.length > 0 && code.paths.every(p => grant.paths.some(root => containsPath(root,p))) &&
+  return !!grant && ((code.kind !== 'staging' && code.kind !== 'production') || !!grant.deploy_environments?.includes(code.kind)) && code.paths.length > 0 && code.paths.every(p => grant.paths.some(root => containsPath(root,p))) &&
     code.tools.every(t => grant.tools.includes(t))
 }
 

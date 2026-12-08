@@ -36,6 +36,19 @@ function milliseconds(value: number, maximum = 600_000): number {
   return value
 }
 
+// An archive job includes the cold transfer. Legacy queues can contain both
+// actions for one generation. Let an already leased cool finish (or recover
+// its expired lease), otherwise the archive owns the transfer.
+export const transferJobClaimable = `(
+  j.action NOT IN ('archive','cool') OR NOT EXISTS (
+    SELECT 1 FROM session_lifecycle_jobs sibling
+    WHERE sibling.user_id=j.user_id AND sibling.session_id=j.session_id
+      AND sibling.activity_epoch=j.activity_epoch AND sibling.policy_version=j.policy_version
+      AND ((j.action='cool' AND j.state<>'running' AND sibling.action='archive'
+            AND sibling.state IN ('queued','running','partial','failed'))
+        OR (j.action='archive' AND sibling.action='cool' AND sibling.state='running'))
+  ))`
+
 /** Durable scheduling primitives; callers still must fence/re-authorize execution. */
 export class LifecycleJobRepository {
   constructor(private readonly pool: Pick<pg.Pool, 'query'>) {}
@@ -50,6 +63,15 @@ export class LifecycleJobRepository {
   }): Promise<LifecycleJob> {
     if (!/^\d+$/.test(input.activityEpoch))
       throw new Error('invalid lifecycle epoch')
+    // Scanning the next day's archived session must reuse its unfinished
+    // archive, including while the transfer is waiting for its retry slot.
+    if (input.action === 'cool') {
+      const archive = await this.pool.query(`SELECT * FROM session_lifecycle_jobs
+        WHERE user_id=$1 AND session_id=$2 AND activity_epoch=$3 AND policy_version=$4
+          AND action='archive' AND state IN ('queued','running','partial','failed')`,
+        [input.userId,input.sessionId,input.activityEpoch,input.policyVersion])
+      if (archive.rows[0]) return job(archive.rows[0])
+    }
     const result = await this.pool.query(
       `
       INSERT INTO session_lifecycle_jobs(operation_id,user_id,session_id,action,policy_version,activity_epoch,maintenance_scheduled_at)
@@ -84,15 +106,16 @@ export class LifecycleJobRepository {
     const result = await this.pool.query(
       `
       WITH candidate AS (
-        SELECT operation_id FROM session_lifecycle_jobs
-        WHERE (NOT $6::boolean OR EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p WHERE p.operation_id=session_lifecycle_jobs.operation_id))
-          AND (action<>'purge' OR EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p WHERE p.operation_id=session_lifecycle_jobs.operation_id)
+        SELECT operation_id FROM session_lifecycle_jobs j
+        WHERE ${transferJobClaimable}
+          AND (NOT $6::boolean OR EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p WHERE p.operation_id=j.operation_id))
+          AND (action<>'purge' OR EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p WHERE p.operation_id=j.operation_id)
             OR EXISTS(SELECT 1 FROM session_lifecycle_purge_control c WHERE c.singleton
               AND (c.admission_scope IS NULL OR (c.admission_scope->(user_id::text)) ? session_id::text)))
           AND ($4::text IS NULL OR policy_version=$4)
           AND ($5::text IS NULL OR action=ANY(CASE WHEN $5='archive' THEN ARRAY['archive','cool'] ELSE ARRAY['purge'] END))
           AND ((state IN ('queued','failed','partial') AND next_attempt_at <= NOW()
-          AND NOT EXISTS(SELECT 1 FROM session_lifecycle_deletions d WHERE d.operation_id=session_lifecycle_jobs.operation_id))
+          AND NOT EXISTS(SELECT 1 FROM session_lifecycle_deletions d WHERE d.operation_id=j.operation_id))
            OR (state='running' AND lease_until <= NOW()))
         ORDER BY next_attempt_at, created_at, operation_id
         FOR UPDATE SKIP LOCKED LIMIT 1
@@ -130,9 +153,9 @@ export class LifecycleJobRepository {
     lease: LifecycleJob,
     state: Exclude<LifecycleJobState, 'queued' | 'running'>,
     result: Record<string, unknown>,
-    retryMs = 60_000,
+    retry: number | Date = 60_000,
   ): Promise<boolean> {
-    milliseconds(retryMs, 86_400_000)
+    const delayMs = typeof retry === 'number' ? milliseconds(retry, 86_400_000) : null
     // Result is diagnostic metadata, never a copy of event/document payloads.
     const serialized = JSON.stringify(result)
     if (Buffer.byteLength(serialized) > 16_384)
@@ -140,7 +163,7 @@ export class LifecycleJobRepository {
     const updated = await this.pool.query(
       `UPDATE session_lifecycle_jobs
       SET state=$5,result=$6::jsonb,lease_owner=NULL,lease_token=NULL,lease_until=NULL,
-          next_attempt_at=clock_timestamp()+($7::bigint * interval '1 millisecond'),updated_at=NOW()
+          next_attempt_at=COALESCE($8::timestamptz, clock_timestamp()+($7::bigint * interval '1 millisecond')),updated_at=NOW()
       WHERE operation_id=$1 AND state='running' AND lease_owner=$2 AND lease_token=$3
         AND attempt=$4 AND lease_until>clock_timestamp() RETURNING operation_id`,
       [
@@ -150,7 +173,8 @@ export class LifecycleJobRepository {
         lease.attempt,
         state,
         serialized,
-        retryMs,
+        delayMs,
+        retry instanceof Date ? retry : null,
       ],
     )
     return Boolean(updated.rows[0])

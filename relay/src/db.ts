@@ -4141,7 +4141,8 @@ export async function deleteSessionInTransaction(
       WHERE parent_session_id=ANY($1::varchar[]) OR agent_id=ANY($1::varchar[])`, [[sessionId,...historicalIds]]);
     const ownedStorageNames=[sessionId,...historicalIds];
     await client.query(`UPDATE session_archive_object_deletions q SET deletion_subject_session_id=$1
-      FROM sessions s WHERE s.session_id=$1 AND q.user_id=s.user_id AND q.session_id=ANY($2::text[])`,[sessionId,ownedStorageNames]);
+      FROM sessions s WHERE s.session_id=$1 AND q.user_id=s.user_id AND q.session_id=ANY($2::text[])
+        AND q.deletion_subject_session_id IS DISTINCT FROM $1`,[sessionId,ownedStorageNames]);
     await client.query(`DELETE FROM session_archive_manifests m USING sessions s WHERE s.session_id=$1 AND m.user_id=s.user_id AND m.session_id=ANY($2::text[])`,[sessionId,ownedStorageNames]);
     // ADR-0003: extension content is purged in the same fenced transaction;
     // shadow/enabled additionally journal a generic provider tombstone.

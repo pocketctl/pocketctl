@@ -114,6 +114,31 @@ func TestThreeWorkspacesMergeFrozenInputs(t *testing.T) {
 			t.Fatal("export accepted out-of-scope intermediate commit")
 		}
 	}
+	t.Run("test and release the accepted commit in separate workspaces", func(t *testing.T) {
+		upstream := branches[0]
+		developed := upstream.s.Head
+		for _, stage := range []string{"staging", "production"} {
+			dir := t.TempDir()
+			job := auth(stage, stage, all)
+			if err := prepare(dir, job, []output{upstream}); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckPrepared(ctx, dir, developed, stage); err != nil {
+				t.Fatal(err)
+			}
+			upstream = export(dir, job)
+			if upstream.s.Head != developed {
+				t.Fatalf("%s exported %s, expected %s", stage, upstream.s.Head, developed)
+			}
+			put(filepath.Join(dir, "web/other"), []byte("changed"))
+			run(dir, "add", "web/other")
+			run(dir, "commit", "-qm", "change after preparation")
+			if CheckPrepared(ctx, dir, developed, stage) == nil {
+				t.Fatalf("%s accepted a rebuilt revision", stage)
+			}
+		}
+	})
+
 	if e := prepare(t.TempDir(), auth("narrow", "merge", []string{"web"}), branches); e == nil {
 		t.Fatal("import permitted an upstream change outside the receiving grant")
 	}

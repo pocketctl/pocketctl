@@ -387,6 +387,8 @@
           <small v-if="msg.deliveryStatus" class="message-delivery" role="status">
             {{ t('session.delivery_' + msg.deliveryStatus) }}
             <button v-if="msg.deliveryStatus === 'unknown' && connected && receiptScope" type="button" class="btn-link" @click="recoverSendReceipts">{{ t('session.check_receipt') }}</button>
+            <span v-if="msg.deliveryDetail">{{ msg.deliveryDetail }}</span>
+            <button v-if="msg.deliveryStatus === 'failed' && msg.__skill_mention && !msg.__draft_restored && isComposerVisible" type="button" class="btn-link" :disabled="!!messageInput.trim()" @click="restoreRejectedSkillMention(msg, true)">{{ t('session.skill_mention_restore') }}</button>
           </small>
 
           </div></article>
@@ -592,6 +594,13 @@
         </div>
         <div v-if="invocationError" class="invocation-hint" role="status">{{ invocationError }}</div>
         <div v-if="invocationSelection" class="invocation-hint">/{{ invocationSelection.name }} · {{ invocationSelection.display_path || invocationSelection.source }} <button :aria-label="t('workspace.clear_selection')" @click="invocationSelection=null">×</button></div>
+        <div v-if="skillMentionError" class="invocation-hint" role="status">
+          {{ skillMentionError }}
+          <button v-if="skillMentionRefreshNeeded && !catalogHint" type="button" :disabled="!!catalogRequestId" @click="requestInvocations">{{ catalogRefreshLabel }}</button>
+        </div>
+        <div v-if="skillMentionSelection && isComposerVisible" class="invocation-hint" role="status">
+          {{ t('session.skill_mention_selected', { name: skillMentionSelection.name }) }} · {{ skillMentionSelection.display_path || skillMentionSelection.source }}
+        </div>
         <div v-if="personalTeamBinding && !focusedSubAgentId" class="team-bound-notice">
           <span role="status">{{ t(personalTeamBinding.state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active') }}</span>
           <a v-if="boundTeamRoute" :href="router.resolve(boundTeamRoute).href" @click.prevent="openBoundTeam">{{ t('session.open_team_conversation') }}</a>
@@ -609,6 +618,14 @@
               @select="applyCommand"
               @hover="selectedIndex = $event"
             />
+            <CommandPopover
+              v-else-if="showSkillMentionPopover"
+              skill-mentions
+              :commands="filteredSkillMentions"
+              :active-index="skillMentionIndex"
+              @select="applySkillMention"
+              @hover="hoverSkillMention"
+            />
             <!-- Drag handle to resize textarea height (sits above the textarea;
                  follows the container's top edge as the height changes) -->
             <div class="textarea-resize-handle" @mousedown="startResize"></div>
@@ -618,9 +635,18 @@
               v-model="messageInput"
               class="chat-textarea"
               :aria-label="t(isMobile ? 'session.input_send_mobile' : 'session.input_send')"
+              :aria-controls="showSkillMentionPopover ? 'codex-skill-mentions' : undefined"
+              :aria-autocomplete="showSkillMentionPopover ? 'list' : undefined"
+              :aria-activedescendant="showSkillMentionPopover && skillMentionIndex >= 0 ? 'codex-skill-mention-' + skillMentionIndex : undefined"
               :style="{ height: composerTextareaHeight + 'px' }"
               :placeholder="composerAccess === 'pending' ? '' : isPendingSession ? t('session.input_creating') : (isDaemonSession && isTerminalStatus ? t('session.input_resume') : t(isMobile ? 'session.input_send_mobile' : 'session.input_send'))"
               @keydown="onInputKeydown"
+              @input="updateSkillCaret"
+              @select="updateSkillCaret"
+              @click="updateSkillCaret"
+              @keyup="updateSkillCaret"
+              @compositionstart="skillMentionComposing = true"
+              @compositionend="finishSkillComposition"
               @focus="handleComposerFocus"
               @blur="handleComposerBlur"
               :disabled="!composerState.editable || isPendingSession"
@@ -800,13 +826,15 @@
 </template>
 
 <script setup lang="ts">
+import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import { personalReadCache } from '../services/personalReadCache'
 import { forgetReceipts, moveReceipts, pendingReceiptIds, rememberReceipt } from '../services/sessionReceiptJournal'
 import { getSessionMessageReceipts, type SessionReceiptStatus } from '../services/sessionOrganization'
 import { navigationSessions, historyPreview, restoreCodexPreviewRows, cacheReadDenied } from '../services/sessionCacheProjection'
 import ShareLinkDialog from '../components/sharing/ShareLinkDialog.vue'
 import InvocationDialog from '../components/InvocationDialog.vue'
-import { searchInvocations, completeInvocation } from '../utils/invocations'
+import { searchInvocationItems, searchInvocations, completeInvocation } from '../utils/invocations'
+import { skillMentionAtCaret, skillMentionItems, skillMentionNames, type SkillMentionItem } from '../utils/skillMentions'
 import SessionAdoptionNotice from '../components/session/SessionAdoptionNotice.vue'
 import { useSessionAdoption } from '../composables/useSessionAdoption'
 import SessionFullscreenToggle from '../components/session/SessionFullscreenToggle.vue'
@@ -1329,6 +1357,11 @@ const subagentMessages = ref<Record<string, any[]>>({})
 // P1a: children token map keyed by agentId
 const childrenToken = ref<Record<string, { tokenIn: number; tokenOut: number; tokenCache: number; tokenCacheCreate: number }>>({})
 const invocationEnabled = ref(false)
+const skillMentionCatalog = ref<SkillMentionItem[] | null>(null)
+const skillMentionCatalogConfirmed = ref(false)
+const skillMentionSelection = ref<SkillMentionItem | null>(null)
+const skillMentionError = ref('')
+const skillMentionRefreshNeeded = ref(false)
 const invocationFilter = ref('all')
 const invocationError = ref('')
 const catalogConnection = ref<'offline' | 'unconfirmed' | null>(null)
@@ -1360,7 +1393,8 @@ function finishCatalogRequest() {
   recoveredDuringCatalogRequest = false
 }
 function interruptCatalogRequest(state: 'offline' | 'unconfirmed' = 'unconfirmed') {
-  if (catalogRequestId.value) catalogConnection.value = state
+  if (catalogRequestId.value || skillMentionCatalog.value) catalogConnection.value = state
+  skillMentionCatalogConfirmed.value = false
   finishCatalogRequest()
   retriedCatalogOnRecovery = false
 }
@@ -1374,7 +1408,9 @@ function requestInvocations() {
   catalogRequestId.value = id
   // Relay expires invocation requests after 20s. Also release the button if its reply is lost.
   catalogTimer = setTimeout(() => {
-    if (!recoveredDuringCatalogRequest) catalogConnection.value = 'unconfirmed'
+    if (!recoveredDuringCatalogRequest || (skillMentionCatalog.value && !skillMentionCatalogConfirmed.value)) {
+      catalogConnection.value = 'unconfirmed'
+    }
     finishCatalogRequest()
   }, 22_000)
 }
@@ -1408,7 +1444,8 @@ function handleInvocationResult(msg: any) {
     finishCatalogRequest()
     catalogError.value = ''
     if (msg.code === 'daemon_unreachable' || msg.code === 'invocation_timeout') {
-      if (!recovered) catalogConnection.value = msg.code === 'daemon_unreachable' ? 'offline' : 'unconfirmed'
+      skillMentionCatalogConfirmed.value = false
+      if (!recovered || skillMentionCatalog.value) catalogConnection.value = msg.code === 'daemon_unreachable' ? 'offline' : 'unconfirmed'
       return
     }
     catalogConnection.value = null
@@ -1421,6 +1458,15 @@ function handleInvocationResult(msg: any) {
       }
       invocationEnabled.value = !unsupported
       if (!unsupported) commandsCache.value = msg.invocation.commands || []
+      skillMentionCatalog.value = !unsupported && msg.invocation.skill_mentions === true
+        ? skillMentionItems(commandsCache.value) : null
+      skillMentionCatalogConfirmed.value = !!skillMentionCatalog.value
+      if (skillMentionRefreshNeeded.value && skillMentionCatalog.value) {
+        skillMentionRefreshNeeded.value = false
+        const selected = skillMentionSelection.value
+        skillMentionError.value = skillMentionCatalog.value.some(item => item.id === selected?.id && !item.unavailable)
+          ? '' : t('session.skill_mention_unavailable')
+      }
       if (currentHostId.value && !confirmedHostOnline.value) setDaemonConnectivity(currentHostId.value, true)
     } else if (msg.error) {
       catalogError.value = msg.error
@@ -1465,6 +1511,12 @@ watch([sessionId, () => user.value?.id], () => {
   for (const pending of nativeCommandMessages.values()) clearTimeout(pending.timer)
   nativeCommandMessages.clear()
   invocationEnabled.value = false
+  skillMentionCatalog.value = null
+  skillMentionCatalogConfirmed.value = false
+  skillMentionSelection.value = null
+  skillMentionError.value = ''
+  skillMentionRefreshNeeded.value = false
+  resetSkillCaret()
   invocationFilter.value = 'all'
   invocationSelection.value = null
   invocationDialog.value = null
@@ -1857,7 +1909,8 @@ function visitNewContent() {
   if (request && messagesEl.value && scrollToRequest(messagesEl.value, request.request_id)) return
   scrollToBottom()
 }
-const copied = ref(false)
+const { copiedId, copyId } = useSessionIdCopy(sessionId)
+const copied = computed(() => copiedId.value === sessionId.value)
 const messagesEl = ref<HTMLDivElement | null>(null)
 const composerEl = ref<HTMLElement | null>(null)
 const composerHeight = ref(0)
@@ -2711,6 +2764,18 @@ function retryLastPrompt() {
   if (!prompt) return
   const rootTurn = prompt.retry_of_turn_id || prompt.turn_id
   if (!rootTurn) return
+  const selected: SkillMentionItem | undefined = prompt.__skill_mention
+  if (currentSessionAgent.value === 'codex' && !prompt.content.trimStart().startsWith('/')
+    && (selected || skillMentionNames(prompt.content, skillCatalogNames.value).size)) {
+    if (messageInput.value.trim()) {
+      skillMentionError.value = t('session.skill_mention_retry_draft')
+      return
+    }
+    messageInput.value = prompt.content
+    skillMentionSelection.value = selected ?? null
+    nextTick(() => inputEl.value?.focus())
+    return
+  }
   sendPromptText(prompt.content, undefined, rootTurn)
 }
 
@@ -2810,14 +2875,8 @@ const milestones = computed(() => {
   return ms
 })
 
-let copyTimer: ReturnType<typeof setTimeout> | null = null
-function copySessionId() {
-  navigator.clipboard.writeText(sessionId.value).then(() => {
-    copied.value = true
-    if (copyTimer) clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => { copied.value = false }, 2000)
-  }).catch(() => {})
-}
+let resumeCopyTimer: ReturnType<typeof setTimeout> | null = null
+function copySessionId() { return copyId(sessionId.value) }
 
 // session-resume-command: copy `cd "<cwd>" && <agent resume <sid>>` for terminal handoff
 function copyResumeCmd() {
@@ -2834,8 +2893,8 @@ function copyResumeCmd() {
   if (!cmd) return
   navigator.clipboard.writeText(cmd).then(() => {
     resumeCopied.value = true
-    if (copyTimer) clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => { resumeCopied.value = false }, 2000)
+    if (resumeCopyTimer) clearTimeout(resumeCopyTimer)
+    resumeCopyTimer = setTimeout(() => { resumeCopied.value = false }, 2000)
   }).catch(() => {})
 }
 
@@ -3601,7 +3660,7 @@ function onChoiceRespond(msg: any, choice: string) {
 }
 
 function sendMessage() {
-  if (isReadOnlyObserverSession.value) return
+  if (isReadOnlyObserverSession.value || skillMentionComposing.value) return
   const text = messageInput.value.trim()
   if (!text || !composerState.value.sendEnabled) return
   if (isPendingSession.value) return // D3: pending-id 窗口期不发命令（--resume pending-xxx 必失败）
@@ -3630,10 +3689,19 @@ function sendMessage() {
       return
     }
   }
-  if (sendPromptText(text)) messageInput.value = ''
+  let skill: SkillMentionItem | undefined
+  if (!text.startsWith('/')) {
+    const resolved = resolveDraftSkillMention()
+    if (resolved === false) return
+    skill = resolved
+  }
+  if (sendPromptText(skill ? messageInput.value : text, skill?.id, undefined, skill)) {
+    messageInput.value = ''
+    skillMentionSelection.value = null
+  }
 }
 
-function sendPromptText(text: string, invocationID?: string, retryOfTurnID?: string): boolean {
+function sendPromptText(text: string, invocationID?: string, retryOfTurnID?: string, skillMention?: SkillMentionItem): boolean {
   if (!composerState.value.sendEnabled) return false
   if (invocationID?.startsWith('command:')) {
     const msgId=crypto.randomUUID()
@@ -3658,13 +3726,14 @@ function sendPromptText(text: string, invocationID?: string, retryOfTurnID?: str
     content: text,
     __msg_id: msgId,
     ...(retryOfTurnID ? { retry_of_turn_id: retryOfTurnID } : {}),
+    ...(skillMention ? { __skill_mention: skillMention } : {}),
     __expects_receipt: supportsMessageAcceptanceReceipt.value,
     deliveryStatus: 'pending',
   })
   localSends.set(msgId, { session: sessionId.value, message: messages.value.at(-1)! })
   if (receiptScope.value && !returnTeamID.value && !returnTeamSessionID.value) rememberReceipt(receiptScope.value, sessionId.value, msgId)
   nextTick(scrollToBottom)
-  const sent = sendUserMessage({ session_id: sessionId.value, content: text, msg_id: msgId, input_mode: retryOfTurnID ? 'new_turn' : 'auto', ...(retryOfTurnID ? {retry_of_turn_id: retryOfTurnID} : {}), ...(invocationID?{invocation_id:invocationID}:{}) })
+  const sent = sendUserMessage({ session_id: sessionId.value, content: text, msg_id: msgId, input_mode: retryOfTurnID || skillMention ? 'new_turn' : 'auto', ...(retryOfTurnID ? {retry_of_turn_id: retryOfTurnID} : {}), ...(invocationID?{invocation_id:invocationID}:{}) })
   if (!sent) {
     rollbackOptimistic(msgId)  // Transport refused synchronously; the composer keeps its draft
     return false
@@ -3743,17 +3812,42 @@ function acceptLocalSend(message: any) {
   message.deliveryReason = ''
 }
 
-function rejectLocalSend(local: LocalSend, reason: string, showFeedback: boolean) {
+function rejectLocalSend(local: LocalSend, reason: string, showFeedback: boolean, detail?: string) {
   const message = local.message
   if (message.deliveryStatus === 'accepted' || message.deliveryStatus === 'failed') return
   clearAckTimeout(message.__msg_id)
   forgetStoredReceipt(message.__msg_id)
   message.deliveryStatus = 'failed'
   message.deliveryReason = reason
+  if (message.__skill_mention) {
+    if (reason === 'skill_mention_unavailable') {
+      message.deliveryDetail = t('session.skill_mention_refresh_needed')
+      if (local.session === sessionId.value && skillMentionCatalog.value) {
+        skillMentionCatalog.value = skillMentionCatalog.value.map(item => item.id === message.__skill_mention.id
+          ? { ...item, unavailable: message.deliveryDetail }
+          : item)
+      }
+    } else if (typeof detail === 'string' && detail) message.deliveryDetail = detail
+    else if (reason === 'concurrent_session_quota_exceeded') message.deliveryDetail = t('quota.session_reached_title')
+    else if (reason === 'session_busy' || reason === 'turn_interrupt_pending') message.deliveryDetail = t('session.skill_mention_wait_for_idle')
+  }
   if (showFeedback && local.session === sessionId.value) {
     if (reason === 'collaboration_session_requires_team_dispatch') handleTeamBindingRejection()
-    showSendFailure(userMessageFailureKey(reason))
+    restoreRejectedSkillMention(message)
+    showSendFailure(reason === 'session_busy' && message.__skill_mention ? 'session.session_busy' : userMessageFailureKey(reason))
   }
+}
+
+function restoreRejectedSkillMention(message: any, focus = false) {
+  if (!message.__skill_mention || message.__draft_restored || messageInput.value.trim() || !isComposerVisible.value) return
+  messageInput.value = message.content
+  skillMentionSelection.value = message.__skill_mention
+  if (message.deliveryReason === 'skill_mention_unavailable') {
+    skillMentionRefreshNeeded.value = true
+    skillMentionError.value = t('session.skill_mention_refresh_needed')
+  }
+  message.__draft_restored = true
+  if (focus) nextTick(() => inputEl.value?.focus())
 }
 
 function applySendReceipt(event: any, historical = false) {
@@ -3778,7 +3872,7 @@ function applySendReceipt(event: any, historical = false) {
     return
   }
   if (message.deliveryStatus === 'failed') return
-  if (!historical && local.session === sessionId.value && !focusedSubAgentId.value && event.retryable === true
+  if (!message.__skill_mention && !historical && local.session === sessionId.value && !focusedSubAgentId.value && event.retryable === true
     && ['turn_interrupt_pending', 'session_busy'].includes(event.reason)) {
     if (messageInput.value.trim()) interruptPendingDraft.value = message.content
     else messageInput.value = message.content
@@ -3789,7 +3883,7 @@ function applySendReceipt(event: any, historical = false) {
     showSendFailure(event.reason === 'session_busy' ? 'session.session_busy' : '')
     return
   }
-  rejectLocalSend(local, event.reason || '', !historical)
+  rejectLocalSend(local, event.reason || '', !historical, event.error)
 }
 
 // handleLocalCommand renders the user bubble + result locally (no daemon round
@@ -3907,6 +4001,124 @@ const filteredCommands = computed(() => searchInvocations(availableCommands.valu
 const availableCommands = computed(() => invocationEnabled.value ? [...commandsCache.value,...mergeLocalCommands([]).filter(c=>!commandsCache.value.some(n=>n.name===c.name))] : mergeLocalCommands(commandsCache.value))
 const showPopover = computed(() => !popoverDismissed.value && (filteredCommands.value.length > 0 || (invocationEnabled.value && messageInput.value.startsWith('/'))))
 
+const skillCaret = ref<number | null>(null)
+const skillMentionComposing = ref(false)
+const skillMentionDismissed = ref(false)
+const skillMentionIndex = ref(-1)
+const skillCatalogNames = computed(() => [...new Set(skillMentionCatalog.value?.map(item => item.name))])
+const skillMentionReady = computed(() => skillMentionCatalogConfirmed.value && !catalogHint.value
+  && currentSessionAgent.value === 'codex' && currentSession.value?.control_mode === 'managed'
+  && !personalTeamBinding.value && !isSubagent.value && !focusedSubAgentId.value
+  && composerState.value.sendEnabled && !composerTurnActive.value && !awaitingStart.value)
+const skillMentionToken = computed(() => {
+  if (!skillMentionReady.value || !isInputFocused.value || skillMentionComposing.value
+    || skillCaret.value === null || messageInput.value.trimStart().startsWith('/')) return null
+  return skillMentionAtCaret(messageInput.value, skillCaret.value, skillCatalogNames.value)
+})
+const filteredSkillMentions = computed(() => skillMentionToken.value
+  ? searchInvocationItems(skillMentionCatalog.value ?? [], skillMentionToken.value.query) : [])
+const enabledSkillMentionIndexes = computed(() => filteredSkillMentions.value.flatMap((item, index) =>
+  item.id.startsWith('skill:') && !item.unavailable ? [index] : []))
+const showSkillMentionPopover = computed(() => !!skillMentionToken.value && !skillMentionDismissed.value)
+
+watch(enabledSkillMentionIndexes, indexes => { skillMentionIndex.value = indexes[0] ?? -1 })
+watch(messageInput, draft => {
+  if (skillMentionSelection.value && !matchDraftSkills(draft).has(skillMentionSelection.value.name)) {
+    skillMentionSelection.value = null
+  }
+  if (!skillMentionSelection.value) skillMentionRefreshNeeded.value = false
+  if (!skillMentionRefreshNeeded.value) skillMentionError.value = ''
+  skillMentionDismissed.value = false
+}, { flush: 'sync' })
+
+function updateSkillCaret() {
+  const element = inputEl.value
+  const caret = element && element.selectionStart === element.selectionEnd ? element.selectionStart : null
+  if (caret === skillCaret.value) return
+  skillCaret.value = caret
+  skillMentionDismissed.value = false
+}
+
+function resetSkillCaret() {
+  skillCaret.value = null
+  skillMentionComposing.value = false
+  skillMentionDismissed.value = false
+}
+
+function finishSkillComposition() {
+  skillMentionComposing.value = false
+  updateSkillCaret()
+}
+
+function hoverSkillMention(index: number) {
+  if (enabledSkillMentionIndexes.value.includes(index)) skillMentionIndex.value = index
+}
+
+function applySkillMention(item: CommandItem) {
+  const element = inputEl.value
+  const token = skillMentionToken.value
+  const selected = filteredSkillMentions.value.find(option => option.id === item.id)
+  if (!element || !token || !selected?.id.startsWith('skill:') || selected.unavailable) return
+  const draft = messageInput.value
+  const mention = '$' + selected.name + (token.end === draft.length ? ' ' : '')
+  const replacement = draft.slice(0, token.start) + mention + draft.slice(token.end)
+  messageInput.value = replacement
+  skillMentionSelection.value = selected
+  skillMentionRefreshNeeded.value = false
+  skillMentionError.value = ''
+  skillMentionDismissed.value = true
+  nextTick(() => {
+    if (inputEl.value !== element || messageInput.value !== replacement) return
+    element.focus()
+    const caret = token.start + mention.length
+    element.setSelectionRange(caret, caret)
+    updateSkillCaret()
+    skillMentionDismissed.value = true
+  })
+}
+
+function resolveDraftSkillMention(): SkillMentionItem | false | undefined {
+  if (skillMentionRefreshNeeded.value) return false
+  const selected = skillMentionSelection.value
+  if (!selected && skillMentionCatalog.value === null) return
+  const catalog = skillMentionCatalog.value ?? []
+  const draftNames = matchDraftSkills(messageInput.value)
+  const byName = new Map<string, SkillMentionItem[]>()
+  for (const item of catalog) {
+    if (!draftNames.has(item.name)) continue
+    const options = byName.get(item.name) ?? []
+    options.push(item)
+    byName.set(item.name, options)
+  }
+  if (selected && draftNames.has(selected.name) && !byName.has(selected.name)) byName.set(selected.name, [])
+  if (!byName.size) return
+
+  let error = ''
+  if (!skillMentionReady.value) {
+    error = skillMentionCatalog.value === null ? 'session.skill_mention_unavailable' : 'session.skill_mention_wait_for_idle'
+  } else if (byName.size > 1) {
+    error = 'session.skill_mention_multiple'
+  } else {
+    const [name, options] = byName.entries().next().value!
+    if (selected?.name !== name && options.length > 1) {
+      error = 'session.skill_mention_choose_source'
+    } else {
+      const match = selected?.name === name ? options.find(item => item.id === selected.id) : options[0]
+      if (match?.id.startsWith('skill:') && !match.unavailable) return match
+      error = 'session.skill_mention_unavailable'
+    }
+  }
+  skillMentionError.value = t(error)
+  return false
+}
+
+function matchDraftSkills(draft: string) {
+  const selectedName = skillMentionSelection.value?.name
+  const names = selectedName && !skillCatalogNames.value.includes(selectedName)
+    ? [...skillCatalogNames.value, selectedName] : skillCatalogNames.value
+  return skillMentionNames(draft, names)
+}
+
 // Reset selection/dismissal whenever the input changes
 watch(messageInput, () => {
   if(invocationSelection.value && messageInput.value.slice(1).split(/\s/)[0]!==invocationSelection.value.name)invocationSelection.value=null
@@ -3936,11 +4148,13 @@ function resizeMobileComposerTextarea() {
 
 function handleComposerFocus() {
   isInputFocused.value = true
+  updateSkillCaret()
   nextTick(resizeMobileComposerTextarea)
 }
 
 function handleComposerBlur() {
   isInputFocused.value = false
+  resetSkillCaret()
   nextTick(resizeMobileComposerTextarea)
 }
 
@@ -3978,7 +4192,7 @@ function startResize(e: MouseEvent) {
 
 function onInputKeydown(e: KeyboardEvent) {
   // Safari can report the candidate-confirmation key after compositionend.
-  if (e.isComposing || e.keyCode === 229) return
+  if (skillMentionComposing.value || e.isComposing || e.keyCode === 229) return
   // Alt/Option+Enter or Shift+Enter → insert newline (checked first, even
   // when popover is open, so /command<Alt+Enter> doesn't auto-apply).
   if (e.key === 'Enter' && (e.altKey || e.shiftKey)) {
@@ -3990,6 +4204,7 @@ function onInputKeydown(e: KeyboardEvent) {
       messageInput.value = messageInput.value.slice(0, start) + '\n' + messageInput.value.slice(end)
       nextTick(() => {
         el.selectionStart = el.selectionEnd = start + 1
+        updateSkillCaret()
         // Grow to fit content (capped), driven through textareaHeight so the
         // :style binding stays the single source of truth for the height.
         const fit = Math.min(Math.max(el.scrollHeight, MIN_TEXTAREA_HEIGHT), MAX_TEXTAREA_HEIGHT)
@@ -4021,6 +4236,30 @@ function onInputKeydown(e: KeyboardEvent) {
       return
     }
     return // popover open: don't process Enter below
+  }
+
+  if (showSkillMentionPopover.value) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      skillMentionDismissed.value = true
+      return
+    }
+    const indexes = enabledSkillMentionIndexes.value
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && indexes.length) {
+      e.preventDefault()
+      const current = indexes.indexOf(skillMentionIndex.value)
+      const direction = e.key === 'ArrowDown' ? 1 : -1
+      skillMentionIndex.value = indexes[(current + direction + indexes.length) % indexes.length]!
+      nextTick(() => document.getElementById('codex-skill-mention-' + skillMentionIndex.value)?.scrollIntoView({ block: 'nearest' }))
+      return
+    }
+    if (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey && skillMentionIndex.value >= 0)) {
+      e.preventDefault()
+      const selected = filteredSkillMentions.value[skillMentionIndex.value]
+      if (selected) applySkillMention(selected)
+      return
+    }
   }
 
   // Enter (no modifier) → send
@@ -4972,6 +5211,7 @@ onMounted(() => {
 	cleanups.push(onEvent('session_created', () => { void refreshProjects() }))
 	cleanups.push(onEvent('connection_restored', () => {
     invalidateConnectionFacts()
+    skillMentionCatalogConfirmed.value = false
     void refreshTeamBinding()
     rememberRecentView()
 		void refreshProjects()
@@ -5342,7 +5582,7 @@ onMounted(() => {
     const local = localSendForEvent(msg)
     if (!local) return
     if (msg.reason === 'timeout' || (!msg.msg_id && msg.reason !== 'collaboration_session_requires_team_dispatch')) markSendUnconfirmed(local.message.__msg_id)
-    else rejectLocalSend(local, msg.reason || '', true)
+    else rejectLocalSend(local, msg.reason || '', true, msg.error)
   }))
   cleanups.push(onEvent('user_message_receipt', (msg: any) => {
     if (msg.session_id === sessionId.value && finishNativeCommand(msg.msg_id, msg.status === 'accepted' ? '' : (msg.reason || '调用失败'))) return
@@ -5563,6 +5803,7 @@ onMounted(() => {
       const message = local?.message ?? findMessageByCorrelation(eventCorrelation(msg))
       if (message) {
         if (msg.reason === 'timeout' || (msg.reason !== 'execution_failed' && !msg.msg_id)) markSendUnconfirmed(message.__msg_id)
+        else if (local?.message.__skill_mention) rejectLocalSend(local, msg.reason || '', true, msg.error)
         else {
           clearAckTimeout(message.__msg_id)
           forgetStoredReceipt(message.__msg_id)

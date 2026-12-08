@@ -1,3 +1,4 @@
+import {installCompactDialogueIndexes} from './compact-dialogue-indexes.js'
 import {assertAppendDirtyPrepared} from './upgrade-event-capture.js'
 import {TURN_DIALOGUE_CAPTURE,TURN_DIALOGUE_INDEXES} from './turn-dialogue-capture.js'
 import {assertNativeInputStartCompatible} from './input-start.js'
@@ -42,7 +43,8 @@ export async function applyRelaySourceCapture(pool:pg.Pool):Promise<void>{
   await c.query('COMMIT')
   if(dialogue){
    for(const sql of TURN_DIALOGUE_INDEXES)await c.query(sql)
-   for(const name of ['events_dialogue_turn','events_dialogue_control','events_dialogue_operation','events_dialogue_message','events_dialogue_stream']){
+   await installCompactDialogueIndexes(c)
+   for(const name of ['events_dialogue_turn','events_dialogue_operation','events_dialogue_message']){
     const invalid=(await c.query("SELECT NOT indisvalid AS invalid FROM pg_index WHERE indexrelid=to_regclass($1)",['public.'+name])).rows[0]
     if(invalid?.invalid)await c.query('REINDEX INDEX CONCURRENTLY public.'+name)
    }

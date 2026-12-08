@@ -441,12 +441,13 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 	if b.freshTeamRuntime() {
 		return ErrCollaborationBinding
 	}
-	if b.coord.projectCwd != "" && strings.HasPrefix(strings.TrimSpace(content), "/") && b.coord.currentTurn(sessionID) != "" {
-		return fmt.Errorf("本轮结束后可调用命令或技能")
-	}
 	input := []map[string]string{{"type": "text", "text": content}}
 	if turnID := b.coord.currentTurn(sessionID); turnID != "" {
-		if userMessageCorrelationFrom(ctx).InputMode == protocol.InputModeNewTurn {
+		if b.coord.projectCwd != "" && strings.HasPrefix(strings.TrimSpace(content), "/") {
+			return fmt.Errorf("本轮结束后可调用命令或技能")
+		}
+		if userMessageCorrelationFrom(ctx).InputMode == protocol.InputModeNewTurn ||
+			usesCodexSkillMention(content, codexInvocationFrom(ctx)) {
 			return ErrQueuedSessionBusy
 		}
 		params := map[string]any{"threadId": sessionID, "expectedTurnId": turnID, "input": input}
@@ -499,10 +500,14 @@ func (b *CodexAppServerBackend) startTurnWithContext(ctx context.Context, thread
 
 func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, threadID, content string, config protocol.SessionConfig, hidden *memorycontext.PreparedContext) (bool, error) {
 	input := memorycontext.BuildCodexInput(nil, content)
-	if b.coord.projectCwd != "" && strings.HasPrefix(strings.TrimSpace(content), "/") {
-		id, _ := ctx.Value(codexInvocationKey{}).(string)
-		skill, err := b.sm.resolveCodexSkill(ctx, threadID, content, id)
+	invocationID := codexInvocationFrom(ctx)
+	skillMention := usesCodexSkillMention(content, invocationID)
+	if skillMention || (b.coord.projectCwd != "" && strings.HasPrefix(strings.TrimSpace(content), "/")) {
+		skill, err := b.sm.resolveCodexSkill(ctx, threadID, content, invocationID)
 		if err != nil {
+			if skillMention {
+				return false, fmt.Errorf("%w: %v", ErrCodexSkillMentionUnavailable, err)
+			}
 			return false, err
 		}
 		input = append(input, map[string]any{"type": "skill", "name": skill.Name, "path": skill.Path})

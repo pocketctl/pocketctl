@@ -5,6 +5,8 @@ import type pg from 'pg'
 export async function initSessionHistoryBodySchema(db: Pick<pg.Pool, 'query'>): Promise<void> {
   await db.query(`
     ALTER TABLE events ADD COLUMN IF NOT EXISTS body_storage TEXT NOT NULL DEFAULT 'hot';
+    CREATE INDEX IF NOT EXISTS idx_events_hot_session_page
+      ON events(session_id ASC,id DESC) INCLUDE(user_id,owner_retired) WHERE body_storage='hot';
     ALTER TABLE events ADD COLUMN IF NOT EXISTS body_header JSONB NOT NULL DEFAULT '{}'::jsonb;
     -- NULL marks pre-migration headers (including nonempty, older projections).
     -- Upgrade them lazily on the next write instead of rewriting the event table.

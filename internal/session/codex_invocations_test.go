@@ -157,6 +157,34 @@ func TestCodexInvocationCatalogAndExplicitSkill(t *testing.T) {
 		t.Fatal("foreign session identity accepted")
 	}
 }
+func TestCodexSameScopeSkillSourceLabels(t *testing.T) {
+	sm, _, rpc, _ := invocationFixture(t)
+	var response codexapp.SkillsListResponse
+	if err := json.Unmarshal(rpc.results["skills/list"], &response); err != nil {
+		t.Fatal(err)
+	}
+	catalog := &response.Data[0]
+	for i, root := range []string{".codex", ".agents"} {
+		catalog.Skills[i].Path = filepath.Join(t.TempDir(), root, "skills", "review", "SKILL.md")
+		catalog.Skills[i].Scope = "user"
+	}
+	rpc.results["skills/list"], _ = json.Marshal(response)
+	items, err := sm.CodexInvocations(context.Background(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var labels []string
+	for _, item := range items {
+		if item.Kind == "skill" {
+			labels = append(labels, item.DisplayPath)
+		}
+	}
+	slices.Sort(labels)
+	if !slices.Equal(labels, []string{".agents/skills/review/SKILL.md", ".codex/skills/review/SKILL.md"}) {
+		t.Fatalf("unhelpful external source labels: %q", labels)
+	}
+}
+
 func TestCodexInvocationModelsAndExportFailure(t *testing.T) {
 	sm, _, rpc, _ := invocationFixture(t)
 	ctx := context.Background()
@@ -519,5 +547,108 @@ func TestCodexProjectDebugLiveEscapesStillRejected(t *testing.T) {
 				t.Fatal("live escape in debug directory accepted")
 			}
 		})
+	}
+}
+
+func TestCodexDollarSkillInvocationPreservesInputAndSource(t *testing.T) {
+	sm, coordinator, rpc, path := invocationFixture(t)
+	const draft = "请用$review-code 检查本次修改，再按 -$review-code 的要求归纳"
+	id := nativeSkillID("s", path)
+	input := UserMessageInput{SessionID: "s", Content: draft, InvocationID: id, MsgID: "dollar-1", RequestID: "dollar-1"}
+	if err := sm.SendMessageWithInput(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+	var params struct {
+		Input               []struct{ Type, Text, Name, Path string }
+		ClientUserMessageID string
+	}
+	if err := json.Unmarshal(rpc.lastCall(t, "turn/start").params, &params); err != nil {
+		t.Fatal(err)
+	}
+	if len(params.Input) != 2 || params.Input[0].Text != draft || params.Input[1].Type != "skill" ||
+		params.Input[1].Name != "review-code" || params.Input[1].Path != path || params.ClientUserMessageID != input.MsgID {
+		t.Fatalf("wrong native input: %+v", params)
+	}
+	coordinator.setActiveTurn("s", "running")
+	input.MsgID, input.RequestID = "dollar-busy", "dollar-busy"
+	if err := sm.SendMessageWithInput(context.Background(), input); !errors.Is(err, ErrQueuedSessionBusy) {
+		t.Fatalf("wanted correlated busy rejection, got %v", err)
+	}
+	for _, call := range rpc.calls {
+		if call.method == "turn/steer" {
+			t.Fatal("explicit skill was sent as a plain steer")
+		}
+	}
+}
+
+func TestCodexDollarSkillInvocationRejectsUnboundSelections(t *testing.T) {
+	for _, tt := range []struct {
+		name, content string
+		foreign       bool
+		disable       bool
+		distinct      bool
+	}{
+		{name: "text edited", content: "$different"},
+		{name: "longer token", content: "$review-code-long"},
+		{name: "escaped", content: "printf \\$review-code"},
+		{name: "mid word", content: "prefix$review-code"},
+		{name: "double dollar", content: "$$review-code"},
+		{name: "foreign session", content: "$review-code", foreign: true},
+		{name: "disabled", content: "$review-code", disable: true},
+		{name: "two known skills", content: "$review-code and $other-skill", distinct: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sm, _, rpc, path := invocationFixture(t)
+			id := nativeSkillID("s", path)
+			if tt.foreign {
+				id = nativeSkillID("other-session", path)
+			}
+			if tt.disable || tt.distinct {
+				var response codexapp.SkillsListResponse
+				if err := json.Unmarshal(rpc.results["skills/list"], &response); err != nil {
+					t.Fatal(err)
+				}
+				if tt.disable {
+					response.Data[0].Skills[0].Enabled = false
+				} else {
+					response.Data[0].Skills[1].Name = "other-skill"
+				}
+				rpc.results["skills/list"], _ = json.Marshal(response)
+			}
+			input := UserMessageInput{SessionID: "s", Content: tt.content, InvocationID: id, MsgID: "invalid", RequestID: "invalid"}
+			if err := sm.SendMessageWithInput(context.Background(), input); !errors.Is(err, ErrCodexSkillMentionUnavailable) {
+				t.Fatalf("wanted unavailable selection, got %v", err)
+			}
+			for _, call := range rpc.calls {
+				if call.method == "turn/start" || call.method == "turn/steer" {
+					t.Fatalf("unexpected native turn: %s", call.method)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexDollarSkillRejectsLostRuntime(t *testing.T) {
+	sm, _, rpc, path := invocationFixture(t)
+	sm.sessions["s"].Backend = nil
+	input := UserMessageInput{SessionID: "s", Content: "$review-code", InvocationID: nativeSkillID("s", path)}
+	if err := sm.SendMessageWithInput(context.Background(), input); !errors.Is(err, ErrCodexSkillMentionUnavailable) {
+		t.Fatalf("expected unavailable skill after runtime loss, got %v", err)
+	}
+	if len(rpc.calls) != 0 {
+		t.Fatalf("unexpected RPCs: %+v", rpc.calls)
+	}
+}
+
+func TestDollarMentionUsesNativeCatalogSpelling(t *testing.T) {
+	catalog := []codexapp.SkillMetadata{
+		{Name: "Market"}, {Name: "Market Research"}, {Name: "pdf"}, {Name: "pdf:pdf"}, {Name: "1password"},
+		{Name: "SEO (Site Audit + Content Writer + Competitor Analysis)"},
+	}
+	for _, name := range []string{"Market Research", "pdf:pdf", "1password", "SEO (Site Audit + Content Writer + Competitor Analysis)"} {
+		got := mentionedCodexSkills("请用$"+name+" 处理 $100", catalog)
+		if len(got) != 1 || !got[name] {
+			t.Fatalf("wrong bindings for %q: %v", name, got)
+		}
 	}
 }

@@ -13,7 +13,7 @@ func TestAuthStatusShowsActionBeforeSessionDetails(t *testing.T) {
 	i18n.Set(i18n.English)
 	t.Cleanup(func() { i18n.Set(i18n.English) })
 	var out bytes.Buffer
-	renderDaemonStatus(&out, daemon.DaemonState{PID: 42, ConnectionStatus: "login_required", ConnectionReason: "refresh_rejected"}, 42, func(int) bool { return true })
+	renderDaemonStatus(&out, daemon.DaemonState{PID: 42, ConnectionStatus: "login_required", ConnectionReason: "refresh_rejected"}, nil)
 	got := out.String()
 	for _, want := range []string{"reconnect paused", "pocketctl login", "pocketctl daemon stop", "pocketctl daemon start", "pocketctl daemon service install"} {
 		if !strings.Contains(got, want) {
@@ -43,7 +43,7 @@ func TestAuthStatusNoticeDistinguishesRecoveryAndRetry(t *testing.T) {
 			{"stopped", "auth_refresh_unavailable", "automatic refresh is unavailable", "无法自动刷新", true},
 		} {
 			var out bytes.Buffer
-			renderDaemonStatus(&out, daemon.DaemonState{PID: 42, ConnectionStatus: tc.status, ConnectionReason: tc.reason}, 42, func(int) bool { return true })
+			renderDaemonStatus(&out, daemon.DaemonState{PID: 42, ConnectionStatus: tc.status, ConnectionReason: tc.reason}, nil)
 			want := tc.en
 			if lang == i18n.Chinese {
 				want = tc.zh

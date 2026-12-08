@@ -76,4 +76,29 @@ describe('CommandPopover', () => {
     expect(wrapper.text()).toContain('Review changes')
     expect(wrapper.find('.cmd-source').text()).toBe('skill')
   })
+
+  test('shows skill mention sources and prevents selecting disabled skills', async () => {
+    const wrapper = mount(CommandPopover, {
+      props: {
+        commands: [{
+          id: 'skill:review',
+          name: 'review',
+          kind: 'skill',
+          source: 'project',
+          display_path: '.codex/skills/review/SKILL.md',
+          unavailable: 'Disabled here',
+        }],
+        activeIndex: -1,
+        skillMentions: true,
+      },
+    })
+    expect(wrapper.get('[role="listbox"]').find('.cmd-filters').exists()).toBe(false)
+    const option = wrapper.get('[role="option"]')
+    expect(option.text()).toContain('$review')
+    expect(option.text()).toContain('.codex/skills/review/SKILL.md')
+    expect(option.text()).toContain('Disabled here')
+    expect(option.attributes('aria-disabled')).toBe('true')
+    await option.trigger('click')
+    expect(wrapper.emitted('select')).toBeUndefined()
+  })
 })

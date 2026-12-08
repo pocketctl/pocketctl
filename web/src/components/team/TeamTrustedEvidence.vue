@@ -5,6 +5,8 @@
   <article v-for="report in reports" :key="report.evidence_id">
    <h5>{{ report.check_id }} · {{ resultLabel(report.result) }}</h5>
    <p>{{ report.connector_kind==='ci'?copyText('受信 CI'):copyText('独立 Review') }} · {{ report.connector_id }}</p>
+   <p v-if="report.deployment_artifacts?.length">{{ copyText('实际部署的产物') }}</p>
+   <ul v-if="report.deployment_artifacts?.length"><li v-for="artifact in report.deployment_artifacts" :key="artifact"><code>{{ artifact }}</code></li></ul>
    <details><summary>{{ copyText('来源与版本') }}</summary><dl><dt>{{ copyText('仓库') }}</dt><dd>{{ report.repository }}</dd><dt>{{ copyText('运行') }}</dt><dd>{{ report.run_id }}</dd><dt>{{ copyText('代码版本') }}</dt><dd>{{ report.code_revision }}</dd><dt>{{ copyText('验收规格') }}</dt><dd>v{{ report.spec_revision }}</dd><dt>{{ copyText('报告 SHA-256') }}</dt><dd>{{ report.report_sha256 }}</dd><dt>{{ copyText('签收时间') }}</dt><dd>{{ report.received_at }}</dd></dl></details>
    <button class="btn" :disabled="!available || loading" @click="open(report)">{{ copyText('查看验证报告') }}</button>
   </article>

@@ -12,7 +12,9 @@ import { SessionLifecycleExecutor } from '../session-lifecycle/executor.js'
 import { enableSessionColdBodies } from '../session-lifecycle/cold-schema.js'
 import { configuredArchiveStorage, installConfiguredHistoryReader } from '../session-history/runtime.js'
 import { withSessionHistoryScope } from '../session-history/postgres-reader.js'
-import { maintenanceSlot } from '../session-lifecycle/schedule.js'
+import { remainingHotBodiesSql } from '../session-lifecycle/remaining-hot-bodies.js'
+import { PurgePressure } from '../session-lifecycle/purge-pressure.js'
+import { maintenanceSlot, nextMaintenanceAt } from '../session-lifecycle/schedule.js'
 import type { ArchiveStorage } from '../session-archive/storage.js'
 
 const suite = process.env.RUN_SESSION_LIFECYCLE_POSTGRES === '1' ? describe : describe.skip
@@ -82,6 +84,58 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     installConfiguredHistoryReader(pool, sessionLifecycleConfig(env), env)
     const rows = await withSessionHistoryScope({ userId }, () => getSessionAllEvents(pool, 'root'))
     expect(rows.map(row => row.payload.text)).toEqual(['exact original 中文', 'exact original response'])
+  })
+  test('final publication checks only the hot index range after a frequent session loses its last hot events',async()=>{
+    const db=await pool.connect()
+    try {
+      await db.query('BEGIN')
+      const {rows:[index]}=await db.query("SELECT pg_get_indexdef('public.idx_events_hot_session_page'::regclass) AS ddl")
+      // Shadow only events on this connection, preserving the index definition
+      // installed by initDB. Deliberately leave statistics from before the move.
+      await db.query(`CREATE TEMP TABLE events (id bigint PRIMARY KEY,session_id varchar(128),
+        user_id int,owner_retired boolean,body_storage text,padding text) ON COMMIT DROP`)
+      await db.query(index.ddl.replace(' ON public.events ', ' ON pg_temp.events '))
+      await db.query(`CREATE INDEX ON events(session_id,id);
+        INSERT INTO events SELECT i,CASE WHEN i<=3000 THEN 'frequent' ELSE 'other-'||(i%200) END,
+          16,false,CASE WHEN i<=2800 THEN 'cold' ELSE 'hot' END,repeat('x',512)
+          FROM generate_series(1,40000) i;
+        ANALYZE events;
+        UPDATE events SET body_storage='cold' WHERE session_id='frequent' AND body_storage='hot'`)
+      const params=['frequent',16]
+      const plan=await db.query('EXPLAIN (ANALYZE, COSTS OFF) '+remainingHotBodiesSql,params)
+      const executed=plan.rows.map(row=>String(row['QUERY PLAN'])).filter(line=>!line.includes('never executed')).join('\n')
+      expect(executed).toContain('idx_events_hot_session_page')
+      expect(executed).not.toContain('Seq Scan on events')
+      expect((await db.query(remainingHotBodiesSql,params)).rows[0]).toEqual({eligible:false,physical:false})
+      await db.query("UPDATE events SET body_storage='hot',owner_retired=true WHERE id=3000")
+      expect((await db.query(remainingHotBodiesSql,params)).rows[0]).toEqual({eligible:false,physical:true})
+      await db.query("UPDATE events SET body_storage='hot',user_id=NULL WHERE id=2999")
+      expect((await db.query(remainingHotBodiesSql,params)).rows[0]).toEqual({eligible:true,physical:true})
+    } finally { await db.query('ROLLBACK');db.release() }
+  })
+  test('failed archive defers until the next daily slot and its legacy cool sibling lets purge proceed',async()=>{
+    const config=releasedConfig(storage.namespace!,{},env)
+    const executor=new SessionLifecycleExecutor(pool,config,storage,'disk-test-secret')
+    const identity={userId,sessionId:'root',activityEpoch:'0',policyVersion:config.policyVersion}
+    // Old deployments could persist both operations in the same generation.
+    const cool=await executor.jobs.enqueue({...identity,action:'cool'})
+    const archive=await executor.jobs.enqueue({...identity,action:'archive'})
+    const failure=vi.spyOn(storage,'put').mockRejectedValue(new Error('temporary storage failure'))
+    try {
+      expect(await run(config)).toMatchObject({scheduledAction:'archive',executed:1,dailyRunComplete:true})
+      const {rows:[retry]}=await pool.query('SELECT state,result,next_attempt_at FROM session_lifecycle_jobs WHERE operation_id=$1',[archive.operationId])
+      expect(retry).toMatchObject({state:'partial',result:{reason:'cold_transfer_failed'},next_attempt_at:nextMaintenanceAt('archive',new Date())})
+      vi.spyOn(PurgePressure.prototype,'allows').mockReturnValue(true)
+      await pool.query("UPDATE session_lifecycle_purge_control SET paused=false,next_page_at='-infinity',foreground_busy_until='-infinity'")
+      expect(await run(config)).toMatchObject({scheduledAction:'purge',dailyRunComplete:true})
+    } finally { failure.mockRestore();vi.restoreAllMocks() }
+    await pool.query('UPDATE session_lifecycle_jobs SET next_attempt_at=NOW() WHERE operation_id=$1',[archive.operationId])
+    const retry=await executor.jobs.claim('recovery',300_000)
+    expect(retry?.operationId).toBe(archive.operationId)
+    expect(await executor.execute(retry!)).toBe('succeeded')
+    expect((await pool.query('SELECT state,attempt FROM session_lifecycle_jobs WHERE operation_id=$1',[cool.operationId])).rows[0])
+      .toEqual({state:'cancelled',attempt:0})
+    expect((await pool.query("SELECT content_state FROM sessions WHERE session_id='root'")).rows[0].content_state).toBe('cold')
   })
   test('budget-limited cold transfer continues after restart in the same daily batch and notification', async () => {
     await pool.query("INSERT INTO session_lifecycle_daily_runs(policy_version,action,scheduled_at,completed_at) VALUES('session-lifecycle-v3','purge',$1,NOW())", [maintenanceSlot('purge', new Date())])

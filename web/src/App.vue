@@ -3,7 +3,7 @@
     class="app-layout"
     :class="{
       'reference-shell': shellVisible && !route.meta.standalone,
-      'design-shell': shellVisible && (!isSessionRoute || isTeamSessionRoute) && !route.meta.standalone,
+      'design-shell': shellVisible && !isSessionRoute && !route.meta.standalone,
       'standalone-route': !!route.meta.standalone,
       'sidebar-collapsed': sidebarCollapsed,
       'mobile-shell-active': showMobileShell,
@@ -91,7 +91,7 @@
     <!-- Main Content -->
     <main class="main-content" :class="{ 'no-sidebar': !shellVisible || showMobileShell || route.meta.standalone, 'session-detail-route': isSessionRoute && !showMobileShell, 'team-detail-route': isTeamSessionRoute && !showMobileShell }">
       <!-- Topbar (only when logged in) -->
-      <header class="topbar" v-if="shellVisible && !showMobileShell && (!isSessionRoute || isTeamSessionRoute)">
+      <header class="topbar" v-if="shellVisible && !showMobileShell && !isSessionRoute">
         <div class="topbar-breadcrumb breadcrumb">
           <span>{{ t('replica.workspace') }}</span><span>/</span><strong>{{ pageTitle }}</strong>
         </div>
@@ -421,8 +421,7 @@ if (typeof window !== 'undefined') {
 }
 .main-content { transition: margin-left 0.2s ease; }
 .main-content.session-detail-route { --topbar-h: 0px; }
-.main-content.team-detail-route { --topbar-h: 58px; height:100dvh; min-height:0; overflow:hidden; display:flex; flex-direction:column; }
-.main-content.team-detail-route > .topbar { flex:none; }
+.main-content.team-detail-route { height:100dvh; min-height:0; overflow:hidden; display:flex; flex-direction:column; }
 
 :root {
   --mobile-topbar-h: calc(56px + env(safe-area-inset-top));

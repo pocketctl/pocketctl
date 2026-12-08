@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import type pg from 'pg'
+import { deploymentArtifacts, testedArtifacts } from './deployment.js'
 import { requireTeamAccess } from './access.js'
 import { artifactDigest, boundedText, positiveRevision, stableDigest } from './delivery-contract.js'
 import { TeamRepositoryError } from './repository.js'
@@ -35,7 +36,7 @@ export interface TrustedEvidenceInput {
   report_base64: string; report_sha256: string; expires_at: string; publish_scope: 'team'
 }
 
-export const TRUSTED_EVIDENCE_COLUMNS = 'evidence_id,submission_id,connector_id,principal_user_id,connector_kind,repository,run_id,check_id,spec_revision,code_revision,result,report_sha256,received_at'
+export const TRUSTED_EVIDENCE_COLUMNS = `evidence_id,submission_id,connector_id,principal_user_id,connector_kind,repository,run_id,check_id,spec_revision,code_revision,result,report_sha256,received_at,receipt->'deployment_artifacts' AS deployment_artifacts`
 
 /** Connector credentials are separate from user/daemon JWTs. Reports are
  * immutable contributions; this service cannot issue human acceptance. */
@@ -109,7 +110,8 @@ export class TeamEvidenceService {
       const expiry = Date.parse(input.expires_at), now = Date.now()
       if (expiry <= now || expiry > now + 24 * 60 * 60 * 1000) throw new TeamRepositoryError('invalid_request', 'evidence callback expired or exceeds validity window')
       if (!['open','in_progress'].includes(task.state)) throw new TeamRepositoryError('invalid_state', 'task is not accepting evidence')
-      const submission = (await client.query(`SELECT s.*,a.attempt_id,a.step_id,a.attempt_no FROM team_task_submissions s
+      const submission = (await client.query(`SELECT s.*,a.attempt_id,a.step_id,a.attempt_no,a.frozen_inputs,c.code_workspace FROM team_task_submissions s
+        LEFT JOIN collaboration_calls c ON c.call_id=s.source_call_id
         LEFT JOIN team_task_step_attempts a ON a.call_id=s.source_call_id AND a.task_id=s.task_id WHERE s.task_id=$1 AND s.submission_id=$2`, [taskId, input.submission_id])).rows[0]
       if (!submission || submission.state !== 'published' || submission.delivery_role !== 'primary' || Number(submission.spec_revision) !== input.spec_revision || submission.code_revision !== input.code_revision) throw new TeamRepositoryError('revision_conflict', 'evidence must match the published delivery and code revision')
       const head = submission.attempt_id
@@ -120,9 +122,20 @@ export class TeamEvidenceService {
       if ((await client.query('SELECT 1 FROM team_acceptance_decisions WHERE submission_id=$1', [input.submission_id])).rows[0]) throw new TeamRepositoryError('invalid_state', 'reviewed delivery cannot receive new evidence')
       const usage = (await client.query('SELECT count(*)::int count,COALESCE(sum(octet_length(report_bytes)),0) bytes FROM team_trusted_evidence WHERE task_id=$1', [taskId])).rows[0]
       if (usage.count >= 128 || Number(usage.bytes) + report.length > 32 * 1024 * 1024) throw new TeamRepositoryError('input_limit_exceeded', 'trusted evidence storage limit exceeded')
+      let observed: string[] | undefined
+      const stage = submission.code_workspace?.kind
+      if ((stage === 'staging' || stage === 'production') && input.check_id === 'deploy.' + stage) {
+        if (connector.kind !== 'ci' || connector.repository !== submission.code_workspace.repository)
+          throw new TeamRepositoryError('team_access_denied', 'deployment requires the CI connector for this repository')
+        if (input.result === 'passed') {
+          observed = deploymentArtifacts(report, stage)
+          if (stage === 'production' && stableDigest(observed) !== stableDigest(testedArtifacts(submission.frozen_inputs)))
+            throw new TeamRepositoryError('evidence_required', '生产环境实际部署的产物与测试通过的产物不一致')
+        }
+      }
       const evidenceId = randomUUID(), revision = Number(head.revision) + 1
       const receipt = { evidence_id: evidenceId, task_id: taskId, submission_id: input.submission_id, connector_id: connectorId,
-        source_kind: connector.kind, principal_user_id: connector.principal_user_id, run_id: input.run_id, check_id: input.check_id, report_sha256: input.report_sha256, revision, human_acceptance_created: false }
+        source_kind: connector.kind, principal_user_id: connector.principal_user_id, run_id: input.run_id, check_id: input.check_id, report_sha256: input.report_sha256, revision, human_acceptance_created: false, ...(observed ? {deployment_artifacts: observed} : {}) }
       await client.query(`INSERT INTO team_trusted_evidence(evidence_id,task_id,submission_id,connector_id,connector_kind,repository,run_id,check_id,spec_revision,code_revision,result,report_sha256,report_bytes,request_hash,receipt,principal_user_id)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16)`, [evidenceId,taskId,input.submission_id,connectorId,connector.kind,input.repository,input.run_id,input.check_id,input.spec_revision,input.code_revision,input.result,input.report_sha256,report,fingerprint,JSON.stringify(receipt),connector.principal_user_id])
       if (submission.attempt_id) await client.query('UPDATE team_step_delivery_heads SET revision=revision+1 WHERE attempt_id=$1', [submission.attempt_id])

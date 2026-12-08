@@ -71,7 +71,8 @@ export async function initLifecycleDeletionSchema(db:Pick<pg.Pool,'query'>):Prom
     END IF;
     INSERT INTO deleted_sessions(session_id) SELECT unnest(ids) ON CONFLICT DO NOTHING;
     UPDATE session_archive_object_deletions SET deletion_subject_session_id=OLD.session_id
-      WHERE user_id=OLD.user_id AND session_id=ANY(ids);
+      WHERE user_id=OLD.user_id AND session_id=ANY(ids)
+        AND deletion_subject_session_id IS DISTINCT FROM OLD.session_id;
     -- Include unreferenced/pruned and in-flight manifests under every storage name.
     DELETE FROM session_archive_manifests WHERE user_id=OLD.user_id AND session_id=ANY(ids)
       AND NOT EXISTS(SELECT 1 FROM events e WHERE e.body_manifest_id=session_archive_manifests.manifest_id)

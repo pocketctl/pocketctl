@@ -23,6 +23,20 @@ codex
 `POCKETCTL_CODEX_HOMES` 环境变量添加额外 home，之后在 Web 或 iOS 新建
 会话时即可选择对应账号。
 
+### 继续已有的 Codex CLI 会话
+
+1. 登录同一 PocketCtl 账号，在 Web/iOS 选择在线主机，打开自己的原生 Codex CLI 主会话。主机须上报托管能力，原目录和权限须允许恢复。Codex Desktop 与子会话仅供查看。
+2. 点「托管此会话」。原终端仍占用时可等待，或取消本次等待，原端继续工作。需要继续时，让原端正常结束对该会话的使用。已归档会话须先确认取消归档。
+3. 输入框就绪后，在原会话发送后续问题，核对会话 ID、旧消息和新回复。遇到「主机权限不足」时先核对原沙箱、审批模式和目录授权，再点「重新检查」。
+
+也可在原主机逐条执行以下操作。将 SESSION_ID 换成完整会话 ID，取消时使用该次等待返回的 OPERATION_ID。
+
+```sh
+pocketctl daemon adopt --wait=2m SESSION_ID
+pocketctl daemon adopt --status --json SESSION_ID
+pocketctl daemon adopt --cancel --operation=OPERATION_ID SESSION_ID
+```
+
 ### OpenCode
 
 ```bash
@@ -119,6 +133,12 @@ Claude Code 可改用 `pocketctl agent claude-code status`。`agent status` 检�
 `daemon diagnose` 检查实际会话是否受控；两者不代表会话已获得完全访问权限。
 daemon 启动输出中的 `dangerous remote permissions=true` 表示本地高权限开关已开启，
 仍需确认新建会话时选择的权限。其他参数可运行 `pocketctl help` 查看。
+
+## 核对额度与 Token 用量
+
+在主机的 Agent 管理页或会话「更多」菜单打开额度详情。刷新只读取余额。若客户端列出可用卡，选择目标卡或适用窗口，核对主机与账户后确认。结果未知时先查看原操作回执。ZCode 的 API Key 绑定只支持查余额；卡片操作还取决于 Desktop 登录及服务商支持。[Codex 与 ZCode 用卡步骤](https://www.pocketctl.me/docs.html#codex-quota)
+
+在个人「Token 用量」页选周期，点图表查看输入、输出、缓存读取和写入。历史记录缺少分项时，差额保留为「未确认构成」。[周期明细示例](https://www.pocketctl.me/docs.html#organize)
 
 ## 常用命令
 

@@ -178,7 +178,7 @@
           ···
         </button>
         <div v-if="rowMenu === item.id" class="row-menu" role="menu">
-          <button role="menuitem" @click="copySessionID(item.id)"> {{ t('session.actions.copy_id') }} </button>
+          <button role="menuitem" aria-live="polite" @click="copySessionID(item.id)">{{ t(copiedId === item.id ? 'common.copied' : 'session.actions.copy_id') }}</button>
           <button
             v-if="item.creator_user_id === user?.id && teamAccess.capabilities.value?.writes_enabled"
             role="menuitem"
@@ -257,6 +257,7 @@
   </aside>
 </template>
 <script setup lang="ts">
+import { useSessionIdCopy } from '../../composables/useSessionIdCopy'
 import { useLocale } from "../../composables/useLocale"
 const { t } = useLocale()
 import { computed, onBeforeUnmount, onMounted, ref, watch, toRefs } from "vue";
@@ -315,14 +316,7 @@ const rowMenu = ref(""),
   renameTitle = ref(""),
   archiveTarget = ref<TeamSessionSummary | null>(null),
   mutationBusy = ref(false);
-async function copySessionID(id: string) {
-  try {
-    await navigator.clipboard.writeText(id);
-    rowMenu.value = "";
-  } catch {
-    error.value = t('workspace.copy_id_failed');
-  }
-}
+const { copiedId, copyId: copySessionID } = useSessionIdCopy(rowMenu, () => { error.value = t('workspace.copy_id_failed') })
 async function mutate(
   item: TeamSessionSummary,
   input: { title?: string; state?: "archived" },
