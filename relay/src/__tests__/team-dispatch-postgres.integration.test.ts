@@ -234,7 +234,10 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     const terminal = await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'turn_status', session_id: 'native-team-session', seq: 12, turn_status: 'completed',
     })
-    expect(terminal?.event).toMatchObject({ kind: 'status', content: 'completed' })
+    const promptId = summaries.find(call => call.id === first!.callId)!.event_id
+    expect(terminal?.event).toMatchObject({ kind: 'status', content: 'completed', prompt_event_id: promptId })
+    const history = await sessions.listEvents(shared.id, ownerUserId, 0, 100)
+    expect(history.events.find(event => event.id === terminal!.event.id)?.prompt_event_id).toBe(promptId)
     expect((await pool.query(`SELECT state FROM collaboration_calls WHERE call_id = $1`, [first!.callId])).rows[0].state).toBe('completed')
     if (provider === 'codex') {
       await pool.query(`UPDATE daemons SET collaboration_capabilities=(collaboration_capabilities - 'team_codex_context_idle_v1') || '["team_codex_context_fresh_v1"]'::jsonb WHERE daemon_id='dispatch-daemon'`)

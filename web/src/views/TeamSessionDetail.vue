@@ -37,7 +37,6 @@
         <button @click="showParticipants = !showParticipants; showContext = false; showRun = false">{{ t('workspace.participants_count', {count:session?.participants.filter(item => item.state === 'active').length || 0}) }}</button>
         <span class="strip-divider"></span><button v-for="binding in session?.agent_bindings.filter(item => item.state === 'active')" :key="binding.id" class="agent-chip" @click="showParticipants = true; showContext = false; showRun = false"><i :class="{online:binding.availability === 'online'}"></i>{{ teamProviderLabel(binding.provider) }} · {{ members.find(member => member.user_id === binding.owner_user_id)?.display_label || t('team.member') }}</button>
         <span class="strip-divider"></span>
-          <button type="button" :class="{ active: showContext }" @click="historyContext = null; showContext = !showContext; showParticipants = false; showRun = false">Context v{{ session?.current_context_version || 0 }}</button>
           <button v-if="autorunEnabled || latestRun" type="button" :class="{ active: showRun }" @click="showRun = !showRun; showContext = false; showParticipants = false"> {{ t('workspace.autorun') }} </button>
           <button type="button" :class="{ active: showParticipants }" @click="showParticipants = !showParticipants; showContext = false; showRun = false"> {{ t('workspace.my_agents') }} </button>
       </div>
@@ -50,12 +49,13 @@
           <span v-if="event.kind === 'member_message' || event.kind === 'agent_message'" :class="['message-avatar',{agent:event.kind === 'agent_message'}]">{{ authorLabel(event).slice(0,1) }}</span>
           <div class="event-body">
           <div class="event-meta">
-            <span>{{ authorLabel(event) }}</span><small v-if="event.author_offer_id">{{ t('workspace.owners_agent', {owner:members.find(member => member.user_id === offers.find(offer => offer.id === event.author_offer_id)?.owner_user_id)?.display_label || t('team.member')}) }}</small><time>{{ formatTime(event.created_at) }}</time>
+            <span>{{ authorLabel(event) }}</span><small v-if="event.author_offer_id">{{ t('workspace.owners_agent', {owner:members.find(member => member.user_id === offers.find(offer => offer.id === event.author_offer_id)?.owner_user_id)?.display_label || t('team.member')}) }}</small><time :datetime="event.completedAt || event.shownAt">{{ event.kind === 'agent_message' ? t(event.completedAt ? 'workspace.reply_completed' : 'workspace.last_output') : t('workspace.sent_at') }} {{ formatTime(event.completedAt || event.shownAt) }}</time>
+            <time v-if="timeline.latestReplyByPrompt.has(event.id)" :datetime="timeline.latestReplyByPrompt.get(event.id)">{{ t('workspace.reply_completed') }} {{ formatTime(timeline.latestReplyByPrompt.get(event.id)!) }}</time>
           </div>
           <button v-if="event.reference" type="button" class="reference" @click="scrollToEvent(event.reference.event_id)">{{ referenceLabel(event.reference.event_id) }}</button>
           <MessageUser v-if="event.kind === 'member_message'" :content="event.content" />
           <MessageAgent v-else-if="event.kind === 'agent_message'" :content="event.content" :agent-type="agentProvider(event.author_offer_id)" />
-          <div v-else class="system-event"><strong>{{ kindLabel(event.kind) }}</strong><span>{{ event.kind === 'status' ? statusLabel(event.content) : teamSystemEventText(event) }}</span></div>
+          <div v-else class="system-event"><strong>{{ kindLabel(event.kind) }}</strong><span>{{ event.kind === 'status' ? statusLabel(event.content) : teamSystemEventText(event) }}</span><template v-if="event.kind === 'status'"><span v-if="event.occurrences > 1" class="status-count"> ×{{ event.occurrences }}</span> <time :datetime="event.shownAt">{{ formatTime(event.shownAt) }}</time></template></div>
           <div v-for="call in callsByEvent.get(event.id) ?? []" :key="call.id" :class="['call-status', call.state]" role="status">
             <span>{{ agentProvider(call.offer_id) }} · {{ callLabel(call) }}</span>
             <small v-if="call.state === 'uncertain'"> {{ t('workspace.call_result_unknown') }} </small>
@@ -74,7 +74,7 @@
         <p v-if="deliveryCards.error.value" role="status">{{ deliveryCards.error.value }}</p>
         <TeamSessionDeliveryCard v-for="card in unanchoredDeliveries" :key="card.task_id" :item="card" :cached="deliveryCards.cached.value" :reviewer="deliveryReviewer(card.reviewer_user_id)" @open="deliveryTaskID=$event" />
         <button v-if="deliveryCards.more.value" class="btn" :disabled="deliveryCards.loading.value" @click="deliveryCards.loadMore()">更多任务交付</button>
-        <article v-for="pending in pendingMessages" :key="pending.request_id" class="event member_message own-message"><div class="event-body"><strong>我</strong><MessageUser :content="pending.content" /><small role="status">{{ ({queued:'待发送',sending:'发送中',failed:'发送失败',unknown:'结果未知'})[pending.state] }}</small><button v-if="pending.state==='failed'" type="button" @click="retryMessage(pending.request_id)">重试</button><button v-if="pending.state==='failed' && pending.target_mode==='readonly_offer'" type="button" @click="cancelFailedQuestion(pending.request_id)">{{ t('workspace.cancel_pending_question') }}</button><button v-if="pending.state==='unknown'" type="button" @click="reconcileMessage(pending.request_id)">核对结果</button></div></article>
+        <article v-for="pending in pendingMessages" :key="pending.request_id" class="event member_message own-message"><div class="event-body"><strong>我</strong> <time :datetime="pending.created_at">{{ formatTime(pending.created_at) }}</time><MessageUser :content="pending.content" /><small role="status">{{ ({queued:'待发送',sending:'发送中',failed:'发送失败',unknown:'结果未知'})[pending.state] }}</small><button v-if="pending.state==='failed'" type="button" @click="retryMessage(pending.request_id)">重试</button><button v-if="pending.state==='failed' && pending.target_mode==='readonly_offer'" type="button" @click="cancelFailedQuestion(pending.request_id)">{{ t('workspace.cancel_pending_question') }}</button><button v-if="pending.state==='unknown'" type="button" @click="reconcileMessage(pending.request_id)">核对结果</button></div></article>
         <TeamPrivateApprovalCard v-for="item in interactions.items.value" :key="item.item_id" :item="item" :connected="interactions.connected.value" :busy="interactions.busy.value===item.item_id" @act="interactions.act(item,$event)" />
         <p v-if="interactions.error.value" role="alert">{{ interactions.error.value }}</p>
       </section>
@@ -92,9 +92,11 @@
           <button type="button" class="send-button" :disabled="!canSend || !draft.trim() || !!targetUnavailableReason" data-testid="team-session-send" @click="send">{{ sending ? '…' : '↑' }}</button>
         </div>
         </div>
+        <div class="composer-footnote">
         <p v-if="readOnlyReason" role="status" class="composer-status composer-problem">{{ readOnlyReason }}</p>
         <p v-else-if="targetUnavailableReason" role="status" class="composer-status composer-problem">{{ targetUnavailableReason }}</p>
         <p v-else class="composer-status">{{ target.mode === 'discussion' ? t('workspace.discussion_only_hint') : t('workspace.agent_context_hint') }}</p>
+        </div>
       </footer>
     </main>
 
@@ -162,6 +164,7 @@ import { useSessionDeliveries } from '../composables/useSessionDeliveries'
 import type { SessionDeliveryCard } from '../types/teamDelivery'
 import TeamGroupAssignment from '../components/team/TeamGroupAssignment.vue'
 import TeamOverlay from '../components/team/TeamOverlay.vue'
+import { teamTimeline } from '../utils/teamTimeline'
 import { teamMentionTarget, type TeamMention } from '../utils/teamMentions'
 import TeamAgentTargetPicker from '../components/team/TeamAgentTargetPicker.vue'
 import TeamContextPanel from '../components/team/TeamContextPanel.vue'
@@ -258,19 +261,8 @@ const targetUnavailableReason = computed(() => {
 })
 const currentUserID = computed(() => user.value?.id ?? 0), isCreator = computed(() => session.value?.creator_user_id === currentUserID.value && session.value?.current_user_role !== 'viewer' && teamAccess.capabilities.value?.writes_enabled === true)
 // Keep immutable source events for references and cursors; only coalesce display.
-const displayEvents = computed(() => {
-  const result: TeamEvent[] = [], replies = new Map<string, TeamEvent>()
-  for (const event of events.value) {
-    const key = event.kind === 'agent_message' && event.call_id ? `${event.call_id}:${event.author_offer_id}` : null
-    const existing = key ? replies.get(key) : undefined
-    if (existing) existing.content += event.content
-    else {
-      const copy = { ...event }; result.push(copy)
-      if (key) replies.set(key, copy)
-    }
-  }
-  return result
-})
+const timeline = computed(() => teamTimeline(events.value, calls?.value))
+const displayEvents = computed(() => timeline.value.rows)
 const callsByEvent = computed(() => {
   const byEvent = new Map<string, TeamCallSummary[]>()
   for (const call of calls?.value ?? []) byEvent.set(call.event_id, [...(byEvent.get(call.event_id) ?? []), call])
@@ -295,7 +287,8 @@ let restoredSessionID = ''
 function stateLabel(state: string): string { return ({ active: t('workspace.chat_label'), paused: t('team.session_state.paused'), ended: t('team.session_state.ended'), archived: t('team.task_filter.archived') } as Record<string,string>)[state] ?? state }
 function statusLabel(status: string): string { return ({ waiting_owner: t('workspace.waiting_agent_owner'), completed: t('team.task_state.completed'), failed: t('session.execution_failed'), interrupted: t('workspace.interrupted'), abandoned: t('workspace.abandoned') } as Record<string, string>)[status] ?? status }
 function kindLabel(kind: string): string { return ({ status: t('workspace.agent_status'), context: t('workspace.context_updated'), run: t('workspace.collaboration_run'), system: t('workspace.system_event') } as Record<string,string>)[kind] ?? kind }
-function formatTime(value: string): string { return new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }
+const timestampFormat = new Intl.DateTimeFormat(undefined, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+function formatTime(value: string): string { return Number.isFinite(Date.parse(value)) ? timestampFormat.format(new Date(value)) : '—' }
 function authorLabel(event: TeamEvent): string {
   if (event.author_user_id) return members.value.find(member => member.user_id === event.author_user_id)?.display_label ?? t('workspace.member_id', {id:event.author_user_id})
   if (event.author_offer_id) return teamProviderLabel(agentProvider(event.author_offer_id))
@@ -355,10 +348,7 @@ async function send(): Promise<void> {
   if (sent) { mentions.value = []; referenceEvent.value = null; await nextTick(); scrollToBottom() }
 }
 function scrollToEvent(eventID: string): void {
-  const source = events.value.find(event => event.id === eventID)
-  const target = source?.kind === 'agent_message' && source.call_id
-    ? displayEvents.value.find(event => event.call_id === source.call_id && event.author_offer_id === source.author_offer_id)?.id ?? eventID
-    : eventID
+  const target = timeline.value.anchorById.get(eventID) ?? eventID
   document.getElementById(`team-event-${target}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }
 function scrollToBottom(): void { const element = messagesElement.value; if (element) element.scrollTop = element.scrollHeight }
 const atBottom=ref(true),newMessageCount=ref(0)
@@ -423,7 +413,16 @@ onMounted(() => {
   streamObserver.observe(stream)
 })
 onBeforeUnmount(() => streamObserver?.disconnect())
-watch(()=>displayEvents.value.length,async(next,previous)=>{if(loading.value)return;if(atBottom.value){await nextTick();scrollToBottom();void markRead().catch(()=>{})}else newMessageCount.value+=Math.max(0,next-previous)})
+watch([() => events.value.at(-1)?.id, () => displayEvents.value.length], async ([, count], [, previousCount]) => {
+  if (loading.value) return
+  if (atBottom.value) {
+    await nextTick()
+    scrollToBottom()
+    void markRead().catch(() => {})
+  } else {
+    newMessageCount.value += Math.max(0, count - previousCount)
+  }
+})
 function restoreReadingPosition(): void {
   if (restoredSessionID === sessionID.value || !messagesElement.value || loading.value) return
   restoredSessionID = sessionID.value
@@ -448,7 +447,7 @@ onBeforeUnmount(()=>{historyGeneration++;saveReadingPosition()})
 .call-status a { color: var(--accent); }
 
 .team-session-layout { height: 100dvh; min-height: 0; display: flex; position: relative; color: var(--fg); background: var(--bg); overflow: hidden; }.session-panel { width: var(--session-list-width); flex: 0 0 var(--session-list-width); display: flex; flex-direction: column; border-right: 1px solid var(--sidebar-border, var(--border)); background: var(--surface); }.session-panel-header { min-height: 66px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px 10px 16px; border-bottom: 1px solid var(--border); box-sizing: border-box; }.session-panel-header > div { min-width: 0; display: grid; gap: 4px; }.session-panel-header strong { overflow: hidden; font-size: 13px; text-overflow: ellipsis; }.session-panel-header small { color: var(--fg-tertiary); font-size: 9px; }.session-panel-header a { color: var(--accent); font-size: 20px; text-decoration: none; }.filters { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 5px 9px 8px; }.filters select { min-width: 0; padding: 7px; border: 1px solid var(--border); border-radius: 7px; color: var(--fg-secondary); background: var(--bg); font-size: 9px; }.session-list { min-height: 0; flex: 1; overflow-y: auto; padding: 4px 8px 14px; }.session-list a { min-height: 54px; display: flex; align-items: center; gap: 9px; padding: 0 9px; border-radius: 8px; color: inherit; text-decoration: none; }.session-list a:hover,.session-list a.active { background: var(--surface-hover); }.session-list a.active { box-shadow: inset 2px 0 var(--accent); }.session-list a > div { min-width: 0; display: grid; gap: 4px; }.session-list strong { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }.session-list small { color: var(--fg-tertiary); font-size: 9px; }.state-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--fg-tertiary); }.state-dot.active { background: var(--success); }.state-dot.paused { background: var(--warning); }.conversation { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; position: relative; }.conversation-header { min-height: 62px; display: flex; align-items: center; gap: 12px; padding: 0 18px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--bg) 92%, transparent); box-sizing: border-box; }.title-copy { min-width: 0; display: grid; gap: 2px; flex: 1; }.title-copy span { color: var(--fg-tertiary); font-size: 9px; }.title-copy strong { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }.header-actions { display: flex; align-items: center; gap: 6px; }.header-actions button,.session-state { padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; color: var(--fg-secondary); background: transparent; font-size: 9px; }.header-actions button { cursor: pointer; }.header-actions button.active { color: var(--accent); background: var(--accent-muted); }.session-state.active { color: var(--success); }.session-state.paused { color: var(--warning); }.mobile-back { display: none; color: var(--fg); font-size: 25px; text-decoration: none; }.return-notice,.error-banner { padding: 7px 16px; border-bottom: 1px solid var(--border); color: var(--fg-secondary); background: var(--surface); font-size: 10px; }.error-banner { color: var(--error); }.messages { min-height: 0; flex: 1; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; overflow-x: hidden; padding: 24px var(--session-content-gutter) 190px; scrollbar-gutter: stable; }.event { display: flex; flex-direction: column; gap: 6px; }.event-meta { display: flex; justify-content: space-between; color: var(--fg-tertiary); font: 9px var(--font-mono); }.reference { text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; align-self: flex-start; padding: 3px 7px; border: 0; border-radius: 6px; color: var(--accent); background: var(--accent-muted); font-size: 9px; cursor: pointer; }.event-actions { min-height: 18px; display: flex; justify-content: flex-end; gap: 9px; color: var(--fg-tertiary); font-size: 9px; opacity: .72; }.event-actions button { border: 0; color: var(--fg-tertiary); background: none; font-size: 9px; cursor: pointer; }.event-actions button:hover { color: var(--accent); }.system-event { display: grid; gap: 5px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); }.system-event strong { color: var(--fg-secondary); font-size: 10px; }.system-event span { white-space: pre-wrap; color: var(--fg-tertiary); font-size: 10px; line-height: 1.6; }.empty { min-height: 260px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--fg-tertiary); font-size: 11px; text-align: center; }.empty strong { color: var(--fg-secondary); font-size: 14px; }.composer-shell { position: absolute; right: var(--session-content-gutter); bottom: 20px; left: var(--session-content-gutter); z-index: 30; padding: 10px; border: 1px solid var(--border); border-radius: 14px; background: color-mix(in srgb, var(--surface) 94%, transparent); box-shadow: 0 10px 32px rgba(0,0,0,.16); backdrop-filter: blur(16px); }.reply-preview { display: flex; justify-content: space-between; gap: 10px; margin: -2px 0 8px; padding: 6px 8px; border-radius: 7px; color: var(--fg-secondary); background: var(--accent-muted); font-size: 9px; }.reply-preview span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.reply-preview button { border: 0; color: var(--fg-secondary); background: none; cursor: pointer; }.composer-row { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }.composer-row textarea { min-height: 38px; max-height: 150px; flex: 1; resize: vertical; padding: 9px 10px; border: 0; outline: 0; color: var(--fg); background: transparent; font: 13px/1.5 var(--font-body); }.send-button { width: 34px; height: 34px; border: 0; border-radius: 9px; color: #fff; background: var(--accent); font-size: 17px; cursor: pointer; }.send-button:disabled { opacity: .4; cursor: not-allowed; }.composer-status { margin: 5px 3px 0; color: var(--fg-tertiary); font-size: 9px; }
-@media(max-width:768px){.session-panel{display:none}.mobile-back{display:block}.conversation-header{padding:0 12px}.header-actions .session-state{display:none}.header-actions button{padding:6px}.messages{padding-block:18px 180px}.composer-shell{right:10px;bottom:10px;left:10px}.event-meta time{display:none}}
+@media(max-width:768px){.session-panel{display:none}.mobile-back{display:block}.conversation-header{padding:0 12px}.header-actions .session-state{display:none}.header-actions button{padding:6px}.messages{padding-block:18px 180px}.composer-shell{right:10px;bottom:10px;left:10px}}
 
 /* Shared conversation layout from team-collaboration.html. */
 .conversation-header { height:62px; min-height:62px; flex:0 0 auto; padding:0 18px; background:var(--bg); }
@@ -489,4 +488,16 @@ onBeforeUnmount(()=>{historyGeneration++;saveReadingPosition()})
   .composer-status.composer-problem { display:block; }
 }
 .event-actions .post-assignment{color:var(--accent);margin-left:0}.event-actions button:last-child{margin-left:0;min-width:32px}
+.event-meta { flex-wrap:wrap; }
+.system-event time,.call-status time,.event-body > time { color:var(--fg-secondary); font:11px var(--font-body); }
+.composer-shell { inset-inline:0; bottom:0; padding:0; background:none; backdrop-filter:none; pointer-events:none; }
+.composer-container { margin-inline:var(--session-content-gutter); pointer-events:auto; }
+.composer-footnote {
+  display:flow-root; padding:0 var(--session-content-gutter) max(18px,env(safe-area-inset-bottom));
+  background:color-mix(in srgb,var(--bg) 72%,transparent);
+  -webkit-backdrop-filter:blur(16px); backdrop-filter:blur(16px);
+}
+@media(max-width:768px) {
+  .composer-footnote { padding-bottom:max(12px,env(safe-area-inset-bottom)); }
+}
 </style>
