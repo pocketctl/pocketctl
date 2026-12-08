@@ -2364,9 +2364,9 @@ export class Router {
       const daemon = originDaemon ?? this.daemons.get(daemonId);
       if (!daemon || daemon.userId === null || !originWs) return;
       void handleSessionRegistrationMessage(
-        { pool: this.pool }, { userId: daemon.userId, daemonId }, msg,
+        { pool: this.controlPool, reportError: error => this.logBestEffortFailure('session_registration', error) }, { userId: daemon.userId, daemonId }, msg,
         (payload) => { if (originWs.readyState === originWs.OPEN) originWs.send(payload) },
-      ).catch(() => undefined);
+      ).catch(error => this.logBestEffortFailure('session_registration_reply', error));
       return;
     }
 

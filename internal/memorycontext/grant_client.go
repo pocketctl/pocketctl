@@ -3,6 +3,7 @@ package memorycontext
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -190,6 +191,9 @@ func (g *GrantClient) requestContextGrant(ctx context.Context, requestID, sessio
 	return &result, nil
 }
 
+// ErrSessionRegistrationBusy means Relay could not acquire the session for registration in time.
+var ErrSessionRegistrationBusy = errors.New("session registration busy")
+
 func (g *GrantClient) RegisterSession(ctx context.Context, requestID, sessionID string) (*protocol.SessionRegistrationAck, error) {
 	payload, err := json.Marshal(protocol.SessionRegistration{
 		Type: "session_registration", RequestID: requestID, SessionID: sessionID,
@@ -197,10 +201,22 @@ func (g *GrantClient) RegisterSession(ctx context.Context, requestID, sessionID 
 	if err != nil {
 		return nil, err
 	}
-	var ack protocol.SessionRegistrationAck
-	if err := g.roundTrip(ctx, requestID, payload, &ack); err != nil {
+	var reply struct {
+		protocol.SessionRegistrationAck
+		Code string `json:"code"`
+	}
+	if err := g.roundTrip(ctx, requestID, payload, &reply); err != nil {
 		return nil, err
 	}
+	if reply.Type == "session_registration_error" && reply.RequestID == requestID {
+		switch reply.Code {
+		case "registration_busy":
+			return nil, ErrSessionRegistrationBusy
+		case "forbidden", "invalid_request", "registration_unavailable":
+			return nil, fmt.Errorf("session registration refused: %s", reply.Code)
+		}
+	}
+	ack := reply.SessionRegistrationAck
 	if ack.Type != "session_registration_ack" || ack.Status != "ready" ||
 		ack.SessionID != sessionID || (ack.RequestID != "" && ack.RequestID != requestID) {
 		return nil, fmt.Errorf("registration not acked")

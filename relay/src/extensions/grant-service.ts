@@ -1,5 +1,6 @@
 import type { WebSocket } from 'ws'
 import type pg from 'pg'
+import { lockSessionMaterializationFence } from '../db.js'
 import { memoryContextGrantRequests } from '../metrics.js'
 import type { ExtensionMode } from './types.js'
 import {
@@ -687,8 +688,42 @@ export interface SessionRegistrationAck {
   status: 'ready'
 }
 
+// Leave time for the reply on daemons with the original 750 ms RPC timeout.
+const SESSION_REGISTRATION_DB_MS = 500
+
+async function registerOwnedSession(pool: pg.Pool, sessionId: string, userId: number, daemonId: string): Promise<boolean> {
+  const deadline = performance.now() + SESSION_REGISTRATION_DB_MS
+  const client = await pool.connect()
+  const setRemainingBudget = () => client.query("SELECT set_config('statement_timeout', $1, true)", [
+    String(Math.max(1, Math.ceil(deadline - performance.now()))),
+  ])
+  let discard = false
+  try {
+    await client.query('BEGIN')
+    await setRemainingBudget()
+    // Discovery takes this same lock before writing. Wait before touching the
+    // session row so the alias and source-capture triggers see a committed owner.
+    await lockSessionMaterializationFence(client, sessionId)
+    await setRemainingBudget()
+    const registered = await client.query(`
+      INSERT INTO sessions (session_id, user_id, daemon_id, source, status, created_at, updated_at)
+      VALUES ($1, $2, $3, 'daemon', 'active', NOW(), NOW())
+      ON CONFLICT (session_id) DO UPDATE SET updated_at = NOW()
+        WHERE sessions.user_id = EXCLUDED.user_id AND sessions.daemon_id = EXCLUDED.daemon_id
+      RETURNING session_id
+    `, [sessionId, userId, daemonId])
+    await client.query('COMMIT')
+    return registered.rows.length === 1
+  } catch (error) {
+    try { await client.query('ROLLBACK') } catch { discard = true }
+    throw error
+  } finally {
+    client.release(discard)
+  }
+}
+
 export async function handleSessionRegistrationMessage(
-  deps: { pool: pg.Pool },
+  deps: { pool: pg.Pool; reportError?: (error: unknown) => void },
   daemon: { userId: number; daemonId?: string },
   msg: unknown,
   send: (payload: string) => void,
@@ -706,17 +741,22 @@ export async function handleSessionRegistrationMessage(
     }))
     return
   }
-  // Durable write first: an owned session row exists before the ack fires.
-  const registered = await deps.pool.query<{ session_id: string }>(`
-    INSERT INTO sessions (session_id, user_id, daemon_id, source, status, created_at, updated_at)
-    VALUES ($1, $2, $3, 'daemon', 'active', NOW(), NOW())
-    ON CONFLICT (session_id) DO UPDATE
-      SET updated_at = NOW()
-      WHERE sessions.user_id = EXCLUDED.user_id
-        AND sessions.daemon_id = EXCLUDED.daemon_id
-    RETURNING session_id
-  `, [sessionId, daemon.userId, daemon.daemonId])
-  if (registered.rows.length !== 1) {
+  let registered: boolean
+  try {
+    registered = await registerOwnedSession(deps.pool, sessionId, daemon.userId, daemon.daemonId)
+  } catch (error) {
+    const sqlState = (error as { code?: string } | null)?.code
+    const busy = sqlState === '55P03' || sqlState === '57014' || sqlState === '40P01'
+      || (error instanceof Error && error.message === 'timeout exceeded when trying to connect')
+    if (!busy) deps.reportError?.(error)
+    send(JSON.stringify({
+      type: 'session_registration_error',
+      ...(requestId ? { request_id: requestId } : {}),
+      code: busy ? 'registration_busy' : 'registration_unavailable',
+    }))
+    return
+  }
+  if (!registered) {
     send(JSON.stringify({
       type: 'session_registration_error',
       ...(requestId ? { request_id: requestId } : {}),
