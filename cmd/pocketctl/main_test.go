@@ -534,15 +534,16 @@ func TestHandleUpgradeAgentRejectsObserversInsideHandler(t *testing.T) {
 }
 
 func TestDaemonStatusDoesNotReportDeadStatePIDAsRunning(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Cleanup(func() { i18n.Set(i18n.English) })
 	i18n.Set(i18n.English)
 	var out bytes.Buffer
-	renderDaemonStatus(&out, daemon.DaemonState{
+	renderVerifiedDaemonStatus(&out, daemon.DaemonState{
 		DaemonID:         "d1",
 		PID:              424242,
 		Connected:        true,
 		ConnectionStatus: "connected",
-	}, 424242, func(pid int) bool { return false })
+	}, 424242, func(int, string) (bool, error) { return false, nil })
 	if !strings.Contains(out.String(), i18n.T("daemon.not_running")) {
 		t.Fatalf("output=%q", out.String())
 	}
@@ -584,7 +585,7 @@ func TestDaemonStatusUsesStructuredConnectionStatusAndLegacyFallback(t *testing.
 		t.Run(tt.name, func(t *testing.T) {
 			i18n.Set(tt.lang)
 			var out bytes.Buffer
-			renderDaemonStatus(&out, tt.state, tt.state.PID, func(int) bool { return true })
+			renderDaemonStatus(&out, tt.state, nil)
 			for _, want := range tt.want {
 				if !strings.Contains(out.String(), want) {
 					t.Fatalf("output=%q, want %q", out.String(), want)
@@ -603,7 +604,7 @@ func TestDaemonStatusRendersDurableIngressDiagnostics(t *testing.T) {
 		DaemonID: "d1", PID: os.Getpid(), EventWindow: 8, UnackedEvents: 2,
 		SpoolEvents: 2, SpoolBytes: 123, LastACKAt: ackAt, ReconnectCount: 3,
 		BackpressureDuration: 1500 * time.Millisecond,
-	}, os.Getpid(), func(int) bool { return true })
+	}, nil)
 	for _, want := range []string{
 		"Ingress spool: 2 events, 123 bytes",
 		"Ingress window: 8",
@@ -624,7 +625,7 @@ func TestDaemonStatusRendersStartupAccountEmail(t *testing.T) {
 	var out bytes.Buffer
 	renderDaemonStatus(&out, daemon.DaemonState{
 		DaemonID: "d1", PID: os.Getpid(), AccountEmail: "daemon@example.com",
-	}, os.Getpid(), func(int) bool { return true })
+	}, nil)
 	if got := out.String(); !strings.Contains(got, "Account: daemon@example.com") {
 		t.Fatalf("output=%q", got)
 	}
@@ -651,13 +652,15 @@ func TestDaemonStatePersistenceRecordsDurableIngressSnapshot(t *testing.T) {
 }
 
 func TestDaemonStatusRejectsPIDFileStateMismatch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Cleanup(func() { i18n.Set(i18n.English) })
 	i18n.Set(i18n.English)
 	var out bytes.Buffer
-	renderDaemonStatus(&out, daemon.DaemonState{
+	renderVerifiedDaemonStatus(&out, daemon.DaemonState{
 		DaemonID: "old", PID: 111, Connected: true, ConnectionStatus: "connected",
-	}, 222, func(int) bool { return true })
-	if got := out.String(); !strings.Contains(got, i18n.T("daemon.not_running")) ||
+	}, 222, func(int, string) (bool, error) { return true, nil })
+	if got := out.String(); !strings.Contains(got, "Daemon status cannot be confirmed") ||
+		strings.Contains(got, "--allowed-cwd-root") ||
 		strings.Contains(got, "Status: connected") {
 		t.Fatalf("output=%q", got)
 	}
@@ -683,6 +686,7 @@ func TestDaemonStatusUncertaintyIsLocalized(t *testing.T) {
 }
 
 func TestDaemonStatusStateIdentityMismatchIsUncertain(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Cleanup(func() { i18n.Set(i18n.English) })
 	i18n.Set(i18n.English)
 	var out bytes.Buffer

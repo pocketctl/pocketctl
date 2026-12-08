@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/daemon"
+	"github.com/pocketctl/pocketctl/internal/i18n"
 )
 
 func TestDaemonStatusOptions(t *testing.T) {
@@ -34,6 +38,63 @@ func TestDaemonStatusOptions(t *testing.T) {
 			}
 			if !tc.invalid && (got.limit != tc.limit || got.pager != tc.pager) {
 				t.Fatalf("options = %+v", got)
+			}
+		})
+	}
+}
+
+func TestDaemonStatusShowsStartupPolicy(t *testing.T) {
+	previous := i18n.Current()
+	t.Cleanup(func() { i18n.Set(previous) })
+	home := t.TempDir()
+	rootA := filepath.Join(home, "first project")
+	rootB := filepath.Join(home, "另一个项目")
+	state := daemon.DaemonState{PID: os.Getpid()}
+	verify := func(int, string) (bool, error) { return true, nil }
+	for _, tc := range []struct {
+		name       string
+		lang       i18n.Lang
+		policy     *config.DaemonSecurityPolicy
+		roots      []string
+		permission string
+	}{
+		{
+			name: "missing policy", lang: i18n.English,
+			roots: []string{"unknown"}, permission: "unknown",
+		},
+		{
+			name: "multiple roots and opt-in", lang: i18n.Chinese,
+			policy: &config.DaemonSecurityPolicy{
+				AllowedCwdRoots: []string{rootA, rootB}, AllowDangerousRemotePermissions: true, TrustedActionPolicy: "off",
+			},
+			roots: []string{rootA, rootB}, permission: "已启用",
+		},
+		{
+			name: "single root and opt-out", lang: i18n.English,
+			policy: &config.DaemonSecurityPolicy{AllowedCwdRoots: []string{home}, TrustedActionPolicy: "off"},
+			roots:  []string{home}, permission: "disabled",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.Set(tc.lang)
+			t.Setenv("HOME", t.TempDir())
+			if tc.policy != nil {
+				if err := config.SaveDaemonSecurityPolicy(*tc.policy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out bytes.Buffer
+			renderVerifiedDaemonStatus(&out, state, state.PID, verify)
+			if count := strings.Count(out.String(), "--allowed-cwd-root: "); count != len(tc.roots) {
+				t.Fatalf("got %d root lines, want %d: %s", count, len(tc.roots), out.String())
+			}
+			for _, root := range tc.roots {
+				if !strings.Contains(out.String(), "--allowed-cwd-root: "+root+"\n") {
+					t.Errorf("missing root %q: %s", root, out.String())
+				}
+			}
+			if !strings.Contains(out.String(), "--allow-dangerous-remote-permissions: "+tc.permission+"\n") {
+				t.Errorf("wrong permission: %s", out.String())
 			}
 		})
 	}

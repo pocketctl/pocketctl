@@ -7,11 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/mattn/go-isatty"
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/i18n"
 )
@@ -49,6 +51,28 @@ func parseDaemonStatusOptions(args []string, out io.Writer) (daemonStatusOptions
 		options.limit = 0
 	}
 	return options, nil
+}
+
+func renderDaemonStatusPolicy(out io.Writer, policy *config.DaemonSecurityPolicy) {
+	if policy == nil {
+		fmt.Fprintln(out, "--allowed-cwd-root:", i18n.T("status.unknown"))
+		fmt.Fprintln(out, "--allow-dangerous-remote-permissions:", i18n.T("status.unknown"))
+		return
+	}
+	if len(policy.AllowedCwdRoots) == 0 {
+		fmt.Fprintln(out, "--allowed-cwd-root:", i18n.T("status.none"))
+	}
+	for _, root := range policy.AllowedCwdRoots {
+		if strings.ContainsFunc(root, unicode.IsControl) {
+			root = strconv.Quote(root)
+		}
+		fmt.Fprintln(out, "--allowed-cwd-root:", root)
+	}
+	permission := i18n.T("status.disabled")
+	if policy.AllowDangerousRemotePermissions {
+		permission = i18n.T("status.enabled")
+	}
+	fmt.Fprintln(out, "--allow-dangerous-remote-permissions:", permission)
 }
 
 func sessionStatusActivity(s daemon.SessionState) time.Time {

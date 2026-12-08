@@ -2817,6 +2817,9 @@ func renderVerifiedDaemonStatus(
 	verify func(int, string) (bool, error),
 	limits ...int,
 ) bool {
+	// Read the startup policy before the final identity check so a replacement
+	// daemon's policy cannot be displayed alongside its predecessor's state.
+	policy, policyErr := config.LoadDaemonSecurityPolicy()
 	running, err := verify(state.PID, state.RuntimeInstanceToken)
 	if err != nil {
 		renderDaemonStatusUncertainty(out, err)
@@ -2838,15 +2841,15 @@ func renderVerifiedDaemonStatus(
 		)
 		return false
 	}
-	renderDaemonStatus(out, state, pidfilePID, func(int) bool { return true }, limits...)
+	var effectivePolicy *config.DaemonSecurityPolicy
+	if policyErr == nil {
+		effectivePolicy = &policy
+	}
+	renderDaemonStatus(out, state, effectivePolicy, limits...)
 	return true
 }
 
-func renderDaemonStatus(out io.Writer, state daemon.DaemonState, pidfilePID int, isAlive func(int) bool, limits ...int) {
-	if pidfilePID <= 0 || state.PID != pidfilePID || !isAlive(pidfilePID) {
-		fmt.Fprintln(out, i18n.T("daemon.not_running"))
-		return
-	}
+func renderDaemonStatus(out io.Writer, state daemon.DaemonState, policy *config.DaemonSecurityPolicy, limits ...int) {
 	fmt.Fprintln(out, i18n.T("status.daemon", state.DaemonID))
 	renderDaemonAuthNotice(out, state)
 	ver := state.Version
@@ -2872,6 +2875,7 @@ func renderDaemonStatus(out io.Writer, state daemon.DaemonState, pidfilePID int,
 		fmt.Fprintln(out, i18n.T("status.updated", state.UpdatedAt.Format(time.RFC3339)))
 	}
 	fmt.Fprintln(out, i18n.T("status.started", state.StartedAt.Format(time.RFC3339)))
+	renderDaemonStatusPolicy(out, policy)
 	fmt.Fprintf(out, "Ingress spool: %d events, %d bytes\n", state.SpoolEvents, state.SpoolBytes)
 	fmt.Fprintf(out, "Ingress window: %s\n", diagnosticCount(state.EventWindow))
 	fmt.Fprintf(out, "Ingress unacked: %s\n", diagnosticCount(state.UnackedEvents))
