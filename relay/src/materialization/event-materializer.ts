@@ -2,7 +2,7 @@ import { loadReplayCanonical, loadReplayCanonicalEvent } from './replay-compatib
 import { inheritPostgresHistoryBodyReader } from '../session-history/postgres-reader.js'
 import {projectUsageCall} from '../usage-analytics/call-projector.js'
 import { recoverContinueAdmission, completeContinueAdmission, claimContinueAdmissionOutcome, AdmissionSessionMovedError, mutateContinueAdmissionSession } from '../session-message-admissions.js'
-import { recordMaterializedActivity } from '../platform-statistics/facts.js'
+import { recordMaterializedActivity, recordLiveTextActivity } from '../platform-statistics/facts.js'
 import type pg from 'pg'
 import * as db from '../db.js'
 import { inconclusiveCreateFailure, readSessionCreateResult, sessionCreateFailureLedgerId } from '../session-create-result.js'
@@ -46,7 +46,9 @@ import type {
 import { resolveSessionActivityAt } from './session-activity-policy.js'
 import { isObserverAgentType } from '../session-observer-policy.js'
 import { isSideEffectFreeReplay, REPLAY_BATCH_MAX_BYTES } from './replay-batch-policy.js'
-import { LostClaimError, type ClaimFence } from '../ingress/inbox-repository.js'
+import { followsLiveContinuation, isBatchableLiveText } from '../ingress/live-continuation.js'
+import type { BatchCompletion } from './realtime-outbox.js'
+import { LostClaimError, type ClaimFence, type InboxRow } from '../ingress/inbox-repository.js'
 
 const subagentTurnStatuses = new Set([
   'running', 'interrupt_requested', 'completed', 'interrupted', 'failed', 'abandoned',
@@ -62,6 +64,8 @@ export interface EventMaterializerOptions {
   hooks?: MaterializationHooks
   /** Idempotent Team projection; must finish before the ingress item is ACKed. */
   teamEventProjector?: (input: MaterializationInput, materializedEventId?: number | null) => Promise<void>
+  /** Available only for the built-in Team projector with its FK-backed guard. */
+  fenceDaemonWithoutTeamOffers?: (client: pg.PoolClient, daemonId: string) => Promise<boolean>
   /** Staged-rollout gate; production defaults to TOKEN_USAGE_FACTS_WRITE=false. */
   writeTokenUsageFacts?: boolean
   /**
@@ -1309,6 +1313,70 @@ export class EventMaterializer {
     }
     throw new AdmissionSessionMovedError('session identity did not stabilize')
   }
+  get supportsLiveTextBatch(): boolean {
+    return !this.options.teamEventProjector || !!this.options.fenceDaemonWithoutTeamOffers
+  }
+
+  async materializeLiveTextBatch(rows: InboxRow[], workerId: string, assertClaim: () => Promise<void>,
+    complete: (client: pg.PoolClient, rows: BatchCompletion[], workerId: string) => Promise<void>): Promise<void> {
+    const head = rows[0]
+    if (!this.supportsLiveTextBatch || rows.length < 2 || rows.length > 8 || rows.some((row, i) =>
+      !isBatchableLiveText(row) || i > 0 && !followsLiveContinuation(rows[i - 1], row))) {
+      throw new Error('invalid live text prefix')
+    }
+    await db.withSessionMaterializationFence(this.options.pool, head.sessionId!, async client => {
+      const deadline = performance.now() + 750
+      const checkBudget = () => {
+        if (performance.now() >= deadline) throw new Error('live text batch time budget exhausted')
+      }
+      await assertClaim()
+      await client.query("SET LOCAL statement_timeout='250ms'")
+      const owned = await client.query(`SELECT inbox_id,attempts,status,claimed_by,available_at<=NOW() AS ready
+        FROM event_inbox WHERE daemon_id=$1 AND daemon_generation=$2 AND status IN(0,1)
+        ORDER BY seq,inbox_id LIMIT $3 FOR UPDATE NOWAIT`, [head.daemonId, head.daemonGeneration, rows.length])
+      if (owned.rowCount !== rows.length || owned.rows.some((row, i) =>
+        Number(row.inbox_id) !== rows[i].inboxId || row.attempts !== rows[i].attempts ||
+        (i === 0 ? row.status !== 1 || row.claimed_by !== workerId : row.status !== 0 || row.claimed_by !== null || !row.ready))) {
+        throw new LostClaimError(head.inboxId)
+      }
+      // Per-row immutable evidence was checked above. Authorization and removal
+      // are checked under the same native-session fence used by the single path.
+      const scopedPool = client as unknown as pg.Pool
+      const sessionId = head.sessionId!
+      const userId = head.userId!
+      if (await db.isSessionDeleted(scopedPool, sessionId)) throw new db.DeletedDaemonSessionError()
+      await db.assertDaemonSessionAccess(scopedPool, { sessionId, userId, daemonId: head.daemonId, policy: 'must_exist' })
+      if (this.options.teamEventProjector && !await this.options.fenceDaemonWithoutTeamOffers!(client, head.daemonId)) {
+        throw new Error('live text needs post-commit Team projection')
+      }
+      const inputs: MaterializationInput[] = rows.map(row => ({ inboxId: row.inboxId, userId, daemonId: row.daemonId,
+        daemonGeneration: row.daemonGeneration, sessionId, eventType: row.eventType, payload: row.payload,
+        receivedAt: row.receivedAt, context: row.materializationContext }))
+      const ids = await db.persistFreshLiveText(client, sessionId, inputs.map(input => ({ ...input, userId })))
+      const scoped = new EventMaterializer({ ...this.options, pool: scopedPool, extensionJournalSink: this.extensionJournalSink })
+      await recordLiveTextActivity(client, userId, sessionId, inputs, ids)
+      for (const [i, input] of inputs.entries()) {
+        checkBudget()
+        await scoped.appendExtensionJournal(input, ids[i])
+        // The lifecycle trigger observes each business timestamp. A cold or
+        // archived session resumes at the first qualifying member’s epoch.
+        await db.advanceSessionActivity(client, sessionId, rows[i].receivedAt)
+        // Memory's statement trigger bumps a root revision once per publishing
+        // statement. Preserve each member's transition after its source header.
+        // Fresh ordinary text has exactly one durable step, session activity.
+        const ledger = await client.query(`UPDATE events SET effect_step=1,effect_status='completed'
+          WHERE id=$1 AND effect_status='pending' AND effect_step=0`, [ids[i]])
+        if (ledger.rowCount !== 1) throw new Error('live text effect ledger changed')
+      }
+      await assertClaim()
+      await complete(client, rows.map((row, i) => ({
+        inboxId: row.inboxId, attempts: row.attempts, eventId: ids[i],
+        deliveries: [this.delivery(inputs[i], ids[i], this.deliveryAudience(inputs[i]), this.deliveryPayload(inputs[i]))],
+      })), workerId)
+      checkBudget()
+    }, [], 100)
+  }
+
   async materializeReplayBatch(inputs: MaterializationInput[], assertClaim: () => Promise<void>, claims: {
     workerId: string;
     fences: ClaimFence[];

@@ -228,6 +228,11 @@ func (s *codexAdoptionService) recover() error {
 }
 
 func (sm *SessionManager) AdoptCodex(ctx context.Context, req protocol.AdoptionRequest) (protocol.AdoptionReceipt, error) {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return protocol.AdoptionReceipt{}, gateErr
+	}
+	defer releaseAdmission()
 	var empty protocol.AdoptionReceipt
 	if !validAdoptionID(req.SessionID) || req.RequestID == "" || len(req.RequestID) > 256 || req.OperationID != "" || req.WaitMS < 0 || req.WaitMS > 120000 {
 		return empty, errors.New("invalid Codex adoption request")

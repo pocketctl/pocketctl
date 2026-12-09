@@ -7,7 +7,7 @@ export const workerStageSeconds = new Histogram({
   name:'pocketctl_inbox_worker_stage_seconds', help:'Worker operation latency, excluding queue wait',
   labelNames:['stage','outcome'], buckets:[.001,.005,.01,.025,.05,.1,.25,.5,1,2,5,15,30], registers:[registry],
 })
-export async function observeWorkerStage<T>(stage:'materialize'|'complete'|'replay_batch', work:()=>Promise<T>):Promise<T>{
+export async function observeWorkerStage<T>(stage:'materialize'|'complete'|'replay_batch'|'live_batch', work:()=>Promise<T>):Promise<T>{
   const started=performance.now()
   let outcome='error'
   try { const result=await work(); outcome='success'; return result }

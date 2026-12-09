@@ -22,6 +22,11 @@ import (
 )
 
 func (sm *SessionManager) CreateSession(ctx context.Context, config protocol.SessionConfig) (string, error) {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return "", gateErr
+	}
+	defer releaseAdmission()
 	if config.Agent == "" {
 		config.Agent = adapter.AgentClaude
 	}

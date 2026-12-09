@@ -277,6 +277,11 @@ func cmdDaemon(args []string) {
 		os.Exit(runDaemonAdopt(args[1:], os.Stdout, os.Stderr, agentcontrol.NewAgentClient("", agentcontrol.AgentCodex).AdoptSession))
 	case "update":
 		cmdDaemonUpdate(args[1:])
+	case "update-transaction":
+		if err := handleRemoteUpdateCLI(args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "service":
 		cmdDaemonService(args[1:])
 	case "task-tools":
@@ -1369,6 +1374,7 @@ func cmdDaemonStart(args []string) {
 
 	// Create session manager
 	sm := session.NewSessionManagerWithTrustedActionPolicy(outputCh, effectiveTrustedActionPolicyValue)
+	sm.UpdateBarrier = remoteDaemonUpdateInProgress
 	sm.SetCodexAdoptionOwner(accountID, id)
 	sm.SetMemoryDispatchOwner(url, accountID, id)
 	// Turn lifecycle journal (stage 2): persists only active-turn identity
@@ -1575,6 +1581,9 @@ func cmdDaemonStart(args []string) {
 
 	// Create WebSocket client
 	client := ws.NewClient(url, tok, id, agentTypes, agentVersions, agentLatests, outputCh, logger)
+	if remoteDaemonUpdateSupported() {
+		client.UpdateInstance = uuid.NewString()
+	}
 	client.HostAwake = platform.HostAwake
 	memoryContextGrants := wireMemoryContext(sm, client)
 	sessionHistoryBroker := sessionmcp.NewWsBroker(client)
@@ -1760,6 +1769,9 @@ func cmdDaemonStart(args []string) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	if client.UpdateInstance != "" {
+		daemon.Go("daemon-update-admission", logger, func() { runRemoteUpdateAdmission(ctx, sm.BusyForDaemonUpdate) })
+	}
 	defer cancel()
 
 	// Re-sync sessions after (re)connection
@@ -4021,6 +4033,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 	documentSlots := make(chan struct{}, 2)
 	directorySlots := make(chan struct{}, 2)
 	modelSlots := make(chan struct{}, 2)
+	updateSlot := make(chan struct{}, 1)
 	quotaReadSlots := make(chan struct{}, 4)
 	zcodeQuotaReader := zcode.NewQuotaReader()
 	resetHome, _ := os.UserHomeDir()
@@ -4210,6 +4223,26 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					if _, err := sm.AbortSessionWithError(cmd.SessionID); err != nil {
 						client.SendMsg(controlCommandErrorEvent("abort_create", cmd.SessionID, cmd.RequestID, err))
 					}
+				}
+
+			case "daemon_update", "daemon_update_confirm":
+				if cmd.ReplyUpdate == nil {
+					continue
+				}
+				select {
+				case updateSlot <- struct{}{}:
+					daemon.Go("daemon-update-status", logger, func() {
+						defer func() { <-updateSlot }()
+						var phase, detail string
+						if cmd.Type == "daemon_update_confirm" {
+							phase, detail = confirmRemoteDaemonUpdate(cmd.RequestID, cmd.UpdateTarget)
+						} else {
+							phase, detail = handleRemoteDaemonUpdate(cmd.RequestID, cmd.UpdateSource, cmd.UpdateTarget, sm.BusyForDaemonUpdate())
+						}
+						cmd.ReplyUpdate(map[string]string{"type": "daemon_update_status", "update_challenge": cmd.UpdateChallenge, "request_id": cmd.RequestID, "target_version": cmd.UpdateTarget, "phase": phase, "detail": detail})
+					})
+				default:
+					// Relay will retry the same durable task.
 				}
 
 			case "daemon_restart":
@@ -5108,6 +5141,13 @@ func cmdDaemonUpdate(args []string) {
 		fmt.Println(i18n.T("update.already_latest"))
 		return
 	}
+
+	releaseInstallation, err := beginLocalDaemonUpdate()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer releaseInstallation()
 
 	// Check the caller's runtime before any installation; never switch its identity.
 	wasRunning := false

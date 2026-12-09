@@ -28,7 +28,7 @@ import { SessionDocumentRepository } from './session-documents/repository.js'
 import { assertSessionDocumentSchema } from './session-documents/schema.js'
 import { sessionDocumentBytes, sessionDocumentRecords } from './metrics.js'
 import { TeamDispatchService } from './team/dispatch-service.js'
-import { createTeamEventProjector } from './team/event-projector.js'
+import { createTeamEventProjector, fenceDaemonWithoutTeamOffers } from './team/event-projector.js'
 import { TeamMemorySourceProjector } from './team/memory-source-projector.js'
 import { resolveTeamCollaborationConfig, teamDeliveryMemoryEnabled, teamExternalExecutorEnabled } from './team/config.js'
 import { createTeamRunWorker } from './team/run-worker.js'
@@ -36,6 +36,7 @@ import { sessionLifecycleConfig } from './session-lifecycle/config.js'
 import { assertSessionLifecycleSchema } from './session-lifecycle/schema.js'
 import { installConfiguredHistoryReader,configuredArchiveStorage } from './session-history/runtime.js'
 import { createSessionLifecycleWorker } from './session-lifecycle/worker.js'
+import { assertUsageCallWriterSchema } from './usage-analytics/schema.js'
 import { assertHistorySchema } from './usage-analytics/history-schema.js'
 import { createHistoryWorker } from './usage-analytics/history-worker.js'
 
@@ -302,6 +303,7 @@ export async function main(): Promise<void> {
       pool,
       hooks: createStandaloneMaterializationHooks(),
       teamEventProjector: teamProjector,
+      fenceDaemonWithoutTeamOffers: teamProjector ? fenceDaemonWithoutTeamOffers : undefined,
       writeTokenUsageFacts: tokenFeatures.writeFacts,
     }),
     ...(sessionDocumentConfig.captureMode === 'on' ? {
@@ -363,6 +365,7 @@ export async function main(): Promise<void> {
       ? createWorkerMetricsServer(pool, strictPositiveEnvInt('RELAY_WORKER_METRICS_PORT', 8081)) : undefined,
     assertSchemaReady: async () => {
       if(await relaySharedTarget(pool)){await assertSharedRelayRuntime(pool);await assertRelaySchemaContract(pool)}
+      else if(process.env.PERSONAL_USAGE_WRITE==='true')await assertUsageCallWriterSchema(pool)
       await assertDurableIngressSchema(pool)
       await assertSessionLifecycleSchema(pool)
       await assertTokenUsageWriteContinuity(pool, tokenFeatures)

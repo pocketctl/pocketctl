@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
@@ -113,6 +114,9 @@ var (
 )
 
 type SessionManager struct {
+	// Configured before workers start.
+	UpdateBarrier           func() bool
+	updateAdmissions        atomic.Int64
 	adoptionOwner           string
 	memoryDispatchOwner     string // authenticated daemon startup scope
 	adoptionSources         sync.Map

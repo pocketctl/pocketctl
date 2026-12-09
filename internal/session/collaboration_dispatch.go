@@ -298,6 +298,11 @@ func (sm *SessionManager) CreateCollaborationSessionRegistered(ctx context.Conte
 }
 
 func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *protocol.CollaborationAuthorization, teamContext *protocol.CollaborationContext, agent, content string, register func(context.Context, string) error) (_ string, createErr error) {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return "", gateErr
+	}
+	defer releaseAdmission()
 	if agent == "agentteams" {
 		return sm.prepareAgentTeamsCall(ctx, auth, teamContext, "", content, register)
 	}
@@ -589,6 +594,11 @@ func (sm *SessionManager) createCollaborationSession(ctx context.Context, auth *
 // DispatchCollaborationMessage drives only the session recorded for the exact
 // binding tuple. Duplicate call IDs are never executed again.
 func (sm *SessionManager) DispatchCollaborationMessage(ctx context.Context, auth *protocol.CollaborationAuthorization, teamContext *protocol.CollaborationContext, nativeSessionID, content, requestID, msgID string) error {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return gateErr
+	}
+	defer releaseAdmission()
 	if auth != nil && (auth.CodexFreshThread || auth.PreviousNativeSessionID != "") {
 		return ErrCollaborationAuthorization
 	}

@@ -205,6 +205,11 @@ func (sm *SessionManager) dispatchUserMessageWithContext(ctx context.Context, se
 }
 
 func (sm *SessionManager) dispatchUserMessageWithContextReceipt(ctx context.Context, sessionID string, content string, hidden *memorycontext.PreparedContext, delivered *bool) error {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return gateErr
+	}
+	defer releaseAdmission()
 	correlation := userMessageCorrelationFrom(ctx)
 	ctx, release, err := sm.acquireObserverDrive(ctx, sessionID)
 	if err != nil {

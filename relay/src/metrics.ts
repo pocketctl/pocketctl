@@ -12,6 +12,49 @@ import {
 export const registry = new Registry()
 collectDefaultMetrics({ register: registry, prefix: 'pocketctl_' })
 
+export const ephemeralSessionRejections = new Counter({
+  name: 'pocketctl_relay_ephemeral_session_rejections_total',
+  help: 'Rejected session-scoped ephemeral notifications by known message and reason',
+  labelNames: ['message', 'reason'] as const,
+  registers: [registry],
+})
+
+export const replayPageReads = new Counter({
+  name: 'pocketctl_relay_replay_page_reads_total',
+  help: 'Main-session replay read requests by direction and in-flight read reuse',
+  labelNames: ['page', 'result'] as const,
+  registers: [registry],
+})
+
+const replayScanRows = new Histogram({
+  name: 'pocketctl_relay_history_scan_rows',
+  help: 'Physical event heads returned by each main or subagent paged history scan, before authorization and hydration',
+  labelNames: ['direction'] as const,
+  buckets: [0, 1, 25, 50, 100, 200, 256, 512, 1024],
+  registers: [registry],
+})
+
+const replayColdHeads = new Counter({
+  name: 'pocketctl_relay_history_cold_heads_total',
+  help: 'Cold event heads returned by paged history scans, including speculative heads',
+  labelNames: ['direction'] as const,
+  registers: [registry],
+})
+
+export function observeReplayScan(direction: 'forward' | 'backward', rows: { body_storage?: string }[]): void {
+  replayScanRows.observe({ direction }, rows.length)
+  const cold = rows.reduce((count, row) => count + Number(row.body_storage === 'cold'), 0)
+  if (cold) replayColdHeads.inc({ direction }, cold)
+}
+
+export const replayPageBytes = new Histogram({
+  name: 'pocketctl_relay_replay_page_bytes',
+  help: 'Serialized main-session history event envelopes per page, before socket delivery',
+  labelNames: ['page'] as const,
+  buckets: [4096, 16384, 65536, 262144, 1048576, 4194304, 16777216],
+  registers: [registry],
+})
+
 export const ingressEvents = new Counter({
   name: 'pocketctl_relay_ingress_events_total',
   help: 'Durable ingress events by bounded priority and result',

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import type { InboxRow } from '../ingress/inbox-repository.js'
-import { followsLiveContinuation, isCanonicalLiveContinuation } from '../ingress/live-continuation.js'
+import { followsLiveContinuation, isBatchableLiveText, isCanonicalLiveContinuation } from '../ingress/live-continuation.js'
 
 function chunk(seq: number): InboxRow {
   return {
@@ -18,6 +18,25 @@ function chunk(seq: number): InboxRow {
 }
 
 describe('live continuation boundaries', () => {
+  test('transaction sharing requires a bounded, verified source and a known root text shape', () => {
+    const row = chunk(2)
+    expect(isBatchableLiveText(row)).toBe(false)
+    const source = { version:1, producer:'codex', session_id:'s', turn_id:'turn',
+      event_id:row.payload.event_id, sequence:'7', invocation_id:'turn', source_role:'assistant',
+      skill_state:'unknown', lineage_complete:false, derived_from_event_ids:[],
+      source_path:'readonly_observation', source_gap_reason:'native_metadata_unavailable' }
+    row.payload.memory_source = source
+    expect(isBatchableLiveText(row)).toBe(true)
+    for (const patch of [{ event_id:'other' }, { producer:'unrecognized' }, { future_source_field:1 },
+      { source_role:'tool' }, { lineage_complete:true }, { source_path:'historical_resync' }]) {
+      expect(isBatchableLiveText({ ...row, payload:{...row.payload,memory_source:{...source,...patch}} })).toBe(false)
+    }
+    expect(isBatchableLiveText({ ...row, schemaVersion:2 })).toBe(false)
+    expect(isBatchableLiveText({ ...row, payload:{...row.payload,agent_id:'child'} })).toBe(false)
+    expect(isBatchableLiveText({ ...row, payload:{...row.payload,flow_scope:'background'} })).toBe(false)
+    expect(isBatchableLiveText({ ...row, materializationContext:{cwd:'x'.repeat(8192)} })).toBe(false)
+  })
+
   test('accepts contiguous UTF-8 chunks', () => {
     expect(isCanonicalLiveContinuation(chunk(1))).toBe(true)
     expect(followsLiveContinuation(chunk(1), chunk(2))).toBe(true)

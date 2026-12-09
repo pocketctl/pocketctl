@@ -507,14 +507,24 @@ export class InboxRepository {
       inboxClaimSeconds.observe(Math.max(0, (performance.now() - claimStartedAt) / 1000))
     }
   }
+  async previewLiveFollowers(head: InboxRow, limit: number): Promise<InboxRow[]> {
+    return this.readLiveFollowers(this.pool, head, limit)
+  }
+
+  async stillOwnsClaim(head: InboxRow, workerId: string): Promise<boolean> {
+    const result = await this.pool.query(`SELECT 1 FROM event_inbox
+      WHERE inbox_id=$1 AND status=1 AND claimed_by=$2 AND attempts=$3`, [head.inboxId, workerId, head.attempts])
+    return result.rowCount === 1
+  }
+
   // Called inside the first child's completion transaction. Followers are
   // merely observed here. No attempt is spent until its predecessor completes.
-  async readLiveFollowers(client: pg.PoolClient, head: InboxRow, limit: number): Promise<InboxRow[]> {
+  async readLiveFollowers(client: Pick<pg.PoolClient, 'query'>, head: InboxRow, limit: number): Promise<InboxRow[]> {
     // The LIMIT precedes all eligibility checks so a blocker cannot expose its suffix.
     // Window the cheap checks first, avoiding JSON serialization after a non-live head.
     // Bound logical wire bytes too: TOAST can compress a very large envelope.
     const result = await client.query<ClaimedRow>(`WITH heads AS MATERIALIZED (
-        SELECT i.* FROM event_inbox i WHERE daemon_id=$1 AND daemon_generation=$2 AND status IN (0,1)
+        SELECT i.* FROM event_inbox i WHERE daemon_id=$1 AND daemon_generation=$2 AND status IN (0,1) AND inbox_id<>$5
         ORDER BY seq,inbox_id LIMIT $3
       ), candidates AS (
         SELECT h.*, bool_and(status=0 AND available_at<=NOW() AND priority_class=1 AND event_type='agent_text')
@@ -529,7 +539,7 @@ export class InboxRepository {
           OVER (ORDER BY seq,inbox_id) AS fits FROM candidates
       )
       SELECT h.* FROM heads h JOIN bounded USING(inbox_id) WHERE fits ORDER BY h.seq,h.inbox_id`,
-      [head.daemonId, head.daemonGeneration, Math.min(limit, 7), 8192])
+      [head.daemonId, head.daemonGeneration, Math.min(limit, 7), 8192, head.inboxId])
     const followers: InboxRow[] = []
     let previous = head
     for (const raw of result.rows) {

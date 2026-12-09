@@ -20,11 +20,18 @@ export interface RealtimeOutboxRow {
   payload: Record<string, unknown>;
 }
 
+export interface BatchCompletion {
+  inboxId: number
+  attempts: number
+  eventId: number | null
+  deliveries: MaterializedDelivery[]
+}
+
 type DurableDelivery = MaterializedDelivery & { inboxId: number }
 
 export interface RealtimeOutboxClaim {
   rows: RealtimeOutboxRow[];
-  markDelivered(outboxId: number): Promise<void>;
+  markDelivered(outboxIds: number[]): Promise<void>;
   commit(): Promise<void>;
   rollback(): Promise<void>;
 }
@@ -147,22 +154,28 @@ export class RealtimeOutboxWriter {
     }
   }
   /** Called only inside the locked prefix materialization transaction. */
-  async completeReplayBatch(client: pg.PoolClient, rows: {
-    inboxId: number;
-    attempts: number;
-    eventId: number | null;
-    deliveries: MaterializedDelivery[];
-  }[], workerId: string): Promise<void> {
+  async completeReplayBatch(client: pg.PoolClient, rows: BatchCompletion[], workerId: string): Promise<void> {
+    return this.completePrefix(client, rows, workerId, false)
+  }
+
+  async completeLiveBatch(client: pg.PoolClient, rows: BatchCompletion[], workerId: string): Promise<void> {
+    return this.completePrefix(client, rows, workerId, true)
+  }
+
+  private async completePrefix(client: pg.PoolClient, rows: BatchCompletion[], workerId: string, live: boolean): Promise<void> {
     if (!rows.length) return
+    // Live materialization starts this transaction before running effects.
+    // Timestamp the completion statement alongside the successful disposition.
     const fenced = await client.query(`UPDATE event_inbox i
-      SET status=2,completed_at=NOW(),materialized_event_id=c.event_id,
+      SET status=2,completed_at=CASE WHEN $3 THEN statement_timestamp() ELSE NOW() END,materialized_event_id=c.event_id,
+          attempts=i.attempts+CASE WHEN $3 AND c.ordinal>0 THEN 1 ELSE 0 END,
           claimed_at=NULL,claimed_by=NULL,last_error=NULL
       FROM jsonb_to_recordset($1::jsonb) AS c(inbox_id bigint,attempts int,event_id bigint,ordinal int)
       WHERE i.inbox_id=c.inbox_id AND i.attempts=c.attempts
         AND ((c.ordinal=0 AND i.status=1 AND i.claimed_by=$2)
-          OR (c.ordinal>0 AND i.status=0 AND i.available_at<=NOW()))`, [JSON.stringify(rows.map((row, ordinal) => ({
+          OR (c.ordinal>0 AND i.status=0 AND (NOT $3 OR i.claimed_by IS NULL) AND i.available_at<=NOW()))`, [JSON.stringify(rows.map((row, ordinal) => ({
             inbox_id: row.inboxId, attempts: row.attempts, event_id: row.eventId, ordinal,
-          }))), workerId])
+          }))), workerId, live])
     if (fenced.rowCount !== rows.length) throw new LostClaimError(rows[0].inboxId)
     const deliveries = rows.flatMap(row => row.deliveries.map(delivery => ({
       inbox_id: row.inboxId, delivery_key: delivery.deliveryKey, event_id: delivery.eventId, user_id: delivery.userId,
@@ -211,13 +224,14 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
       )
       return {
         rows: result.rows.map(toOutboxRow),
-        markDelivered: async (outboxId) => {
+        markDelivered: async (outboxIds) => {
+          if (!outboxIds.length) return
           const marked = await client.query(
             `UPDATE realtime_outbox SET delivered_at = NOW()
-             WHERE outbox_id = $1 AND delivered_at IS NULL`,
-            [outboxId],
+             WHERE outbox_id = ANY($1::bigint[]) AND delivered_at IS NULL`,
+            [outboxIds],
           )
-          if (marked.rowCount !== 1) throw new Error('realtime outbox claim lost')
+          if (marked.rowCount !== outboxIds.length) throw new Error('realtime outbox claim lost')
         },
         commit: close('COMMIT'),
         rollback: close('ROLLBACK'),
@@ -321,11 +335,11 @@ export class RealtimeOutboxConsumer {
     const run = (async () => {
       const claim = await this.options.repository.claimUndelivered(this.batchSize)
       try {
+        const delivered: number[] = []
         for (const delivery of claim.rows) {
-          if (await this.options.deliver(delivery) !== false) {
-            await claim.markDelivered(delivery.outboxId)
-          }
+          if (await this.options.deliver(delivery) !== false) delivered.push(delivery.outboxId)
         }
+        if (delivered.length) await claim.markDelivered(delivered)
         await claim.commit()
       } catch (error) {
         await claim.rollback()
