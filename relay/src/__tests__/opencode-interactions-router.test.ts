@@ -263,7 +263,7 @@ describe('OpenCode interaction router', () => {
     expect(owner._sent).toHaveLength(0)
     await consumer.runOnce()
 
-    expect(second.markDelivered).toHaveBeenCalledWith(91)
+    expect(second.markDelivered).toHaveBeenCalledWith([91])
     expect(owner._sent.filter((message: any) => message.type === 'session_status')).toHaveLength(1)
     expect(owner._sent.filter((message: any) => message.type === 'quota_status')).toHaveLength(1)
     expect(quota).toHaveBeenCalledTimes(2)

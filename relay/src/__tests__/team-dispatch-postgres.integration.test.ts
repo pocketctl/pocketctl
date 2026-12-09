@@ -1,7 +1,8 @@
 import pg from 'pg'
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 
-import { initDB } from '../db.js'
+import { initDB, lockSessionMaterializationFence, upsertSession } from '../db.js'
+import { handleSessionRegistrationMessage } from '../extensions/grant-service.js'
 import { TeamDispatchRepository } from '../team/dispatch-repository.js'
 import { TeamDispatchService } from '../team/dispatch-service.js'
 import { createTeamEventProjector } from '../team/event-projector.js'
@@ -43,6 +44,98 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
   })
 
   beforeEach(async () => { await pool.query(`TRUNCATE users, daemons RESTART IDENTITY CASCADE`) })
+
+  test('Codex registration waits for discovery to commit before acknowledging the same owned thread', async () => {
+    const owner = (await pool.query(
+      "INSERT INTO users (email, password_hash) VALUES ('register@test.invalid', 'x') RETURNING id",
+    )).rows[0].id
+    const daemonId = 'register-daemon'
+    const sessionId = 'codex-discovery-registration'
+    await pool.query(
+      "INSERT INTO daemons (daemon_id, user_id, hostname) VALUES ($1, $2, 'fixture')",
+      [daemonId, owner],
+    )
+    const discovery = await pool.connect()
+    const replies: Record<string, unknown>[] = []
+    try {
+      await discovery.query('BEGIN')
+      const pid = (await discovery.query('SELECT pg_backend_pid() AS pid')).rows[0].pid
+      await lockSessionMaterializationFence(discovery, sessionId)
+      await upsertSession(
+        discovery as unknown as pg.Pool, sessionId, daemonId, 'codex', '/fixture', 'idle',
+        'Original thread', 'terminal', undefined, owner, undefined, 'managed',
+      )
+      let finished = false
+      const registration = handleSessionRegistrationMessage(
+        { pool }, { userId: owner, daemonId },
+        { type: 'session_registration', session_id: sessionId, request_id: 'team-register-call' },
+        msg => replies.push(JSON.parse(msg)),
+      ).finally(() => { finished = true })
+      // Release discovery only after PostgreSQL sees the registration waiting.
+      const waitForContention = async () => {
+        while (!finished) {
+          const blocked = await pool.query(
+            'SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid],
+          )
+          if (blocked.rowCount) return
+          await new Promise(resolve => setTimeout(resolve, 5))
+        }
+      }
+      await Promise.race([registration, waitForContention()])
+      expect(replies).toEqual([])
+      await discovery.query('COMMIT')
+      await registration
+      expect(replies).toEqual([{
+        type: 'session_registration_ack', request_id: 'team-register-call', session_id: sessionId, status: 'ready',
+      }])
+      const repeat = async (userId: number, host: string) => {
+        const result: Record<string, unknown>[] = []
+        await handleSessionRegistrationMessage(
+          { pool }, { userId, daemonId: host },
+          { type: 'session_registration', session_id: sessionId, request_id: 'repeat' },
+          msg => result.push(JSON.parse(msg)),
+        )
+        return result[0]
+      }
+      expect(await repeat(owner, daemonId)).toMatchObject({ type: 'session_registration_ack', status: 'ready' })
+      expect(await repeat(owner + 1, daemonId)).toMatchObject({ type: 'session_registration_error', code: 'forbidden' })
+      expect(await repeat(owner, 'another-daemon')).toMatchObject({ type: 'session_registration_error', code: 'forbidden' })
+      const rows = await pool.query(
+        'SELECT user_id, daemon_id, agent_type, control_mode, title, status, source FROM sessions WHERE session_id = $1',
+        [sessionId],
+      )
+      expect(rows.rows).toEqual([{
+        user_id: owner, daemon_id: daemonId, agent_type: 'codex', control_mode: 'managed',
+        title: 'Original thread', status: 'idle', source: 'terminal',
+      }])
+    } finally {
+      await discovery.query('ROLLBACK')
+      discovery.release()
+    }
+  })
+
+  test('an unreleased discovery fence returns a correlated busy response without creating a session', async () => {
+    const sessionId = 'codex-still-discovering'
+    const discovery = await pool.connect()
+    const replies: Record<string, unknown>[] = []
+    try {
+      await discovery.query('BEGIN')
+      await lockSessionMaterializationFence(discovery, sessionId)
+      await handleSessionRegistrationMessage(
+        { pool }, { userId: 1, daemonId: 'register-daemon' },
+        { type: 'session_registration', session_id: sessionId, request_id: 'blocked-call' },
+        msg => replies.push(JSON.parse(msg)),
+      )
+      expect(replies).toEqual([{
+        type: 'session_registration_error', request_id: 'blocked-call', code: 'registration_busy',
+      }])
+      const rows = await pool.query('SELECT 1 FROM sessions WHERE session_id = $1', [sessionId])
+      expect(rows.rows).toHaveLength(0)
+    } finally {
+      await discovery.query('ROLLBACK')
+      discovery.release()
+    }
+  })
 
   test('bootstrap recovers after PostgreSQL aborts a schema transaction with deadlock', async () => {
     let attempts = 0
@@ -234,7 +327,10 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     const terminal = await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'turn_status', session_id: 'native-team-session', seq: 12, turn_status: 'completed',
     })
-    expect(terminal?.event).toMatchObject({ kind: 'status', content: 'completed' })
+    const promptId = summaries.find(call => call.id === first!.callId)!.event_id
+    expect(terminal?.event).toMatchObject({ kind: 'status', content: 'completed', prompt_event_id: promptId })
+    const history = await sessions.listEvents(shared.id, ownerUserId, 0, 100)
+    expect(history.events.find(event => event.id === terminal!.event.id)?.prompt_event_id).toBe(promptId)
     expect((await pool.query(`SELECT state FROM collaboration_calls WHERE call_id = $1`, [first!.callId])).rows[0].state).toBe('completed')
     if (provider === 'codex') {
       await pool.query(`UPDATE daemons SET collaboration_capabilities=(collaboration_capabilities - 'team_codex_context_idle_v1') || '["team_codex_context_fresh_v1"]'::jsonb WHERE daemon_id='dispatch-daemon'`)

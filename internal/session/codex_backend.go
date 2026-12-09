@@ -386,16 +386,7 @@ func (b *CodexAppServerBackend) sendWithContextResult(ctx context.Context, sessi
 		// Steering stays addendum-only: no pack, no injection.
 		return false, current.send(ctx, sessionID, content)
 	}
-	config := protocol.SessionConfig{}
-	b.sm.mu.RLock()
-	if ps := b.sm.sessions[sessionID]; ps != nil {
-		config.Cwd = ps.Cwd
-		config.Model = ps.Model
-		config.Effort = ps.Effort
-		config.Permission = clonePermission(ps.Permission)
-	}
-	b.sm.mu.RUnlock()
-	return current.startTurnWithContextResult(ctx, sessionID, content, config, hidden)
+	return current.startTurnWithContextResult(ctx, sessionID, content, current.followupConfig(sessionID), hidden)
 }
 
 func (sm *SessionManager) bindCodexContextRuntime(ctx context.Context, sessionID string) (context.Context, error) {
@@ -476,16 +467,25 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 		}
 		return nil
 	}
-	config := protocol.SessionConfig{}
+	return b.startTurn(ctx, sessionID, content, b.followupConfig(sessionID))
+}
+
+func (b *CodexAppServerBackend) followupConfig(sessionID string) protocol.SessionConfig {
+	nativeSettings := b.coord.usesNativeThreadSettings()
 	b.sm.mu.RLock()
+	defer b.sm.mu.RUnlock()
+	var config protocol.SessionConfig
 	if ps := b.sm.sessions[sessionID]; ps != nil {
 		config.Cwd = ps.Cwd
-		config.Model = ps.Model
-		config.Effort = ps.Effort
 		config.Permission = clonePermission(ps.Permission)
+		// Native thread settings can change in the CLI between observation and send.
+		// Legacy runtimes and Team threads retain their configured overrides.
+		if !nativeSettings {
+			config.Model = ps.Model
+			config.Effort = ps.Effort
+		}
 	}
-	b.sm.mu.RUnlock()
-	return b.startTurn(ctx, sessionID, content, config)
+	return config
 }
 
 func (b *CodexAppServerBackend) startTurn(ctx context.Context, threadID, content string, config protocol.SessionConfig) error {

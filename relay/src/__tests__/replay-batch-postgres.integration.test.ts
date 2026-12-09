@@ -1,4 +1,10 @@
 import pg from 'pg';
+import * as platformActivity from '../platform-statistics/facts.js'
+import { ensurePlatformStatisticsSchema } from '../platform-statistics/schema.js'
+import { createTeamEventProjector, fenceDaemonWithoutTeamOffers } from '../team/event-projector.js'
+import { TeamDispatchService } from '../team/dispatch-service.js'
+import { RELAY_EVENT_CAPTURE_FUNCTION, RELAY_SOURCE_CAPTURE_SQL } from '../shared-source/capture-contract.js'
+import { RELAY_SOURCE_HEADER_SQL } from '../shared-source/header-contract.js'
 import { workerBatchSize, workerLiveHandoffs } from '../metrics.js'
 import { INBOX_MAX_ATTEMPTS } from '../ingress/types.js'
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -6,7 +12,7 @@ import { initDB } from '../db.js';
 import { InboxRepository } from '../ingress/inbox-repository.js';
 import { createInboxWorker } from '../inbox-worker.js';
 import { EventMaterializer } from '../materialization/event-materializer.js';
-import { RealtimeOutboxWriter } from '../materialization/realtime-outbox.js';
+import { RealtimeOutboxConsumer, RealtimeOutboxRepository, RealtimeOutboxWriter } from '../materialization/realtime-outbox.js';
 import { createPostgresExtensionJournalSink } from '../extensions/journal.js';
 import { assertDurableIngressTestDatabase, resetDurableIngressTestDatabase } from './durable-ingress-test-db.js';
 const url = process.env.TEST_DATABASE_URL;
@@ -16,6 +22,17 @@ suite('contiguous worker batching', () => {
   let userId: number;
   let queryCount = 0;
   let countQueries = false;
+  let commits = 0;
+  let fetchedRows = 0;
+  async function counted(queryable: Pick<pg.Pool, 'query'>, args: any[]) {
+    const result = await (queryable.query as any)(...args)
+    if (countQueries) {
+      queryCount++
+      if (args[0] === 'COMMIT') commits++
+      fetchedRows += result.rows?.length ?? 0
+    }
+    return result
+  }
   let measured: pg.Pool;
   beforeAll(async () => {
     pool = new pg.Pool({ connectionString: url, max: 8 });
@@ -23,15 +40,13 @@ suite('contiguous worker batching', () => {
     await initDB(pool);
     measured = new Proxy(pool, { get(target, key) {
         if (key === 'query')
-          return (...args: any[]) => { if (countQueries)
-            queryCount++; return (target.query as any)(...args); };
+          return (...args: any[]) => counted(target, args);
         if (key === 'connect')
           return async () => {
             const client = await target.connect();
             return new Proxy(client, { get(c, k) {
                 if (k === 'query')
-                  return (...args: any[]) => { if (countQueries)
-                    queryCount++; return (c.query as any)(...args); };
+                  return (...args: any[]) => counted(c, args);
                 const value = Reflect.get(c, k);
                 return typeof value === 'function' ? value.bind(c) : value;
               } });
@@ -41,13 +56,14 @@ suite('contiguous worker batching', () => {
       } });
   }, 30000);
   afterAll(async () => { await pool?.end(); });
-  beforeEach(async () => {
+  async function resetFixture() {
     countQueries = false;
     await resetDurableIngressTestDatabase(pool, url!);
     userId = (await pool.query(`INSERT INTO users(email,password_hash) VALUES('replay-batch@example.test','') RETURNING id`)).rows[0].id;
     await pool.query(`INSERT INTO daemons(daemon_id,user_id) VALUES('replay-batch',$1)`, [userId]);
     await pool.query(`INSERT INTO sessions(session_id,daemon_id,user_id,agent_type,status,cwd) VALUES('replay-session','replay-batch',$1,'codex','idle','/synthetic')`, [userId]);
-  });
+  }
+  beforeEach(resetFixture);
   async function seed(count: number, mutate?: (i: number, payload: Record<string, unknown>) => void) {
     const repository = new InboxRepository(measured);
     await repository.persistBatch(Array.from({ length: count }, (_, i) => {
@@ -60,12 +76,15 @@ suite('contiguous worker batching', () => {
   function worker(repository: InboxRepository, materializer = new EventMaterializer({ pool: measured, extensionJournalSink: createPostgresExtensionJournalSink() })) {
     return createInboxWorker({ repository, materializer, outboxWriter: new RealtimeOutboxWriter(measured), workerId: 'batch-worker', shardCount: 1, shardIndex: 0, maxDrainPasses: 300 });
   }
-  async function liveFixture(count: number) {
-    const repository = new InboxRepository(pool)
-    const teamEventProjector = vi.fn(async () => {})
-    const materializer = new EventMaterializer({ pool, teamEventProjector,
-      extensionJournalSink: createPostgresExtensionJournalSink() })
-    const outbox = new RealtimeOutboxWriter(pool)
+  async function liveFixture(count: number, builtin = false, sharedHeaders = false) {
+    const repository = new InboxRepository(measured)
+    const teamEventProjector = vi.fn(builtin
+      ? createTeamEventProjector(new TeamDispatchService(measured, { send: () => false }))
+      : async () => {})
+    const materializer = new EventMaterializer({ pool: measured, teamEventProjector,
+      fenceDaemonWithoutTeamOffers: builtin ? fenceDaemonWithoutTeamOffers : undefined,
+      extensionJournalSink: createPostgresExtensionJournalSink({sharedHeaders}) })
+    const outbox = new RealtimeOutboxWriter(measured)
     const projected = vi.spyOn(materializer, 'materialize')
     const acquired = vi.spyOn(repository, 'claimBatch')
     const preview = vi.spyOn(repository, 'readLiveFollowers')
@@ -120,6 +139,271 @@ suite('contiguous worker batching', () => {
     expect(activity).toEqual({ activity_epoch: 10, last_activity_at: new Date(Date.UTC(2026, 0, 1) + 10000) })
     expect(Number((await pool.query('SELECT count(*) FROM extension_source_outbox')).rows[0].count)).toBe(10)
   })
+  async function installCaptureFixture() {
+    // Isolate the actual statement capture + dirty revision functions from
+    // other suites. Only the work table columns used by the functions are needed.
+    const { APPEND_DIRTY_FUNCTION } = await import(new URL('../../../memory/src/migrations/shared-db/work-contract.ts', import.meta.url).href)
+    await pool.query(`DROP SCHEMA IF EXISTS live_capture_test CASCADE;
+      CREATE SCHEMA live_capture_test;
+      CREATE TABLE live_capture_test.memory_source_work(
+        source_kind text, root_key text, revision bigint, event_append_revision bigint, processed_revision bigint DEFAULT 0,
+        dirty_since timestamptz, updated_at timestamptz, available_at timestamptz, lease_token uuid, dead_at timestamptz,
+        attempt int DEFAULT 0,last_error_code text, PRIMARY KEY(source_kind,root_key));
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS source_body_change_revision bigint NOT NULL DEFAULT 0`)
+    const eligibility = RELAY_SOURCE_CAPTURE_SQL.find(sql => sql.includes('CREATE OR REPLACE FUNCTION shared.memory_event_capture_eligible'))!
+    for (const sql of [eligibility, APPEND_DIRTY_FUNCTION, RELAY_EVENT_CAPTURE_FUNCTION]) {
+      await pool.query(sql.replaceAll(/\bshared\b/g, 'live_capture_test'))
+    }
+    await pool.query(`CREATE TRIGGER live_capture_insert AFTER INSERT ON events REFERENCING NEW TABLE AS capture_new
+        FOR EACH STATEMENT EXECUTE FUNCTION live_capture_test.capture_memory_relay_events();
+      CREATE TRIGGER live_capture_update AFTER UPDATE ON events REFERENCING OLD TABLE AS capture_old NEW TABLE AS capture_new
+        FOR EACH STATEMENT EXECUTE FUNCTION live_capture_test.capture_memory_relay_events()`)
+  }
+  test('eight verified live continuations retain source, ledger, statistics and delivery in one commit with Team enabled', async () => {
+    vi.stubEnv('PLATFORM_STATS_ENABLED', 'true')
+    try {
+      await ensurePlatformStatisticsSchema(pool, process.env, {migrate:true})
+      for (const sql of RELAY_SOURCE_HEADER_SQL.slice(1,-1)) await pool.query(sql)
+      await installCaptureFixture()
+      async function run(batch: 'on' | 'off') {
+        vi.stubEnv('RELAY_LIVE_TEXT_BATCH', batch)
+        await pool.query('TRUNCATE live_capture_test.memory_source_work')
+        const f = await liveFixture(9, true, true)
+        await pool.query(`UPDATE event_inbox SET received_at='2026-01-01 15:59:59+00'::timestamptz
+          + (ARRAY[1,2,0,4,2,3,5,5,6])[seq] * interval '400 milliseconds'`)
+        await pool.query(`UPDATE event_inbox SET payload=jsonb_set(payload,'{text}',to_jsonb('   '::text)) WHERE seq=6`)
+        await pool.query("UPDATE sessions SET activity_epoch=0,activity_verified=false,last_activity_at='2026-01-01 15:59:59.5+00'")
+        await f.worker.runOnce()
+        queryCount = commits = fetchedRows = 0
+        countQueries = true
+        const started = performance.now()
+        await f.worker.runOnce()
+        countQueries = false
+        const cost = { sql: queryCount, commits, fetchedRows, ms: Math.round(performance.now() - started) }
+        const rows = (await pool.query(`SELECT i.seq::int,i.status,i.attempts,r.seq::int receipt,
+          e.id,e.effect_step,e.effect_status,e.payload,e.event_hash,e.logical_source_session_id,e.source_classification,
+          e.canonical_payload_hash,e.source_sequence,o.delivery_key,o.payload AS delivered,f.kind,f.source_id,f.occurred_at
+          FROM event_inbox i JOIN event_inbox_receipt r USING(inbox_id)
+          JOIN events e ON e.id=i.materialized_event_id JOIN realtime_outbox o USING(inbox_id)
+          LEFT JOIN platform_statistics_facts f ON f.source_id='event:'||e.id
+          ORDER BY o.outbox_id`)).rows
+        const capture = await pool.query(`SELECT revision::int,event_append_revision::int FROM live_capture_test.memory_source_work
+          WHERE source_kind='relay_event' AND root_key=$1`, [userId + ':replay-session'])
+        expect(capture.rows).toEqual([{revision:9,event_append_revision:9}])
+        expect(rows).toHaveLength(9)
+        expect(rows.every(r => r.seq === r.receipt && r.effect_step === 1 && r.status === 2 && r.attempts === 1
+          && r.effect_status === 'completed' && r.canonical_payload_hash !== null && r.source_sequence !== null
+          && (r.seq === 6 ? r.kind === null : r.kind === 'session'))).toBe(true)
+        const session = (await pool.query('SELECT last_activity_at,last_business_activity_at,activity_verified,activity_epoch FROM sessions')).rows
+        const journal = (await pool.query('SELECT source_id,session_id,occurred_at,payload FROM extension_source_outbox ORDER BY source_id')).rows
+        const postCommitProjections = f.teamEventProjector.mock.calls.length
+        return { cost, rows, session, journal, postCommitProjections }
+      }
+      const baseline = await run('off')
+      await resetFixture()
+      // Hold the rest of the optimized transaction fixed while exercising the
+      // original per-member statistics statements against the real database.
+      const originalStats = vi.spyOn(platformActivity, 'recordLiveTextActivity').mockImplementation(
+        async (client, _userId, _sessionId, inputs, ids) => {
+          for (const [index, input] of inputs.entries()) {
+            await platformActivity.recordMaterializedActivity(client, input, ids[index])
+          }
+        })
+      const separateStats = await run('on').finally(() => originalStats.mockRestore())
+      await resetFixture()
+      const candidate = await run('on')
+      expect(separateStats.rows).toEqual(baseline.rows)
+      expect(separateStats.cost.commits).toBe(1)
+      expect(candidate.cost.sql).toBeLessThan(separateStats.cost.sql)
+      expect(candidate.rows).toEqual(baseline.rows)
+      expect(candidate.session).toEqual(baseline.session)
+      expect(candidate.journal).toEqual(baseline.journal)
+      expect(baseline.postCommitProjections).toBe(9)
+      expect(candidate.postCommitProjections).toBe(1)
+      expect(candidate.cost.commits).toBe(1)
+      expect(baseline.cost.commits).toBe(16)
+      expect(candidate.cost.sql).toBeLessThan(baseline.cost.sql)
+      console.info('[isolated live continuations]', { single: baseline.cost, batchWithSingleStats: separateStats.cost, batch: candidate.cost })
+    } finally {
+      vi.unstubAllEnvs()
+      countQueries = false
+      await pool.query('DROP SCHEMA IF EXISTS live_capture_test CASCADE')
+    }
+  })
+  test.each([true, false])('lifecycle restoration follows the first business member when discovery is ahead=%s', async discoveryAhead => {
+    async function run(mode: 'off' | 'on') {
+      vi.stubEnv('RELAY_LIVE_TEXT_BATCH', mode)
+      const f = await liveFixture(3, true)
+      await f.worker.runOnce()
+      // Discovery can move last_activity_at past the business watermark.
+      // An inactivity archive must resume on the first later business event.
+      await pool.query(`UPDATE sessions SET activity_epoch=40, activity_verified=true,
+        last_activity_at=$1, last_business_activity_at='2026-01-01 00:00:01+00',
+        content_state='cold', archive_reason='inactivity', archived_at='2026-01-01 00:00:01+00'
+        WHERE session_id='replay-session'`, [discoveryAhead ? '2026-01-01 00:00:10+00' : '2026-01-01 00:00:01+00'])
+      await pool.query(`UPDATE event_inbox SET received_at='2026-01-01 00:00:01+00'::timestamptz
+        + (2*(seq-1))*interval '1 second' WHERE seq>1`)
+      await f.worker.runOnce()
+      const session = (await pool.query(`SELECT activity_epoch::int,content_state,archive_reason,
+        last_activity_at,last_business_activity_at,organization_revision FROM sessions`)).rows
+      const resume = (await pool.query(`SELECT j.activity_epoch::int,r.activity_at,r.reason_code
+        FROM session_lifecycle_jobs j JOIN session_lifecycle_results r USING(operation_id)
+        WHERE j.action='resume'`)).rows
+      expect(f.teamEventProjector).toHaveBeenCalledTimes(mode === 'on' ? 1 : 3)
+      return { session, resume }
+    }
+    try {
+      const reference = await run('off')
+      expect(reference.session[0]).toMatchObject({ activity_epoch: 42, content_state: 'mixed', archive_reason: null })
+      expect(reference.resume).toHaveLength(1)
+      expect(reference.resume[0].activity_epoch).toBe(41)
+      await resetFixture()
+      expect(await run('on')).toEqual(reference)
+    } finally { vi.unstubAllEnvs() }
+  })
+  async function insertTeamOffer(client: Pick<pg.Pool, 'query'>) {
+    await client.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider)
+      VALUES ('offer','team',$1,'replay-batch','codex')`, [userId])
+  }
+  test('a concurrent or existing Team offer preserves the single-event post-commit projection', async () => {
+    const f = await liveFixture(5, true)
+    await pool.query("INSERT INTO collaboration_teams(team_id,name,creator_user_id) VALUES('team','fixture',$1)", [userId])
+    await f.worker.runOnce()
+    const other = await pool.connect()
+    try {
+      await other.query('BEGIN')
+      await insertTeamOffer(other)
+      await f.worker.runOnce()
+      expect(f.teamEventProjector).toHaveBeenCalledTimes(5)
+      await other.query('COMMIT')
+      await other.query('BEGIN')
+      expect(await fenceDaemonWithoutTeamOffers(other, 'replay-batch')).toBe(false)
+    } finally { await other.query('ROLLBACK'); other.release() }
+  })
+  test('a proven no-offer daemon prevents concurrent Team binding until it commits', async () => {
+    await pool.query("INSERT INTO collaboration_teams(team_id,name,creator_user_id) VALUES('team','fixture',$1)", [userId])
+    const batch = await pool.connect(), writer = await pool.connect()
+    try {
+      await batch.query('BEGIN')
+      expect(await fenceDaemonWithoutTeamOffers(batch, 'replay-batch')).toBe(true)
+      await writer.query('BEGIN')
+      await writer.query("SET LOCAL lock_timeout='100ms'")
+      await expect(insertTeamOffer(writer)).rejects.toMatchObject({code:'55P03'})
+      await writer.query('ROLLBACK')
+      await batch.query('COMMIT')
+      await batch.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
+      expect(await fenceDaemonWithoutTeamOffers(batch, 'replay-batch')).toBe(false)
+      await batch.query('COMMIT')
+      await insertTeamOffer(writer)
+    } finally { await batch.query('ROLLBACK'); batch.release(); writer.release() }
+  })
+  test('a named foreign key on a different offer column cannot authorize a live batch', async () => {
+    await liveFixture(3, true)
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query(`ALTER TABLE team_agent_offers DROP CONSTRAINT team_agent_offers_daemon_id_history_fk,
+        ADD CONSTRAINT team_agent_offers_daemon_id_history_fk FOREIGN KEY (runtime_profile_id)
+        REFERENCES team_daemon_identities(daemon_id)`)
+      expect(await fenceDaemonWithoutTeamOffers(client, 'replay-batch')).toBe(false)
+    } finally {
+      await client.query('ROLLBACK')
+      client.release()
+    }
+  })
+  test('an already materialized identity repairs its original delivery and never advances activity twice', async () => {
+    const f = await liveFixture(5, true)
+    await pool.query("UPDATE sessions SET activity_epoch=0,activity_verified=false,last_activity_at=NULL")
+    await f.worker.runOnce()
+    const old = (await pool.query('SELECT inbox_id,payload,received_at FROM event_inbox WHERE seq=3')).rows[0]
+    const stored = await f.materializer.materialize({ inboxId:Number(old.inbox_id), eventType:'agent_text',
+      daemonId:'replay-batch',daemonGeneration:1,sessionId:'replay-session',userId,
+      payload:{...old.payload,seq:700},receivedAt:old.received_at })
+    const batch = vi.spyOn(f.outbox, 'completeLiveBatch')
+    await f.worker.runOnce()
+    expect(batch).not.toHaveBeenCalled()
+    expect((await pool.query(`SELECT i.seq::int,e.id,e.payload->>'seq' AS canonical_seq,o.payload->>'seq' AS delivery_seq
+      FROM event_inbox i JOIN events e ON e.id=i.materialized_event_id JOIN realtime_outbox o USING(inbox_id)
+      ORDER BY o.outbox_id`)).rows).toMatchObject([
+      {seq:1},{seq:2},{seq:3,id:String(stored.eventId),canonical_seq:'700',delivery_seq:'3'},{seq:4},{seq:5},
+    ])
+    // Arrival 3 was materialized before 2. Repairing 3 cannot add an epoch.
+    expect((await pool.query('SELECT activity_epoch::int FROM sessions')).rows[0].activity_epoch).toBe(4)
+  })
+  test('the actual head lease must survive the prefix preview', async () => {
+    const f = await liveFixture(5, true)
+    await f.worker.runOnce()
+    const preview = f.repository.previewLiveFollowers.bind(f.repository)
+    vi.spyOn(f.repository, 'previewLiveFollowers').mockImplementationOnce(async (head, limit) => {
+      const tail = await preview(head, limit)
+      await pool.query("UPDATE event_inbox SET attempts=attempts+1,claimed_by='other' WHERE inbox_id=$1", [head.inboxId])
+      return tail
+    })
+    await f.worker.runOnce()
+    expect((await pool.query('SELECT status,attempts FROM event_inbox ORDER BY seq')).rows.map(r=>[r.status,r.attempts]))
+      .toEqual([[2,1],[1,2],[0,0],[0,0],[0,0]])
+    expect(f.projected).toHaveBeenCalledTimes(1)
+    expect((await pool.query('SELECT count(*)::int n FROM events')).rows[0].n).toBe(1)
+  })
+  test('a lost bulk commit acknowledgment never reruns completed members', async () => {
+    const f = await liveFixture(5, true)
+    await f.worker.runOnce()
+    const batch = f.materializer.materializeLiveTextBatch.bind(f.materializer)
+    vi.spyOn(f.materializer, 'materializeLiveTextBatch').mockImplementationOnce(async (...args) => {
+      await batch(...args)
+      throw Object.assign(Error('lost commit acknowledgment'), {code:'08006'})
+    })
+    await f.worker.runOnce()
+    expect(f.teamEventProjector).toHaveBeenCalledTimes(1)
+    expect(f.projected).toHaveBeenCalledTimes(1)
+    expect((await pool.query('SELECT seq::int FROM realtime_outbox JOIN event_inbox USING(inbox_id) ORDER BY outbox_id')).rows.map(r=>r.seq))
+      .toEqual([1,2,3,4,5])
+  })
+  test('delivery success subset commits with one SQL update; a count mismatch rolls it back', async () => {
+    const f = await liveFixture(5, true)
+    await f.worker.runOnce()
+    await f.worker.runOnce()
+    const repository = new RealtimeOutboxRepository(measured)
+    const first = await repository.claimUndelivered()
+    await expect(first.markDelivered([first.rows[0].outboxId,-1])).rejects.toThrow('outbox claim lost')
+    await first.rollback()
+    const sent: number[] = []
+    const consumer = new RealtimeOutboxConsumer({ repository, deliver: row => {
+      sent.push(row.outboxId)
+      return row.outboxId % 2 === 1
+    } })
+    queryCount = 0; countQueries = true
+    try { await consumer.runOnce() } finally { countQueries = false }
+    expect(queryCount).toBe(4) // BEGIN, claim, mark subset, COMMIT.
+    expect(sent).toEqual([1,2,3,4,5])
+    expect((await pool.query('SELECT outbox_id::int FROM realtime_outbox WHERE delivered_at IS NULL ORDER BY outbox_id')).rows.map(r=>r.outbox_id))
+      .toEqual([2,4])
+  })
+  test('bulk completion failure rolls back all members before the ordered head fallback', async () => {
+    const f = await liveFixture(6, true)
+    await f.worker.runOnce()
+    const finish = f.outbox.completeLiveBatch.bind(f.outbox)
+    const bulk = vi.spyOn(f.outbox, 'completeLiveBatch').mockImplementationOnce(async (...args) => {
+      await finish(...args)
+      throw Error('injected failure after outbox enqueue')
+    })
+    f.projected.mockImplementation(async (input, ...args) => {
+      if (input.payload.seq === 4) throw Error('injected member failure')
+      return EventMaterializer.prototype.materialize.call(f.materializer, input, ...args)
+    })
+    await f.worker.runOnce()
+    expect(bulk).toHaveBeenCalledOnce()
+    expect((await pool.query('SELECT status,attempts FROM event_inbox ORDER BY seq')).rows.map(r => [r.status,r.attempts]))
+      .toEqual([[2,1],[2,1],[2,1],[0,1],[0,0],[0,0]])
+    for (const table of ['events','realtime_outbox','extension_source_outbox']) {
+      expect((await pool.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n).toBe(3)
+    }
+    f.projected.mockRestore()
+    await pool.query('UPDATE event_inbox SET available_at=now() WHERE seq=4')
+    await f.worker.runOnce()
+    expect((await pool.query('SELECT seq::int FROM realtime_outbox JOIN event_inbox USING(inbox_id) ORDER BY outbox_id')).rows.map(r=>r.seq))
+      .toEqual([1,2,3,4,5,6])
+  })
   test('keeps distinct managed-dispatch source and transport IDs and sequences on a handoff', async () => {
     const f = await liveFixture(3)
     await pool.query(`UPDATE event_inbox SET payload=jsonb_set(payload,'{memory_source}',
@@ -147,7 +431,7 @@ suite('contiguous worker batching', () => {
     const f = await liveFixture(4)
     await f.worker.runOnce()
     await pool.query('UPDATE event_inbox SET attempts=$1 WHERE seq=2', [INBOX_MAX_ATTEMPTS - 1])
-    const fault = async (client: pg.PoolClient): Promise<never> => {
+    const fault = async (client: Pick<pg.PoolClient, 'query'>): Promise<never> => {
       await client.query('SELECT 1/0')
       throw Error('fault injection expected SQL error')
     }

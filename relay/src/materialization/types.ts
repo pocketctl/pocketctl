@@ -1,4 +1,6 @@
 export interface MaterializationContext {
+  /** Original authenticated create grant route while deferred effects use its canonical alias. */
+  createClaimSessionId?: string;
   admission?: import('../session-message-admissions.js').ContinueAdmission;
   agentType?: string;
   cwd?: string;

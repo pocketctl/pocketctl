@@ -377,7 +377,7 @@
 
             <button v-if="turnHeaderFor(msg)?.auxiliary.length" type="button" class="turn-group-aux-toggle" :aria-expanded="isAuxiliaryExpanded(turnHeaderFor(msg)?.id)" :aria-label="t('workspace.turn_auxiliary_stream', {id:msg.turn_id})" @click="toggleAuxiliary(turnHeaderFor(msg)?.id)">{{ t('workspace.auxiliary_streams', {count:turnHeaderFor(msg)?.auxiliary.length || 0}) }}</button>
           </div>
-          <template v-if="!isHiddenAuxiliary(msg) && !isToolGroupContinuation(msg)">
+          <template v-if="!isHiddenAuxiliary(msg) && !isToolGroupContinuation(msg) && !reasoningGroups.continuationHeads.has(String(msg.id))">
           <!-- User message (right bubble) -->
           <article v-if="msg.role === 'user'" class="session-message-row member" :data-user-message-id="String(msg.id)" tabindex="-1" :aria-label="t('team.me')"><div class="message-body">
           <MessageUser
@@ -408,8 +408,8 @@
           </div>
           <OpenCodeReasoningCard
             v-else-if="msg.type === 'agent_reasoning'"
-            :content="msg.content"
-            :streaming="msg.streaming"
+            :messages="reasoningGroups.groups.get(msg) || [msg]"
+            :disclosure="reasoningState"
           />
 
           <!-- AskUserQuestion (question card, not a tool card) -->
@@ -438,7 +438,8 @@
             :desc="msg.input"
             :agent-type="msg.agentType || ''"
             :token-usage="msg.tokenUsage || childrenToken[msg.tool]"
-            :messages="(subagentMessages[msg.tool] || []).filter((message: any) => showsMobileMessage(message, showToolCalls))"
+            :messages="subagentMessages[msg.tool] || []"
+            :show-tools="showToolCalls"
             :parent-title="sessionTitle || ''"
           />
           <ToolCallGroup
@@ -890,6 +891,7 @@ import { isReadOnlyObserverAgent } from '../utils/observerSession'
 import { resolveAgentTarget } from './classifyByAgent'
 import { formatToolInput } from '../utils/toolDisplay'
 import { isDiffTool } from '../utils/diffRender'
+import { groupReasoning, prependReasoningHistory, reasoningDisclosure } from '../utils/reasoningGrouping'
 import { buildToolCallGrouping } from '../utils/toolGrouping'
 import { formatTokenCount } from '../utils/tokenFormat'
 import { agentDisplayName } from '../utils/agentDisplay'
@@ -1274,7 +1276,10 @@ function hydrateHistoryPreview() {
   if (focusedSubAgentId.value || returnTeamSessionID.value || returnTeamID.value || browseScope.value.type !== 'personal') return
   previewOwner = { session: sessionId.value, ticket }
   const showPreview = (snapshot: HistoryPreview) => {
-    cachedHistory.value = snapshot.codexInputsPaired ? snapshot.rows : restoreCodexPreviewRows(snapshot.rows, snapshot.anchor?.id)
+    const rows = snapshot.codexInputsPaired ? snapshot.rows : restoreCodexPreviewRows(snapshot.rows, snapshot.anchor?.id)
+    // Older previews may have omitted a tool or approval between two reasoning rows.
+    cachedHistory.value = rows.map(row => row.type === 'agent_reasoning' && row.previewReasoningRun == null
+      ? { ...row, previewReasoningRun: String(row.id) } : row)
     cachedReadingAnchor = snapshot.anchor
     openToolGroups.value = Object.assign(Object.create(null), snapshot.groups)
     autoScroll.value = !snapshot.anchor
@@ -1307,7 +1312,10 @@ function hydrateHistoryPreview() {
       }
       return
     }
-    if (Array.isArray(snapshot)) showPreview({ version: 2, rows: historyPreview(snapshot), groups: {} })
+    if (Array.isArray(snapshot)) {
+      const legacy = snapshot.map(row => row.type === 'agent_reasoning' ? { ...row, previewReasoningRun: String(row.id) } : row)
+      showPreview({ version: 2, rows: historyPreview(legacy), groups: {} })
+    }
     else if (snapshot.version === 2 && Array.isArray(snapshot.rows)) showPreview(snapshot)
   }).finally(() => {
     if (key === loadKey.value && request === historyCacheRequest) historyPreviewRead = undefined
@@ -1695,7 +1703,8 @@ function historyReadingAnchor(allowed?: Set<string>): { id: string; top: number 
 function restoreHistoryReadingAnchor(anchor: typeof olderReadingAnchor, keepVisible = false): boolean {
   const parent = messagesEl.value
   if (!parent || !anchor) return false
-  const row = Array.from(parent.querySelectorAll<HTMLElement>('[data-history-message-id]')).find(row => row.dataset.historyMessageId === anchor.id)
+  const id = String(reasoningGroups.value.continuationHeads.get(anchor.id)?.id ?? anchor.id)
+  const row = Array.from(parent.querySelectorAll<HTMLElement>('[data-history-message-id]')).find(row => row.dataset.historyMessageId === id)
   const element = row && Array.from(row.children).find(child => child.getBoundingClientRect().height > 0)
   if (!element) return false
   const rect = element.getBoundingClientRect()
@@ -2385,7 +2394,10 @@ const focusedSubAgentTokenTotal = computed(() => {
 const sourceMessages = computed<any[]>(() =>
   associateReplyRetries(focusedSubAgentId.value ? (subagentMessages.value[focusedSubAgentId.value] || []) : messages.value),
 )
-const renderMessages = computed(() => (cachedHistory.value.length ? [...cachedHistory.value, ...messages.value.filter(row => row.__msg_id && !row.__echo_reconciled)] : sourceMessages.value).filter(message => showsMobileMessage(message, showToolCalls.value)))
+const timelineBeforeToolFilter = computed(() => cachedHistory.value.length ? [...cachedHistory.value, ...messages.value.filter(row => row.__msg_id && !row.__echo_reconciled)] : sourceMessages.value)
+const reasoningGroups = computed(() => groupReasoning(timelineBeforeToolFilter.value))
+const reasoningState = reasoningDisclosure()
+const renderMessages = computed(() => timelineBeforeToolFilter.value.filter(message => showsMobileMessage(message, showToolCalls.value)))
 const replyRows = computed(() => projectReplies(renderMessages.value))
 const lastQuestionForReply = computed(() => [...sourceMessages.value].reverse().find(m => m.role === 'user' && !m.retry_of_turn_id && (!m.deliveryStatus || m.deliveryStatus === 'accepted')))
 const replyAgentLabel = computed(() => agentReplyLabel(focusedSubAgentId.value ? focusedSubAgentInfo.value?.agentType : currentSessionAgent.value || listedSessions.value.find(s => s.session_id === sessionId.value)?.agent_type))
@@ -2498,7 +2510,7 @@ const toolFollowupIDs = computed(() => {
   const result = new Set<string>()
   let previous: any
   for (const message of renderMessages.value) {
-    if (isHiddenAuxiliary(message) || isToolGroupContinuation(message)) continue
+    if (isHiddenAuxiliary(message) || isToolGroupContinuation(message) || reasoningGroups.value.continuationHeads.has(String(message.id))) continue
     if (message.type === 'agent_text' && previous?.type === 'tool_call'
       && previous.tool !== 'AskUserQuestion' && !turnHeaderFor(message)) result.add(message.id)
     previous = message
@@ -2543,10 +2555,13 @@ const composerState = computed(() => ({
 }))
 const adoptionScope = computed(() => {
   const row = currentSession.value
-  if (!row || !user.value?.id || !currentHostId.value
+  const daemonSource = row?.source === 'daemon' && (
+    (row.control_mode === 'legacy_read_only' && row.capabilities?.length === 1 && row.capabilities[0] === 'history_sync')
+    || sessionComposerAccess(row) === 'writable')
+  if (!row || !user.value?.id || !currentHostId.value || personalTeamBinding.value || isPendingSession.value
     || cachePrivacyBlocked.value || accessDenied.value || focusedSubAgentId.value || isSubagent.value
     || returnTeamSessionID.value || returnTeamID.value || row.parent_session_id
-    || currentSessionAgent.value !== 'codex' || (row.source && row.source !== 'terminal')) return ''
+    || currentSessionAgent.value !== 'codex' || (row.source && row.source !== 'terminal' && !daemonSource)) return ''
   const endpoint = new URL(getRelayWs(), location.href)
   return JSON.stringify([endpoint.origin + endpoint.pathname, user.value.id, currentHostId.value, sessionId.value])
 })
@@ -3030,11 +3045,12 @@ function prependOlderReplayEvents(events: any[]) {
   if (tempMsgs.length) {
     const existingPartKeys = new Set(messages.value.map((message: any) => message.partKey).filter(Boolean))
     const uniqueTemp = withoutExistingUserMessages(tempMsgs, messages.value).filter((message: any) => !message.partKey || !existingPartKeys.has(message.partKey))
-    messages.value = [...uniqueTemp, ...messages.value]
+    messages.value = prependReasoningHistory(uniqueTemp, messages.value)
   }
   for (const [agentId, bucket] of Object.entries(tempSubagent)) {
     if (!subagentMessages.value[agentId]) subagentMessages.value[agentId] = []
-    subagentMessages.value[agentId] = [...withoutExistingUserMessages(bucket, subagentMessages.value[agentId]), ...subagentMessages.value[agentId]]
+    const current = subagentMessages.value[agentId]
+    subagentMessages.value[agentId] = prependReasoningHistory(withoutExistingUserMessages(bucket, current), current)
   }
   const readingAnchor = olderReadingAnchor
   nextTick(() => {
@@ -3210,7 +3226,8 @@ async function settleHistoryReplayPage(msg: any): Promise<void> {
     visibleMessages: (() => {
       const visible = sourceMessages.value.filter(message => showsMobileMessage(message, showToolCalls.value))
       const groups = buildToolCallGrouping(visible)
-      return visible.filter(message => loadedHistoryIDs.has(String(message.id)) && !isHiddenAuxiliary(message) && !groups.continuations.has(message)).length
+      const reasoning = groupReasoning(sourceMessages.value)
+      return visible.filter(message => loadedHistoryIDs.has(String(message.id)) && !isHiddenAuxiliary(message) && !groups.continuations.has(message) && !reasoning.continuationHeads.has(String(message.id))).length
     })(),
   })
   if (decision.kind === 'continue') {
@@ -5109,6 +5126,7 @@ watch([loadKey, () => renderMessages.value.length > 0, () => isLoading.value], (
 
 // Watch for session switch / focus change — clear messages and replay new context
 watch(loadKey, (newKey, oldKey) => {
+  reasoningState.reset()
   rememberRecentView()
   cancelReceiptLookup()
   recoveredReceipts.value = {}

@@ -1,18 +1,20 @@
 <template>
-  <details class="reasoning-card">
-    <summary>
+  <details class="reasoning-card" :open="disclosure.isOpen(messages)">
+    <summary @click.prevent="disclosure.toggle(messages)">
       <span class="reasoning-icon" aria-hidden="true">◇</span>
-      <span>{{ t('session.opencode_reasoning') }}</span>
-      <span v-if="streaming" class="reasoning-live">{{ t('session.opencode_reasoning_live') }}</span>
+      <span>{{ messages.length > 1 ? t('session.reasoning_group', { count: messages.length }) : t('session.opencode_reasoning') }}</span>
+      <span v-if="messages.some(m => m.streaming)" class="reasoning-live">{{ t('session.opencode_reasoning_live') }}</span>
     </summary>
-    <div class="reasoning-content">{{ content }}</div>
+    <div v-if="disclosure.isOpen(messages)" class="reasoning-content"><p v-for="message in messages" :key="message.id">{{ message.content }}</p></div>
   </details>
 </template>
 
 <script setup lang="ts">
 import { useLocale } from '../../composables/useLocale'
 
-defineProps<{ content: string; streaming?: boolean }>()
+defineProps<{ messages: ReasoningMessage[]; disclosure: ReturnType<typeof reasoningDisclosure> }>()
+import type { ReasoningMessage, reasoningDisclosure } from '../../utils/reasoningGrouping'
+
 const { t } = useLocale()
 </script>
 
@@ -25,4 +27,6 @@ const { t } = useLocale()
 .reasoning-icon { color: var(--accent); font-size: 13px; }
 .reasoning-live { font-weight: 400; color: var(--accent); }
 .reasoning-content { padding: 0 12px 12px; border-top: 1px solid var(--border); padding-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; }
+.reasoning-content p { margin: 0; }
+.reasoning-content p + p { margin-top: 10px; }
 </style>

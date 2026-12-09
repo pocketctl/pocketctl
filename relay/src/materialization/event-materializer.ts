@@ -2,10 +2,10 @@ import { loadReplayCanonical, loadReplayCanonicalEvent } from './replay-compatib
 import { inheritPostgresHistoryBodyReader } from '../session-history/postgres-reader.js'
 import {projectUsageCall} from '../usage-analytics/call-projector.js'
 import { recoverContinueAdmission, completeContinueAdmission, claimContinueAdmissionOutcome, AdmissionSessionMovedError, mutateContinueAdmissionSession } from '../session-message-admissions.js'
-import { recordMaterializedActivity } from '../platform-statistics/facts.js'
-import { createHash } from 'crypto'
+import { recordMaterializedActivity, recordLiveTextActivity } from '../platform-statistics/facts.js'
 import type pg from 'pg'
 import * as db from '../db.js'
+import { inconclusiveCreateFailure, readSessionCreateResult, sessionCreateFailureLedgerId } from '../session-create-result.js'
 import { attachReservedSessionProject } from '../session-organization/attach.js'
 import { normalizeSessionId } from '../ingress/event-policy.js'
 import {
@@ -46,7 +46,9 @@ import type {
 import { resolveSessionActivityAt } from './session-activity-policy.js'
 import { isObserverAgentType } from '../session-observer-policy.js'
 import { isSideEffectFreeReplay, REPLAY_BATCH_MAX_BYTES } from './replay-batch-policy.js'
-import { LostClaimError, type ClaimFence } from '../ingress/inbox-repository.js'
+import { followsLiveContinuation, isBatchableLiveText } from '../ingress/live-continuation.js'
+import type { BatchCompletion } from './realtime-outbox.js'
+import { LostClaimError, type ClaimFence, type InboxRow } from '../ingress/inbox-repository.js'
 
 const subagentTurnStatuses = new Set([
   'running', 'interrupt_requested', 'completed', 'interrupted', 'failed', 'abandoned',
@@ -62,6 +64,8 @@ export interface EventMaterializerOptions {
   hooks?: MaterializationHooks
   /** Idempotent Team projection; must finish before the ingress item is ACKed. */
   teamEventProjector?: (input: MaterializationInput, materializedEventId?: number | null) => Promise<void>
+  /** Available only for the built-in Team projector with its FK-backed guard. */
+  fenceDaemonWithoutTeamOffers?: (client: pg.PoolClient, daemonId: string) => Promise<boolean>
   /** Staged-rollout gate; production defaults to TOKEN_USAGE_FACTS_WRITE=false. */
   writeTokenUsageFacts?: boolean
   /**
@@ -83,6 +87,7 @@ export interface EventMaterializerOptions {
 }
 
 export interface MaterializationRunOptions {
+  legacyCreate?: boolean
   deferEffects?: boolean
   assertClaim?: () => Promise<void>
 }
@@ -117,6 +122,15 @@ export function createDatabaseMaterializationHooks(pool: pg.Pool): DurableMateri
       if (!whitelist && plan === 'free') return
       await notifyUser(pool, userId, payload as never)
     },
+  }
+}
+
+function delayedCreateHooks(hooks: MaterializationHooks | undefined, afterCommit: Array<() => Promise<void> | void>): MaterializationHooks {
+  return {
+    bindSession: (...args) => { afterCommit.push(() => hooks?.bindSession?.(...args)) },
+    prepareSessionCreated: (...args) => { afterCommit.push(() => hooks?.prepareSessionCreated?.(...args)) },
+    releasePendingOperation: async identity => { afterCommit.push(() => hooks?.releasePendingOperation?.(identity)) },
+    clearPendingSession: daemon => { afterCommit.push(() => hooks?.clearPendingSession?.(daemon)) },
   }
 }
 
@@ -252,11 +266,7 @@ export class EventMaterializer {
    */
   private ledgerSessionId(input: MaterializationInput): string {
     if (input.eventType !== 'session_create_failed') return input.sessionId ?? ''
-    const namespace = createHash('sha256')
-      .update(JSON.stringify([input.userId ?? 0, input.daemonId]))
-      .digest('hex')
-      .slice(0, 48)
-    return `quota-failure:${namespace}`
+    return sessionCreateFailureLedgerId(input.userId, input.daemonId)
   }
 
   private pendingOperationIdentity(input: MaterializationInput): PendingOperationIdentity | null {
@@ -277,7 +287,7 @@ export class EventMaterializer {
   private quotaReservationBinding(input: MaterializationInput): QuotaReservationBinding | null {
     const identity = this.pendingOperationIdentity(input)
     if (!identity?.reservationId) return null
-    return { ...identity, reservationId: identity.reservationId }
+    return { ...identity, reservationId: identity.reservationId, sessionId: input.context?.createClaimSessionId ?? identity.sessionId }
   }
 
   private delivery(
@@ -493,7 +503,8 @@ export class EventMaterializer {
       const identity = this.pendingOperationIdentity(input)
       const binding = this.quotaReservationBinding(input)
       if (binding?.operation === 'create') {
-        await effect.step(() => this.durableHooks.settleQuotaReservation(binding, 'session_create_failed'))
+        const reason = typeof payload.reason === 'string' ? payload.reason.slice(0, 64) : undefined
+        await effect.step(() => this.durableHooks.settleQuotaReservation({ ...binding, failureReason: reason }, 'session_create_failed'))
       }
       if (identity?.operation === 'create') {
         await effect.step(() => this.options.hooks?.releasePendingOperation?.(identity))
@@ -536,6 +547,9 @@ export class EventMaterializer {
         await effect.step(() => this.durableHooks.claimQuotaReservationSession(binding))
       }
       await effect.step(async () => {
+        const otherHost = await this.effectPool.query(
+          'SELECT 1 AS wrong_host FROM sessions WHERE session_id=$1 AND daemon_id IS DISTINCT FROM $2', [sessionId, input.daemonId])
+        if (otherHost.rows[0]?.wrong_host) throw new db.SessionOwnershipViolationError()
         await db.upsertSession(
           this.effectPool, sessionId, input.daemonId,
           context.agentType || '', context.cwd || '', 'running',
@@ -1017,6 +1031,26 @@ export class EventMaterializer {
       await claimContinueAdmissionOutcome(this.options.pool,input.context.admission,
         input.eventType === 'user_message_receipt' ? input.payload.status as 'accepted' | 'rejected' : 'session_active')
     }
+    // A daemon may replay the old address after a successful rename. Only
+    // resume an existing, authenticated ledger row already pinned by this
+    // grant. Never introduce a new event under a retired name.
+    let renamedCreate: { id: string; session_id: string; effect_step: number; effect_status: string } | undefined
+    if (input.eventType === 'session_created' && input.sessionId && input.context?.reservationId) {
+      const original = input.sessionId
+      const replay = await this.options.pool.query(`SELECT e.id,e.session_id,e.effect_status,e.effect_step
+        FROM session_aliases a JOIN quota_reservations r ON r.session_id=a.old_session_id
+        JOIN events e ON e.session_id=public.native_session_authority(a.old_session_id,r.user_id,r.daemon_id)->>'sessionId'
+        JOIN sessions s ON s.session_id=e.session_id AND s.user_id=r.user_id AND s.daemon_id=r.daemon_id
+        WHERE a.old_session_id=$1 AND r.id::text=$2 AND r.user_id=$3 AND r.daemon_id=$4 AND r.request_id=$5
+          AND a.owner_user_id=r.user_id AND a.request_daemon_id=r.daemon_id AND NOT a.blocked
+          AND e.user_id=r.user_id AND e.logical_source_session_id=a.old_session_id AND e.event_type='session_created'
+          AND NOT e.owner_retired AND e.effect_status IN ('pending','completed') AND e.payload->>'request_id'=r.request_id
+        LIMIT 2`, [original,input.context.reservationId,input.userId,input.daemonId,input.context.requestId])
+      if (replay.rows.length === 1 && replay.rows[0].session_id) {
+        renamedCreate = replay.rows[0] as NonNullable<typeof renamedCreate>
+        input = { ...input, sessionId: renamedCreate.session_id, context: { ...input.context, createClaimSessionId: original } }
+      }
+    }
     await this.authorizeDaemonSession(input)
     const normalized = await this.normalizeObserverPolicy(input)
     if (!normalized) return { eventId: null, inserted: false, completed: true, deliveries: [] }
@@ -1032,7 +1066,9 @@ export class EventMaterializer {
     }
     const oldRenameId = input.eventType==='session_id_changed' ? normalizeSessionId(input.payload.old_session_id) : null
     const replayRoute = oldRenameId && input.sessionId ? await db.nativeRenameReplay(this.options.pool,{oldSessionId:oldRenameId,newSessionId:input.sessionId,userId:input.userId,daemonId:input.daemonId}) : null
-    const event = await db.persistEventWithEffect(
+    const event = renamedCreate ? {
+      rowID: Number(renamedCreate.id), inserted: false, completed: renamedCreate.effect_status === 'completed', nextStep: renamedCreate.effect_step,
+    } : await db.persistEventWithEffect(
       this.options.pool,
       replayRoute ?? this.ledgerSessionId(input),
       input.eventType,
@@ -1069,7 +1105,7 @@ export class EventMaterializer {
         event.rowID,
         this.deliveryAudience(input),
         this.deliveryPayload({ ...input, payload: { ...input.payload,
-          ...(input.context?.admission ? {session_id:input.sessionId} : {}),
+          ...(input.context?.admission || renamedCreate ? {session_id:input.sessionId} : {}),
           ...(transportPayload.seq === undefined ? {} : { seq: transportPayload.seq }),
           ...(transportPayload.resync === undefined ? {} : { resync: transportPayload.resync }),
         } }),
@@ -1097,6 +1133,24 @@ export class EventMaterializer {
     }
     if (event.completed) return result
 
+    if (options.legacyCreate && input.eventType === 'session_created') {
+      if (!input.payload.seq) {
+        // A legacy unsequenced outcome has no spool ACK to drive another
+        // attempt. Commit its entire DB effect with the authorized ledger row.
+        const afterCommit: Array<() => Promise<void> | void> = []
+        const scoped = new EventMaterializer({ ...this.options, hooks: delayedCreateHooks(this.options.hooks, afterCommit) })
+        await scoped.businessEffect(input, result)(this.createEffectContext(this.options.pool, event.rowID, event.nextStep, assertClaim))
+        await db.completeEventEffect(this.options.pool, event.rowID)
+        result.applyEffects = async () => { for (const run of afterCommit) await run() }
+        return result
+      }
+      // An ordered event may wait behind an earlier sequence or a Relay
+      // restart. Pin its exact grant before acknowledging persistence. The
+      // deferred program revalidates the claim at its original ordinal.
+      const binding = this.quotaReservationBinding(input)
+      if (binding) await this.durableHooks.claimQuotaReservationSession(binding)
+    }
+
     if (options.deferEffects) {
       // Deferred effects run after the fence transaction commits, so neither
       // the ledger helpers nor the effect steps may touch the released
@@ -1110,7 +1164,7 @@ export class EventMaterializer {
         hooks: this.options.hooks,
         writeTokenUsageFacts: this.writeTokenUsageFacts,
       })
-      result.applyEffects = async (): Promise<void> => {
+      const applyDeferred = async (latePool: pg.Pool, lateEffectPool: pg.Pool, lateMaterializer: EventMaterializer): Promise<void> => {
         // Deletion may commit between the fenced event write and deferred effects.
         // Do not recreate session metadata or broadcast this stale event.
         if (input.sessionId && await db.isSessionDeleted(lateEffectPool, input.sessionId)) {
@@ -1130,7 +1184,9 @@ export class EventMaterializer {
         if(input.sessionId && input.eventType!=='session_id_changed'){
           const authority=(await latePool.query('SELECT public.native_session_authority($1,$2,$3) AS authority',[input.sessionId,input.userId,input.daemonId])).rows[0]?.authority
           if(authority?.state==='current') {
-            currentInput={...currentInput,sessionId:authority.sessionId,payload:{...currentInput.payload,session_id:authority.sessionId}}
+            currentInput={...currentInput,sessionId:authority.sessionId,
+              context: input.eventType === 'session_created' ? { ...currentInput.context, createClaimSessionId: input.context?.createClaimSessionId ?? input.sessionId } : currentInput.context,
+              payload:{...currentInput.payload,session_id:authority.sessionId}}
           } else {
             // Missing is an admission decision, never positive native authority.
             // The creating effect must establish the real row; update-only status
@@ -1150,6 +1206,33 @@ export class EventMaterializer {
         await lateEffect(this.createEffectContext(
           latePool, event.rowID, nextStep, assertClaim,
         ))
+      }
+      result.applyEffects = async () => {
+        if (input.eventType !== 'session_created' || !input.sessionId) {
+          return applyDeferred(latePool, lateEffectPool, lateMaterializer)
+        }
+        // Deferred ordered effects lost the persistence transaction's locks.
+        // Recheck identity, resume the old ordinal and commit writes/checkpoints
+        // on the same connection. Runtime hooks run only after the commit.
+        for (let attempt = 1; ; attempt++) {
+          const hooks = this.options.hooks
+          const afterCommit: Array<() => Promise<void> | void> = []
+          try {
+            await db.withSessionMaterializationFence(lateEffectPool, input.sessionId, async client => {
+              const scopedPool = client as unknown as pg.Pool
+              const scoped = new EventMaterializer({
+                ...lateMaterializer.options, pool: scopedPool, effectPool: scopedPool, transactionClient: client,
+                hooks: delayedCreateHooks(hooks, afterCommit),
+              })
+              await applyDeferred(scopedPool, scopedPool, scoped)
+            }, [], 500)
+          } catch (error) {
+            if (attempt >= 3 || !['55P03','40P01'].includes(String((error as {code?: string})?.code))) throw error
+            continue
+          }
+          for (const run of afterCommit) await run()
+          return
+        }
       }
       result.finalizeEffect = async () => {
         await assertClaim()
@@ -1230,6 +1313,70 @@ export class EventMaterializer {
     }
     throw new AdmissionSessionMovedError('session identity did not stabilize')
   }
+  get supportsLiveTextBatch(): boolean {
+    return !this.options.teamEventProjector || !!this.options.fenceDaemonWithoutTeamOffers
+  }
+
+  async materializeLiveTextBatch(rows: InboxRow[], workerId: string, assertClaim: () => Promise<void>,
+    complete: (client: pg.PoolClient, rows: BatchCompletion[], workerId: string) => Promise<void>): Promise<void> {
+    const head = rows[0]
+    if (!this.supportsLiveTextBatch || rows.length < 2 || rows.length > 8 || rows.some((row, i) =>
+      !isBatchableLiveText(row) || i > 0 && !followsLiveContinuation(rows[i - 1], row))) {
+      throw new Error('invalid live text prefix')
+    }
+    await db.withSessionMaterializationFence(this.options.pool, head.sessionId!, async client => {
+      const deadline = performance.now() + 750
+      const checkBudget = () => {
+        if (performance.now() >= deadline) throw new Error('live text batch time budget exhausted')
+      }
+      await assertClaim()
+      await client.query("SET LOCAL statement_timeout='250ms'")
+      const owned = await client.query(`SELECT inbox_id,attempts,status,claimed_by,available_at<=NOW() AS ready
+        FROM event_inbox WHERE daemon_id=$1 AND daemon_generation=$2 AND status IN(0,1)
+        ORDER BY seq,inbox_id LIMIT $3 FOR UPDATE NOWAIT`, [head.daemonId, head.daemonGeneration, rows.length])
+      if (owned.rowCount !== rows.length || owned.rows.some((row, i) =>
+        Number(row.inbox_id) !== rows[i].inboxId || row.attempts !== rows[i].attempts ||
+        (i === 0 ? row.status !== 1 || row.claimed_by !== workerId : row.status !== 0 || row.claimed_by !== null || !row.ready))) {
+        throw new LostClaimError(head.inboxId)
+      }
+      // Per-row immutable evidence was checked above. Authorization and removal
+      // are checked under the same native-session fence used by the single path.
+      const scopedPool = client as unknown as pg.Pool
+      const sessionId = head.sessionId!
+      const userId = head.userId!
+      if (await db.isSessionDeleted(scopedPool, sessionId)) throw new db.DeletedDaemonSessionError()
+      await db.assertDaemonSessionAccess(scopedPool, { sessionId, userId, daemonId: head.daemonId, policy: 'must_exist' })
+      if (this.options.teamEventProjector && !await this.options.fenceDaemonWithoutTeamOffers!(client, head.daemonId)) {
+        throw new Error('live text needs post-commit Team projection')
+      }
+      const inputs: MaterializationInput[] = rows.map(row => ({ inboxId: row.inboxId, userId, daemonId: row.daemonId,
+        daemonGeneration: row.daemonGeneration, sessionId, eventType: row.eventType, payload: row.payload,
+        receivedAt: row.receivedAt, context: row.materializationContext }))
+      const ids = await db.persistFreshLiveText(client, sessionId, inputs.map(input => ({ ...input, userId })))
+      const scoped = new EventMaterializer({ ...this.options, pool: scopedPool, extensionJournalSink: this.extensionJournalSink })
+      await recordLiveTextActivity(client, userId, sessionId, inputs, ids)
+      for (const [i, input] of inputs.entries()) {
+        checkBudget()
+        await scoped.appendExtensionJournal(input, ids[i])
+        // The lifecycle trigger observes each business timestamp. A cold or
+        // archived session resumes at the first qualifying member’s epoch.
+        await db.advanceSessionActivity(client, sessionId, rows[i].receivedAt)
+        // Memory's statement trigger bumps a root revision once per publishing
+        // statement. Preserve each member's transition after its source header.
+        // Fresh ordinary text has exactly one durable step, session activity.
+        const ledger = await client.query(`UPDATE events SET effect_step=1,effect_status='completed'
+          WHERE id=$1 AND effect_status='pending' AND effect_step=0`, [ids[i]])
+        if (ledger.rowCount !== 1) throw new Error('live text effect ledger changed')
+      }
+      await assertClaim()
+      await complete(client, rows.map((row, i) => ({
+        inboxId: row.inboxId, attempts: row.attempts, eventId: ids[i],
+        deliveries: [this.delivery(inputs[i], ids[i], this.deliveryAudience(inputs[i]), this.deliveryPayload(inputs[i]))],
+      })), workerId)
+      checkBudget()
+    }, [], 100)
+  }
+
   async materializeReplayBatch(inputs: MaterializationInput[], assertClaim: () => Promise<void>, claims: {
     workerId: string;
     fences: ClaimFence[];
@@ -1287,6 +1434,17 @@ export class EventMaterializer {
     effect?: MaterializationEffect,
     options: MaterializationRunOptions = {},
   ): Promise<MaterializationResult> {
+    // A duplicate rejection or lost native response gives no terminal outcome.
+    // Do not occupy the failure event's dedup key or settle the original grant.
+    if (input.eventType === 'session_create_failed' && inconclusiveCreateFailure(input.payload.reason)) {
+      if (input.userId === null || typeof input.payload.request_id !== 'string') throw new QuotaReservationBindingError()
+      const receipt = await readSessionCreateResult(this.options.pool, {
+        userId: input.userId, requestId: input.payload.request_id, daemonId: input.daemonId,
+      })
+      if (!receipt || receipt.reason === 'quota_reservation_binding_conflict') throw new QuotaReservationBindingError()
+      const delivery = this.delivery({ ...input, sessionId: receipt.session_id ?? null }, null, 'user', receipt)
+      return { eventId: null, inserted: false, completed: true, deliveries: [delivery] }
+    }
     const recoveredInput = await this.recoverQuotaContext(input)
     // With a journal sink injected, quota-failure ledger events (the only
     // persisted events without a wire session id) are fenced on their
@@ -1335,6 +1493,7 @@ export class EventMaterializer {
         return scoped.materializeUnlocked(recoveredInput, effect, options)
       },
       relatedSessionId ? [relatedSessionId] : [],
+      options.legacyCreate && !input.payload.seq ? 500 : undefined,
     )
   }
 }

@@ -16,11 +16,13 @@ import {
   type MemoryMcpGrantBroker,
 } from './extensions/grant-service.js';
 import type pg from 'pg';
+import { ephemeralSessionRejections, replayPageBytes, replayPageReads } from './metrics.js';
 import type { RelayPools } from './db-pools.js';
 import { randomUUID } from 'crypto';
 import { withSessionHistoryScope } from './session-history/postgres-reader.js';
 import { MessageRequestLog, logMessageReceipt } from './message-request-log.js';
-import { admitSessionMessage, isCollaborationManagedSession, resolveMessageSessionId, type MessageAdmissionDecision } from './session-message-admissions.js';
+import { readSessionCreateResult, readOwnedSessionRename } from './session-create-result.js';
+import { messageCommandHash, admitSessionMessage, isCollaborationManagedSession, resolveMessageSessionId, type MessageAdmissionDecision } from './session-message-admissions.js';
 import { isAppReviewDemoDaemon, isAppReviewDemoSession } from './config/app-review-demo.js';
 import * as db from './db.js';
 import { sanitizeJSONBPayload } from './jsonb-payload.js';
@@ -96,7 +98,9 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
     return { agents, collaborationCapabilities };
 }
 
-interface DaemonConnection { supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
+import { applyReceipt, latestJob, uuid as updateUUID } from './daemon-update/jobs.js';
+
+interface DaemonConnection { supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
 interface ClientConnection { ws: WebSocket; subscribedSessions: Set<string>; subscribedTeamSessions: Set<string>; userId: number | null; locale: string }
 interface OpenCodeRuntimeTelemetry { fallbackReasons: Record<string, number>; healthOK: number; healthFailed: number }
 interface DaemonMetrics { cpuPct: number; memPct: number; diskPct: number; updatedAt: number; openCodeRuntime?: OpenCodeRuntimeTelemetry }
@@ -148,6 +152,7 @@ export function sanitizeOpenCodeRuntimeTelemetry(value: unknown): OpenCodeRuntim
   };
 }
 interface PendingSessionOperation {
+  commandHash?: string;
   requestId: string;
   reservationId: string | null;
   daemonId: string;
@@ -167,6 +172,7 @@ interface DaemonSeqState {
   effects: Map<number, () => Promise<void> | void>;
   draining: boolean;
   drainPromise?: Promise<void>;
+  lockRetry?: ReturnType<typeof setTimeout>;
   inflight: Set<number>;
   baselineSet: boolean;
   accepting: boolean;
@@ -533,7 +539,7 @@ export class Router {
         },
         prepareSessionCreated: (sessionId, daemonId, requestId) => {
           const pending = this.findPendingSessionOperation(daemonId, requestId ?? undefined);
-          const origin = pending?.origin ?? this.pendingSessionCreate.get(daemonId);
+          const origin = pending?.origin ?? (!requestId ? this.pendingSessionCreate.get(daemonId) : undefined);
           if (!origin) return;
           this.clients.get(origin)?.subscribedSessions.add(sessionId);
           this.pendingOriginClient.set(sessionId, origin);
@@ -665,7 +671,10 @@ export class Router {
    * they authorize here: a missing or foreign session has no title read, no
    * generation call, no delivery, and no title-row mutation.
    */
-  private async authorizeEphemeralTitleSession(daemonId: string, sessionId: string): Promise<boolean> {
+  private async authorizeEphemeralTitleSession(
+    daemonId: string, sessionId: string,
+    message: 'generate_title_request' | 'generate_subagent_title_request' | 'session_title_update' | 'codex_rate_limits_changed',
+  ): Promise<boolean> {
     const daemon = this.daemons.get(daemonId);
     try {
       await db.assertDaemonSessionAccess(this.pool, {
@@ -678,6 +687,7 @@ export class Router {
     } catch (error) {
       if (error instanceof db.SessionOwnershipViolationError
         || error instanceof db.UnknownDaemonSessionError) {
+        ephemeralSessionRejections.inc({ message, reason: error.name });
         console.error('[router] ephemeral title event rejected', {
           daemonId,
           errorName: error instanceof Error ? error.name : typeof error,
@@ -752,7 +762,7 @@ export class Router {
     }
     if (delivery.type === 'session_created' && sessionId) {
       const pending = this.findPendingSessionOperation(daemonId, delivery.requestId ?? undefined, delivery.userId);
-      const origin = pending?.origin ?? this.pendingSessionCreate.get(daemonId);
+      const origin = pending?.origin ?? (!delivery.requestId ? this.pendingSessionCreate.get(daemonId) : undefined);
       if (origin) {
         this.clients.get(origin)?.subscribedSessions.add(sessionId);
         this.pendingOriginClient.set(sessionId, origin);
@@ -924,7 +934,7 @@ export class Router {
         if (current !== pending) return;
         if (pending.origin.readyState === 1) {
           if (pending.operation === 'create') {
-            this.send(pending.origin, { type: 'session_create_failed', request_id: pending.requestId, reason: 'timeout', error: 'session start quota reservation expired' });
+            this.send(pending.origin, { type: 'session_create_pending', request_id: pending.requestId, daemon_id: pending.daemonId, reason: 'request_in_progress', retryable: true });
           } else {
             this.send(pending.origin, { type: 'user_message_nack', request_id: pending.requestId, reason: 'timeout' });
           }
@@ -1001,6 +1011,7 @@ export class Router {
 
   /** Release background resources (push dedup sweeper). Call on shutdown. */
   stop(): void {
+    for (const daemon of this.daemons.values()) clearTimeout(daemon.updatePoll);
     this.pushDeduper.stop();
     this.messageQueue?.stop();
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
@@ -1389,7 +1400,9 @@ export class Router {
       this.cancelDaemonRevocationGate(previousDaemon.registrationId);
     }
     const supportsSessionAdoption = Array.isArray(msg.capabilities) && msg.capabilities.includes('codex_session_adoption_v1');
-    this.daemons.set(daemonId, { supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
+    if (previousDaemon?.updatePoll) clearTimeout(previousDaemon.updatePoll);
+    const supportsDaemonUpdate = updateUUID.test(msg.update_instance ?? '') && Array.isArray(msg.capabilities) && msg.capabilities.includes('daemon_update_v1');
+    this.daemons.set(daemonId, { updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
     if (tokenJti) this.authLeases.confirm(registrationId);
     console.log('[ws] daemon registered', daemonId, 'agents:', JSON.stringify(agents), 'userId:', userId);
     if (previousDaemon && previousDaemon.ws !== ws) {
@@ -1409,6 +1422,7 @@ export class Router {
       ? ['session_document_snapshot_v1']
       : [];
     const adoptionCapabilities = supportsSessionAdoption ? ['codex_session_adoption_v1'] : [];
+    if (supportsDaemonUpdate) adoptionCapabilities.push('daemon_update_v1');
     this.send(ws, durableIngressEnabled
       ? {
         type: 'register_ack', status: 'ok', connection_id: daemonId, supports_event_ack: true,
@@ -1422,6 +1436,7 @@ export class Router {
         capabilities: ['tool_output_stream_v1', ...documentCapabilities, ...adoptionCapabilities],
         ...streamTransport,
       });
+    if (supportsDaemonUpdate && userId) this.dispatchDaemonUpdate(daemonId, userId);
     if (userId) this.broadcastQuotaStatus(userId).catch(console.error);
     if (userId && this.recoveryObserver) {
       void this.recoveryObserver.confirmedOnline({
@@ -1529,7 +1544,7 @@ export class Router {
       if (pending.daemonId !== daemonId) continue;
       if (pending.origin.readyState === 1) {
         if (pending.operation === 'create') {
-          this.send(pending.origin, { type: 'session_create_failed', request_id: pending.requestId, reason: 'daemon_offline', error: 'daemon disconnected' });
+          this.send(pending.origin, { type: 'session_create_pending', request_id: pending.requestId, daemon_id: pending.daemonId, reason: 'request_in_progress', retryable: true });
         } else {
           this.send(pending.origin, { type: 'user_message_nack', request_id: pending.requestId, reason: 'daemon_offline' });
         }
@@ -1791,6 +1806,15 @@ export class Router {
               this.rejectDaemonConnection(daemonId, reason);
               return;
             }
+            if (!st.lockRetry && ['55P03','40P01'].includes(String((e as {code?:string})?.code))) {
+              st.lockRetry = setTimeout(() => {
+                st.lockRetry = undefined;
+                if (this.daemonSeq.get(daemonId) === st && st.accepting && !st.draining) {
+                  st.drainPromise = this.drainPersisted(daemonId, st);
+                }
+              }, 1000);
+              st.lockRetry.unref?.();
+            }
             // Keep pending/effect at this seq and withhold the contiguous ack.
             // Clearing in-flight permits a replay to refresh and retry it.
             st.inflight.delete(seq);
@@ -1830,18 +1854,27 @@ export class Router {
     receivedAt: Date = new Date(),
   ): void {
     const state = originatingState ?? this.daemonSeq.get(daemonId);
-    const runMaterialize = (): Promise<import('./materialization/types.js').MaterializationResult> =>
-      this.legacyPersist.run(daemonId, () => this.materializer.materialize({
-        inboxId: 0,
-        userId: this.daemons.get(daemonId)?.userId ?? null,
-        daemonId,
-        daemonGeneration: state?.startedAt ?? this.daemons.get(daemonId)?.startedAt,
-        sessionId,
-        eventType: type,
-        payload,
-        receivedAt,
-        context: this.materializationContext(daemonId, payload),
-      }, undefined, { deferEffects: true }));
+    const input: MaterializationInput = {
+      inboxId: 0, userId: this.daemons.get(daemonId)?.userId ?? null, daemonId,
+      daemonGeneration: state?.startedAt ?? this.daemons.get(daemonId)?.startedAt,
+      sessionId, eventType: type, payload, receivedAt, context: this.materializationContext(daemonId, payload),
+    };
+    const runMaterialize = async (): Promise<import('./materialization/types.js').MaterializationResult> => {
+      const legacyCreate = type === 'session_created';
+      let retryDelay = 250;
+      for (;;) {
+        try {
+          return await this.legacyPersist.run(daemonId, () => this.materializer.materialize(input, undefined, { deferEffects: true, legacyCreate }));
+        } catch (error) {
+          if (!legacyCreate || seq || !['55P03','40P01'].includes(String((error as {code?:string})?.code))) throw error;
+          // A received unsequenced create has no daemon ACK/replay owner.
+          // Release the pool/worker between attempts. Every attempt rechecks
+          // the original durable owner, host and request and only writes Relay.
+          await new Promise<void>(resolve => { setTimeout(resolve, retryDelay).unref(); });
+          retryDelay = Math.min(5000, retryDelay * 2);
+        }
+      }
+    };
     const settle = (result: import('./materialization/types.js').MaterializationResult): void => {
       const applyAndDeliver = async () => {
         await result.applyEffects?.();
@@ -2120,6 +2153,41 @@ export class Router {
     this.markPersisted(daemonId, msg.seq);
   }
 
+  liveDaemonUpdater(host: string, owner: number) {
+    const d = this.daemons.get(host);
+    if (!d || d.userId !== owner || d.ws.readyState !== 1 ||
+        (d.tokenJti && (!this.authLeases.isUsable(d.registrationId) || this.daemonRevocationGates.has(d.registrationId)))) return undefined;
+    return { version: d.version ?? '', supported: !!d.supportsDaemonUpdate, instance: d.updateInstance ?? '' };
+  }
+
+  dispatchDaemonUpdate(host: string, owner: number): void {
+    const d = this.daemons.get(host);
+    if (!d?.supportsDaemonUpdate || d.userId !== owner || d.ws.readyState !== 1) return;
+    if (d.updateQuery) { d.updateDirty = true; return }
+    if (d.updatePoll) clearTimeout(d.updatePoll);
+    d.updateQuery = true;
+    const again = () => {
+      if (this.daemons.get(host) !== d || d.ws.readyState !== 1) return;
+      d.updatePoll = setTimeout(() => this.dispatchDaemonUpdate(host,owner), 3000);
+      d.updatePoll.unref?.();
+    };
+    void latestJob(this.controlPool,host,owner,true,d.registrationId).then(job => {
+      if (!job || this.daemons.get(host) !== d || d.ws.readyState !== 1) return;
+      if (!this.liveDaemonUpdater(host,owner)) { again(); return; }
+      if (job.phase === 'needs_attention') return;
+      const current = (d.version ?? '').replace(/^v/,'');
+      const confirm = job.source_instance !== d.updateInstance && (job.phase === 'verifying' && job.target_version.replace(/^v/,'') === current ||
+        job.phase === 'restored' && job.source_version.replace(/^v/,'') === current);
+      if (!confirm) d.updateProof = undefined;
+      else if (d.updateProof?.id !== job.id || d.updateProof.phase !== job.phase)
+        d.updateProof = {id:job.id, phase:job.phase, nonce:randomUUID()};
+      this.send(d.ws,{update_challenge:d.updateProof?.nonce,type:confirm ? 'daemon_update_confirm' : 'daemon_update', request_id:job.id,
+        target_version:job.target_version,source_version:job.source_version});
+      again();
+    }).catch(e => { console.error('[daemon-update] dispatch:', e); again() })
+      .finally(() => { d.updateQuery = false; if (d.updateDirty) { d.updateDirty=false; this.dispatchDaemonUpdate(host,owner) } });
+  }
+
   handleDaemonMessage(
     daemonId: string,
     msg: any,
@@ -2153,6 +2221,16 @@ export class Router {
         );
         return;
       }
+    }
+    if (msg.type === 'daemon_update_status') {
+      const terminal = msg.phase === 'succeeded' || msg.phase === 'rolled_back';
+      const proof = originDaemon?.updateProof;
+      const verified = !!proof && proof.id === msg.request_id && proof.nonce === msg.update_challenge &&
+        proof.phase === (msg.phase === 'succeeded' ? 'verifying' : 'restored');
+      if (originDaemon?.supportsDaemonUpdate && originDaemon.userId && (!terminal || verified))
+        void applyReceipt(this.controlPool,daemonId,originDaemon.userId,{version:originDaemon.version ?? '',instance:originDaemon.updateInstance!, registration:originDaemon.registrationId},msg)
+          .catch(e => console.error('[daemon-update] receipt:',e));
+      return;
     }
     msg = sanitizeJSONBPayload(msg);
     if (msg.type === 'user_message_receipt') {
@@ -2364,9 +2442,9 @@ export class Router {
       const daemon = originDaemon ?? this.daemons.get(daemonId);
       if (!daemon || daemon.userId === null || !originWs) return;
       void handleSessionRegistrationMessage(
-        { pool: this.pool }, { userId: daemon.userId, daemonId }, msg,
+        { pool: this.controlPool, reportError: error => this.logBestEffortFailure('session_registration', error) }, { userId: daemon.userId, daemonId }, msg,
         (payload) => { if (originWs.readyState === originWs.OPEN) originWs.send(payload) },
-      ).catch(() => undefined);
+      ).catch(error => this.logBestEffortFailure('session_registration_reply', error));
       return;
     }
 
@@ -2384,7 +2462,7 @@ export class Router {
     const sessionId = normalizeSessionId(msg.session_id);
     if (sessionId && msg.type === 'generate_title_request') {
       if (!durableIngressOwnsAck) this.markPersisted(daemonId, msg.seq);
-      void this.authorizeEphemeralTitleSession(daemonId, sessionId).then((allowed) => {
+      void this.authorizeEphemeralTitleSession(daemonId, sessionId, 'generate_title_request').then((allowed) => {
         if (!allowed) return;
         this.runEphemeralTitleEffect(
           daemonId, msg, 'user', (input) => this.generateSessionTitleDelivery(input),
@@ -2394,7 +2472,7 @@ export class Router {
     }
     if (sessionId && msg.type === 'generate_subagent_title_request') {
       if (!durableIngressOwnsAck) this.markPersisted(daemonId, msg.seq);
-      void this.authorizeEphemeralTitleSession(daemonId, sessionId).then((allowed) => {
+      void this.authorizeEphemeralTitleSession(daemonId, sessionId, 'generate_subagent_title_request').then((allowed) => {
         if (!allowed) return;
         this.runEphemeralTitleEffect(
           daemonId, msg, 'session', (input) => this.generateSubagentTitleDelivery(input),
@@ -2404,7 +2482,7 @@ export class Router {
     }
     if (sessionId && msg.type === 'session_title_update') {
       if (!durableIngressOwnsAck) this.markPersisted(daemonId, msg.seq);
-      void this.authorizeEphemeralTitleSession(daemonId, sessionId).then(async (allowed) => {
+      void this.authorizeEphemeralTitleSession(daemonId, sessionId, 'session_title_update').then(async (allowed) => {
         if (!allowed) return;
         if (msg.title_source === 'codex-desktop') {
           if (typeof msg.title !== 'string' || typeof msg.title_updated_at !== 'string' ||
@@ -2438,7 +2516,7 @@ export class Router {
     if (msg.type === 'codex_rate_limits_changed') {
       if (!durableIngressOwnsAck) this.markPersisted(daemonId, msg.seq);
       const daemon = this.daemons.get(daemonId);
-      void (sessionId ? this.authorizeEphemeralTitleSession(daemonId, sessionId) : Promise.resolve(true)).then(allowed => {
+      void (sessionId ? this.authorizeEphemeralTitleSession(daemonId, sessionId, 'codex_rate_limits_changed') : Promise.resolve(true)).then(allowed => {
         if (!allowed || !daemon?.userId || this.daemons.get(daemonId) !== daemon) return;
         this.broadcastToUser(daemon.userId, { type: 'codex_rate_limits_changed',
           ...(sessionId ? {session_id:sessionId} : {codex_home_id:msg.codex_home_id}), daemon_id: daemonId, resync: msg.resync === true });
@@ -2544,7 +2622,7 @@ export class Router {
     if (!validAdoptionCommand(msg)) return reject('invalid_request');
     try {
       await db.withSessionMaterializationFence(this.controlPool, msg.session_id, async sql => {
-        const target = await adoptionTarget(sql, userId, msg.session_id);
+        const target = await adoptionTarget(sql, userId, msg.session_id, msg.type === 'session_adopt_status');
         if (!target.daemonId) return reject(target.error || 'forbidden');
         const daemonId = target.daemonId;
         const daemon = this.daemons.get(daemonId);
@@ -2579,7 +2657,7 @@ export class Router {
     };
     try {
       await db.withSessionMaterializationFence(this.controlPool, pending.sessionId, async sql => {
-        const target = await adoptionTarget(sql, pending.userId, pending.sessionId);
+        const target = await adoptionTarget(sql, pending.userId, pending.sessionId, true);
         if (target.daemonId !== daemonId) return deliver({error:'forbidden'});
         const adoption = publicAdoption(msg.adoption, pending.sessionId);
         if (!adoption || (pending.operationId && pending.operationId !== adoption.operation_id))
@@ -2600,6 +2678,8 @@ export class Router {
   }
 
   private async handleClientMessageLogged(clientWs: WebSocket, msg: any): Promise<void> {
+    // These privileged operations are exclusively emitted from an admitted durable job.
+    if (typeof msg.type === 'string' && msg.type.startsWith('daemon_update')) return;
     const client = this.clients.get(clientWs);
     if (!client) return;
     // Deletion retries authenticate against the checkpoint or receipt after the session becomes invisible.
@@ -2800,6 +2880,13 @@ export class Router {
         this.pool, msg.session_id, client.userId,
       ).catch(() => null);
       if (!sessionRuntimePolicy) {
+        if (msg.type === 'replay' || msg.type === 'get_session_meta') {
+          const renamed = await readOwnedSessionRename(this.pool, client.userId, msg.session_id);
+          if (renamed) {
+            this.send(clientWs, { type: 'session_id_changed', old_session_id: msg.session_id, ...renamed });
+            return;
+          }
+        }
         this.send(clientWs, { type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id, error: 'session not found or not owned' });
         return;
       }
@@ -3001,6 +3088,20 @@ export class Router {
       return;
     }
 
+    if (msg.type === 'session_create_status') {
+      const requestId = msg.request_id, daemonId = msg.daemon_id;
+      if (typeof requestId !== 'string' || !requestId || requestId.length > 64
+        || typeof daemonId !== 'string' || !daemonId || client.userId === null) return;
+      const result = await readSessionCreateResult(this.pool, {
+        userId: client.userId, daemonId, requestId, projectId: msg.project_id ?? null,
+      });
+      if (result?.session_id) client.subscribedSessions.add(result.session_id);
+      this.send(clientWs, result ?? {
+        type: 'session_create_pending', request_id: requestId, daemon_id: daemonId, reason: 'request_unknown', retryable: true,
+      });
+      return;
+    }
+
     if (msg.type === 'session_create') {
       const requestedProject = msg.project_id === undefined ? null : msg.project_id;
       if (requestedProject !== null) {
@@ -3012,14 +3113,6 @@ export class Router {
           return;
         }
       }
-      if (msg.fork_from != null) {
-        const source = typeof msg.fork_from === 'string' && client.userId != null
-          ? await db.getSessionRuntimePolicy(this.pool,msg.fork_from,client.userId).catch(() => null) : null;
-        if (!source || source.agentType !== 'codex' || source.daemonId !== msg.daemon_id) {
-          this.send(clientWs,{type:'session_create_failed',request_id:msg.request_id,reason:'invalid_fork_source',error:'fork source not owned by selected host'});return;
-        }
-      }
-
       const requestId = typeof msg.request_id === 'string' && msg.request_id
         ? msg.request_id
         : randomUUID();
@@ -3055,6 +3148,26 @@ export class Router {
         });
         return;
       }
+      const commandHash = messageCommandHash({ ...msg, agent: createAgentType });
+      const existingResult = async (daemonId: string) => {
+        if (client.userId === null) return false;
+        const result = await readSessionCreateResult(this.pool, {
+          userId: client.userId, requestId, daemonId, projectId: requestedProject, commandHash,
+        });
+        if (!result) return false;
+        if (result.session_id) client.subscribedSessions.add(result.session_id);
+        this.send(clientWs, result);
+        return true;
+      };
+      if (msg.daemon_id && await existingResult(msg.daemon_id)) return;
+      if (msg.fork_from != null) {
+        const source = typeof msg.fork_from === 'string' && client.userId != null
+          ? await db.getSessionRuntimePolicy(this.pool,msg.fork_from,client.userId).catch(() => null) : null;
+        if (!source || source.agentType !== 'codex' || source.daemonId !== msg.daemon_id) {
+          this.send(clientWs,{type:'session_create_failed',request_id:msg.request_id,reason:'invalid_fork_source',error:'fork source not owned by selected host'});return;
+        }
+      }
+
       // An explicit host is binding. Only legacy clients without a host may auto-route.
       let targetDaemon: { id: string; daemon: DaemonConnection } | null = null;
       if (msg.daemon_id) {
@@ -3074,17 +3187,17 @@ export class Router {
       if (!targetDaemon) {
         this.send(clientWs, {
           type: 'session_create_failed', request_id: requestId,
-          reason: 'daemon_offline', error: 'no daemons available',
+          reason: 'daemon_offline', dispatched: false, error: 'no daemons available',
         });
         return;
       }
       const { id: daemonId } = targetDaemon;
-      const existingPending = this.findPendingSessionOperation(daemonId, requestId, client.userId);
-      if (existingPending?.daemonId === daemonId && existingPending.operation === 'create') {
-        const binding = await this.pool.query('SELECT project_id FROM quota_reservations WHERE user_id=$1 AND request_id=$2', [client.userId, requestId]);
-        if ((binding.rows[0]?.project_id ?? null) !== requestedProject) {
-          this.send(clientWs, { type:'session_create_failed', request_id:requestId, reason:'quota_reservation_binding_conflict', retryable:false });
-        }
+      const pendingCreate = this.findPendingSessionOperation(daemonId, requestId, client.userId);
+      if (pendingCreate) {
+        const matched = pendingCreate.operation === 'create' && pendingCreate.commandHash === commandHash;
+        this.send(clientWs, { request_id: requestId, daemon_id: daemonId,
+          type: matched ? 'session_create_pending' : 'session_create_failed',
+          reason: matched ? 'request_in_progress' : 'quota_reservation_binding_conflict', retryable: matched });
         return;
       }
       let reservationId: string | null = null;
@@ -3110,12 +3223,14 @@ export class Router {
           requestId,
           operation: 'create',
           daemonId,
+          commandHash,
           agentType: createAgentType,
           cwd: msg.cwd || '',
           projectId: requestedProject,
           limit: enforcement === 'enforce' ? entitlements.maxConcurrentSessions : null,
         });
         if (!decision.allowed) {
+          if (decision.reason === 'quota_request_already_finalized' && await existingResult(daemonId)) return;
           if (decision.reason === 'quota_reservation_binding_conflict'
             || decision.reason === 'quota_request_already_finalized') {
             this.send(clientWs, {
@@ -3150,12 +3265,13 @@ export class Router {
       const currentTarget = this.daemons.get(daemonId);
       if (!reusedReservation && (currentTarget !== targetDaemon.daemon || currentTarget.ws.readyState !== 1 || !this.sameUser(currentTarget.userId, client.userId))) {
         if (reservationId && client.userId !== null) {
-          await settleQuotaReservation(this.pool, { reservationId, userId: client.userId, daemonId, requestId, operation: 'create', sessionId: null }, 'session_create_failed');
+          await settleQuotaReservation(this.pool, { reservationId, userId: client.userId, daemonId, requestId, operation: 'create', sessionId: null, failureReason: 'unavailable_before_dispatch' }, 'session_create_failed');
         }
-        this.send(clientWs, { type: 'session_create_failed', request_id: requestId, reason: 'daemon_offline', error: 'selected daemon unavailable' });
+        this.send(clientWs, { type: 'session_create_failed', request_id: requestId, reason: 'daemon_offline', dispatched: false, error: 'selected daemon unavailable' });
         return;
       }
       this.trackPendingSessionOperation({
+        commandHash,
         requestId,
         reservationId,
         daemonId,
@@ -3176,7 +3292,7 @@ export class Router {
         // Choose at-most-once execution: attach this client to the existing
         // outcome and never make an official daemon reject a duplicate grant.
         this.send(clientWs, {
-          type: 'session_create_pending', request_id: requestId,
+          type: 'session_create_pending', request_id: requestId, daemon_id: daemonId,
           reason: 'request_in_progress', retryable: true,
         });
         return;
@@ -3516,7 +3632,7 @@ export class Router {
       this.send(clientWs, envelope(result));
       return;
     }
-    const frames = this.buildReplayBatches<any>(result.events, events => envelope({ status: 'complete', events }));
+    const { frames } = this.buildReplayBatches(result.events, event => event, events => envelope({ status: 'complete', events }));
     frames.forEach((frame, index) => this.send(clientWs, {
       ...frame, status: index === frames.length - 1 ? 'complete' : 'partial',
     }));
@@ -3542,6 +3658,8 @@ export class Router {
     const lim = (isBackward || isPagedForward) && limit && limit > 0 ? limit : 100;
     try {
       const key = JSON.stringify([owner, sessionId, lastSeq ?? 0, direction ?? '', lim, isPagedForward]);
+      const pageKind = isInitial ? 'initial' : isBackward ? 'backward' : isPagedForward ? 'forward' : 'catchup';
+      replayPageReads.inc({ page: pageKind, result: this.replayReads.has(key) ? 'shared' : 'requested' });
       let { runtime, currentStatus, events, logicalCount, replayLastSeq, replayNewestSeq, hasMore } =
         await this.shareReplayRead(this.replayReads, key, async () => {
           const runtime = await db.getSessionRuntime(this.pool, sessionId);
@@ -3584,14 +3702,15 @@ export class Router {
         });
       if (owner == null || this.clients.get(clientWs)?.userId !== owner) return;
       replayNewestSeq = events.reduce((newest: number, event: any) => Math.max(newest, event.id), replayNewestSeq);
-      const batches = this.buildReplayBatches<any>(events, (slice) => withReq({
-        type: 'replay_batch', session_id: sessionId, events: slice.map(e => e.payload),
-        last_seq: isBackward ? slice[0].id : slice[slice.length - 1].id,
+      const { frames: batches, bytes } = this.buildReplayBatches<any>(events, row => row.payload, (payloads, first, last) => withReq({
+        type: 'replay_batch', session_id: sessionId, events: payloads,
+        last_seq: isBackward ? first.id : last.id,
         direction: direction || 'forward',
       }));
+      replayPageBytes.observe({ page: pageKind }, bytes);
       this.observeInitialReplayPage({ sessionId, isInitialPage: isInitial,
         eventCount: events.length, logicalCount, batchCount: batches.length,
-        payloadBytes: batches.reduce((total, batch) => total + Buffer.byteLength(JSON.stringify(batch), 'utf8'), 0),
+        payloadBytes: bytes,
         durationMs: Date.now() - startedAt, hasMore });
       for (const batch of batches) this.send(clientWs, batch);
       let taskFields = {};
@@ -3604,10 +3723,10 @@ export class Router {
             if (this.clients.get(clientWs)?.userId !== owner) return;
             const supplemental = lists.filter(list => !events.some((event: any) => event.id === list.id));
             supplementalCount = supplemental.length;
-            for (const batch of this.buildReplayBatches(supplemental, slice => withReq({
-              type: 'replay_batch', session_id: sessionId, events: slice.map(e => e.payload),
+            for (const batch of this.buildReplayBatches(supplemental, row => row.payload, payloads => withReq({
+              type: 'replay_batch', session_id: sessionId, events: payloads,
               last_seq: replayLastSeq, direction: 'backward',
-            }))) this.send(clientWs, batch);
+            })).frames) this.send(clientWs, batch);
             taskFields = { task_snapshot_status: 'complete' };
           } catch {
             taskFields = { task_snapshot_status: 'error', task_snapshot_retryable: true };
@@ -3684,12 +3803,12 @@ export class Router {
         this.send(clientWs, withReq({ type: 'replay_end', session_id: sessionId, agent_id: agentId, count: 0, logical_count: 0, last_seq: isPagedForward ? pageNewestId : pageOldestId, newest_seq: pageNewestId, has_more: page.hasMore }));
         return;
       }
-      const batches = this.buildReplayBatches(events, (slice) => withReq({
+      const { frames: batches } = this.buildReplayBatches(events, row => row.payload, (payloads, first, last) => withReq({
           type: 'replay_batch',
           session_id: sessionId,
           agent_id: agentId,
-          events: slice.map(e => e.payload),
-          last_seq: isPagedForward ? slice[slice.length - 1].id : slice[0].id,
+          events: payloads,
+          last_seq: isPagedForward ? last.id : first.id,
           direction: isPagedForward ? 'forward' : 'backward',
       }));
       for (const batch of batches) {
@@ -3711,24 +3830,42 @@ export class Router {
     }
   }
 
-  private buildReplayBatches<T>(events: T[], envelope: (batch: T[]) => any): any[] {
-    const result: any[] = [];
-    let pending: T[] = [];
-    const flush = () => {
-      if (pending.length === 0) return;
-      result.push(envelope(pending));
-      pending = [];
-    };
+  private buildReplayBatches<T>(
+    rows: T[], payloadOf: (row: T) => unknown,
+    envelope: (payloads: unknown[], first: T, last: T) => any,
+  ): { frames: any[]; bytes: number } {
+    const frames: any[] = [];
+    let bytes = 0;
+    let offset = 0;
+    let pending: unknown[] = [];
+    let payloadBytes = 0;
+    let frameBytes = 0;
 
-    for (const event of events) {
-      if (pending.length >= this.replayBatchMaxEvents) flush();
-      const candidate = [...pending, event];
-      const bytes = Buffer.byteLength(JSON.stringify(envelope(candidate)), 'utf8');
-      if (pending.length > 0 && bytes > this.replayBatchMaxBytes) flush();
-      pending.push(event);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const payload = payloadOf(row);
+      // PostgreSQL returns JSON values. Undefined array members encode as null.
+      const size = Buffer.byteLength(JSON.stringify(payload) ?? 'null');
+      const headerSize = (first: T) => Buffer.byteLength(JSON.stringify(envelope([], first, row)));
+      let header = headerSize(rows[offset]);
+      if (pending.length && (pending.length >= this.replayBatchMaxEvents ||
+        header + payloadBytes + 1 + size > this.replayBatchMaxBytes)) {
+        frames.push(envelope(pending, rows[offset], rows[i - 1]));
+        bytes += frameBytes;
+        offset = i;
+        pending = [];
+        payloadBytes = 0;
+        header = headerSize(row);
+      }
+      payloadBytes += (pending.length ? 1 : 0) + size;
+      pending.push(payload);
+      frameBytes = header + payloadBytes;
     }
-    flush();
-    return result;
+    if (pending.length) {
+      frames.push(envelope(pending, rows[offset], rows[rows.length - 1]));
+      bytes += frameBytes;
+    }
+    return { frames, bytes };
   }
 
   private async handleListSessions(clientWs: WebSocket, userId: number | null, msg: any = {}): Promise<void> {

@@ -540,7 +540,7 @@ export class TeamDispatchRepository {
       const participants = await client.query<{ user_id: number }>(
         `SELECT user_id FROM collaboration_session_participants WHERE team_session_id = $1 AND state = 'active'`, [call.team_session_id],
       )
-      return { event: teamEventView(inserted.rows[0]), participantUserIds: participants.rows.map(row => Number(row.user_id)) }
+      return { event: teamEventView({ ...inserted.rows[0], prompt_event_id: terminal && content === 'completed' ? call.event_id : undefined }), participantUserIds: participants.rows.map(row => Number(row.user_id)) }
     })
   }
 }

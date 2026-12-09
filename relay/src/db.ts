@@ -24,6 +24,7 @@ import { initSessionDocumentSchema } from './session-documents/schema.js';
 import { initSessionOrganizationSchema } from './session-organization/schema.js';
 import { initSessionLifecycleSchema } from './session-lifecycle/schema.js';
 import { initSessionHistoryBodySchema } from './session-history/schema.js';
+import { observeReplayScan } from './metrics.js';
 import { EVENT_BODY_COLUMNS, hydratePostgresEventRows } from './session-history/postgres-reader.js';
 import { initArchiveObjectJobSchema } from './session-archive/object-job-schema.js';
 import { initSessionDocumentBodySchema } from './session-documents/body-schema.js';
@@ -142,6 +143,8 @@ export async function initDB(pool: pg.Pool): Promise<void> {
   await installRelaySchemaContract(pool);
 }
 
+import { daemonUpdateSchema } from "./daemon-update/schema.js";
+
 async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS daemons (
@@ -153,6 +156,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
       last_heartbeat TIMESTAMPTZ DEFAULT NOW(),
       created_at TIMESTAMPTZ DEFAULT NOW()
     );
+    ${daemonUpdateSchema}
     CREATE TABLE IF NOT EXISTS sessions (
       id SERIAL PRIMARY KEY,
       session_id VARCHAR(64) UNIQUE NOT NULL,
@@ -426,6 +430,9 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS agent_type VARCHAR(64)`);
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS cwd TEXT`);
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS command_hash TEXT`);
+  await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS create_failure_reason VARCHAR(64)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_quota_reservations_expiring_receipts
+    ON quota_reservations(user_id,settled_at) WHERE state='settled' AND (operation <> 'create' OR command_hash IS NULL)`);
   // Versioned cutover: legacy rows have no trustworthy outcome, so the first
   // strong-binding deployment keeps them counted as uncertain. The marker and
   // transition share the schema-init transaction, making this truly one-time
@@ -1338,6 +1345,7 @@ export async function withSessionMaterializationFence<T>(
   sessionId: string,
   work: (client: pg.PoolClient) => Promise<T>,
   additionalSessionIds: string[] = [],
+  lockTimeoutMs?: number,
 ): Promise<T> {
   // Lightweight unit fakes intentionally expose query only.
   if (typeof pool.connect !== 'function') return work(pool as unknown as pg.PoolClient)
@@ -1345,6 +1353,7 @@ export async function withSessionMaterializationFence<T>(
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
+    if (lockTimeoutMs) await client.query("SELECT set_config('lock_timeout',$1,true)", [String(lockTimeoutMs)])
     for (const id of prepared) await lockSessionMaterializationFence(client, id)
     const fresh = await nativeSessionFenceSet(client, [sessionId, ...additionalSessionIds])
     if (JSON.stringify(prepared) !== JSON.stringify(fresh)) throw Object.assign(new Error('native_alias_set_changed'), {code:'55P03'})
@@ -2150,17 +2159,32 @@ export async function advanceEventEffectStep(pool: pg.Pool, eventID: number, nex
     [eventID, nextStep],
   );
 }
-/** Caller holds the session fence and has proved this batch has no effects. */
-export async function persistReplayContentBatch(client: Pick<pg.PoolClient, 'query'>, sessionId: string, inputs: {
-  eventType: string;
-  payload: Record<string, unknown>;
-  userId: number;
-}[]): Promise<PersistedEventEffect[]> {
-  const prepared = inputs.map((input, ordinal) => {
-    const payload = sanitizeJSONBPayload(input.payload);
+type ContentBatchMember = { eventType: string; payload: Record<string, unknown>; userId: number }
+
+function prepareContentBatch(sessionId: string, inputs: ContentBatchMember[]) {
+  return inputs.map((input, ordinal) => {
+    const payload = sanitizeJSONBPayload(input.payload)
     return { ordinal, session_id: sessionId, event_type: input.eventType, payload, user_id: input.userId,
-      event_hash: createHash('md5').update(eventHashInput(sessionId, input.eventType, payload)).digest('hex').slice(0, 16) };
-  });
+      event_hash: createHash('md5').update(eventHashInput(sessionId, input.eventType, payload)).digest('hex').slice(0, 16) }
+  })
+}
+
+/** Existing or repeated identities must use the exact canonical-replay and effect-resumption path. */
+export async function persistFreshLiveText(client: pg.PoolClient, sessionId: string, inputs: ContentBatchMember[]): Promise<number[]> {
+  const members = prepareContentBatch(sessionId, inputs)
+  const result = await client.query(`INSERT INTO events
+      (session_id,event_type,payload,event_hash,effect_status,effect_step,user_id,logical_source_session_id)
+    SELECT session_id,event_type,payload,event_hash,'pending',0,user_id,session_id
+    FROM jsonb_to_recordset($1::jsonb) AS d(ordinal int,session_id text,event_type text,payload jsonb,event_hash text,user_id int)
+    ORDER BY ordinal ON CONFLICT(session_id,event_hash) DO NOTHING RETURNING id,event_hash`, [JSON.stringify(members)])
+  if (result.rowCount !== members.length) throw new Error('live text identity requires canonical replay')
+  const ids = new Map(result.rows.map(row => [row.event_hash, Number(row.id)]))
+  return members.map(member => ids.get(member.event_hash)!)
+}
+
+/** Caller holds the session fence and has proved this batch has no effects. */
+export async function persistReplayContentBatch(client: Pick<pg.PoolClient, 'query'>, sessionId: string, inputs: ContentBatchMember[]): Promise<PersistedEventEffect[]> {
+  const prepared = prepareContentBatch(sessionId, inputs);
   // Repeated source identities within one prefix must not make one INSERT
   // touch the same target row twice. Each receipt still gets its own outbox.
   const unique = prepared.filter((row, index) => prepared.findIndex(item => item.event_hash === row.event_hash) === index);
@@ -2480,6 +2504,7 @@ async function readBackwardReplayHeads(
      ORDER BY id DESC LIMIT $${filter.params.length + 1}`,
     [...filter.params, limit],
   );
+  observeReplayScan('backward', result.rows);
   return result.rows;
 }
 
@@ -2621,6 +2646,7 @@ async function scanForwardReplayEvents(
      ORDER BY id ASC LIMIT $${filter.params.length + 1}`,
     [...filter.params, limit],
   );
+  observeReplayScan('forward', result.rows);
   return hydratePostgresEventRows(pool, sessionId, result.rows);
 }
 
@@ -4113,7 +4139,7 @@ export async function deleteSessionInTransaction(
     if (!options.completedPurgePages) await prepareSessionDeletionUsage(client,sessionId,historicalIds,session?.user_id??null,options);
     await client.query(`DELETE FROM quota_reservations
       WHERE user_id = $3 AND (session_id = $1 OR session_id = ANY($2::varchar[]))
-        AND state = 'settled' AND settled_at <= NOW() - interval '24 hours'`, routeParams);
+        AND state = 'settled' AND (operation <> 'create' OR command_hash IS NULL) AND settled_at <= NOW() - interval '24 hours'`, routeParams);
     // The resumable worker already committed these pages under the deletion
     // barrier; repeating the broad scans here would monopolize its final slice.
     if(!options.completedPurgePages){

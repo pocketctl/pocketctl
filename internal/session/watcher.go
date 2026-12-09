@@ -208,15 +208,10 @@ func (sm *SessionManager) RegisterTerminalSession(sessionID, cwd string, pid int
 
 	// Check if session already exists
 	if ps, ok := sm.sessions[sessionID]; ok {
-		// Rollout creation/modification is not native execution evidence.
-		if ps.Agent == adapter.AgentCodex && ps.Source == "terminal" && ps.ControlMode == protocol.ControlManaged {
-			return false
-		}
-		// App-server managed Codex sessions share one long-lived backend and have
-		// no per-thread PID. Their rollout is still visible to the native watcher,
-		// but starting a JSONL tailer would project every event a second time.
-		if pid == 0 && agent == adapter.AgentCodex && ps.Source == "daemon" &&
-			ps.ControlMode == protocol.ControlManaged {
+		// Rollout observation, including a different watcher PID, cannot replace
+		// our original exec, its one-shot resume, or a bound native writer.
+		if ps.Agent == adapter.AgentCodex && (ps.ControlMode == protocol.ControlManaged ||
+			(agent == adapter.AgentCodex && sm.codexExecWriterActiveLocked(sessionID))) {
 			return false
 		}
 		// Codex rollout discovery has no PID, so the childPids guard above cannot

@@ -1,5 +1,48 @@
 import type pg from 'pg'
 import {codexFactShapeSQL} from './codex-components.js'
+const graphColumns = 'owner_user_id,daemon_id,runtime,source_session,invocation_id'
+const graphFields = (row: string) => graphColumns.split(',').map(column => row+'.'+column).join(',')
+const callChildIndexReady = `EXISTS (
+ SELECT 1 FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid JOIN pg_am am ON am.oid=idx.relam
+ WHERE i.indexrelid=to_regclass('public.usage_call_event_children_lookup')
+   AND i.indrelid=to_regclass('public.usage_call_event_metadata') AND am.amname='hash'
+   AND i.indisvalid AND i.indisready AND i.indislive AND i.indnkeyatts=1
+   AND pg_get_expr(i.indexprs,i.indrelid)='ARRAY[(owner_user_id)::text, daemon_id, runtime, source_session, invocation_id, previous_identity]'
+   AND pg_get_expr(i.indpred,i.indrelid)='(previous_identity IS NOT NULL)'
+)`
+
+export async function assertUsageCallWriterSchema(db: Pick<pg.Pool, 'query'>) {
+ const {rows}=await db.query(`SELECT ${callChildIndexReady}
+   AND EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+     WHERE a.attrelid=to_regclass('public.usage_call_graph_epochs') AND a.attname='epoch'
+       AND a.atttypid='uuid'::regtype AND a.attnotnull AND NOT a.attisdropped AND pg_get_expr(d.adbin,d.adrelid)='gen_random_uuid()')
+   AND EXISTS(SELECT 1 FROM pg_constraint k WHERE k.conrelid=to_regclass('public.usage_call_graph_epochs') AND k.contype='p'
+     AND (SELECT array_agg(a.attname::text ORDER BY col.ord) FROM unnest(k.conkey) WITH ORDINALITY col(num,ord)
+       JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=col.num) =
+       ARRAY['owner_user_id','daemon_id','runtime','source_session','invocation_id'])
+   AND COALESCE(has_table_privilege(current_user,to_regclass('public.usage_call_graph_epochs'),'SELECT'),FALSE)
+   AND COALESCE(has_table_privilege(current_user,to_regclass('public.usage_call_graph_epochs'),'INSERT'),FALSE)
+   AND COALESCE(has_table_privilege(current_user,to_regclass('public.usage_call_graph_epochs'),'UPDATE'),FALSE)
+   AND COALESCE(has_table_privilege(current_user,to_regclass('public.usage_call_graph_epochs'),'DELETE'),FALSE)
+   AND (SELECT count(*)=5 FROM pg_attribute a WHERE a.attrelid=to_regclass('public.usage_call_event_metadata')
+     AND a.attnum>0 AND NOT a.attisdropped AND has_column_privilege(current_user,a.attrelid,a.attnum,'UPDATE') AND (a.attname,a.atttypid) IN
+     (('ancestry_epoch','uuid'::regtype),('ancestry_depth','bigint'::regtype),('ancestry_boundary','text'::regtype),('ancestry_jump','text'::regtype),('ancestry_jump_depth','bigint'::regtype)))
+   AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=to_regclass('public.usage_call_event_metadata')
+     AND a.attname='verified_descendant' AND a.attnum>0 AND NOT a.attisdropped AND a.atttypid='text'::regtype
+     AND has_column_privilege(current_user,a.attrelid,a.attnum,'UPDATE'))
+   AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid=to_regclass('public.usage_call_event_metadata')
+     AND t.tgname='usage_guard_call_witness' AND t.tgenabled IN ('O','A') AND t.tgtype=23
+     AND t.tgfoid=to_regprocedure('public.usage_guard_call_witness()')
+     AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM pg_attribute a
+       WHERE a.attrelid=t.tgrelid AND a.attnum=ANY(t.tgattr)) =
+       ARRAY['daemon_id','event_identity','invocation_id','owner_user_id','previous_identity','runtime','source_session'])
+   AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid=to_regclass('public.usage_call_event_metadata')
+     AND t.tgname='usage_forget_deleted_call_witnesses' AND t.tgenabled IN ('O','A') AND t.tgtype=8
+     AND t.tgfoid=to_regprocedure('public.usage_forget_deleted_call_witnesses()') AND t.tgoldtable='old_call_edges')
+   AS ready`)
+ if(!rows[0]?.ready)throw Error('usage_call_writer_migrator_required')
+}
+
 export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await db.query(`
  CREATE TABLE IF NOT EXISTS usage_analytics_state(singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK(singleton),version INT NOT NULL,revision BIGINT NOT NULL DEFAULT 0,write_enabled BOOLEAN NOT NULL DEFAULT FALSE);
  ALTER TABLE usage_analytics_state ADD COLUMN IF NOT EXISTS codex_components_version INT NOT NULL DEFAULT 0;
@@ -32,6 +75,104 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
  ALTER TABLE usage_call_facts ADD COLUMN IF NOT EXISTS start_identity TEXT;
  ALTER TABLE usage_call_facts ADD COLUMN IF NOT EXISTS outcome_identity TEXT;
  CREATE TABLE IF NOT EXISTS usage_call_event_metadata(owner_user_id INT REFERENCES users(id) ON DELETE CASCADE,daemon_id TEXT,runtime TEXT,source_session TEXT,invocation_id TEXT,event_identity TEXT,previous_identity TEXT,PRIMARY KEY(owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity));
+ CREATE TABLE IF NOT EXISTS usage_call_graph_epochs (
+   owner_user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+   daemon_id text NOT NULL,runtime text NOT NULL,source_session text NOT NULL,invocation_id text NOT NULL,
+   epoch uuid NOT NULL DEFAULT gen_random_uuid(),PRIMARY KEY(${graphColumns}));
+ -- Existing shared writers already hold DML on the authoritative edges. New
+ -- installations receive the same grants through the shared namespace setup.
+ DO $roles$ DECLARE writer text; BEGIN
+   FOR writer IN SELECT DISTINCT r.rolname FROM pg_class c
+     CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl,acldefault('r',c.relowner))) acl
+     JOIN pg_roles r ON r.oid=acl.grantee WHERE c.oid='usage_call_event_metadata'::regclass
+       AND acl.privilege_type='INSERT' AND r.rolname<>current_user
+       AND has_table_privilege(r.oid,'usage_call_facts','UPDATE')
+   LOOP EXECUTE format('GRANT SELECT,INSERT,UPDATE,DELETE ON usage_call_graph_epochs TO %I',writer); END LOOP;
+ END $roles$;
+ -- Optional evidence only. Old rows and old writers need no backfill.
+ ALTER TABLE usage_call_event_metadata ADD COLUMN IF NOT EXISTS verified_descendant TEXT,
+   ADD COLUMN IF NOT EXISTS ancestry_epoch uuid, ADD COLUMN IF NOT EXISTS ancestry_depth bigint, ADD COLUMN IF NOT EXISTS ancestry_boundary text,
+   ADD COLUMN IF NOT EXISTS ancestry_jump text, ADD COLUMN IF NOT EXISTS ancestry_jump_depth bigint;
+ -- Each labelled segment ends at an explicit root (NULL boundary) or the
+ -- first predecessor outside the segment. A later parent never changes a
+ -- proof inside the segment. Across the boundary we resume the exact walk.
+ CREATE OR REPLACE FUNCTION usage_guard_call_witness() RETURNS TRIGGER LANGUAGE plpgsql AS $witness$
+ BEGIN
+   NEW.verified_descendant:=NULL;
+   IF TG_OP='UPDATE' THEN
+     -- An older REPEATABLE READ writer may still derive a label from its
+     -- earlier graph. Rotating a per-call nonce fences that label even when
+     -- this statement's snapshot cannot see the concurrent insertion.
+     INSERT INTO usage_call_graph_epochs(${graphColumns}) VALUES(${graphFields('OLD')})
+       ON CONFLICT(${graphColumns}) DO UPDATE SET epoch=EXCLUDED.epoch;
+     IF (${graphFields('OLD')}) IS DISTINCT FROM (${graphFields('NEW')}) AND NOT EXISTS (
+       SELECT 1 FROM usage_call_event_metadata WHERE (${graphColumns})=(${graphFields('OLD')}) AND event_identity<>OLD.event_identity
+     ) THEN DELETE FROM usage_call_graph_epochs WHERE (${graphColumns})=(${graphFields('OLD')}); END IF;
+     NEW.ancestry_epoch:=NULL; NEW.ancestry_depth:=NULL; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
+     RETURN NEW;
+   END IF;
+   -- Machine consolidation copies the complete source record, including its
+   -- capture provenance. Import only its authoritative edge. This works for
+   -- old consolidators that hold the target fact before copying metadata.
+   IF NEW.original_daemon_id IS NOT NULL THEN
+     NEW.ancestry_epoch:=NULL; NEW.ancestry_depth:=NULL; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
+     RETURN NEW;
+   END IF;
+   -- Consolidation also retires source facts before its source edges. Follow
+   -- the same order when a fact exists; the epoch row covers first creation.
+   PERFORM 1 FROM usage_call_facts WHERE (${graphColumns})=(${graphFields('NEW')}) FOR UPDATE;
+   -- Tuple locks are per invocation, including before the first fact exists.
+   -- Bulk daemon moves do not accumulate one shared-memory advisory lock per call.
+   SELECT epoch INTO NEW.ancestry_epoch FROM usage_call_graph_epochs WHERE (${graphColumns})=(${graphFields('NEW')}) FOR UPDATE;
+   IF NOT FOUND THEN
+     INSERT INTO usage_call_graph_epochs(${graphColumns}) VALUES(${graphFields('NEW')})
+       ON CONFLICT(${graphColumns}) DO UPDATE SET epoch=usage_call_graph_epochs.epoch RETURNING epoch INTO NEW.ancestry_epoch;
+   END IF;
+   IF NULLIF(NEW.previous_identity,'') IS NULL THEN
+     NEW.ancestry_depth:=1; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
+     RETURN NEW;
+   END IF;
+   SELECT COALESCE(p.ancestry_depth+1,1), CASE WHEN p.ancestry_depth IS NULL THEN NULLIF(NEW.previous_identity,'') ELSE p.ancestry_boundary END,
+     CASE WHEN p.ancestry_depth IS NULL THEN NULL WHEN merge.hops THEN j.ancestry_jump ELSE p.event_identity END,
+     CASE WHEN p.ancestry_depth IS NULL THEN NULL WHEN merge.hops THEN j.ancestry_jump_depth ELSE p.ancestry_depth END
+   INTO NEW.ancestry_depth,NEW.ancestry_boundary,NEW.ancestry_jump,NEW.ancestry_jump_depth
+   FROM (VALUES (1)) seed(n)
+   LEFT JOIN LATERAL (SELECT event_identity,ancestry_depth,ancestry_boundary,ancestry_jump,ancestry_jump_depth
+     FROM usage_call_event_metadata WHERE (owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity)=
+     (NEW.owner_user_id,NEW.daemon_id,NEW.runtime,NEW.source_session,NEW.invocation_id,NULLIF(NEW.previous_identity,'')) AND ancestry_epoch=NEW.ancestry_epoch LIMIT 1) p ON TRUE
+   LEFT JOIN LATERAL (SELECT ancestry_jump,ancestry_jump_depth FROM usage_call_event_metadata
+     WHERE (owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity)=
+     (NEW.owner_user_id,NEW.daemon_id,NEW.runtime,NEW.source_session,NEW.invocation_id,p.ancestry_jump) AND ancestry_epoch=NEW.ancestry_epoch LIMIT 1) j ON TRUE
+   -- Two equal consecutive jumps plus the new edge make a jump of 2*k+1.
+   CROSS JOIN LATERAL (SELECT p.ancestry_depth-p.ancestry_jump_depth=p.ancestry_jump_depth-j.ancestry_jump_depth AS hops) merge;
+   RETURN NEW;
+ END $witness$;
+ DROP TRIGGER IF EXISTS usage_guard_call_witness ON usage_call_event_metadata;
+ CREATE TRIGGER usage_guard_call_witness BEFORE INSERT OR UPDATE OF owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity,previous_identity
+   ON usage_call_event_metadata FOR EACH ROW EXECUTE FUNCTION usage_guard_call_witness();
+ CREATE OR REPLACE FUNCTION usage_forget_deleted_call_witnesses() RETURNS TRIGGER LANGUAGE plpgsql AS $witness$
+ BEGIN
+   -- The FK retires epochs during owner cascade. For surviving owners, epoch
+   -- changes serialize on the same rows as insertions, in canonical key order.
+   INSERT INTO usage_call_graph_epochs(${graphColumns})
+     SELECT DISTINCT ${graphFields('e')} FROM old_call_edges e JOIN users u ON u.id=e.owner_user_id
+     ORDER BY ${graphFields('e')} ON CONFLICT(${graphColumns}) DO UPDATE SET epoch=EXCLUDED.epoch;
+   DELETE FROM usage_call_graph_epochs g USING (
+     SELECT DISTINCT ${graphFields('e')} FROM old_call_edges e JOIN users u ON u.id=e.owner_user_id
+   ) gone WHERE (${graphFields('g')})=(${graphFields('gone')}) AND NOT EXISTS (
+     SELECT 1 FROM usage_call_event_metadata m WHERE (${graphFields('m')})=(${graphFields('gone')}));
+   RETURN NULL;
+ END $witness$;
+ DROP TRIGGER IF EXISTS usage_forget_deleted_call_witnesses ON usage_call_event_metadata;
+ CREATE TRIGGER usage_forget_deleted_call_witnesses AFTER DELETE ON usage_call_event_metadata
+   REFERENCING OLD TABLE AS old_call_edges FOR EACH STATEMENT EXECUTE FUNCTION usage_forget_deleted_call_witnesses();
+ -- A full textual second B-tree can exceed PG's index tuple limit for an
+ -- existing wide scope plus a long predecessor. HASH rechecks exact array
+ -- equality on collision and has a fixed-size key.
+ CREATE INDEX IF NOT EXISTS usage_call_event_children_lookup ON usage_call_event_metadata USING hash
+   ((ARRAY[owner_user_id::text,daemon_id,runtime,source_session,invocation_id,previous_identity])) WHERE previous_identity IS NOT NULL;
+ -- CREATE INDEX IF NOT EXISTS also accepts a leftover invalid or wrong index.
+ DO $verify$ BEGIN IF NOT ${callChildIndexReady} THEN RAISE EXCEPTION 'usage_call_children_index_not_ready'; END IF; END $verify$;
  CREATE INDEX IF NOT EXISTS usage_calls_owner_time ON usage_call_facts(owner_user_id,daemon_id,occurred_at);
  CREATE INDEX IF NOT EXISTS usage_calls_session ON usage_call_facts(owner_user_id,source_session);
  CREATE TABLE IF NOT EXISTS usage_skill_facts(
@@ -217,4 +358,5 @@ export async function readUsageAnalyticsSchemaCapabilities(db:Pick<pg.Pool,'quer
 
 export async function assertUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>):Promise<void>{
  await readUsageAnalyticsSchemaCapabilities(db)
+ if(process.env.PERSONAL_USAGE_WRITE==='true')await assertUsageCallWriterSchema(db)
 }

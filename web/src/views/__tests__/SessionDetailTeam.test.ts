@@ -104,6 +104,25 @@ describe('team session detail', () => {
     }
     wrapper.unmount()
   })
+  test('merges shared statuses by call and shows the final receipt on both prompt and reply', async () => {
+    const status = { ...events[1], kind: 'status', content: 'waiting_owner' }
+    extraEvents.push(
+      { ...status, id: 'wait-1', event_seq: 3 },
+      { ...events[1], id: 'chunk', event_seq: 4, content: ' again' },
+      { ...status, id: 'wait-2', event_seq: 5, created_at: '2026-10-16T01:54:32Z' },
+      { ...status, id: 'other', call_id: 'second-call', event_seq: 6 },
+      { ...status, id: 'done', event_seq: 7, content: 'completed', prompt_event_id: 'e1', created_at: '2026-10-16T01:56:07Z' },
+    )
+    const { wrapper } = await render()
+    expect(wrapper.get('#team-event-wait-1 .system-event').text()).toContain('×2')
+    expect(wrapper.get('#team-event-wait-1 .system-event time').attributes('datetime')).toBe('2026-10-16T01:54:32Z')
+    expect(wrapper.find('#team-event-wait-2').exists()).toBe(false)
+    expect(wrapper.find('#team-event-other').exists()).toBe(true)
+    for (const id of ['e1', 'e2']) {
+      expect(wrapper.get('#team-event-' + id).findAll('time').some(el => el.attributes('datetime') === '2026-10-16T01:56:07Z' && el.text().includes('回复完成'))).toBe(true)
+    }
+    expect(wrapper.get('.people-strip').text()).not.toContain('Context v')
+  })
   test('renders historical references with the original author and text, including unavailable history', async () => {
     extraEvents.push(
       { ...events[0], id: 'reply', event_seq: 3, content: 'Reply body', reference: { event_id: 'e1', event_seq: 1 } },
@@ -207,7 +226,7 @@ describe('team session detail', () => {
     const host = document.createElement('div')
     document.body.append(host)
     const { wrapper } = await render(host)
-    const opener = wrapper.findAll<HTMLButtonElement>('.people-strip button').find(button => button.text().startsWith('Context v'))!
+    const opener = wrapper.get<HTMLButtonElement>('.materials-button')
     opener.element.focus()
     await opener.trigger('click')
     await flushPromises()

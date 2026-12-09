@@ -36,6 +36,27 @@ suite('R1 Relay runtime verifies while the migrator owns DDL',()=>{
   runtime=new pg.Pool({connectionString:runtimeUrl.href,options:'-c search_path=pg_catalog,public,shared'})
  },60000)
  afterAll(async()=>{await runtime?.end();await pool?.end()})
+ test('shared Relay and Worker verify the call writer schema and its minimum update grant',async()=>{
+  const previous=process.env.PERSONAL_USAGE_WRITE
+  process.env.PERSONAL_USAGE_WRITE='true'
+  try{
+   await pool.query('GRANT USAGE ON SEQUENCE public.usage_change_revision TO relay_r1_runtime')
+   await expect(prepareRelaySchema(runtime,()=>initDB(runtime),'verify')).rejects.toThrow('usage_call_writer_migrator_required')
+   await pool.query('GRANT SELECT,INSERT,UPDATE,DELETE ON public.usage_call_graph_epochs TO relay_r1_runtime; GRANT UPDATE(verified_descendant,ancestry_epoch,ancestry_depth,ancestry_boundary,ancestry_jump,ancestry_jump_depth) ON public.usage_call_event_metadata TO relay_r1_runtime')
+   expect(await prepareRelaySchema(runtime,()=>initDB(runtime),'verify')).toBe('verify')
+   // Worker invokes this same read-only shared contract before claiming work.
+   await assertRelaySchemaContract(runtime)
+   await pool.query('ALTER TABLE public.usage_call_event_metadata DISABLE TRIGGER usage_guard_call_witness')
+   await expect(assertRelaySchemaContract(runtime)).rejects.toThrow('usage_call_writer_migrator_required')
+   await pool.query('ALTER TABLE public.usage_call_event_metadata ENABLE TRIGGER usage_guard_call_witness')
+   await pool.query('ALTER TABLE public.usage_call_event_metadata RENAME COLUMN ancestry_depth TO pre_migration_depth')
+   await expect(prepareRelaySchema(runtime,()=>initDB(runtime))).rejects.toThrow('usage_call_writer_migrator_required')
+   await pool.query('ALTER TABLE public.usage_call_event_metadata RENAME COLUMN pre_migration_depth TO ancestry_depth')
+   await assertRelaySchemaContract(runtime)
+  }finally{
+   if(previous===undefined)delete process.env.PERSONAL_USAGE_WRITE;else process.env.PERSONAL_USAGE_WRITE=previous
+  }
+ })
  test('auto requires a read-only contract on shared targets, with no DDL fallback',async()=>{
   expect(await prepareRelaySchema(runtime,()=>initDB(runtime))).toBe('verify')
   await assertDurableIngressSchema(runtime)

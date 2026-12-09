@@ -179,6 +179,18 @@ func (p *codexProjection) project(in codexapp.Inbound, historical bool) (events 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch in.Method {
+	case "thread/settings/updated":
+		var params struct {
+			ThreadID       string `json:"threadId"`
+			ThreadSettings struct {
+				Model  string `json:"model"`
+				Effort string `json:"effort"`
+			} `json:"threadSettings"`
+		}
+		if historical || json.Unmarshal(in.Params, &params) != nil || params.ThreadID == "" || params.ThreadSettings.Model == "" {
+			return nil
+		}
+		return []protocol.DaemonEvent{{Type: "session_model_changed", SessionID: params.ThreadID, Model: params.ThreadSettings.Model, Effort: params.ThreadSettings.Effort}}
 	case "thread/name/updated":
 		var params struct {
 			ThreadID   string `json:"threadId"`

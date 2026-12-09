@@ -181,6 +181,7 @@ export interface TeamEventReference {
 }
 
 export interface TeamEvent {
+  prompt_event_id?: string
  request_id?:string|null
   id: TeamEventID
   team_session_id: TeamSessionID

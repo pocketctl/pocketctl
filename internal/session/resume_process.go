@@ -10,6 +10,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pocketctl/pocketctl/internal/adapter"
+	"github.com/pocketctl/pocketctl/internal/protocol"
 )
 
 // resumeLaunchSpec describes one daemon-owned one-shot resume process
@@ -219,6 +222,12 @@ func (sm *SessionManager) reserveOwnedResume(sessionID string, cancel context.Ca
 	defer sm.mu.Unlock()
 	if sm.resumeClosing {
 		return nil, errResumeShuttingDown
+	}
+	// Adoption may have published the managed backend since message dispatch
+	// selected the legacy exec route. Never start a stale second writer.
+	if ps := sm.sessions[sessionID]; ps != nil && ps.Agent == adapter.AgentCodex &&
+		(ps.ControlMode == protocol.ControlManaged || sm.codexExecWriterActiveLocked(sessionID)) {
+		return nil, errResumeBusy
 	}
 	if old := sm.resumeProcesses[sessionID]; old != nil {
 		select {

@@ -41,7 +41,7 @@ describeWithDatabase('daemon session ownership PostgreSQL integration', () => {
 
   beforeEach(async () => {
     await pool.query(`
-      TRUNCATE users, daemons, sessions, events, subagents, subagent_usage_seen,
+      TRUNCATE users, daemons, sessions, session_aliases, events, subagents, subagent_usage_seen,
                request_push_effect, token_usage_facts, realtime_outbox, event_inbox,
                deleted_sessions, quota_reservations
       RESTART IDENTITY CASCADE

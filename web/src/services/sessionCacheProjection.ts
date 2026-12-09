@@ -1,4 +1,5 @@
 import { sessionComposerAccess } from '../utils/sessionComposerPolicy'
+import { groupReasoning } from '../utils/reasoningGrouping'
 import { buildToolCallGrouping } from '../utils/toolGrouping'
 /** Allowlisted display fields; deliberately exclude runtime, grants, approvals and local sends. */
 const pick = (row: any, fields: string[]) => Object.fromEntries(fields.filter(key => row?.[key] !== undefined).map(key => [key, row[key]]))
@@ -16,6 +17,7 @@ function composerDisplayHint(row: any) {
 /** Budget visible text separately from collapsed tools: hundreds of calls must not evict the conversation. */
 export function historyPreview(rows: any[]): any[] {
   const grouping = buildToolCallGrouping(rows)
+  const reasoning = groupReasoning(rows)
   const projected: any[] = []
   for (const row of rows) {
     if (row.__msg_id && !row.__echo_reconciled || row.streaming || grouping.continuations.has(row)) continue
@@ -26,6 +28,10 @@ export function historyPreview(rows: any[]): any[] {
         count: completed.length, tools: [...new Set(completed.map(item => String(item.tool)))].slice(0, 5) })
     } else if (row.role === 'user' || row.type === 'agent_text' || row.type === 'agent_reasoning') {
       projected.push({ ...pick(row, ['id', 'type', 'role', 'turn_id', 'retry_of_turn_id', 'reading_event_id']),
+        ...(row.type === 'agent_reasoning' ? {
+          ...pick(row, ['source_turn_id', 'actor_scope', 'flow_scope', 'content_class', 'streamId', 'messageId', 'partId']),
+          previewReasoningRun: String(reasoning.continuationHeads.get(String(row.id))?.id ?? row.id),
+        } : {}),
         content: String(row.content || '').slice(0, 16000), streaming: false })
     }
   }

@@ -1,5 +1,5 @@
 import type pg from 'pg'
-import { isCanonicalLiveContinuation } from './ingress/live-continuation.js'
+import { isCanonicalLiveContinuation, isBatchableLiveText } from './ingress/live-continuation.js'
 import { observeWorkerStage } from './worker-observability.js'
 import {
   InboxRepository,
@@ -22,10 +22,10 @@ const CLAIM_HEARTBEAT_INTERVAL_MS = 100_000
 const DEFAULT_DRAIN_PASSES = 32
 
 export interface InboxWorkerDeps {
-  repository: Pick<InboxRepository, 'claimBatch' | 'complete' | 'reschedule' | 'deadLetter' | 'resetStaleClaims' | 'renewClaims'> & Partial<Pick<InboxRepository, 'readReplayPrefix' | 'readLiveFollowers' | 'claimLiveSuccessor'>>
-  materializer: Pick<EventMaterializer, 'materialize'> & Partial<Pick<EventMaterializer, 'materializeReplayBatch'>>
+  repository: Pick<InboxRepository, 'claimBatch' | 'complete' | 'reschedule' | 'deadLetter' | 'resetStaleClaims' | 'renewClaims'> & Partial<Pick<InboxRepository, 'readReplayPrefix' | 'readLiveFollowers' | 'claimLiveSuccessor' | 'previewLiveFollowers' | 'stillOwnsClaim'>>
+  materializer: Pick<EventMaterializer, 'materialize'> & Partial<Pick<EventMaterializer, 'materializeReplayBatch' | 'materializeLiveTextBatch' | 'supportsLiveTextBatch'>>
   artifactMaterializer?: { materialize(input: MaterializationInput): Promise<MaterializationResult> }
-  outboxWriter?: Pick<RealtimeOutboxWriter, 'complete'> & Partial<Pick<RealtimeOutboxWriter, 'completeReplayBatch'>>
+  outboxWriter?: Pick<RealtimeOutboxWriter, 'complete'> & Partial<Pick<RealtimeOutboxWriter, 'completeReplayBatch' | 'completeLiveBatch'>>
   workerId: string
   shardCount: number
   shardIndex: number
@@ -273,6 +273,31 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
           let current = row
           let followers: InboxRow[] | undefined
           const limit = Math.min(batchSize, 8)
+          if (process.env.RELAY_LIVE_TEXT_BATCH !== 'off' && limit > 1 && deps.materializer.supportsLiveTextBatch
+            && deps.materializer.materializeLiveTextBatch && deps.outboxWriter?.completeLiveBatch
+            && deps.repository.previewLiveFollowers && deps.repository.stillOwnsClaim && isBatchableLiveText(row)) {
+            try {
+              followers = await deps.repository.previewLiveFollowers(row, limit - 1)
+              const boundary = followers.findIndex(member => !isBatchableLiveText(member))
+              const batchTail = boundary < 0 ? followers : followers.slice(0, boundary)
+              if (batchTail.length) {
+                const prefix = [row, ...batchTail]
+                const complete = deps.outboxWriter.completeLiveBatch.bind(deps.outboxWriter)
+                await observeWorkerStage('live_batch', () =>
+                  deps.materializer.materializeLiveTextBatch!(prefix, deps.workerId, assertClaim, complete))
+                workerBatchSize.observe(prefix.length)
+                activeClaims.delete(row.inboxId)
+                continue
+              }
+            } catch {
+              // A lost COMMIT reply can mean all members already completed.
+              // Only run the ordinary path if this worker still owns the head.
+              if (!await deps.repository.stillOwnsClaim(row, deps.workerId)) {
+                activeClaims.delete(row.inboxId)
+                continue
+              }
+            }
+          }
           const processNext = async (client: pg.PoolClient) => {
             followers ??= await deps.repository.readLiveFollowers!(client, row, limit - 1)
             const candidate = followers.shift()

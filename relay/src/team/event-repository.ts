@@ -48,6 +48,7 @@ export function teamEventView(row: any): TeamEvent {
     },
     context_version: row.context_version === null ? null : Number(row.context_version),
     call_id: row.call_id,
+    ...(row.prompt_event_id ? { prompt_event_id: row.prompt_event_id } : {}),
     content: row.content,
     created_at: iso(row.created_at),
   }
@@ -138,9 +139,11 @@ export class TeamEventRepository {
 
   async listEvents(db: Pick<pg.Pool, 'query'>, teamSessionId: string, afterSeq: number, limit: number, highWater?: number): Promise<{ events: TeamEvent[]; next_cursor: number | null }> {
     const result = await db.query(
-      `SELECT * FROM collaboration_events
-       WHERE team_session_id = $1 AND event_seq > $2 AND ($4::bigint IS NULL OR event_seq <= $4)
-       ORDER BY event_seq ASC LIMIT $3`,
+      `SELECT e.*, c.event_id AS prompt_event_id FROM collaboration_events e
+       LEFT JOIN collaboration_calls c ON e.kind='status' AND e.content='completed'
+         AND c.call_id=e.call_id AND c.team_session_id=e.team_session_id
+       WHERE e.team_session_id = $1 AND e.event_seq > $2 AND ($4::bigint IS NULL OR e.event_seq <= $4)
+       ORDER BY e.event_seq ASC LIMIT $3`,
       [teamSessionId, afterSeq, limit + 1, highWater ?? null],
     )
     const hasMore = result.rows.length > limit

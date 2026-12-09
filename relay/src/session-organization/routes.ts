@@ -1,3 +1,4 @@
+import { readSessionMetadata } from '../session-create-result.js'
 import { visibleSubagent } from '../session-lifecycle/visibility.js'
 import { randomUUID } from 'crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -306,10 +307,10 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
   app.get('/api/sessions/:id/summary', (req, reply) => run(req, reply, async userId => {
     const id = (req.params as any).id;
     reply.header('Cache-Control', 'no-store, private');
-    const row = (await pool.query(`SELECT s.*,d.hostname,d.alias AS daemon_alias,p.name AS project_name,
+    const row = await readSessionMetadata(pool, userId, id, async currentId => (await pool.query(`SELECT s.*,d.hostname,d.alias AS daemon_alias,p.name AS project_name,
       ${personalTeamBindingSQL} AS team_binding FROM sessions s
       LEFT JOIN daemons d ON d.daemon_id=s.daemon_id LEFT JOIN session_projects p ON p.id=s.project_id
-      WHERE s.user_id=$1 AND s.session_id=$2 AND s.content_state NOT IN ('deleting','deleted')`, [userId,id])).rows[0];
+      WHERE s.user_id=$1 AND s.session_id=$2 AND s.content_state NOT IN ('deleting','deleted')`, [userId,currentId])).rows[0]);
     if (!row) missing(); return (await addChildren(pool,[row]))[0];
   }));
   // Read-only recovery for client-generated request IDs. Absence of a durable

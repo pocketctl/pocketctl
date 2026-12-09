@@ -50,9 +50,18 @@ describe('realtime outbox consumer', () => {
     await consumer.runOnce()
 
     expect(deliver).toHaveBeenCalledOnce()
-    expect(pending.markDelivered).toHaveBeenCalledWith(11)
+    expect(pending.markDelivered).toHaveBeenCalledWith([11])
     expect(pending.commit).toHaveBeenCalledOnce()
     expect(pending.rollback).not.toHaveBeenCalled()
+  })
+
+  test('marks only successful sends in one update and preserves send order', async () => {
+    const pending = claim([row({ outboxId: 4 }), row({ outboxId: 9 }), row({ outboxId: 11 })])
+    const deliver = vi.fn((delivery: RealtimeOutboxRow) => delivery.outboxId !== 9)
+    const consumer = new RealtimeOutboxConsumer({ repository: { claimUndelivered: async () => pending }, deliver })
+    await consumer.runOnce()
+    expect(deliver.mock.calls.map(([delivery]) => delivery.outboxId)).toEqual([4, 9, 11])
+    expect(pending.markDelivered).toHaveBeenCalledExactlyOnceWith([4, 11])
   })
 
   test('keeps a delivery pending when no eligible recipient exists', async () => {

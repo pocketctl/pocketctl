@@ -1,6 +1,7 @@
 import {isHistoryEventAuthorityQuery, nativeAliasUnitResult} from './fixtures/native-alias-unit.js'
 import { describe, test, expect, vi, beforeEach } from 'vitest'
 import { Router } from '../router.js'
+import { replayPageBytes } from '../metrics.js'
 import { getCompleteBackwardReplayPage, getCompleteForwardReplayPage, getLatestAgentPlan, getLatestAgentTaskLists, getRecentEvents, getEventsBefore, getRecentSubagentEvents, getSubagentEventsBefore, listSessionsPageByDaemon } from '../db.js'
 
 // Reusable mocks (mirror router.test.ts patterns)
@@ -608,6 +609,43 @@ describe('Router - replay pagination (session-history-pagination 6.3)', () => {
     )).toBe(true)
     expect(batches.flatMap((batch: any) => batch.events).map((event: any) => event.text))
       .toEqual(Array(4).fill('你'.repeat(60)))
+  })
+
+  test('page bytes agree with the wire across escaped UTF-8, cursor digits and oversized singleton frames', async () => {
+    const ws = createMockWs()
+    const session = 'sess-size'
+    const reqId = 45
+    const events = Array.from({ length: 9 }, (_, i) => ({
+      id: 97 + i, payload: { type: 'agent_text', text: i === 4 ? '🙂'.repeat(120) : '你"\\🙂'.repeat(i + 1) },
+    }))
+    const frame = (members: typeof events) => ({
+      type: 'replay_batch', session_id: session, events: members.map(row => row.payload),
+      last_seq: members[members.length - 1].id, direction: 'forward', req_id: reqId,
+    })
+    const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+    const limit = bytes(frame(events.slice(0, 3)))
+    const expected: ReturnType<typeof frame>[] = []
+    let group: typeof events = []
+    for (const row of events) {
+      if (group.length && bytes(frame([...group, row])) > limit) {
+        expected.push(frame(group))
+        group = []
+      }
+      group.push(row)
+    }
+    expected.push(frame(group))
+    const total = async () => (await replayPageBytes.get()).values.find(
+      value => value.metricName?.endsWith('_sum') && value.labels.page === 'catchup')?.value ?? 0
+
+    const before = await total()
+    const router = new Router(pool, { transport: { maxEventBytes: 1_048_576, maxChunkBytes: 131_072,
+      replayBatchMaxEvents: 50, replayBatchMaxBytes: limit } })
+    router.registerClient(ws, 1)
+    pool._setReplayRows(events)
+    await router.handleClientMessage(ws, { type: 'replay', session_id: session, last_seq: 0, req_id: reqId })
+    await vi.waitFor(() => expect(ws._sent.some((item: any) => item.type === 'replay_end')).toBe(true))
+    expect(ws._sent.filter((item: any) => item.type === 'replay_batch')).toEqual(expected)
+    expect((await total()) - before).toBe(expected.reduce((sum, item) => sum + bytes(item), 0))
   })
 
   test('session replay preserves the configured event-count ceiling', async () => {

@@ -720,7 +720,7 @@ describe('EventMaterializer', () => {
       reservationId: 'reservation-failed', userId: 42, daemonId: 'daemon-1',
       requestId: 'request-failed', operation: 'create', sessionId: null,
     }
-    expect(settle).toHaveBeenCalledWith(binding, 'session_create_failed')
+    expect(settle).toHaveBeenCalledWith({ ...binding, failureReason: 'start_fail' }, 'session_create_failed')
     expect(releasePendingOperation).toHaveBeenCalledWith(binding)
     expect(result.deliveries[0]).toMatchObject({
       audience: 'user',

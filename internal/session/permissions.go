@@ -71,8 +71,8 @@ func (sm *SessionManager) SetEffort(sessionID, level string) error {
 // "" if none has been set / the session is unknown. Used by get_session_meta.
 func (sm *SessionManager) GetSessionEffort(sessionID string) string {
 	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	ps, ok := sm.sessions[sessionID]
-	sm.mu.RUnlock()
 	if !ok {
 		return ""
 	}

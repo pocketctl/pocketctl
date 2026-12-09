@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,12 +78,17 @@ func TestInstalledCodexRuntimeAcquireAndSecondClient(t *testing.T) {
 	t.Setenv("CODEX_HOME", codexHome)
 	// Only the installed app-server and its real native acknowledgement are
 	// under test. A synthetic loopback provider receives the model request.
-	requested := make(chan struct{}, 1)
-	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		select {
-		case requested <- struct{}{}:
-		default:
+	type modelRequest struct {
+		Model     string
+		Reasoning struct{ Effort string }
+	}
+	requested := make(chan modelRequest, 8)
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request modelRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("invalid loopback model request: %v", err)
 		}
+		requested <- request
 		http.Error(w, "local fixture complete", http.StatusBadRequest)
 	}))
 	defer model.Close()
@@ -146,7 +152,13 @@ func TestInstalledCodexRuntimeAcquireAndSecondClient(t *testing.T) {
 	}
 	// A second client creates a terminal thread, as the native TUI does.
 	var terminal struct{ Thread struct{ ID string } }
-	if err := second.Call(ctx, "thread/start", map[string]any{"cwd": t.TempDir(), "modelProvider": "smoke", "model": "local-fixture"}, &terminal); err != nil {
+	nativeSettings := provider.coordinator.usesNativeThreadSettings()
+	startParams := map[string]any{"cwd": t.TempDir(), "modelProvider": "smoke", "model": "local-fixture"}
+	if nativeSettings {
+		startParams["model"] = "gpt-6.2-astra"
+		startParams["config"] = map[string]any{"model_reasoning_effort": "xhigh"}
+	}
+	if err := second.Call(ctx, "thread/start", startParams, &terminal); err != nil {
 		t.Fatal(err)
 	}
 	id := terminal.Thread.ID
@@ -173,7 +185,10 @@ func TestInstalledCodexRuntimeAcquireAndSecondClient(t *testing.T) {
 		break
 	}
 	select {
-	case <-requested:
+	case request := <-requested:
+		if nativeSettings && (request.Model != "gpt-6.2-astra" || request.Reasoning.Effort != "xhigh") {
+			t.Fatalf("unexpected initial model request: %+v", request)
+		}
 	case <-ctx.Done():
 		t.Fatal("native model fixture was not reached")
 	}
@@ -184,6 +199,11 @@ func TestInstalledCodexRuntimeAcquireAndSecondClient(t *testing.T) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+	if nativeSettings {
+		if err := second.Call(ctx, "thread/settings/update", map[string]any{"threadId": id, "model": "gpt-6.2-sol", "effort": "high"}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := sm.SendMessageWithInput(ctx, UserMessageInput{TerminalSubmit: true, SessionID: id, RequestID: "terminal-smoke", MsgID: "1227028c-a313-4802-a307-39d38cc9949f", Content: "loopback fixture input"}); err != nil {
 		t.Fatal(err)
 	}
@@ -192,6 +212,9 @@ func TestInstalledCodexRuntimeAcquireAndSecondClient(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("missing accepted terminal input")
 		case ev := <-sm.outputCh:
+			if ev.Type == "session_model_changed" && ev.SessionID == id {
+				sm.ProjectSessionModel(ev, slog.Default())
+			}
 			if ev.Type != "user_text" || ev.RequestID != "terminal-smoke" {
 				continue
 			}
@@ -200,7 +223,17 @@ func TestInstalledCodexRuntimeAcquireAndSecondClient(t *testing.T) {
 			}
 			t.Logf("accepted terminal input: native turn %s, source %s", ev.SourceTurnID, ev.MemorySource.EventID)
 			select {
-			case <-requested:
+			case request := <-requested:
+				if nativeSettings && (request.Model != "gpt-6.2-sol" || request.Reasoning.Effort != "high") {
+					t.Fatalf("remote follow-up did not inherit CLI settings: %+v", request)
+				}
+				if nativeSettings {
+					model, _ := sm.GetSessionModel(id)
+					if model != request.Model || sm.GetSessionEffort(id) != request.Reasoning.Effort {
+						t.Fatalf("daemon metadata diverged from the executed turn: model=%s effort=%s", model, sm.GetSessionEffort(id))
+					}
+				}
+				t.Logf("remote follow-up model=%s effort=%s", request.Model, request.Reasoning.Effort)
 				return
 			case <-ctx.Done():
 				t.Fatal("local model fixture was not reached")

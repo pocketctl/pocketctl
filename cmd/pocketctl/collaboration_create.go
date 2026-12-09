@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/pocketctl/pocketctl/internal/memorycontext"
 	"github.com/pocketctl/pocketctl/internal/protocol"
@@ -16,10 +19,30 @@ func registerCollaborationSession(ctx context.Context, grants *memorycontext.Gra
 	if grants == nil {
 		return fmt.Errorf("collaboration_session_registration_failed: registration transport unavailable")
 	}
-	if _, err := grants.RegisterSession(ctx, "team-register-"+requestID, sessionID); err != nil {
-		return fmt.Errorf("collaboration_session_registration_failed: %w", err)
+	// Retry only this idempotent registration, after the native thread is created
+	// and before any prompt is admitted. A late ACK belongs to its original attempt.
+	registrationCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	correlation := "team-register-" + requestID
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = registrationCtx.Err(); err != nil {
+			break
+		}
+		if _, err = grants.RegisterSession(registrationCtx, correlation, sessionID); err == nil {
+			return nil
+		}
+		if attempt == 2 || (!errors.Is(err, memorycontext.ErrSessionRegistrationBusy) && !errors.Is(err, context.DeadlineExceeded)) {
+			break
+		}
+		select {
+		case <-registrationCtx.Done():
+			return fmt.Errorf("collaboration_session_registration_failed: %w", registrationCtx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+		correlation = "team-register-" + uuid.NewString()
 	}
-	return nil
+	return fmt.Errorf("collaboration_session_registration_failed: %w", err)
 }
 
 // A Team create runs outside the command loop so that loop can deliver the

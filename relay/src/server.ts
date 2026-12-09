@@ -93,6 +93,7 @@ import {
   tokenUsageDayClosures,
   tokenUsageShadowComparisons,
 } from './metrics.js';
+import { registerDaemonUpdateRoutes } from './daemon-update/routes.js';
 import { registerRelayMetricsRoute } from './relay-metrics-route.js';
 export { registerRelayMetricsRoute } from './relay-metrics-route.js';
 import {
@@ -2693,6 +2694,12 @@ async function main() {
       response_types_supported: ['token'],
       token_endpoint_auth_methods_supported: ['none'],
     };
+  });
+
+  registerDaemonUpdateRoutes(app, {
+    pool, auth: token => verifyAccessTokenWithRevocation(token,pool),
+    live: (host,owner) => router.liveDaemonUpdater(host,owner),
+    dispatch: (host,owner) => router.dispatchDaemonUpdate(host,owner)
   });
 
   // Restart daemon (remote control)

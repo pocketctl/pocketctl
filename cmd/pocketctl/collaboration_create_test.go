@@ -84,3 +84,77 @@ func TestCollaborationRegistrationFailsClosed(t *testing.T) {
 		t.Fatal("Team creation proceeded without registration transport")
 	}
 }
+
+func TestTeamRegistrationRetriesOnlyTheSameThread(t *testing.T) {
+	for _, first := range []string{"registration_busy", "lost_ack"} {
+		t.Run(first, func(t *testing.T) {
+			var requests []protocol.SessionRegistration
+			grants := &memorycontext.GrantClient{Timeout: time.Second}
+			grants.Send = func(_ context.Context, payload []byte) error {
+				var r protocol.SessionRegistration
+				if err := json.Unmarshal(payload, &r); err != nil {
+					return err
+				}
+				requests = append(requests, r)
+				return nil
+			}
+			grants.Reply = func(_ context.Context, id string, _ time.Duration) (json.RawMessage, error) {
+				if len(requests) == 1 {
+					if first == "lost_ack" {
+						return nil, context.DeadlineExceeded
+					}
+					return json.Marshal(protocol.ClientMessage{Type: "session_registration_error", RequestID: id, GrantErrorCode: first})
+				}
+				return json.Marshal(protocol.SessionRegistrationAck{Type: "session_registration_ack", RequestID: id, SessionID: "native", Status: "ready"})
+			}
+			if err := registerCollaborationSession(context.Background(), grants, "call", "native"); err != nil {
+				t.Fatal(err)
+			}
+			if len(requests) != 2 || requests[0].SessionID != "native" || requests[1].SessionID != "native" || requests[0].RequestID == requests[1].RequestID {
+				t.Fatalf("unexpected retries: %+v", requests)
+			}
+		})
+	}
+}
+
+func TestTeamRegistrationRetryBoundaries(t *testing.T) {
+	for _, tt := range []struct {
+		name, code string
+		attempts   int
+		cancel     bool
+	}{
+		{"busy_budget", "registration_busy", 3, false},
+		{"forbidden", "forbidden", 1, false},
+		{"unavailable", "registration_unavailable", 1, false},
+		{"wrong_correlation", "registration_busy", 1, false},
+		{"cancelled", "registration_busy", 1, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n := 0
+			grants := &memorycontext.GrantClient{
+				Send: func(context.Context, []byte) error { n++; return nil },
+				Reply: func(_ context.Context, id string, _ time.Duration) (json.RawMessage, error) {
+					if tt.cancel {
+						cancel()
+					}
+					if tt.name == "wrong_correlation" {
+						id = "other"
+					}
+					return json.Marshal(protocol.ClientMessage{Type: "session_registration_error", RequestID: id, GrantErrorCode: tt.code})
+				},
+			}
+			err := registerCollaborationSession(ctx, grants, "call", "native")
+			if err == nil || n != tt.attempts {
+				t.Fatalf("attempts=%d error=%v", n, err)
+			}
+			if tt.cancel && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			if tt.name == "busy_budget" && !errors.Is(err, memorycontext.ErrSessionRegistrationBusy) {
+				t.Fatal(err)
+			}
+		})
+	}
+}

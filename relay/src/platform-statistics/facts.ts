@@ -56,6 +56,27 @@ function localInputSource(input: MaterializationInput): string | null {
   return proof.event_id === id && proof.invocation_id === id ? p.request_id : null
 }
 
+function isAgentOutput(input: MaterializationInput): boolean {
+  return input.eventType === 'agent_text' && input.payload.content_class !== 'telemetry'
+    && [input.payload.text, input.payload.snapshot].some(value => typeof value === 'string' && value.trim().length > 0)
+}
+
+/** Only called for fresh live text from one authenticated, fenced session. */
+export async function recordLiveTextActivity(client: Query, userId: number, sessionId: string,
+  inputs: MaterializationInput[], ids: number[]): Promise<void> {
+  const config = platformStatisticsConfig()
+  if (!config.enabled) return
+  if (!config.valid) throw new Error('Invalid platform statistics exclusion configuration')
+  const facts = inputs.flatMap((input, i) => input.receivedAt && isAgentOutput(input)
+    ? [{ source_id: `event:${ids[i]}`, occurred_at: input.receivedAt }] : [])
+  if (!facts.length) return
+  const canonical = await canonicalSession(client, userId, sessionId)
+  if (!canonical) return
+  await client.query(`INSERT INTO platform_statistics_facts(kind,source_id,user_id,session_id,occurred_at)
+    SELECT 'session',source_id,$2,$3,occurred_at FROM jsonb_to_recordset($1::jsonb)
+      AS f(source_id text,occurred_at timestamptz) ON CONFLICT DO NOTHING`, [JSON.stringify(facts), userId, canonical])
+}
+
 /** Called in the same fence transaction as canonical event persistence. */
 export async function recordMaterializedActivity(client: Query, input: MaterializationInput, eventId: number): Promise<void> {
   const config = platformStatisticsConfig()
@@ -68,8 +89,7 @@ export async function recordMaterializedActivity(client: Query, input: Materiali
   const resumed = input.eventType === 'session_status' && Boolean(input.context?.requestId)
     && (input.context?.quotaOperation === 'resume' || Boolean(input.context?.admission))
     && ['running', 'busy', 'retry', 'idle', 'waiting', 'waiting_approval', 'waiting_question'].includes(String(input.payload.status))
-  const agentOutput = input.eventType === 'agent_text' && input.payload.content_class !== 'telemetry'
-    && [input.payload.text, input.payload.snapshot].some(value => typeof value === 'string' && value.trim().length > 0)
+  const agentOutput = isAgentOutput(input)
   if (!(acceptedReceipt || created || resumed || agentOutput || local)) return
   const canonical = local
     ? (await client.query<{ session_id: string }>(`SELECT session_id FROM sessions

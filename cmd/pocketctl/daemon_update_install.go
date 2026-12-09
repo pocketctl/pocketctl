@@ -78,6 +78,11 @@ func runPrivilegedUpdateInstall(args []string) error {
 	if err := update.ValidateElevatedExecutable(path); err != nil {
 		return err
 	}
+	releaseInstallation, err := beginProtectedLocalInstall(path)
+	if err != nil {
+		return err
+	}
+	defer releaseInstallation()
 	if _, err := update.CheckVersion(args[0]); err != nil {
 		return err
 	}

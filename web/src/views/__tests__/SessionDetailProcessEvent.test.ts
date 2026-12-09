@@ -706,6 +706,40 @@ describe('SessionDetail processEvent integration', () => {
     wrapper.unmount()
   })
 
+  test('renders reasoning in source order across revisions and hidden tools', async () => {
+    responsiveMock.isMobile.value = true
+    const wrapper = shallowMount(SessionDetail, { global: { stubs: { OpenCodeReasoningCard: false } } })
+    try {
+      const vm = wrapper.vm as any
+      vm.allSessions = [{ session_id: 'ses_1', daemon_id: 'daemon-1', status: 'running' }]
+      vm.mobileShowToolCalls = false
+      const part = (id: string, text: string, revision = 1) => vm.processEvent({
+        type: 'agent_reasoning', turn_id: 'turn', part_id: id, revision, snapshot: text, text,
+      })
+      part('a', 'first')
+      part('b', 'second')
+      vm.processEvent({ type: 'tool_call', tool: 'Read', call_id: 'tool', turn_id: 'turn' })
+      part('c', 'third')
+      await wrapper.vm.$nextTick()
+      const cards = () => wrapper.findAll('.reasoning-card')
+      expect(cards()).toHaveLength(2)
+      expect(cards()[0].attributes('open')).toBeUndefined()
+      await cards()[0].get('summary').trigger('click')
+      expect(cards()[0].findAll('p').map(row => row.text())).toEqual(['first', 'second'])
+      part('b', 'revised', 2)
+      part('b', 'revised', 2)
+      vm.mobileShowToolCalls = true
+      await wrapper.vm.$nextTick()
+      expect(cards()).toHaveLength(2)
+      expect(cards()[0].findAll('p').map(row => row.text())).toEqual(['first', 'revised'])
+      await cards()[1].get('summary').trigger('click')
+      expect(cards()[1].get('p').text()).toBe('third')
+    } finally {
+      wrapper.unmount()
+      responsiveMock.isMobile.value = false
+    }
+  })
+
   test('groups consecutive ordinary tool calls without crossing a diff card boundary', async () => {
     const wrapper = shallowMount(SessionDetail)
     const vm = wrapper.vm as any

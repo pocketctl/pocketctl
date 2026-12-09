@@ -63,3 +63,39 @@ func TestQuotaGrantValidatorRejectsGrantAtExpiry(t *testing.T) {
 		t.Fatal("expected grant at expiry to be rejected")
 	}
 }
+
+func TestPersonalCreateGrantSurvivesRestartAndConcurrentDelivery(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	grant := &protocol.QuotaGrant{ReservationID: "one/reservation", Operation: "create", ExpiresAt: now.Add(time.Minute).UnixMilli()}
+	type result struct {
+		duplicate bool
+		err       error
+	}
+	out := make(chan result, 8)
+	for i := 0; i < cap(out); i++ {
+		go func() {
+			duplicate, err := NewQuotaGrantValidator().claimPersonalCreate(root, "original", grant, now)
+			out <- result{duplicate, err}
+		}()
+	}
+	launches := 0
+	for i := 0; i < cap(out); i++ {
+		r := <-out
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if !r.duplicate {
+			launches++
+		}
+	}
+	if launches != 1 {
+		t.Fatalf("got %d native launches", launches)
+	}
+	if duplicate, err := NewQuotaGrantValidator().claimPersonalCreate(root, "original", grant, now.Add(time.Hour)); !duplicate || err != nil {
+		t.Fatalf("expired duplicate: %v, %v", duplicate, err)
+	}
+	if _, err := NewQuotaGrantValidator().claimPersonalCreate(root, "other", grant, now.Add(time.Hour)); err == nil {
+		t.Fatal("expired grant accepted for a different request")
+	}
+}

@@ -1,3 +1,4 @@
+import { parseMemorySourceProvenance } from '@pocketctl/session-source'
 import { isDeepStrictEqual } from 'node:util'
 import type { InboxRow } from './inbox-repository.js'
 
@@ -77,4 +78,14 @@ export function followsLiveContinuation(previous: InboxRow, row: InboxRow): bool
     && previous.materializationContext.hostname === row.materializationContext.hostname
     && sameSourceLineage(a.memory_source, b.memory_source)
     && stableFields.every(key => a[key] === b[key])
+}
+
+// The ordinary handoff can process older source shapes one event at a time.
+// Only the verified, complete protocol shape enters the shared transaction.
+export function isBatchableLiveText(row: InboxRow): boolean {
+  if (!isCanonicalLiveContinuation(row) || row.schemaVersion !== 1 || row.payload.agent_id
+    || row.payload.flow_scope !== undefined && row.payload.flow_scope !== 'main'
+    || Buffer.byteLength(JSON.stringify([row.payload, row.materializationContext])) > 8192) return false
+  const proof = parseMemorySourceProvenance(row.payload.memory_source)
+  return !!proof && isDeepStrictEqual(proof, row.payload.memory_source)
 }

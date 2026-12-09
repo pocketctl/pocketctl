@@ -126,6 +126,8 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       WHERE state = 'active';
     CREATE INDEX IF NOT EXISTS idx_team_agent_offers_team
       ON team_agent_offers(team_id, state, created_at);
+    -- Live materialization must also see historical offers on this daemon.
+    CREATE INDEX IF NOT EXISTS idx_team_agent_offers_daemon ON team_agent_offers(daemon_id);
 
     CREATE TABLE IF NOT EXISTS team_tasks (
       task_id TEXT PRIMARY KEY,

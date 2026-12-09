@@ -156,6 +156,7 @@ func (w *socketWriter) lockContext(ctx context.Context) bool {
 func (w *socketWriter) Unlock() { <-w.slot }
 
 type Client struct {
+	UpdateInstance string // Process-scoped identity, stable across relay reconnects.
 	// TeamConfigInventory returns available settings and whether discovery timed out.
 	TeamConfigInventory func(context.Context) (map[string]*protocol.TeamConfigCapabilities, bool)
 
@@ -837,6 +838,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<- error) {
 	defer close(done)
 	adoptionSupported, registrationSeen := false, false
+	updateSupported := false
 	report := func(err error) {
 		select {
 		case readErr <- err:
@@ -925,6 +927,7 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 			if json.Unmarshal(msg, &ack) == nil {
 				if !registrationSeen {
 					registrationSeen = true
+					updateSupported = ack.Status == "ok" && containsCapability(ack.Capabilities, "daemon_update_v1")
 					adoptionSupported = ack.Status == "ok" && containsCapability(ack.Capabilities, protocol.CodexSessionAdoptionCapability)
 				}
 				c.onRegisterAck(ack)
@@ -982,6 +985,15 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 			continue
 		}
 		switch cmdMsg.Type {
+		case "daemon_update", "daemon_update_confirm":
+			if !updateSupported || c.UpdateInstance == "" {
+				continue
+			}
+			cmdMsg.ReplyUpdate = func(reply any) {
+				if data, err := json.Marshal(reply); err == nil {
+					_ = c.writeMessageTo(ctx, conn, data)
+				}
+			}
 		case "session_adopt", "session_adopt_status", "session_adopt_cancel":
 			if !adoptionSupported {
 				continue

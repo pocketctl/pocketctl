@@ -99,6 +99,10 @@ type MemoryContextHint struct {
 
 // Client → Daemon commands
 type ClientMessage struct {
+	UpdateChallenge string    `json:"update_challenge,omitempty"`
+	UpdateSource    string    `json:"source_version,omitempty"`
+	UpdateTarget    string    `json:"target_version,omitempty"`
+	ReplyUpdate     func(any) `json:"-"`
 	// ReplyAdoption writes only to the negotiated connection that issued this request.
 	ReplyAdoption     func(DaemonEvent)           `json:"-"`
 	AdoptionRequestID string                      `json:"adoption_request_id,omitempty"`
@@ -617,6 +621,7 @@ func ValidateQuestionAnswers(questions []QuestionInfo, answers [][]string) error
 
 // Control messages
 type RegisterMessage struct {
+	UpdateInstance   string                             `json:"update_instance,omitempty"`
 	TeamAgentConfigs map[string]*TeamConfigCapabilities `json:"team_agent_configs,omitempty"`
 	Type             string                             `json:"type"`
 	DaemonID         string                             `json:"daemon_id"`

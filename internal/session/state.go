@@ -550,14 +550,22 @@ func (sm *SessionManager) ProjectSessionModel(evt protocol.DaemonEvent, logger *
 
 	sm.mu.Lock()
 	previous := ""
+	effortChanged := false
 	if ps := sm.sessions[evt.SessionID]; ps != nil {
+		if evt.Type == "session_model_changed" && evt.Effort != "" && ps.Effort != evt.Effort {
+			effortChanged = true
+			if evt.PreviousEffort == "" {
+				evt.PreviousEffort = ps.Effort
+			}
+			ps.Effort = evt.Effort
+		}
 		previous = ps.Model
 		ps.Model = evt.Model
 	}
 	sm.mu.Unlock()
 
 	if evt.Type == "session_model_changed" {
-		if previous == evt.Model {
+		if previous == evt.Model && !effortChanged {
 			// Explicit switches cache the selection before publishing confirmation.
 			if evt.Reason == protocol.TurnReasonUserRequested {
 				return []protocol.DaemonEvent{evt}

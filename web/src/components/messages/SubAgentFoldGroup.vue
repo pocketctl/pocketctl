@@ -25,14 +25,16 @@
 
       <!-- Expanded body: render subagent messages reusing existing components -->
       <div v-if="expanded" class="safg-body">
-        <template v-for="msg in messages" :key="msg.id">
-          <template v-if="!isToolGroupContinuation(msg)">
+        <template v-for="msg in visibleMessages" :key="msg.id">
+          <template v-if="!isToolGroupContinuation(msg) && !reasoningGroups.continuationHeads.has(String(msg.id))">
           <MessageUser v-if="msg.role === 'user'" :content="msg.content" />
           <MessageAgent
             v-else-if="msg.type === 'agent_text'"
             :content="msg.content"
             :streaming="msg.streaming"
           />
+          <OpenCodeReasoningCard v-else-if="msg.type === 'agent_reasoning'"
+            :messages="reasoningGroups.groups.get(msg) || [msg]" :disclosure="reasoningState" />
           <DiffCard
             v-else-if="msg.type === 'tool_call' && isDiffTool(msg.tool)"
             :message="msg"
@@ -61,33 +63,41 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 import { formatTokenCount } from '../../utils/tokenFormat'
 import MessageUser from './MessageUser.vue'
 import MessageAgent from './MessageAgent.vue'
 import ToolCallGroup from './ToolCallGroup.vue'
 import ToolCallCard from './ToolCallCard.vue'
+import OpenCodeReasoningCard from './OpenCodeReasoningCard.vue'
+import { groupReasoning, reasoningDisclosure } from '../../utils/reasoningGrouping'
+import { showsMobileMessage } from '../../utils/mobileToolVisibility'
 import DiffCard from './DiffCard.vue'
 import { isDiffTool } from '../../utils/diffRender'
 import { buildToolCallGrouping } from '../../utils/toolGrouping'
 
 const { t } = useLocale()
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   agentId: string
   title: string
   desc: string
   agentType: string
   tokenUsage: { tokenIn: number; tokenOut: number; tokenCache: number; tokenCacheCreate: number } | null
+  showTools?: boolean
   messages: any[]
   parentTitle: string
-}>()
+}>(), { showTools: true })
 
 const expanded = ref(true)
 
 const displayTitle = computed(() => props.title || props.desc || props.agentId)
-const toolGrouping = computed(() => buildToolCallGrouping(props.messages))
+const visibleMessages = computed(() => props.messages.filter(m => showsMobileMessage(m, props.showTools)))
+const reasoningGroups = computed(() => groupReasoning(props.messages))
+const reasoningState = reasoningDisclosure()
+watch(() => props.agentId, reasoningState.reset)
+const toolGrouping = computed(() => buildToolCallGrouping(visibleMessages.value))
 function toolGroupFor(message: any): any[] | undefined {
   return toolGrouping.value.groups.get(message)
 }

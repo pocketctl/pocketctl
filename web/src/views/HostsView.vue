@@ -90,6 +90,7 @@
           </div>
         </div>
 
+        <DaemonUpdate :key="selectedDaemon.daemon_id" :host="selectedDaemon.daemon_id" :name="selectedDaemon.daemon_alias || selectedDaemon.hostname" :version="selectedDaemon.version" :online="!!selectedDaemon.daemon_online" />
         <div class="hd-actions">
           <button class="btn primary" :disabled="!selectedDaemon.daemon_online" @click="openMobileNewSession(selectedDaemon)"><WorkspaceIcon name="plus" class="icon small" />{{ t('session.new_session') }}</button>
           <button class="btn" @click="goSessionWithHost(selectedDaemon)">{{ t('dashboard.view_all') }}</button>
@@ -112,7 +113,7 @@
           </template>
         </div>
 
-        <dl class="detail-grid host-reference-meta"><div><dt>{{ t('hosts.daemon_version') }}</dt><dd class="mono">{{ selectedDaemon.version ? 'v'+selectedDaemon.version.replace(/^v/, '') : '—' }}</dd></div><div><dt>{{ t('dashboard.total_sessions') }}</dt><dd>{{ detailSessionTotal }}</dd></div><div><dt>{{ t('dashboard.token_total') }}</dt><dd>{{ formatTokenCount(daemonCost?.total) }}</dd></div><div><dt>{{ t('hosts.last_heartbeat') }}</dt><dd>{{ selectedDaemon.last_heartbeat ? formatRelativeTime(selectedDaemon.last_heartbeat) : '—' }}</dd></div></dl>
+        <dl class="detail-grid host-reference-meta"><div><dt>{{ t('dashboard.total_sessions') }}</dt><dd>{{ detailSessionTotal }}</dd></div><div><dt>{{ t('dashboard.token_total') }}</dt><dd>{{ formatTokenCount(daemonCost?.total) }}</dd></div><div><dt>{{ t('hosts.last_heartbeat') }}</dt><dd>{{ selectedDaemon.last_heartbeat ? formatRelativeTime(selectedDaemon.last_heartbeat) : '—' }}</dd></div></dl>
         <div class="host-reference-agents">          <!-- Agent 运行状态（C4b 版本上报 + C4c 升级占位） -->
           <div class="hd-section">
             <div class="hd-section-title">{{ t('hosts.agent_status') }}</div>
@@ -302,6 +303,7 @@ import { agentDisplayName, agentShortLabel, agentIconClass as agentIconClassHelp
 import { isReadOnlyObserverAgent } from '../utils/observerSession'
 import RegisterDaemonDialog from '../components/RegisterDaemonDialog.vue'
 import NewSessionDialog from '../components/NewSessionDialog.vue'
+import DaemonUpdate from '../components/hosts/DaemonUpdate.vue'
 import MobileHostCard from '../components/hosts/MobileHostCard.vue'
 import HostActionsMenu from '../components/hosts/HostActionsMenu.vue'
 import MobileAgentManager from '../components/hosts/MobileAgentManager.vue'

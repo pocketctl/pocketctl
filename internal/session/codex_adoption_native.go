@@ -29,6 +29,23 @@ type codexAdoptionSource struct {
 // are path hints only; every use rereads the original creation metadata.
 func (sm *SessionManager) codexAdoptionSource(id, pinnedHome string) (codexAdoptionSource, string) {
 	var src codexAdoptionSource
+	// A native ID with a collaboration binding cannot be adopted as a personal
+	// thread, including after a daemon restart. A malformed record still fences it.
+	record, err := collaborationRecordPath(adapter.AgentCodex, id)
+	if err != nil {
+		return src, "unverified"
+	}
+	retired, err := collaborationRetirementPath(id)
+	if err != nil {
+		return src, "unverified"
+	}
+	for _, path := range []string{record, retired} {
+		if _, err := os.Lstat(path); err == nil {
+			return src, "unsupported_source"
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return src, "unverified"
+		}
+	}
 	sm.mu.RLock()
 	ps := sm.sessions[id]
 	homeID := ""
@@ -162,6 +179,30 @@ func (sm *SessionManager) verifyAdoptionRollout(profile adapter.CodexHomeProfile
 	return codexAdoptionSource{path: canonical, homeID: profile.ID, cwd: meta.Cwd, archived: archived}, ""
 }
 
+func (sm *SessionManager) codexExecWriterActive(id string) bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.codexExecWriterActiveLocked(id)
+}
+
+// The initial exec remains a writer through its final status. Subsequent
+// one-shot resumes reserve their slot under the same lock before spawning.
+func (sm *SessionManager) codexExecWriterActiveLocked(id string) bool {
+	if sm.resumeProcesses[id] != nil {
+		return true
+	}
+	ps := sm.sessions[id]
+	if ps == nil || ps.CodexExecDone == nil {
+		return false
+	}
+	select {
+	case <-ps.CodexExecDone:
+		return false
+	default:
+		return true
+	}
+}
+
 func (sm *SessionManager) codexAdoptionBound(id, homeID string) bool {
 	sm.mu.RLock()
 	ps := sm.sessions[id]
@@ -264,6 +305,9 @@ func (sm *SessionManager) adoptNativeCodex(parent context.Context, op adoptionOp
 	}
 	if sm.codexAdoptionBound(id, src.homeID) {
 		return "managed"
+	}
+	if sm.codexExecWriterActive(id) {
+		return "active_writer"
 	}
 	if src.archived && !op.Unarchive {
 		return "archived"
@@ -468,6 +512,11 @@ func (sm *SessionManager) adoptNativeCodex(parent context.Context, op adoptionOp
 		return "unverified"
 	}
 	sm.mu.Lock()
+	if sm.codexExecWriterActiveLocked(id) {
+		sm.mu.Unlock()
+		c.mu.Unlock()
+		return "active_writer"
+	}
 	ps := sm.sessions[id]
 	if ps != nil && (ps.Agent != adapter.AgentCodex || ps.Source == "observer") {
 		sm.mu.Unlock()
