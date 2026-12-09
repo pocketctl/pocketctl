@@ -43,8 +43,10 @@ function appendWithin(parts: string[], candidate: string, budget: number): boole
 
 function truncateUtf8(value: string, budget: number): string {
   let result = ''
+  let bytes = 0
   for (const character of value) {
-    if (Buffer.byteLength(result + character, 'utf8') > budget) break
+    bytes += Buffer.byteLength(character, 'utf8')
+    if (bytes > budget) break
     result += character
   }
   return result
@@ -55,6 +57,7 @@ export function buildTeamContextStableText(input: {
   consensus: unknown[]
   openQuestions: unknown[]
   references: Array<Record<string, unknown>>
+  quote?: { seq: number; kind: string; content: string; eventSeqs: Set<number> }
   history: Array<{ event_seq: unknown; kind: unknown; content: unknown }>
 }, budgetBytes = TEAM_CONTEXT_INPUT_BUDGET_BYTES, coverage?:{included:number[];omitted:number[]}): { stableText: string; truncated: boolean } {
   const parts: string[] = []
@@ -69,6 +72,18 @@ export function buildTeamContextStableText(input: {
     if (clipped) parts.push(`${label}: ${clipped}`)
     truncated = true
   }
+  let fullQuote = false
+  if (input.quote) {
+    const { seq, kind, content } = input.quote
+    const label = `Quoted group message #${seq} (${kind}): `
+    fullQuote = appendWithin(parts, label + content, budgetBytes)
+    if (!fullQuote) {
+      const marker = ' […]'
+      const available = budgetBytes - Buffer.byteLength(parts.join('\n') + '\n' + label + marker)
+      if (available >= 0) parts.push(label + truncateUtf8(content, available) + marker)
+      truncated = true
+    }
+  }
   addRequired('Goal', input.goal)
   for (const item of input.consensus) {
     if (!appendWithin(parts, `Consensus: ${String(item)}`, budgetBytes)) { truncated = true; break }
@@ -81,6 +96,10 @@ export function buildTeamContextStableText(input: {
     if (!appendWithin(parts, line, budgetBytes)) { truncated = true; break }
   }
   for (const event of input.history) {
+    if (input.quote?.eventSeqs.has(Number(event.event_seq))) {
+      coverage?.[fullQuote ? 'included' : 'omitted'].push(Number(event.event_seq))
+      continue
+    }
     const included=appendWithin(parts, `History #${String(event.event_seq)} (${String(event.kind)}): ${String(event.content)}`, budgetBytes)
     coverage?.[included?"included":"omitted"].push(Number(event.event_seq))
     if (!included) truncated = true
@@ -95,6 +114,8 @@ export class TeamContextDeliveryService {
     const call = (await this.pool.query(
       `SELECT call.call_id, call.binding_id, call.native_session_id, call.binding_revision, call.code_workspace, call.context_version, call.context_snapshot_hash,
               call.history_through_event_seq, call.team_session_id, call.run_id,
+              parent.event_seq AS quote_seq, parent.kind AS quote_kind, parent.call_id AS quote_call,
+              parent.author_offer_id AS quote_author, left(parent.content, $2) AS quote_content,
               CASE WHEN prompt.target_mode='readonly_offer' AND parent.target_mode='readonly_offer'
                 AND jsonb_array_length(parent.target_offer_ids)>1 THEN parent.event_id END AS peer_question,
               context.goal, context.consensus, context.open_questions, context.context_references, context.content_hash,
@@ -106,6 +127,7 @@ export class TeamContextDeliveryService {
        FROM collaboration_calls call
        LEFT JOIN collaboration_events prompt ON prompt.event_id=call.event_id
        LEFT JOIN collaboration_events parent ON parent.event_id=prompt.reference_event_id AND parent.team_session_id=call.team_session_id
+         AND parent.event_seq <= call.history_through_event_seq
        LEFT JOIN collaboration_context_versions context
          ON context.team_session_id = call.team_session_id AND context.version = call.context_version
        LEFT JOIN team_call_delivery_specs frozen ON frozen.call_id=call.call_id
@@ -113,7 +135,7 @@ export class TeamContextDeliveryService {
        LEFT JOIN team_task_step_attempts attempt ON attempt.call_id=call.call_id
        LEFT JOIN LATERAL (SELECT a.* FROM team_session_assignment_items i JOIN team_session_assignments a USING(assignment_id)
          WHERE i.task_id=call.task_id AND a.team_session_id=call.team_session_id AND a.confirmed_by IS NOT NULL LIMIT 1) draft ON true
-       WHERE call.call_id = $1`, [callId],
+       WHERE call.call_id = $1`, [callId, this.budgetBytes + 1],
     )).rows[0]
     if (!call) throw new Error('collaboration call not found')
     const contextVersion = Number(call.context_version)
@@ -123,6 +145,7 @@ export class TeamContextDeliveryService {
     const history = await this.pool.query(
       `SELECT event_seq, kind, content FROM collaboration_events
        WHERE team_session_id = $1 AND (event_seq <= $2 OR ($3::text IS NOT NULL AND call_id IN (SELECT call_id FROM collaboration_calls WHERE run_id=$3)))
+       AND NOT (kind='status' AND content IN ('thinking','using_tool','reading_files','editing_files','searching','running_command'))
        AND NOT EXISTS (SELECT 1 FROM collaboration_context_deliveries prior WHERE prior.binding_id=$4 AND prior.binding_revision=$5
         AND prior.native_session_id=$6 AND prior.call_id<>$7 AND prior.state='accepted' AND prior.included_event_seqs @> jsonb_build_array(event_seq))
        ORDER BY event_seq DESC LIMIT 101`,
@@ -175,7 +198,28 @@ export class TeamContextDeliveryService {
     const stepBytes=Buffer.byteLength(stepSuffix,'utf8')
     if (deliveryText && deliveryBytes+stepBytes > this.budgetBytes - 256) throw new TeamContextBudgetError()
     const coverage={included:[] as number[],omitted:[] as number[]}
+    // The UI quotes a logical Agent reply, which can span many native text events.
+    // Use only group-visible chunks available when the mentioning message was sent.
+    let quote
+    if (call.quote_seq != null) {
+      let content = String(call.quote_content ?? '')
+      const eventSeqs = new Set([Number(call.quote_seq)])
+      if (call.quote_kind === 'agent_message' && call.quote_call) {
+        const chunks = await this.pool.query(
+          `SELECT event_seq, left(content, $5::int) AS content FROM (
+             SELECT content, event_seq, sum(octet_length(content)) OVER (ORDER BY event_seq) AS bytes_through
+             FROM collaboration_events WHERE team_session_id=$1 AND call_id=$2 AND author_offer_id=$3
+               AND kind='agent_message' AND event_seq <= $4 AND content <> ''
+           ) chunks WHERE bytes_through - octet_length(content) < $5::int ORDER BY event_seq`,
+          [call.team_session_id, call.quote_call, call.quote_author, call.history_through_event_seq, this.budgetBytes + 1],
+        )
+        content = chunks.rows.map(row => row.content).join('')
+        for (const row of chunks.rows) eventSeqs.add(Number(row.event_seq))
+      }
+      quote = { seq: Number(call.quote_seq), kind: String(call.quote_kind), content, eventSeqs }
+    }
     const built = buildTeamContextStableText({
+      quote,
       goal: String(call.goal ?? ''),
       consensus: Array.isArray(call.consensus) ? call.consensus : [],
       openQuestions: Array.isArray(call.open_questions) ? call.open_questions : [],

@@ -18,21 +18,16 @@
 import { computed, nextTick, ref, useId } from 'vue'
 import AgentBadge from '../AgentBadge.vue'
 import { useLocale } from '../../composables/useLocale'
-import { teamProviderLabel } from '../../utils/teamProvider'
 import type { TeamMember, TeamSessionAgentBinding } from '../../types/team'
 
 import { moveTeamMentions, teamMentionTarget, type TeamMention } from '../../utils/teamMentions'
 type Option = {key:string; kind:'member'|'agent'|'question'|'all'; id:string; name:string; detail:string; provider?:string}
-const props=defineProps<{modelValue:TeamMention[]; text:string; bindings:TeamSessionAgentBinding[]; members:TeamMember[]; participantIds:number[]; disabled:boolean; height:number; placeholder:string}>()
+const props=defineProps<{modelValue:TeamMention[]; text:string; bindings:TeamSessionAgentBinding[]; agentLabel:(offerID:string)=>string; members:TeamMember[]; participantIds:number[]; disabled:boolean; height:number; placeholder:string}>()
 const emit=defineEmits<{'update:modelValue':[value:TeamMention[]];'update:text':[value:string];send:[]}>()
 const {t}=useLocale()
 const input=ref<HTMLTextAreaElement>(), range=ref<{start:number;end:number;query:string}|null>(null)
 const composing=ref(false), active=ref(0), listId=useId()
 const optionId=(index:number)=>listId+'-'+index
-function identity(binding:TeamSessionAgentBinding){
-  const owner=props.members.find(m=>m.user_id===binding.owner_user_id)
-  return [teamProviderLabel(binding.provider),owner?.display_label || t('workspace.member_id',{id:binding.owner_user_id}),binding.daemon_id].join(' · ')
-}
 const target = computed(() => teamMentionTarget(props.modelValue))
 const options=computed(()=>{
   const roster:Option[]=[]
@@ -45,9 +40,9 @@ const options=computed(()=>{
   const online=props.bindings.filter(b=>b.state==='active' && b.availability==='online')
   for(const b of online){
     if(target.value.mode==='discussion' || target.value.mode==='offers')
-      roster.push({kind:'agent',key:'a'+b.offer_id,id:b.offer_id,name:identity(b),detail:t('workspace.mention_execute'),provider:b.provider})
+      roster.push({kind:'agent',key:'a'+b.offer_id,id:b.offer_id,name:props.agentLabel(b.offer_id),detail:t('workspace.mention_execute'),provider:b.provider})
     if(b.read_only_question && (target.value.mode==='discussion' || (target.value.mode==='readonly_offer' && (target.value.offerIDs.length < 16 || target.value.offerIDs.includes(b.offer_id)))))
-      roster.push({kind:'question',key:'q'+b.offer_id,id:b.offer_id,name:identity(b),detail:t('workspace.mention_readonly'),provider:b.provider})
+      roster.push({kind:'question',key:'q'+b.offer_id,id:b.offer_id,name:props.agentLabel(b.offer_id),detail:t('workspace.mention_readonly'),provider:b.provider})
   }
   if(online.length && (target.value.mode==='discussion' || target.value.mode==='all')) roster.push({kind:'all',key:'all',id:'all',name:t('workspace.mention_all_agents'),detail:t('workspace.mention_execute')})
   const query=(range.value?.query??'').toLocaleLowerCase()
@@ -76,8 +71,8 @@ async function choose(option:Option){
   const mention = token + (/^\s/.test(suffix) ? '' : ' ')
   const text = el.value.slice(0, at.start) + mention + suffix
   const mentions = [...moveTeamMentions(props.modelValue, el.value, text, at.start)]
-  if (option.kind !== 'member') mentions.push({ id: option.id, kind: option.kind, token, start: at.start })
-  if (mentions.length || props.modelValue.length) emit('update:modelValue', mentions)
+  mentions.push({ id: option.id, kind: option.kind, token, start: at.start })
+  emit('update:modelValue', mentions)
   emit('update:text', text)
   range.value=null
   await nextTick()

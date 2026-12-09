@@ -1,3 +1,4 @@
+import { sessionAgentConfigFlag } from './config.js'
 import {supportsProviderContext} from './agent-offers.js'
 import { createHash } from 'node:crypto'
 import type pg from 'pg'
@@ -47,7 +48,7 @@ function configTeamAllowed(team: string): boolean {
 }
 
 export function readOnlyQuestionsEnabled(team: string): boolean {
-  return configTeamAllowed(team) && process.env.TEAM_AGENT_CONFIG_V2 === 'on' && process.env.TEAM_DISCUSSIONS_V2 === 'on'
+  return configTeamAllowed(team) && sessionAgentConfigFlag() === 'on' && process.env.TEAM_DISCUSSIONS_V2 === 'on'
 }
 
 export function supportsReadOnlyQuestion(binding: {agents: unknown; provider: string; collaboration_capabilities: unknown}): boolean {
@@ -127,7 +128,7 @@ export class TeamAgentConfigService {
   }
   async initialize(db: DB, sessionId: string, offerId: string, actor: number, config?: {mode:'default'|'custom';override?:Partial<TeamRuntimeConfig>;capability_revision?:string}) {
     const row = await this.binding(db,sessionId,offerId,actor,true)
-    if(process.env.TEAM_AGENT_CONFIG_V2!=='on' || !configTeamAllowed(row.team_id)){if(config?.mode==='custom')throw new TeamRepositoryError('team_feature_disabled','Team Agent configuration is disabled');return}
+    if(sessionAgentConfigFlag() !== 'on' || !configTeamAllowed(row.team_id)){if(config?.mode==='custom')throw new TeamRepositoryError('team_feature_disabled','Team Agent configuration is disabled');return}
     if (!supportsConfig(row)) {if(config?.mode==='custom'||Object.keys(config?.override??{}).length)throw new TeamRepositoryError('capability_not_supported','provider does not support isolated Team configuration');return}
     const cap = configCapabilities(row.agents,row.provider,row.collaboration_capabilities,row.config_policy)
     if (config?.capability_revision && config.capability_revision !== cap.revision) throw new TeamRepositoryError('revision_conflict','capability revision changed')
@@ -141,7 +142,7 @@ export class TeamAgentConfigService {
   async freeze(db:DB,sessionId:string,offerId:string,actor:number,mode?:import('./types.js').TeamRunMode) {
     let row=await this.binding(db,sessionId,offerId,actor,true)
     if (!supportsProviderContext(row.provider,row.collaboration_capabilities)) throw new TeamRepositoryError('agent_unavailable','Agent cannot accept the required Team Context')
-    if(process.env.TEAM_AGENT_CONFIG_V2!=='on' || !configTeamAllowed(row.team_id)){if(row.requested_config || mode === 'discussion' || mode === 'review')throw new TeamRepositoryError('team_feature_disabled','Team configuration is disabled');return null}
+    if(sessionAgentConfigFlag() !== 'on' || !configTeamAllowed(row.team_id)){if(row.requested_config || mode === 'discussion' || mode === 'review')throw new TeamRepositoryError('team_feature_disabled','Team configuration is disabled');return null}
     if (!row.requested_config && !supportsConfig(row)) {
       if (mode === 'discussion' || mode === 'review') throw new TeamRepositoryError('capability_not_supported','Agent cannot enforce read-only discussion')
       return null

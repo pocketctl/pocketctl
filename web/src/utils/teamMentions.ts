@@ -2,7 +2,7 @@ import type { TeamMessageTargetMode } from '../types/team'
 
 export interface TeamMention {
   id: string
-  kind: 'agent' | 'question' | 'all'
+  kind: 'member' | 'agent' | 'question' | 'all'
   token: string
   start: number
 }
@@ -27,7 +27,8 @@ export function moveTeamMentions(mentions: TeamMention[], before: string, after:
 }
 
 export function teamMentionTarget(mentions: TeamMention[]): { mode: TeamMessageTargetMode; offerIDs: string[] } {
-  const first = mentions[0]
+  const agents = mentions.filter(mention => mention.kind !== 'member')
+  const first = agents[0]
   const mode = !first ? 'discussion' : first.kind === 'question' ? 'readonly_offer' : first.kind === 'all' ? 'all' : 'offers'
-  return { mode, offerIDs: [...new Set(mentions.filter(m => m.kind !== 'all').map(m => m.id))] }
+  return { mode, offerIDs: [...new Set(agents.filter(m => m.kind !== 'all').map(m => m.id))] }
 }

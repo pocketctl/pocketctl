@@ -51,7 +51,10 @@ export function createPocketctlRouter() {
     routes: appRoutes,
   })
 
-  router.beforeEach(async (to) => {
+  router.beforeEach(async (to, from) => {
+    if (to.name === 'team-session' && from.matched.some(record => record.path === '/session/:id')) {
+      to.meta.fromPersonalSession = true
+    }
     const { accessToken, doRefreshToken, canReadOfflineTeams } = useAuth()
     if (!accessToken.value) await doRefreshToken()
     if (to.meta.requiresAuth && !accessToken.value) {

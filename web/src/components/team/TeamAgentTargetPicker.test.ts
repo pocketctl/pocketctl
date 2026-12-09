@@ -6,7 +6,7 @@ import type { TeamSessionAgentBinding, TeamMember } from '../../types/team'
 const agents:TeamSessionAgentBinding[]=[1,2,3].map(id=>({id:'b'+id,offer_id:'o'+id,owner_user_id:id,provider:'codex',daemon_id:'mac-'+id,state:'active',revision:1,native_session_id:null,availability:id===3?'offline':'online',read_only_question:id===1}))
 const members=[1,2,3].map(id=>({user_id:id,display_label:'Lin'+id,state:'active'} as TeamMember))
 function setup(){
-  return mount(TeamAgentTargetPicker,{props:{text:'',modelValue:[],bindings:agents,members,participantIds:[1,2],height:64,disabled:false,placeholder:'消息'}})
+  return mount(TeamAgentTargetPicker,{props:{text:'',modelValue:[],bindings:agents,agentLabel:id=>`Codex · Lin${id.slice(1)} · mac-${id.slice(1)}`,members,participantIds:[1,2],height:64,disabled:false,placeholder:'消息'}})
 }
 test('plain text and email stay in group chat, @ lists active participants and callable agents',async()=>{
   const w=setup(), input=w.get('textarea')
@@ -27,7 +27,9 @@ test('selecting a member at the caret preserves the suffix without invoking an a
   await input.trigger('click')
   await input.trigger('keydown',{key:'Enter'})
   expect(w.emitted('update:text')?.at(-1)).toEqual(['请@Lin2 看一下'])
-  expect(w.emitted('update:modelValue')).toBeUndefined()
+  const member = {id:'2', kind:'member' as const, token:'@Lin2', start:1}
+  expect(w.emitted('update:modelValue')?.at(-1)).toEqual([[member]])
+  expect(teamMentionTarget([member])).toEqual({mode:'discussion', offerIDs:[]})
   expect(w.emitted('send')).toBeUndefined()
 })
 test('composing Chinese never sends or selects until composition completes',async()=>{

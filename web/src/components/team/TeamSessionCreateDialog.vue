@@ -32,6 +32,7 @@
           </option>
         </select></ActionSelect></label
       >
+      <TeamReplySettings v-if="settingsReady" v-model:auto-reply="autoReply" v-model:budget="roundBudget" v-model:remember="rememberReply" creation :disabled="!!created" />
       <h3>{{ t('replica.session_members') }}</h3>
       <p>{{ t('replica.session_members_copy') }}</p>
       <label v-for="member in members" :key="member.id" class="person-choice"
@@ -66,7 +67,7 @@
             · {{ offer.host_display_name || offer.daemon_id }}</small
           ></span
         >
-        <small>{{ t(offer.managed_callable ? 'team.online' : 'replica.agent_not_callable') }}</small><button v-if="selected.includes(offer.id) && agentConfigEnabled" type="button" @click.prevent="configuring=offer">配置</button>
+        <small>{{ t(offer.managed_callable ? 'team.online' : 'replica.agent_not_callable') }}</small><button v-if="selected.includes(offer.id) && agentConfigEnabled" type="button" @click.prevent="configuring=offer">{{ t('team.runtime_settings') }}</button><small v-else-if="selected.includes(offer.id)">{{ t('team.runtime_host_default') }}</small>
       </label>
       <p v-if="!loading && !offers.some((offer) => offer.managed_callable)">
         {{ t('replica.no_callable_agents') }}
@@ -87,7 +88,7 @@
         ><button
           class="btn primary"
           type="submit" form="team-shared-session-create-form"
-          :disabled="busy || loading || !title"
+          :disabled="busy || loading || !loaded || !title"
         >
           {{ t(busy ? 'common.loading' : created ? 'replica.retry_session_setup' : 'replica.create_session') }}
         </button>
@@ -100,6 +101,7 @@ import { onMounted, ref,computed,watch } from "vue";
 import { useAuth } from '../../composables/useAuth';
 import TeamAgentConfigPanel, {type TeamConfigDraft} from './TeamAgentConfigPanel.vue';
 import { useRouter } from "vue-router";
+import TeamReplySettings from './TeamReplySettings.vue';
 import TeamOverlay from "./TeamOverlay.vue";
 import ActionSelect from "../ActionSelect.vue";
 import AgentBadge from "../AgentBadge.vue";
@@ -109,6 +111,7 @@ import {
   createTeamSession,
   getTeamContext,
   getTeamSession,
+  getTeamSessionDefaults,
   listTeamAgentOffers,
   listTeamMembers,
   listTeamTasks,
@@ -134,9 +137,11 @@ const selected = ref<string[]>([]),
   title = ref(""),
   goal = ref(""),
   busy = ref(false),
+  loaded = ref(false),
   loading = ref(true),
   error = ref(""),
   created = ref<TeamSession | null>(null);
+const settingsReady = ref(false), autoReply = ref(false), roundBudget = ref(3), rememberReply = ref(true);
 const requiredMembers=computed(()=>new Set([user.value?.id??0,...offers.value.filter(o=>selected.value.includes(o.id)).map(o=>o.owner_user_id)]));
 watch(requiredMembers,ids=>{selectedMembers.value=[...new Set([...selectedMembers.value,...ids])].filter(id=>id>0)});
 let retrying = false;
@@ -146,7 +151,14 @@ onMounted(async () => {
       listTeamAgentOffers(props.teamId),
       listTeamMembers(props.teamId),
       listTeamTasks(props.teamId),
+      getTeamSessionDefaults(props.teamId),
     ]);
+    if (result[3]) {
+      autoReply.value = result[3].auto_reply;
+      roundBudget.value = result[3].round_budget;
+      settingsReady.value = true;
+    }
+    loaded.value = true;
     offers.value = result[0].filter((offer) => offer.state === "active");
     members.value = result[1];
     tasks.value = result[2].filter(
@@ -159,13 +171,14 @@ onMounted(async () => {
   }
 });
 async function create() {
-  if (busy.value || !title.value)
+  if (busy.value || !loaded.value || !title.value)
     return;
   busy.value = true;
   error.value = "";
   try {
     if (!created.value)
       created.value = await createTeamSession(props.teamId, {
+        ...(settingsReady.value ? {settings:{auto_reply:autoReply.value, round_budget:roundBudget.value, remember_reply:rememberReply.value}} : {}),
         title: title.value,
         offerIDs: selected.value,
         participantUserIDs:selectedMembers.value,agentConfigs:Object.fromEntries(Object.entries(agentConfigs.value).filter(([id])=>selected.value.includes(id))),requestID:creationRequestID,

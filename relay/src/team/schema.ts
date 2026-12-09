@@ -239,7 +239,7 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       kind VARCHAR(24) NOT NULL CHECK (kind IN ('member_message', 'agent_message', 'status', 'context', 'run', 'system')),
       author_user_id INT REFERENCES users(id) ON DELETE SET NULL,
       author_offer_id TEXT REFERENCES team_agent_offers(offer_id) ON DELETE SET NULL,
-      target_mode VARCHAR(16) CONSTRAINT collaboration_events_target_mode_v2 CHECK (target_mode IN ('offers', 'all', 'discussion', 'readonly_offer')),
+      target_mode VARCHAR(16) CONSTRAINT collaboration_events_target_mode_v3 CHECK (target_mode IN ('offers', 'all', 'discussion', 'readonly_offer', 'session_default')),
       target_offer_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
       reference_event_id TEXT REFERENCES collaboration_events(event_id) ON DELETE SET NULL,
       reference_event_seq BIGINT,
@@ -418,6 +418,14 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       ADD COLUMN IF NOT EXISTS applied_call_event_seq BIGINT NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS config_capability_revision TEXT,
       ADD COLUMN IF NOT EXISTS config_status VARCHAR(16) NOT NULL DEFAULT 'unresolved' CHECK (config_status IN ('unresolved','pending','applied','rejected'));
+    ALTER TABLE collaboration_sessions
+      ADD COLUMN IF NOT EXISTS round_budget INT NOT NULL DEFAULT 3 CHECK (round_budget BETWEEN 1 AND 1000),
+      ADD COLUMN IF NOT EXISTS rounds_used INT NOT NULL DEFAULT 0 CHECK (rounds_used >= 0),
+      ADD COLUMN IF NOT EXISTS auto_reply BOOLEAN NOT NULL DEFAULT false;
+    CREATE TABLE IF NOT EXISTS collaboration_session_preferences (
+      user_id INT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      auto_reply BOOLEAN NOT NULL
+    );
     ALTER TABLE collaboration_sessions ADD COLUMN IF NOT EXISTS retained_after_seq BIGINT NOT NULL DEFAULT 0 CHECK (retained_after_seq >= 0);
     ALTER TABLE collaboration_calls
       ADD COLUMN IF NOT EXISTS task_id TEXT REFERENCES team_tasks(task_id) ON DELETE RESTRICT,
@@ -502,10 +510,11 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
   // Existing installations have the original inline CHECK. Replace it once.
   await db.query(`DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='collaboration_events'::regclass
-      AND conname='collaboration_events_target_mode_v2') THEN
+      AND conname='collaboration_events_target_mode_v3') THEN
+      ALTER TABLE collaboration_events DROP CONSTRAINT IF EXISTS collaboration_events_target_mode_v2;
       ALTER TABLE collaboration_events DROP CONSTRAINT IF EXISTS collaboration_events_target_mode_check;
-      ALTER TABLE collaboration_events ADD CONSTRAINT collaboration_events_target_mode_v2
-        CHECK (target_mode IN ('offers', 'all', 'discussion', 'readonly_offer'));
+      ALTER TABLE collaboration_events ADD CONSTRAINT collaboration_events_target_mode_v3
+        CHECK (target_mode IN ('offers', 'all', 'discussion', 'readonly_offer', 'session_default'));
     END IF;
   END $$`)
 

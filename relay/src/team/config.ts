@@ -60,6 +60,11 @@ export function teamPrivateInteractionsFlag(env: Record<string, string | undefin
   return undefined
 }
 
+export function sessionAgentConfigFlag(env: Record<string, string | undefined> = process.env): TeamFeatureFlag {
+  if (env.TEAM_AGENT_CONFIG_V2 !== undefined) return strictFlag(env, 'TEAM_AGENT_CONFIG_V2')
+  return strictFlag(env, 'TEAM_COLLABORATION')
+}
+
 export function resolveTeamCollaborationConfig(
   env: Record<string, string | undefined> = process.env,
 ): TeamCollaborationConfig {
@@ -74,7 +79,7 @@ export function resolveTeamCollaborationConfig(
     ...(env.TEAM_TASK_STEP_DELIVERY_V1 !== undefined ? { stepDelivery: strictFlag(env, 'TEAM_TASK_STEP_DELIVERY_V1') } : {}),
     ...(env.TEAM_TASK_PLAN_DRAFT_V1 !== undefined ? { planDraft: strictFlag(env, 'TEAM_TASK_PLAN_DRAFT_V1') } : {}),
     ...(env.TEAM_TASK_DELIVERY_V1 !== undefined ? {delivery: strictFlag(env, 'TEAM_TASK_DELIVERY_V1'), deliveryTeams: (env.TEAM_TASK_DELIVERY_TEAMS ?? '').split(',').map(s => s.trim()).filter(Boolean)} : {}),
-    ...(env.TEAM_AGENT_CONFIG_V2!==undefined ? {agentConfig:strictFlag(env,'TEAM_AGENT_CONFIG_V2')} : {}),
+    ...(env.TEAM_AGENT_CONFIG_V2 !== undefined || env.TEAM_COLLABORATION === 'on' ? {agentConfig: sessionAgentConfigFlag(env)} : {}),
     ...(env.TEAM_DISCUSSIONS_V2!==undefined ? {discussionsV2:strictFlag(env,'TEAM_DISCUSSIONS_V2')} : {}),
     ...(privateInteractions ? {privateInteractions} : {}),
     collaboration: strictFlag(env, 'TEAM_COLLABORATION'),

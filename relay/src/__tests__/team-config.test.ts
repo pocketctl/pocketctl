@@ -53,6 +53,12 @@ describe('Team collaboration configuration', () => {
     expect(enabled({...env, ATTENTION_INBOX_V1:'observe'})).toBeFalsy()
     expect(enabled({...env, TEAM_COLLABORATION:'off'})).toBeFalsy()
   })
+
+  test('an explicit opt-out overrides the shared session configuration default', () => {
+    const config = resolveTeamCollaborationConfig({TEAM_COLLABORATION:'on', TEAM_AGENT_CONFIG_V2:'off'})
+    expect(teamCapabilitySnapshot(config, {memoryExtensionAvailable:false}).agent_config_v2).toBe(false)
+  })
+
   test('is fully disabled by default', () => {
     const config = resolveTeamCollaborationConfig({})
     expect(config).toEqual({ collaboration: 'off', autorun: 'off', memoryBridge: 'off' })
@@ -135,6 +141,7 @@ describe('GET /api/team/capabilities', () => {
     })
     expect(response.statusCode).toBe(200)
     expect(response.json()).toEqual({
+      agent_config_v2: true,
       schema_version: 1,
       contract_version: 'team-collaboration.v1',
       collaboration: true,

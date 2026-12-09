@@ -8,12 +8,15 @@ import View from '../TeamSessionDetail.vue'
 import { useAuth } from '../../composables/useAuth'
 import { TeamApiError } from '../../services/teamClient'
 
+import { setScopedReadingPosition } from '../../composables/useScopedSessionState'
+
 // Compile the view during module collection, outside the first test's timeout.
 // Always unmount, including when an assertion fails or a test times out.
 enableAutoUnmount(afterEach)
 
 const sendMessage = vi.hoisted(() => vi.fn())
 const extraEvents: any[] = []
+const sessionLoading = ref(false)
 const calls = ref<any[]>([])
 const teamCapabilities = ref({ writes_enabled: true, private_interactions_v2: true })
 const teamSession = {
@@ -39,7 +42,7 @@ vi.mock('../../composables/useTeamSession', () => ({ useTeamSession: () => {
   const session = ref<any>({ ...teamSession, agent_bindings: teamSession.agent_bindings.map(item => ({ ...item })) })
   return {
     pendingMessages:ref([]),retryMessage:vi.fn(),reconcileMessage:vi.fn(),markRead:vi.fn(async()=>{}),
-    session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), loading: ref(false), sending: ref(false), error: ref(''),
+    session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), loading: sessionLoading, sending: ref(false), error: ref(''),
     readOnlyReason: computed(() => ''), canSend: computed(() => true), sendMessage,
   }
 } }))
@@ -51,14 +54,14 @@ vi.mock('../../services/teamDeliveryClient', async original => ({
   getSessionDeliveryCards: vi.fn(async () => ({team_id:'ctm_1',team_session_id:'css_1',items:[],next_cursor:null})),
 }))
 
-async function render(attachTo?: HTMLElement) {
+async function render(attachTo?: HTMLElement, query = '') {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/team/:teamId/session/:id', name: 'team-session', component: View },
     { path: '/team/:teamId/sessions', name: 'team-sessions', component: { template: '<div />' } },
     { path: '/sessions', component: { template: '<div />' } },
     { path: '/session/:id', component: { template: '<div />' } },
   ] })
-  await router.push('/team/ctm_1/session/css_1'); await router.isReady()
+  await router.push('/team/ctm_1/session/css_1' + query); await router.isReady()
   const wrapper = mount({ template: '<RouterView />' }, { attachTo, global: { plugins: [router] } })
   await flushPromises()
   return { wrapper, router }
@@ -66,7 +69,7 @@ async function render(attachTo?: HTMLElement) {
 
 beforeEach(() => {
   useLocale().setLocale('zh')
-  extraEvents.length = 0; calls.value = []
+  extraEvents.length = 0; calls.value = []; sessionLoading.value = false
   useAuth().accessToken.value = 'token'
   useWebSocket().connected.value = false
   teamCapabilities.value.private_interactions_v2 = true
@@ -74,7 +77,7 @@ beforeEach(() => {
   vi.clearAllMocks(); sendMessage.mockResolvedValue(true)
   api.listTeams.mockResolvedValue([{ id: 'ctm_1', name: 'Alpha' }])
   api.listTeamMembers.mockResolvedValue([{ id: 'm1', team_id: 'ctm_1', user_id: 7, display_label: 'Me', state: 'active', revision: 1, joined_at: '', ended_at: null }])
-  api.listTeamAgentOffers.mockResolvedValue(teamSession.agent_bindings.map(binding => ({ id: binding.offer_id, provider: binding.provider, daemon_id: binding.daemon_id, managed_callable: true })))
+  api.listTeamAgentOffers.mockResolvedValue(teamSession.agent_bindings.map(binding => ({ id: binding.offer_id, provider: binding.provider, owner_user_id: binding.owner_user_id, host_display_name: binding.offer_id === 'offer-1' ? 'Build Mac' : 'mini.local', managed_callable: true })))
   api.listTeamSessions.mockResolvedValue([teamSession])
 })
 afterEach(() => { document.body.innerHTML = ''; vi.useRealTimers() })
@@ -112,7 +115,7 @@ describe('team session detail', () => {
     )
     const { wrapper } = await render()
     for (const id of ['reply-stream', 'reply-later-chunk']) {
-      expect(wrapper.find(`#team-event-${id} .reference`).text()).toBe('Codex · Reviewed completely')
+      expect(wrapper.find(`#team-event-${id} .reference`).text()).toBe('Codex · Me · Build Mac · Reviewed completely')
     }
     wrapper.unmount()
   })
@@ -320,6 +323,27 @@ describe('team session detail', () => {
     expect(router.currentRoute.value.path).toBe('/session/older-native')
     expect(router.currentRoute.value.query).toEqual({team:'ctm_1',return_team_session:'css_1'})
   })
+  test.each([['', 240], ['?from_native=1', 3200]] as const)('restores the reading position or opens the newest message after loading %s', async (query, expected) => {
+    sessionLoading.value = true
+    const { wrapper } = await render(undefined, query)
+    const stream = wrapper.get('.messages').element as HTMLElement
+    Object.defineProperty(stream, 'scrollHeight', { value: 3200 })
+    setScopedReadingPosition({ type: 'team', teamId: 'ctm_1' }, 'css_1', 240)
+    sessionLoading.value = false
+    await flushPromises()
+    expect(stream.scrollTop).toBe(expected)
+  })
+  test('shows attributed Agent activities in the order reported', async () => {
+    for (const [i, content] of ['thinking', 'reading_files', 'thinking'].entries()) {
+      extraEvents.push({ ...events[1], id: 'activity-' + i, event_seq: i + 3, kind: 'status', content })
+    }
+    const { wrapper } = await render()
+    const rows = wrapper.findAll('.status .system-event > span:first-of-type').map(row => row.text())
+    expect(rows).toHaveLength(3)
+    expect(rows[0]).toMatch(/Codex.*正在思考/)
+    expect(rows[1]).toMatch(/Codex.*正在读取文件/)
+    expect(rows[2]).toBe(rows[0])
+  })
   test('renders historical references with the original author and text, including unavailable history', async () => {
     extraEvents.push(
       { ...events[0], id: 'reply', event_seq: 3, content: 'Reply body', reference: { event_id: 'e1', event_seq: 1 } },
@@ -392,10 +416,44 @@ describe('team session detail', () => {
     expect(wrapper.get('.session-id-box button').attributes('title')).toBe('已复制')
     writeText.mockRestore()
   })
+  test('omits the owner only for the creator viewing a group of their own agents', async () => {
+    extraEvents.push({ ...events[1], id: 'other-reply', event_seq: 3, author_offer_id: 'offer-2' })
+    const { wrapper } = await render()
+    const browser = wrapper.findComponent({ name: 'TeamSessionBrowser' })
+    const update = async (creator: number, bindings: object[]) => {
+      browser.vm.$emit('updated', { ...teamSession, creator_user_id: creator, agent_bindings: bindings })
+      await flushPromises()
+    }
+    const [mine, other] = teamSession.agent_bindings
+    const author = () => wrapper.get('#team-event-e2 .event-meta > span').text()
+    await update(7, [mine, { ...other, state: 'revoked' }])
+    expect(author()).toBe('Codex · Build Mac')
+    expect(wrapper.get('.agent-chip').text()).toBe('Codex · Build Mac')
+    const input = wrapper.get<HTMLTextAreaElement>('textarea')
+    await input.setValue('@Build')
+    await wrapper.get('[data-kind=agent]').trigger('click')
+    expect(input.element.value).toBe('@Codex · Build Mac ')
+    const otherAuthor = () => wrapper.get('#team-event-other-reply .event-meta > span').text()
+    expect(otherAuthor()).toBe('Claude Code · 成员 8 · mini.local')
+    await update(8, [other])
+    expect(otherAuthor()).toBe('Claude Code · 成员 8 · mini.local')
+    await update(7, [mine, { ...other, availability: 'offline' }])
+    expect(author()).toBe('Codex · Me · Build Mac')
+    await update(7, [])
+    expect(author()).toBe('Codex · Me · Build Mac')
+  })
+
   test('sends a targeted reply through the shared-session event path', async () => {
     const { wrapper } = await render()
-    await wrapper.get('[data-testid="team-session-composer"]').setValue('@d1')
+    const composer = wrapper.get<HTMLTextAreaElement>('[data-testid="team-session-composer"]')
+    await composer.setValue('@')
+    expect(wrapper.get('#team-event-e2 .event-meta > span').text()).toBe('Codex · Me · Build Mac')
+    expect(wrapper.findAll('[data-kind=agent]').map(row => row.text())).toEqual([
+      expect.stringContaining('Codex · Me · Build Mac'), expect.stringContaining('mini.local'),
+    ])
+    await composer.setValue('@Build')
     await wrapper.get('[role="option"]').trigger('click')
+    expect(composer.element.value).toBe('@Codex · Me · Build Mac ')
     await wrapper.get('.event-actions button[aria-label="消息操作"]').trigger('click')
     const quote=Array.from(document.querySelectorAll<HTMLButtonElement>('.post-options button')).find(button=>button.textContent?.trim()==='引用')
     expect(quote).toBeDefined()

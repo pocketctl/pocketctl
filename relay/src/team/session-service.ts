@@ -18,7 +18,15 @@ import type { TeamEvent, TeamMessageTargetMode, TeamProvider, TeamSessionState }
 import type { TeamMemorySourceProjectorLike } from './memory-source-projector.js'
 import type { TeamMemoryContextBridge } from './memory-context-bridge.js'
 
+interface SessionSettings {
+  roundBudget?: number
+  autoReply?: boolean
+}
+
 export interface TeamSessionView {
+  round_budget: number
+  rounds_used: number
+  auto_reply: boolean
   current_user_role?: import('./types.js').TeamRole
   id: string
   team_id: string
@@ -229,8 +237,17 @@ export class TeamSessionService {
     return this.view(this.pool, await this.sessionFor(this.pool, sessionId, actorUserId), actorUserId)
   }
 
-  async createSession(input: { teamId: string; actorUserId: number; title: string; taskId: string | null; offerIds: string[]; participantUserIds?: number[]; agentConfigs?: Record<string,{mode:'default'|'custom';override?:Partial<TeamRuntimeConfig>;capability_revision?:string}>; requestId: string }): Promise<TeamSessionView> {
+  async sessionDefaults(teamId: string, actorUserId: number) {
+    await this.requireMember(this.pool, teamId, actorUserId)
+    const result = await this.pool.query('SELECT auto_reply FROM collaboration_session_preferences WHERE user_id=$1', [actorUserId])
+    return { auto_reply: result.rows[0]?.auto_reply ?? false, round_budget: 3 }
+  }
+
+  async createSession(input: SessionSettings & { rememberReply?: boolean; teamId: string; actorUserId: number; title: string; taskId: string | null; offerIds: string[]; participantUserIds?: number[]; agentConfigs?: Record<string,{mode:'default'|'custom';override?:Partial<TeamRuntimeConfig>;capability_revision?:string}>; requestId: string }): Promise<TeamSessionView> {
     return this.idempotent(input.actorUserId, `team.session.create:${input.teamId}`, input.requestId, {
+      ...(input.rememberReply ? {remember_reply: true} : {}),
+      ...(input.roundBudget === undefined ? {} : {round_budget: input.roundBudget}),
+      ...(input.autoReply === undefined ? {} : {auto_reply: input.autoReply}),
       ...(input.agentConfigs ? {agent_configs: Object.fromEntries(Object.entries(input.agentConfigs).sort())} : {}),
       title: input.title, task_id: input.taskId, offer_ids: [...new Set(input.offerIds)].sort(),
       ...((input.participantUserIds?.length ?? 0) ? { participant_user_ids: [...new Set(input.participantUserIds)].sort((a,b) => a-b) } : {}),
@@ -253,11 +270,16 @@ export class TeamSessionService {
         await requireTeamAccess(client, userId, true)
         await this.requireActiveMembership(client, input.teamId, userId, true)
       }
+      if (input.rememberReply && input.autoReply !== undefined) {
+        await client.query(`INSERT INTO collaboration_session_preferences(user_id,auto_reply) VALUES ($1,$2)
+          ON CONFLICT (user_id) DO UPDATE SET auto_reply=EXCLUDED.auto_reply`, [input.actorUserId, input.autoReply])
+      }
       const sessionId = `css_${randomUUID()}`
       const inserted = await client.query(
-        `INSERT INTO collaboration_sessions (team_session_id, team_id, creator_user_id, task_id, title)
-         VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-        [sessionId, input.teamId, input.actorUserId, input.taskId, input.title],
+        `INSERT INTO collaboration_sessions (team_session_id, team_id, creator_user_id, task_id, title, round_budget, auto_reply)
+         VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7,
+           (SELECT auto_reply FROM collaboration_session_preferences WHERE user_id=$3), false)) RETURNING *`,
+        [sessionId, input.teamId, input.actorUserId, input.taskId, input.title, input.roundBudget ?? 3, input.autoReply ?? null],
       )
       const participantIds = new Set<number>([input.actorUserId, ...(input.participantUserIds ?? []), ...offers.map(offer => Number(offer.owner_user_id))])
       for (const userId of participantIds) {
@@ -282,11 +304,15 @@ export class TeamSessionService {
     })
   }
 
-  async updateSession(input: { sessionId: string; actorUserId: number; title?: string; state?: TeamSessionState; expectedRevision: number; requestId: string }): Promise<TeamSessionView> {
+  async updateSession(input: SessionSettings & { sessionId: string; actorUserId: number; title?: string; state?: TeamSessionState; expectedRevision: number; requestId: string }): Promise<TeamSessionView> {
     return this.idempotent(input.actorUserId, `team.session.update:${input.sessionId}`, input.requestId, input, async client => {
       const session = await this.sessionFor(client as unknown as pg.Pool, input.sessionId, input.actorUserId, true)
       if (Number(session.creator_user_id) !== input.actorUserId) throw new TeamRepositoryError('creator_required', 'shared session creator authority required')
       this.expectRevision(session, input.expectedRevision)
+      if (input.roundBudget !== undefined || input.autoReply !== undefined) {
+        if (!['active', 'paused'].includes(session.state)) throw new TeamRepositoryError('invalid_state', '已结束的会话无法更改设置')
+        if (input.roundBudget !== undefined && input.roundBudget < session.rounds_used) throw new TeamRepositoryError('invalid_request', '轮次预算不能低于已使用轮次')
+      }
       const nextState = input.state ?? session.state
       const allowed = session.state === nextState
         || (session.state === 'active' && ['paused', 'ended', 'archived'].includes(nextState))
@@ -294,9 +320,10 @@ export class TeamSessionService {
         || (session.state === 'ended' && nextState === 'archived')
       if (!allowed) throw new TeamRepositoryError('invalid_state', `cannot transition shared session from ${session.state} to ${nextState}`)
       const updated = await client.query(
-        `UPDATE collaboration_sessions SET title = COALESCE($2, title), state = $3,
+        `UPDATE collaboration_sessions SET title = COALESCE($2, title), state = $3, round_budget=COALESCE($4,round_budget),
+           auto_reply=COALESCE($5,auto_reply),
            revision = revision + 1, updated_at = NOW() WHERE team_session_id = $1 RETURNING *`,
-        [input.sessionId, input.title ?? null, nextState],
+        [input.sessionId, input.title ?? null, nextState, input.roundBudget ?? null, input.autoReply ?? null],
       )
       return this.view(client as unknown as pg.Pool, updated.rows[0], input.actorUserId)
     })
@@ -486,13 +513,20 @@ export class TeamSessionService {
         [input.sessionId],
       )
       const callable = bindingRows.rows.filter(row => this.callable(row, session.team_id))
-      if (input.targetMode !== 'discussion' && callable.length === 0) throw new TeamRepositoryError('no_callable_agent', 'no callable Agent is available')
+      if (!['discussion', 'session_default'].includes(input.targetMode) && callable.length === 0) throw new TeamRepositoryError('no_callable_agent', 'no callable Agent is available')
       let targets: string[] = []
       if (input.targetMode === 'all') targets = callable.map(row => row.offer_id)
       if (input.targetMode === 'offers' || input.targetMode === 'readonly_offer') {
         const allowed = new Set(callable.map(row => row.offer_id))
         targets = [...new Set(input.targetOfferIds)]
         if (targets.length === 0 || targets.some(offerId => !allowed.has(offerId))) throw new TeamRepositoryError('agent_unavailable', 'selected Agent is not callable')
+      }
+      if (input.targetMode === 'session_default' && session.rounds_used < session.round_budget && session.auto_reply) {
+        targets = callable.map(row => row.offer_id)
+      }
+      if (targets.length) {
+        if (session.rounds_used >= session.round_budget) throw new TeamRepositoryError('budget_exhausted', '群聊轮次预算已用完，请先提高预算')
+        await client.query('UPDATE collaboration_sessions SET rounds_used=rounds_used+1 WHERE team_session_id=$1', [input.sessionId])
       }
       const appended = await this.events.appendMemberEvent(client, {
         teamSessionId: input.sessionId,
@@ -715,6 +749,9 @@ export class TeamSessionService {
       title: row.title,
       state: row.state,
       revision: Number(row.revision),
+      rounds_used: Number(row.rounds_used),
+      round_budget: Number(row.round_budget),
+      auto_reply: row.auto_reply,
       latest_event_seq: Number(row.latest_event_seq),
       current_context_version: Number(row.current_context_version),
       group_assignments: this.deliveryEnabledForTeam(row.team_id),

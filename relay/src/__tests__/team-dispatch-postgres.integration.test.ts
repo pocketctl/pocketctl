@@ -174,7 +174,7 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     })
     const sessions = new TeamSessionService(pool)
     const shared = await sessions.createSession({
-      teamId: created.team.id, actorUserId: ownerUserId, title: 'Dispatch session', taskId: null,
+      teamId: created.team.id, actorUserId: ownerUserId, title: 'Dispatch session', taskId: null, roundBudget: 8,
       offerIds: [offer.id], requestId: 'dispatch-session',
     })
     const contexts = new TeamContextService(pool)
@@ -309,12 +309,24 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
       type: 'agent_text', session_id: 'native-team-session', seq: 10, text: 'Shared answer',
     })
     expect(projected?.event).toMatchObject({ kind: 'agent_message', content: 'Shared answer', author_offer_id: offer.id })
-    expect(await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
+    const activity = await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'tool_call', session_id: 'native-team-session', seq: 11, text: 'private tool input',
+    })
+    expect(activity?.event).toMatchObject({ kind: 'status', content: 'using_tool', author_offer_id: offer.id })
+    expect(JSON.stringify(activity)).not.toContain('private tool input')
+    expect(await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
+      type: 'tool_call', session_id: 'native-team-session', seq: 110, tool: 'another private tool',
     })).toBeNull()
+    expect((await pool.query('SELECT state, outcome FROM collaboration_calls WHERE call_id=$1', [first!.callId])).rows[0])
+      .toMatchObject({ state: 'accepted', outcome: null })
     expect(await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'agent_text', session_id: 'native-team-session', seq: 10, text: 'Shared answer',
     })).toBeNull()
+    const read = await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
+      type: 'tool_call', session_id: 'native-team-session', seq: 111, tool: 'Read', input: { file_path: '/secret' },
+    })
+    expect(read?.event.content).toBe('reading_files')
+    expect(JSON.stringify(read)).not.toContain('/secret')
     const waiting = await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'interactive_prompt', session_id: 'native-team-session', seq: 13, input: { prompt: 'private folder /secret' },
     })

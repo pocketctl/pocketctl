@@ -3,11 +3,12 @@ import {beforeEach,describe,expect,test,vi} from 'vitest'
 import {createMemoryHistory,createRouter} from 'vue-router'
 import TeamSessionCreateDialog from './TeamSessionCreateDialog.vue'
 vi.mock('../../composables/useLocale',async()=>{const table=(await import('../../i18n/zh.json')).default as Record<string,string>;return {useLocale:()=>({t:(key:string)=>table[key]||key})}})
-const api=vi.hoisted(()=>({createTeamContext:vi.fn(),createTeamSession:vi.fn(),getTeamContext:vi.fn(),getTeamSession:vi.fn(),listTeamAgentOffers:vi.fn(),listTeamMembers:vi.fn(),listTeamTasks:vi.fn(),setTeamSessionParticipant:vi.fn()}))
+const api=vi.hoisted(()=>({getTeamSessionDefaults:vi.fn(),createTeamContext:vi.fn(),createTeamSession:vi.fn(),getTeamContext:vi.fn(),getTeamSession:vi.fn(),listTeamAgentOffers:vi.fn(),listTeamMembers:vi.fn(),listTeamTasks:vi.fn(),setTeamSessionParticipant:vi.fn()}))
 vi.mock('../../services/teamClient',()=>api)
 const session={id:'created-session',team_id:'team',title:'New session',revision:1,participants:[{user_id:7,state:'active'}],agent_bindings:[]}
 beforeEach(()=>{
  vi.clearAllMocks()
+ api.getTeamSessionDefaults.mockResolvedValue({round_budget:3,auto_reply:true})
  api.listTeamAgentOffers.mockResolvedValue([{id:'online',owner_user_id:7,daemon_id:'mine',provider:'codex',state:'active',managed_callable:true},{id:'offline',owner_user_id:8,daemon_id:'offline',provider:'claude-code',state:'active',managed_callable:false}])
  api.listTeamMembers.mockResolvedValue([{id:'member-7',user_id:7,display_label:'Lin'},{id:'member-8',user_id:8,display_label:'Zoe'}])
  api.listTeamTasks.mockResolvedValue([{id:'open',title:'Open task',state:'open'},{id:'archived',title:'Archived task',state:'archived'}])
@@ -38,13 +39,14 @@ describe('Team shared-session creation',()=>{
  test('retains actual members, callable Agent gates and linked task selection',async()=>{
   const {wrapper,router}=await render()
   try{
-   expect(wrapper.findAll('select option').map(option=>option.attributes('value'))).toEqual(['','open'])
+   expect(wrapper.findAll('.team-form-field select option').map(option=>option.attributes('value'))).toEqual(['','open'])
    expect(wrapper.findAll('.offer-choice input')[1].attributes('disabled')).toBeDefined()
    await wrapper.get('[data-testid="team-session-title"]').setValue('New session');await wrapper.get('[data-testid="team-session-goal"]').setValue('Discuss scope')
    await wrapper.get('select').setValue('open');await wrapper.findAll('.offer-choice input')[0].setValue(true);await wrapper.findAll('.person-choice input')[1].setValue(true)
    expect(wrapper.get('button[form="team-shared-session-create-form"]').attributes('type')).toBe('submit')
    await wrapper.get('form').trigger('submit');await flushPromises()
    expect(api.createTeamSession).toHaveBeenCalledWith('team',expect.objectContaining({title:'New session',offerIDs:['online'],taskID:'open',participantUserIDs:expect.arrayContaining([8])}))
+   expect(api.createTeamSession).toHaveBeenCalledWith('team',expect.objectContaining({settings:{auto_reply:true,round_budget:3,remember_reply:true}}))
    expect(api.setTeamSessionParticipant).not.toHaveBeenCalled()
    expect(api.createTeamContext).toHaveBeenCalledWith('created-session',expect.objectContaining({goal:'Discuss scope',expectedRevision:0}))
    expect(router.currentRoute.value.name).toBe('team-session')

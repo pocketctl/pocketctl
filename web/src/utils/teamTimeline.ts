@@ -1,5 +1,14 @@
 import type { TeamCallSummary, TeamEvent } from '../types/team'
 
+export const teamActivityLabels = new Map<string, string>([
+  ['thinking', 'workspace.agent_thinking'],
+  ['using_tool', 'workspace.agent_using_tool'],
+  ['reading_files', 'workspace.agent_reading_files'],
+  ['editing_files', 'workspace.agent_editing_files'],
+  ['searching', 'workspace.agent_searching'],
+  ['running_command', 'workspace.agent_running_command'],
+])
+
 interface TimelineEvent extends TeamEvent {
   shownAt: string
   occurrences: number
@@ -19,7 +28,8 @@ export function teamTimeline(events: readonly TeamEvent[], calls: readonly TeamC
       const promptId = event.prompt_event_id ?? promptByCall.get(event.call_id)
       if (promptId) latestReplyByPrompt.set(promptId, event.created_at)
     }
-    const groupable = event.call_id && (event.kind === 'agent_message' || event.kind === 'status')
+    const activity = event.kind === 'status' && teamActivityLabels.has(event.content)
+    const groupable = event.call_id && !activity && (event.kind === 'agent_message' || event.kind === 'status')
     const key = groupable ? JSON.stringify([event.team_session_id, event.call_id, event.author_offer_id,
       event.kind, event.kind === 'status' ? event.content : null]) : null
     let row = key ? grouped.get(key) : undefined
