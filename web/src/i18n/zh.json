@@ -14,6 +14,8 @@
   "team.reply_save": "保存群聊设置",
   "team.reply_auto_hint": "未点名时，由全部可调用的在线 Agent 回复。",
   "team.runtime_settings": "模型、思考强度与权限",
+  "team.runtime_preview_unavailable": "模型配置暂不可用",
+  "team.effort_by_model": "由模型决定",
   "team.runtime_host_default": "沿用主机默认配置（当前 Relay 未开放会话配置）",
   "update.progress": "查看进度",
   "update.task": "任务 ID",

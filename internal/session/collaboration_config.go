@@ -26,21 +26,31 @@ func (sm *SessionManager) TeamConfigCapabilities(ctx context.Context, agent stri
 	var models []protocol.ModelOption
 	switch agent {
 	case adapter.AgentClaude:
-		models = ListAvailableModels()
-		c.DefaultConfig.Model = resolveCleanModel()
+		settings := readClaudeModelSettings()
+		model := settings.Model
+		if model == "" {
+			model = settings.Env["ANTHROPIC_MODEL"]
+		}
+		c.DefaultConfig.Model = settings.modelID(model)
 		c.DefaultConfig.PermissionProfile = "manual"
 		c.PermissionProfiles = []string{"manual", "acceptEdits", "plan"}
-		for _, m := range models {
-			id := resolveModelAlias(m.Alias)
-			duplicate := false
-			for _, existing := range c.Models {
-				if existing.ID == id {
-					duplicate = true
-				}
+		seen := make(map[string]bool)
+		mappedSlots := 0
+		for _, alias := range claudeModelSlots {
+			id := settings.modelID(alias)
+			if id == "" {
+				continue
 			}
-			if id != "" && !duplicate {
+			mappedSlots++
+			if !seen[id] {
+				seen[id] = true
 				c.Models = append(c.Models, protocol.TeamConfigModel{ID: id, ReasoningEfforts: []string{}})
 			}
+		}
+		// Claude can choose any unmapped built-in alias. Infer a default only
+		// when all three slots resolve to the same executable model ID.
+		if model == "" && mappedSlots == len(claudeModelSlots) && len(c.Models) == 1 {
+			c.DefaultConfig.Model = c.Models[0].ID
 		}
 	case adapter.AgentCodex:
 		profile, err := sm.CodexRuntimeProvider().profileForHomeID("")

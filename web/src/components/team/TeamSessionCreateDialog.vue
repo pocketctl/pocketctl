@@ -58,7 +58,9 @@
           :disabled="!offer.managed_callable || !!created"
         />
         <span
-          ><AgentBadge :agent="offer.provider" size="md" />
+          ><span class="offer-agent"><AgentBadge :agent="offer.provider" size="md" />
+            <small v-if="selected.includes(offer.id) && agentConfigEnabled">{{ runtimeSummary(offer.id) }}</small>
+          </span>
           <small
             >{{
               members.find((member) => member.user_id === offer.owner_user_id)
@@ -94,10 +96,11 @@
         </button>
       </template>
   </TeamOverlay>
-  <TeamAgentConfigPanel v-if="configuring" :team-i-d="teamId" :offer="configuring" :current-user-i-d="user?.id??0" :initial="agentConfigs[configuring.id]" @saved="agentConfigs[configuring!.id]=$event" @close="configuring=null" />
+  <TeamAgentConfigPanel v-if="configuring" :team-i-d="teamId" :offer="configuring" :current-user-i-d="user?.id??0" :initial="agentConfigs[configuring.id]" @saved="saveDraft" @close="configuring=null" />
 </template>
 <script setup lang="ts">
 import { onMounted, ref,computed,watch } from "vue";
+import { teamEffortLabel } from '../../utils/teamLabels';
 import { useAuth } from '../../composables/useAuth';
 import TeamAgentConfigPanel, {type TeamConfigDraft} from './TeamAgentConfigPanel.vue';
 import { useRouter } from "vue-router";
@@ -109,6 +112,7 @@ import {useLocale} from "../../composables/useLocale";
 import {
   createTeamContext,
   createTeamSession,
+  getTeamAgentCapabilities,
   getTeamContext,
   getTeamSession,
   getTeamSessionDefaults,
@@ -117,6 +121,7 @@ import {
   listTeamTasks,
 } from "../../services/teamClient";
 import type {
+  TeamRuntimeConfig,
   TeamAgentOffer,
   TeamMember,
   TeamSession,
@@ -144,6 +149,36 @@ const selected = ref<string[]>([]),
 const settingsReady = ref(false), autoReply = ref(false), roundBudget = ref(3), rememberReply = ref(true);
 const requiredMembers=computed(()=>new Set([user.value?.id??0,...offers.value.filter(o=>selected.value.includes(o.id)).map(o=>o.owner_user_id)]));
 watch(requiredMembers,ids=>{selectedMembers.value=[...new Set([...selectedMembers.value,...ids])].filter(id=>id>0)});
+const previews = ref<Record<string, TeamRuntimeConfig | null>>({});
+const savedPreviews = ref<Record<string, TeamRuntimeConfig>>({});
+const pendingPreviews = new Set<string>();
+watch(selected, (ids, previous) => {
+  if (!props.agentConfigEnabled) return;
+  for (const id of ids.filter(id => !previous.includes(id) && !savedPreviews.value[id])) {
+    loadPreview(id);
+  }
+});
+async function loadPreview(id: string) {
+  if (pendingPreviews.has(id)) return;
+  pendingPreviews.add(id);
+  try {
+    previews.value[id] = (await getTeamAgentCapabilities('', id, props.teamId)).default_config;
+  } catch {
+    previews.value[id] = null;
+  } finally {
+    pendingPreviews.delete(id);
+  }
+}
+function saveDraft(draft: TeamConfigDraft, runtime: TeamRuntimeConfig) {
+  if (!configuring.value) return;
+  agentConfigs.value[configuring.value.id] = draft;
+  savedPreviews.value[configuring.value.id] = runtime;
+}
+function runtimeSummary(id: string) {
+  const runtime = savedPreviews.value[id] ?? previews.value[id];
+  if (!runtime) return t(runtime === null ? 'team.runtime_preview_unavailable' : 'common.loading');
+  return [runtime.model, runtime.reasoning_effort ? teamEffortLabel(runtime.reasoning_effort) : t('team.effort_by_model')].join(' · ');
+}
 let retrying = false;
 onMounted(async () => {
   try {
@@ -259,6 +294,7 @@ h3 {
   flex: 1;
   min-width: 0;
 }
+.offer-agent { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .offer-choice strong {
   font-weight: 550;
 }

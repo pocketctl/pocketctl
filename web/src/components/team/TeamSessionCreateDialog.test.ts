@@ -2,8 +2,8 @@ import {flushPromises,mount} from '@vue/test-utils'
 import {beforeEach,describe,expect,test,vi} from 'vitest'
 import {createMemoryHistory,createRouter} from 'vue-router'
 import TeamSessionCreateDialog from './TeamSessionCreateDialog.vue'
-vi.mock('../../composables/useLocale',async()=>{const table=(await import('../../i18n/zh.json')).default as Record<string,string>;return {useLocale:()=>({t:(key:string)=>table[key]||key})}})
-const api=vi.hoisted(()=>({getTeamSessionDefaults:vi.fn(),createTeamContext:vi.fn(),createTeamSession:vi.fn(),getTeamContext:vi.fn(),getTeamSession:vi.fn(),listTeamAgentOffers:vi.fn(),listTeamMembers:vi.fn(),listTeamTasks:vi.fn(),setTeamSessionParticipant:vi.fn()}))
+vi.mock('../../composables/useLocale',async()=>{const table=(await import('../../i18n/zh.json')).default as Record<string,string>;return {useLocale:()=>({locale:{value:'zh'},t:(key:string)=>table[key]||key})}})
+const api=vi.hoisted(()=>({getTeamAgentCapabilities:vi.fn(),getTeamSessionDefaults:vi.fn(),createTeamContext:vi.fn(),createTeamSession:vi.fn(),getTeamContext:vi.fn(),getTeamSession:vi.fn(),listTeamAgentOffers:vi.fn(),listTeamMembers:vi.fn(),listTeamTasks:vi.fn(),setTeamSessionParticipant:vi.fn()}))
 vi.mock('../../services/teamClient',()=>api)
 const session={id:'created-session',team_id:'team',title:'New session',revision:1,participants:[{user_id:7,state:'active'}],agent_bindings:[]}
 beforeEach(()=>{
@@ -16,8 +16,46 @@ beforeEach(()=>{
  api.setTeamSessionParticipant.mockResolvedValue({...session,revision:2,participants:[...session.participants,{user_id:8,state:'active'}]})
  api.getTeamSession.mockResolvedValue({...session,revision:2,participants:[...session.participants,{user_id:8,state:'active'}]})
 })
-async function render(){const router=createRouter({history:createMemoryHistory(),routes:[{path:'/teams',component:{template:'<div />'}},{path:'/team/:teamId/session/:id',name:'team-session',component:{template:'<div />'}}]});await router.push('/teams');await router.isReady();const wrapper=mount(TeamSessionCreateDialog,{props:{teamId:'team'},global:{plugins:[router]}});await flushPromises();return{wrapper,router}}
+async function render(agentConfigEnabled=false){const router=createRouter({history:createMemoryHistory(),routes:[{path:'/teams',component:{template:'<div />'}},{path:'/team/:teamId/session/:id',name:'team-session',component:{template:'<div />'}}]});await router.push('/teams');await router.isReady();const wrapper=mount(TeamSessionCreateDialog,{props:{teamId:'team',agentConfigEnabled},global:{plugins:[router],stubs:{teleport:true}}});await flushPromises();return{wrapper,router}}
 describe('Team shared-session creation',()=>{
+ test('shows the host default and saved model and effort beside the selected Agent',async()=>{
+  api.getTeamAgentCapabilities.mockResolvedValue({
+   revision:'cap', default_config:{model:'first-model', reasoning_effort:'high', permission_profile:'manual'},
+   models:[{id:'first-model',reasoning_efforts:['high']},{id:'second-model',reasoning_efforts:[]}],
+   permission_profiles:['manual'],overridable_fields:['model','reasoning_effort'],
+  })
+  const {wrapper}=await render(true)
+  try {
+   const row=wrapper.get('.offer-choice')
+   await row.get('input').setValue(true); await flushPromises()
+   expect(row.get('.offer-agent').text()).toContain('first-model · 高')
+   await row.get('button').trigger('click'); await flushPromises()
+   await wrapper.get('select[aria-label="配置来源"]').setValue('custom')
+   await wrapper.get('select[aria-label="模型"]').setValue('second-model')
+   const done=wrapper.findAll('button').find(button=>button.text()==='完成')!
+   await done.trigger('click'); await flushPromises()
+   expect(row.get('.offer-agent').text()).toContain('second-model · 由模型决定')
+   await row.get('input').setValue(false)
+   expect(row.text()).not.toContain('second-model')
+   await row.get('input').setValue(true)
+   expect(row.text()).toContain('second-model')
+   await wrapper.get('[data-testid="team-session-title"]').setValue('Model preview')
+   await wrapper.get('form').trigger('submit');await flushPromises()
+   expect(api.createTeamSession.mock.calls[0][1].agentConfigs.online).toEqual({mode:'custom',override:{model:'second-model',reasoning_effort:null},capability_revision:'cap'})
+  } finally { wrapper.unmount() }
+ })
+ test('keeps creation available when the selected Agent has no configuration inventory',async()=>{
+  api.getTeamAgentCapabilities.mockRejectedValue(new Error('capability_not_supported'))
+  const {wrapper}=await render(true)
+  try {
+   const row=wrapper.get('.offer-choice')
+   await row.get('input').setValue(true);await flushPromises()
+   expect(row.text()).toContain('模型配置暂不可用')
+   await wrapper.get('[data-testid="team-session-title"]').setValue('Host defaults')
+   await wrapper.get('form').trigger('submit');await flushPromises()
+   expect(api.createTeamSession.mock.calls[0][1].agentConfigs).toEqual({})
+  } finally { wrapper.unmount() }
+ })
  test('identifies the same member’s Codex offers by host in the selection list',async()=>{
   const codex={owner_user_id:7,provider:'codex',state:'active'}
   api.listTeamAgentOffers.mockResolvedValue([

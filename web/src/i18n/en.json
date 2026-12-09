@@ -14,6 +14,8 @@
   "team.reply_save": "Save chat settings",
   "team.reply_auto_hint": "All callable online Agents reply to messages without mentions.",
   "team.runtime_settings": "Model, reasoning effort and permissions",
+  "team.runtime_preview_unavailable": "Model configuration unavailable",
+  "team.effort_by_model": "Model decides",
   "team.runtime_host_default": "Host defaults apply. This Relay has session configuration disabled.",
   "update.progress": "View progress",
   "update.task": "Task ID",
