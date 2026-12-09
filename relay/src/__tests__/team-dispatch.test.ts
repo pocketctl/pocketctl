@@ -38,6 +38,11 @@ describe('Team dispatch contract', () => {
     expect(dispatchProjectionKind({ type: 'agent_reasoning', text: 'hidden' })).toBe('status')
     expect(dispatchProjectionKind({ type: 'agent_text', text: 'private child', agent_id: 'child' })).toBeNull()
     expect(dispatchProjectionKind({ type: 'turn_status', turn_status: 'completed', is_subagent: true })).toBeNull()
+    for (const field of [{message_phase: 'commentary'}, {flow_scope: 'auxiliary'}, {content_class: 'execution'}]) {
+      expect(dispatchProjectionKind({type: 'agent_text', text: 'webReader input/output', ...field})).toBeNull()
+    }
+    expect(dispatchProjectionKind({type: 'tool_result', tool: 'webReader', output: 'raw page'})).toBeNull()
+    expect(dispatchProjectionKind({type: 'agent_text', message_phase: 'final_answer', text: 'Conclusion'})).toBe('agent_message')
     expect(dispatchProjectionKind({ type: 'turn_status', status: 'running' })).toBeNull()
   })
 

@@ -138,6 +138,26 @@ describe('team session detail', () => {
     }
     expect(wrapper.get('.people-strip').text()).not.toContain('Context v')
   })
+  test('groups Claude approvals by call and shows automatic history only for a confirmed allowance', async () => {
+    const waiting = { ...events[1], kind:'status', content:'waiting_owner', author_offer_id:'offer-2' }
+    extraEvents.push({...waiting,id:'w1',event_seq:3},{...waiting,id:'w2',event_seq:4},{...waiting,id:'w3',call_id:'other',event_seq:5})
+    const result = {approval_groups_v1:true,items:[],shared_approvals:[
+      {event_id:'w2',call_id:'call-1',provider:'claude-code',state:'submitting'},
+      {event_id:'w1',call_id:'call-1',provider:'claude-code',state:'allowed',automatic:true},
+      {event_id:'w3',call_id:'other',provider:'claude-code',state:'pending'}
+    ]}
+    api.listTeamInteractions.mockResolvedValue(result)
+    const {wrapper} = await render()
+    const cards = wrapper.findAll('.call-card')
+    expect(cards).toHaveLength(2)
+    const history = wrapper.get('.call-card .approval-history')
+    expect(history.get('summary').text()).toContain('已审批 · 1')
+    expect(history.element.hasAttribute('open')).toBe(false)
+    expect(history.text()).toContain('自动同意')
+    expect(wrapper.get('#team-event-w1 .call-card').text()).toContain('提交中')
+    expect(wrapper.get('#team-event-w3 .call-card').text()).toContain('待审批 1 项')
+    expect(wrapper.find('.call-card button').exists()).toBe(false)
+  })
   test('anchors private decisions to the exact call, preserving shared notices, original actions and legacy items', async () => {
     const approval = {item_id:'private-1', call_id:'call-1', revision:4, state:'open', provider:'codex',
       kind:'approval', session:{id:'original-native'}, title:'Owner approval', summary:'', context:{command:'check-one'}, allowed_actions:[{id:'once'}, {id:'reject'}]}
@@ -156,7 +176,8 @@ describe('team session detail', () => {
     expect(card.get('a').attributes('href')).toBe('/session/original-native?team=ctm_1&return_team_session=css_1')
     expect(wrapper.get('#team-event-e1 .private-approval').text()).toContain('second-command')
     expect(wrapper.find('#team-event-another-wait .private-approval').exists()).toBe(false)
-    expect(wrapper.get('.messages > .private-approval').text()).toContain('legacy-command')
+    expect(wrapper.get('.messages > .approval-history summary').text()).toContain('已过期')
+    expect(wrapper.text()).not.toContain('legacy-command')
     expect(wrapper.find('.messages > .private-approval button').exists()).toBe(false)
     expect(wrapper.find('#team-event-e1 button[aria-label="消息操作"]').exists()).toBe(true)
     expect(wrapper.find('#team-event-e2 button[aria-label="消息操作"]').exists()).toBe(true)
@@ -173,8 +194,8 @@ describe('team session detail', () => {
     await card.get('.primary').trigger('click')
     await flushPromises()
     expect(api.actTeamInteraction.mock.calls[1].slice(0,5)).toEqual(first)
-    expect(card.text()).toContain('已处理')
-    expect(card.find('button').exists()).toBe(false)
+    expect(wrapper.get('#team-event-waiting details summary').text()).toContain('已处理')
+    expect(wrapper.find('#team-event-waiting .private-approval button').exists()).toBe(false)
     api.listTeamInteractions.mockResolvedValue({ items:[] })
     await wrapper.get('#team-event-e1 .private-approval button:last-child').trigger('click')
     await flushPromises()
@@ -197,15 +218,32 @@ describe('team session detail', () => {
       { ...sharedItem, call_id: 'call-1', event_id: 'not-loaded', state: 'rejected' },
     ] })
     const { wrapper } = await render()
-    const cards = wrapper.findAll('#team-event-wait-a .shared-approval')
+    const cards = [wrapper.get('#team-event-wait-a details .shared-approval'), wrapper.get('#team-event-wait-b .shared-approval')]
     expect(cards.map(card => card.get('[role="status"]').text())).toEqual(['已允许本次操作', '等待所有者审批'])
     expect(cards[1].get('strong').text()).toBe('Claude Code 审批')
-    expect(wrapper.get('.messages > .shared-approval').text()).toContain('已拒绝')
+    expect(wrapper.get('.messages > details .shared-approval').text()).toContain('已拒绝')
     expect(wrapper.findAll('.shared-approval button,.shared-approval a,.private-approval')).toHaveLength(0)
     expect(wrapper.html()).not.toContain('PRIVATE_')
     useLocale().setLocale('en')
     await flushPromises()
     expect(cards[1].text()).toContain('Awaiting owner approval')
+  })
+
+  test('orders mixed approved requests by creation and keeps a newer pending request below their folded reasons', async () => {
+    const wait = { ...events[1], kind:'status', content:'waiting_owner' }
+    extraEvents.push(...['w1','w2','w3'].map((id,i) => ({...wait,id,event_seq:3+i,created_at:`2026-10-16T02:00:0${i}Z`})))
+    api.listTeamInteractions.mockResolvedValue({items:[
+      {...ownerItem,event_id:'w3',item_id:'open'},
+      {...ownerItem,event_id:'w2',item_id:'done',shared_state:'allowed',context:{command:'RAW',input:{description:'检查文档'}}},
+    ],shared_approvals:[{...sharedItem,event_id:'w1',call_id:'call-1',state:'rejected'}]})
+    const {wrapper} = await render()
+    const history = wrapper.get('#team-event-w1 details')
+    expect(history.attributes('open')).toBeUndefined()
+    expect(history.get('summary').text()).toContain('×2')
+    expect(history.findAll('[role="status"]').map(x=>x.text())).toEqual(['已拒绝本次操作','已允许本次操作'])
+    expect(history.text()).toContain('检查文档')
+    expect(history.text()).not.toContain('RAW')
+    expect(wrapper.get('#team-event-w3 .private-approval').text()).toContain('private owner command')
   })
 
   test('uses owner receipt details for every terminal state and hides actions', async () => {
@@ -216,7 +254,10 @@ describe('team session detail', () => {
     const labels = wrapper.findAll('.private-approval [role="status"]').map(el => el.text())
     expect(labels).toEqual(['已允许本次操作', '已拒绝本次操作', '已超时', '已过期', '已处理', '审批结果待确认', '提交中'])
     expect(wrapper.findAll('.private-approval button')).toHaveLength(0)
-    expect(wrapper.findAll('.messages > .private-approval')).toHaveLength(6)
+    expect(wrapper.findAll('.messages > .private-approval')).toHaveLength(2)
+    const history = wrapper.get('.messages > details')
+    expect(history.attributes('open')).toBeUndefined()
+    expect(history.findAll('.private-approval')).toHaveLength(4)
   })
 
   test('preserves both cards on a transient read failure and enables decisions only after fresh state arrives', async () => {
@@ -296,6 +337,7 @@ describe('team session detail', () => {
       { description:'Apply patch', files:['lib/one.ts','lib/two.ts'] },
       { tool:'Tool', input:'x'.repeat(1400) + 'PRIVATE_SUFFIX' },
       { tool:'Opaque', input:{ nested:{token:'PRIVATE_NESTED'} } },
+      { tool:'mcp__reader__webReader', input:'{"description":"核对来源","input":"PRIVATE_INPUT","output":"PRIVATE_OUTPUT"}' },
     ]
     api.listTeamInteractions.mockResolvedValue({items:requests.map((context, index) => ({
       item_id:'claude-'+index, revision:1, provider:'claude-code', kind:'approval', state:'open',
@@ -310,6 +352,7 @@ describe('team session detail', () => {
     expect(previews[5]).toHaveLength(1200)
     expect(previews[5]).toMatch(/…$/)
     expect(previews[6]).toBe('Opaque')
+    expect(previews[7]).toBe('核对来源')
     expect(wrapper.text()).not.toContain('PRIVATE_')
     expect(wrapper.text()).not.toContain('Personal session title')
   })
@@ -333,17 +376,34 @@ describe('team session detail', () => {
     await flushPromises()
     expect(stream.scrollTop).toBe(expected)
   })
-  test('shows attributed Agent activities in the order reported', async () => {
+  test('merges repeated activities and animates only the latest activity of a call', async () => {
     for (const [i, content] of ['thinking', 'reading_files', 'thinking'].entries()) {
       extraEvents.push({ ...events[1], id: 'activity-' + i, event_seq: i + 3, kind: 'status', content })
     }
     const { wrapper } = await render()
     const rows = wrapper.findAll('.status .system-event > span:first-of-type').map(row => row.text())
-    expect(rows).toHaveLength(3)
+    expect(rows).toHaveLength(2)
     expect(rows[0]).toMatch(/Codex.*正在思考/)
-    expect(rows[1]).toMatch(/Codex.*正在读取文件/)
-    expect(rows[2]).toBe(rows[0])
+    expect(rows[1]).toMatch(/Codex.*读取文件/)
+    expect(wrapper.get('.active-activity').text()).toContain('×2')
   })
+  test('shows the conclusion and settles the last grouped tool hint with its latest time', async () => {
+    const tool = {...events[1], kind:'status', content:'using_tool'}
+    extraEvents.push({...tool, id:'tool-1', event_seq:3}, {...tool, id:'tool-2', event_seq:4, created_at:'2026-10-16T02:00:04Z'},
+      {...events[1], id:'trace', event_seq:5, content:'{"tool":"webReader","input":"PRIVATE_INPUT","output":"PRIVATE_OUTPUT"}'},
+      {...events[1], id:'answer', event_seq:6, content:'已核实结论。'},
+      {...tool, id:'done', event_seq:7, content:'completed'},
+      {...events[0], id:'quote', event_seq:8, content:'查看结论', reference:{event_id:'answer',event_seq:6}})
+    const {wrapper} = await render()
+    const hint = wrapper.get('#team-event-tool-1 .system-event')
+    expect(hint.text()).toMatch(/工具调用.*已完成.*×2/)
+    expect(hint.get('time').attributes('datetime')).toBe('2026-10-16T02:00:04Z')
+    expect(wrapper.find('.active-activity').exists()).toBe(false)
+    expect(wrapper.get('.agent_message .md-prose').text()).toContain('已核实结论。')
+    expect(wrapper.get('#team-event-quote .reference').text()).toContain('已核实结论。')
+    expect(wrapper.get('.messages').text()).not.toMatch(/PRIVATE_|webReader/)
+  })
+
   test('renders historical references with the original author and text, including unavailable history', async () => {
     extraEvents.push(
       { ...events[0], id: 'reply', event_seq: 3, content: 'Reply body', reference: { event_id: 'e1', event_seq: 1 } },

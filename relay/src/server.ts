@@ -1186,6 +1186,8 @@ async function main() {
     router,
     requestHashSecret: process.env.JWT_SECRET!,
   })
+  const teamInteractions=new TeamInteractionService(pool,attentionService,attentionRepository)
+  const teamApprovalWrites=()=>teamConfig.collaboration==='on' && teamConfig.privateInteractions==='on' && attentionConfig.mode==='on'
   const attentionProjection = createAttentionProjectionWorker({
     pool: pools.worker,
     repository: attentionRepository,
@@ -1304,6 +1306,7 @@ async function main() {
             (sessionId,participants,event) => router.broadcastTeamEvent(sessionId,participants,event),
             async () => {await router.revalidateTeamSubscriptions();await router.drainTeamPrivateCommands();await recoverTeamPrivateResolutions(pool,attentionRepository)})
           teamFanout.start()
+          if (teamApprovalWrites()) teamInteractions.policies.start()
         }
       }
       await finishDatabaseStartup({
@@ -1456,7 +1459,8 @@ async function main() {
     verifyAccessToken: (token, authPool) => verifyAccessTokenWithRevocation(token, authPool),
   });
   registerTeamInteractionRoutes(app,{
-    service:new TeamInteractionService(pool,attentionService,attentionRepository),
+    service:teamInteractions,
+    writes:teamApprovalWrites,
     enabled:()=>teamConfig.collaboration==='on' && teamConfig.privateInteractions==='on' && attentionConfig.enabled,
     verifyAccessToken:token=>verifyAccessTokenWithRevocation(token,pool),
   })
@@ -2820,6 +2824,7 @@ async function main() {
       console.error('[shutdown] attention inbox drain error:', e instanceof Error ? e.name : typeof e)
     }
     try {
+      await teamInteractions.policies.stop()
       await teamFanout?.stop()
       await teamDeliveryProjector.stop()
       await teamDeliveryStagingCleanup.stop()

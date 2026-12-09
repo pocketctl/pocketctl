@@ -30,6 +30,7 @@ export interface AttentionInteractionRouter {
   submitAttentionInboxInteraction(
     userId: number,
     command: AttentionInteractionCommand,
+    automatic?: boolean,
   ): Promise<AttentionInteractionRouteResult>
 }
 
@@ -127,6 +128,7 @@ export class AttentionInboxService {
     itemId: string
     idempotencyKey: string
     request: AttentionActionRequest
+    automatic?: boolean
   }): Promise<AttentionSubmissionResult> {
     if (this.dependencies.mode === 'off') return { outcome: 'error', code: 'feature_disabled' }
     if (this.dependencies.mode !== 'on') return { outcome: 'error', code: 'remote_response_disabled' }
@@ -183,7 +185,7 @@ export class AttentionInboxService {
 
     let routed: AttentionInteractionRouteResult
     try {
-      routed = await this.dependencies.router.submitAttentionInboxInteraction(input.userId, command)
+      routed = await this.dependencies.router.submitAttentionInboxInteraction(input.userId, command, ...(input.automatic ? [true] as const : []))
     } catch {
       routed = { accepted: false, code: 'daemon_unreachable' }
     }

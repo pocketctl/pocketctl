@@ -19,6 +19,7 @@ import { useLocale } from '../../composables/useLocale'
 import type { AttentionInboxAction } from '../../types/attentionInbox'
 import type { TeamPrivateInteraction } from '../../types/team'
 import { teamApprovalStateKey } from '../../utils/teamApprovalState'
+import { decisionReason } from '../../utils/teamApprovalGroups'
 import { teamProviderLabel } from '../../utils/teamProvider'
 
 const props = defineProps<{ item: TeamPrivateInteraction; stale: boolean; nativeRoute: RouteLocationRaw | null; connected: boolean; busy: boolean; locked: boolean }>()
@@ -31,6 +32,7 @@ function previewText(value: unknown): string {
 
 const preview = computed(() => {
   const { context, summary } = props.item
+  if (context.tool?.toLowerCase().split('__').at(-1) === 'webreader') return decisionReason(props.item)
   const input = context.input
   const fields = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {}
   const detail = previewText(context.command) || previewText(fields.command) || previewText(input) || previewText(context.description)

@@ -3505,6 +3505,7 @@ export class Router {
   async submitAttentionInboxInteraction(
     userId: number,
     command: AttentionInteractionCommand,
+    automatic = false,
   ): Promise<AttentionInteractionRouteResult> {
     try {
       return await db.withSessionMaterializationFence(
@@ -3538,7 +3539,7 @@ export class Router {
             // this path. The outbox carries delivery, never approval truth.
             await lockedClient.query(`INSERT INTO team_private_command_outbox(owner_user_id,daemon_id,session_id,request_id,command)
               VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(owner_user_id,session_id,request_id) DO NOTHING`,[userId,daemonId,command.session_id,command.request_id,JSON.stringify(command)]);
-            await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
+            if (!automatic) await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
             return {accepted:true};
           }
 
@@ -3561,7 +3562,7 @@ export class Router {
               request_id: command.request_id,
             });
           }
-          await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
+          if (!automatic) await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
           return { accepted: true };
         },
       );

@@ -7,15 +7,17 @@ import { mapAttentionEventRow, type AttentionProjectionRepositoryLike } from '..
 import { projectAttentionEvent } from '../attention-inbox/projector.js'
 import type {AttentionInboxService} from '../attention-inbox/service.js'
 
+import {TeamCallApprovalPolicies} from './call-approval-policy.js'
 import {approvalState, readTeamApprovalNotices, type ApprovalState} from './approval-notices.js'
 
 // A Team interaction is a view of the owner Inbox item, never a second request.
 export class TeamInteractionService {
+ readonly policies: TeamCallApprovalPolicies
  constructor(
    private readonly pool: pg.Pool,
    private readonly inbox: AttentionInboxService,
    private readonly projectionRepository: AttentionProjectionRepositoryLike,
- ) {}
+ ) { this.policies=new TeamCallApprovalPolicies(pool,inbox) }
  private async authorize(db:Pick<pg.Pool,'query'>,session:string,user:number,lock=false){
   await requireTeamAccess(db,user,lock)
   const r=await db.query(`SELECT s.team_session_id FROM collaboration_sessions s
@@ -63,7 +65,7 @@ export class TeamInteractionService {
      if (projection?.operation === 'upsert') await this.projectionRepository.applyProjection(client, projection)
    }
  }
- async list(session:string,user:number){
+ async list(session:string,user:number,limit=100){
   const client=await this.pool.connect()
   try{
    await client.query('BEGIN');await this.authorize(client,session,user,true)
@@ -91,10 +93,11 @@ export class TeamInteractionService {
        WHERE team_private_interaction_links.team_session_id=EXCLUDED.team_session_id
          AND team_private_interaction_links.owner_user_id=EXCLUDED.owner_user_id
          AND team_private_interaction_links.call_id IS DISTINCT FROM EXCLUDED.call_id`,[session,user])
-   const rows=(await client.query(`SELECT i.*,l.call_id FROM team_private_interaction_links l JOIN attention_items i ON i.item_id=l.attention_item_id
+   const rows=(await client.query(`SELECT i.*,l.call_id,a.state AS auto_state FROM team_private_interaction_links l JOIN attention_items i ON i.item_id=l.attention_item_id LEFT JOIN team_call_approval_attempts a ON a.item_id=i.item_id AND a.call_id=l.call_id
       WHERE l.team_session_id=$1 AND l.owner_user_id=$2 AND i.user_id=$2
-      ORDER BY (i.state IN ('open','snoozed','submitting','result_unknown')) DESC,i.updated_at DESC,i.item_id DESC LIMIT 100`,[session,user])).rows
-   const approvals = await readTeamApprovalNotices(client, session)
+      ORDER BY (i.state IN ('open','snoozed','submitting','result_unknown')) DESC,i.updated_at DESC,i.item_id DESC LIMIT $3`,[session,user,limit])).rows
+   const approvals = await readTeamApprovalNotices(client, session,limit)
+   const calls = await this.policies.list(client,session,user)
    await client.query('COMMIT')
    // Only a private item actually returned to this actor can replace its
    // public notice. Historical resolutions may never have had an Inbox item.
@@ -106,17 +109,17 @@ export class TeamInteractionService {
      if (row.item_id && privateCalls.get(row.item_id) === row.call_id && !notices.has(row.item_id)) {
        notices.set(row.item_id, {event_id: row.event_id, shared_state: state})
      } else {
-       shared_approvals.push({event_id: row.event_id, call_id: row.call_id, provider: row.provider, state})
+       shared_approvals.push({event_id: row.event_id, created_at: row.created_at, call_id: row.call_id, provider: row.provider, state,...(state==='allowed' && row.auto_state==='sent'?{automatic:true}:{})})
      }
    }
    const items = rows.map(row => {
      const item = serializeAttentionItem(mapAttentionItemRow(row))
      const receipt = row.resolution?.source === 'daemon' ? row.resolution : null
      const hook = row.provider === 'claude-code' && !row.context?.approval_kind && Boolean(row.context?.tool)
-     return {...item, call_id: row.call_id, ...(row.kind === 'approval'
+     return {...item, call_id: row.call_id,...(row.auto_state ? {auto_state:row.auto_state} : {}), ...(row.kind === 'approval'
        ? notices.get(row.item_id) ?? {shared_state: approvalState(row.state, receipt, hook)} : {})}
    })
-   return {items, shared_approvals, private_cursor:rows.map(r=>`${r.item_id}:${r.revision}`).join(',')}
+   return {approval_groups_v1:true,items, shared_approvals,...(calls.length?{approval_calls:calls}:{}),...(rows.length>=limit || approvals.length>=limit?{more_approvals:true}:{}), private_cursor:rows.map(r=>`${r.item_id}:${r.revision}`).join(',')}
   }catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}
  }
  async submit(input:{sessionId:string;userId:number;itemId:string;idempotencyKey:string;expectedRevision:number;action:'once'|'reject'}){

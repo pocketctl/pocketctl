@@ -75,7 +75,11 @@ export function dispatchProjectionKind(message: Record<string, unknown>): 'agent
   // Native subagent streams remain private. Only the selected receiver's
   // root answer and lifecycle can settle its shared Team call.
   if (message.resync === true || message.is_subagent === true || (typeof message.agent_id === 'string' && message.agent_id.length > 0)) return null
-  if (message.type === 'agent_text' && typeof message.text === 'string' && message.text.length > 0) return 'agent_message'
+  if (message.type === 'agent_text') {
+    if (message.message_phase === 'commentary' || message.flow_scope === 'auxiliary' || message.actor_scope === 'subagent'
+      || ['execution', 'interaction', 'telemetry', 'lifecycle'].includes(String(message.content_class))) return null
+    return typeof message.text === 'string' && message.text.length > 0 ? 'agent_message' : null
+  }
   if (dispatchActivityStatus(message) || dispatchTerminalStatus(message) || message.type === 'interactive_prompt' || message.type === 'approval_request') return 'status'
   return null
 }
@@ -515,14 +519,6 @@ export class TeamDispatchRepository {
               AND i.daemon_generation=$5 AND i.seq=$6 AND i.session_id=$7 AND i.received_at<=e.created_at)`,
         [call.team_session_id, `${daemonId}:${seq}`, daemonId, ownerUserId, daemonGeneration, seq, sessionId])
         if (legacy.rows[0]) return null
-      }
-      if (activity) {
-        const previous = await client.query(
-          `SELECT kind='status' AND content=$2 AS repeated FROM collaboration_events
-           WHERE call_id=$1 AND team_session_id=$3 AND event_seq > $4 ORDER BY event_seq DESC LIMIT 1`,
-          [call.call_id, activity, call.team_session_id, call.history_through_event_seq],
-        )
-        if (previous.rows[0]?.repeated) return null
       }
       const sequence = await client.query<{ latest_event_seq: string }>(
         `UPDATE collaboration_sessions SET latest_event_seq = latest_event_seq + 1, updated_at = NOW()

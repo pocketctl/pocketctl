@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
-import { actTeamInteraction, listTeamInteractions, TeamApiError } from '../services/teamClient'
-import type { TeamPrivateInteraction, TeamSharedApproval } from '../types/team'
+import { actTeamInteraction, setTeamApprovalPolicy, listTeamInteractions, TeamApiError } from '../services/teamClient'
+import type { TeamPrivateInteraction, TeamSharedApproval, TeamApprovalPolicy } from '../types/team'
 import { useAuth } from './useAuth'
 import { getRelayOrigin } from './useEnv'
 import { useLocale } from './useLocale'
@@ -17,6 +17,11 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
   const { connected, onEvent } = useWebSocket()
   const items = ref<TeamPrivateInteraction[]>([])
   const sharedApprovals = ref<TeamSharedApproval[]>([])
+  const grouped = ref(false)
+  const policies = ref<TeamApprovalPolicy[]>([])
+  const more = ref(false)
+  let limit = 100
+  const feedback = ref('')
   const stale = ref(false)
   const error = ref('')
   const busy = ref('')
@@ -38,6 +43,7 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
     ++scopeGeneration
     ++readGeneration
     clearTimeout(timer)
+    policies.value = []; grouped.value = false; more.value = false; limit = 100; feedback.value = ''
     items.value = []
     sharedApprovals.value = []
     stale.value = false
@@ -57,8 +63,11 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
     const read = ++readGeneration
     if (!mounted || !canLoad.value) return
     try {
-      const result = await listTeamInteractions(session.value, identity())
+      const result = await listTeamInteractions(session.value, identity(), limit)
       if (read !== readGeneration) return
+      grouped.value = !!result.approval_groups_v1
+      policies.value = result.approval_calls ?? []
+      more.value = !!result.more_approvals && limit < 5000
       items.value = result.items
       sharedApprovals.value = result.shared_approvals ?? []
       stale.value = false
@@ -124,5 +133,46 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
       }
     }
   }
-  return { items, sharedApprovals, stale, error, busy, connected, act }
+  async function manage(call: string, operation: (scope: number) => Promise<void>) {
+    if (!canLoad.value || !connected.value || busy.value || stale.value) return
+    const scope = scopeGeneration
+    busy.value = call; error.value = ''; feedback.value = ''
+    try { await operation(scope) }
+    catch (failure) {
+      if (scope === scopeGeneration) {
+        if (lostAccess(failure)) clear()
+        else error.value = failure instanceof Error ? failure.message : t('attention.state_unknown')
+      }
+    } finally {
+      if (scope === scopeGeneration) { await refresh(); if (scope === scopeGeneration) busy.value = '' }
+    }
+  }
+  function setPolicy(policy: TeamApprovalPolicy, mode: TeamApprovalPolicy['mode']) {
+    return manage(policy.call_id, async () => { await setTeamApprovalPolicy(session.value,policy,mode,identity()) })
+  }
+  function batch(call: string, snapshot: TeamPrivateInteraction[]) {
+    return manage(call, async scope => {
+      let submitted=0, skipped=0, failed=0
+      for (const row of snapshot) {
+        if (scope !== scopeGeneration) return
+        const current=items.value.find(x=>x.item_id===row.item_id && x.call_id===call && x.revision===row.revision)
+        if (!current || stale.value || !connected.value || !current.allowed_actions.some(a=>a.id==='once')) { skipped++; continue }
+        const name=[row.item_id,row.revision,'once'].join(':')
+        const key=keys.get(name) ?? crypto.randomUUID()
+        keys.set(name,key)
+        try {
+          const result=await actTeamInteraction(session.value,row.item_id,key,row.revision,'once',identity()) as {outcome:string}
+          if (result.outcome==='submitted' || result.outcome==='already_submitted') submitted++
+          else skipped++
+        } catch (failure) {
+          if (lostAccess(failure)) throw failure
+          if (failure instanceof TeamApiError && failure.code==='stale_revision') skipped++
+          else failed++
+        }
+      }
+      if (scope === scopeGeneration) feedback.value=t('workspace.approval_batch_result',{submitted,skipped,failed})
+    })
+  }
+  async function loadMore() { limit=Math.min(5000,limit+100); await refresh() }
+  return { items, sharedApprovals, stale, error, busy, connected, act, grouped, policies, setPolicy, batch, feedback, more, loadMore }
 }

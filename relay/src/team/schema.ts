@@ -489,6 +489,40 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_team_private_interaction_owner ON team_private_interaction_links(owner_user_id,team_session_id);
+    CREATE TABLE IF NOT EXISTS team_call_approval_policies (
+      call_id TEXT PRIMARY KEY REFERENCES collaboration_calls(call_id) ON DELETE CASCADE,
+      owner_user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      revision INT NOT NULL,
+      mode TEXT NOT NULL CHECK(mode IN ('off','all','search')),
+      scope_key TEXT NOT NULL,
+      remaining INT, expires_at TIMESTAMPTZ,
+      last_scan TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_team_auto_approval_scan ON team_call_approval_policies(last_scan) WHERE mode <> 'off';
+    CREATE TABLE IF NOT EXISTS team_call_approval_attempts (
+      item_id UUID PRIMARY KEY REFERENCES attention_items(item_id) ON DELETE CASCADE,
+      call_id TEXT NOT NULL REFERENCES collaboration_calls(call_id) ON DELETE CASCADE,
+      policy_revision INT NOT NULL,
+      action_key UUID NOT NULL DEFAULT gen_random_uuid(),
+      item_revision INT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','sent','skipped','failed'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_team_auto_approval_call ON team_call_approval_attempts(call_id,policy_revision,state);
+    -- Existing shared installations run migrations with a separate role.
+    -- Carry over the Relay writer's approval permissions for the new tables.
+    DO $approval_roles$ DECLARE writer TEXT; BEGIN
+      FOR writer IN
+        SELECT DISTINCT r.rolname FROM pg_class c
+        CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl,acldefault('r',c.relowner))) a
+        JOIN pg_roles r ON r.oid=a.grantee
+        WHERE c.oid='team_private_interaction_links'::regclass AND a.privilege_type='INSERT'
+          AND r.rolname<>current_user
+          AND has_table_privilege(r.oid,to_regclass('attention_action_receipts'),'INSERT')
+          AND has_table_privilege(r.oid,to_regclass('attention_items'),'UPDATE')
+      LOOP
+        EXECUTE format('GRANT SELECT,INSERT,UPDATE ON team_call_approval_policies,team_call_approval_attempts TO %I',writer);
+      END LOOP;
+    END $approval_roles$;
     -- A trigger covers every event writer, including native projection and Run
     -- workers. No private payload or fabricated ingress inbox enters this log.
     CREATE OR REPLACE FUNCTION journal_team_event() RETURNS trigger LANGUAGE plpgsql AS $$

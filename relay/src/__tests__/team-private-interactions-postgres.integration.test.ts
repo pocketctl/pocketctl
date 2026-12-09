@@ -89,7 +89,7 @@ async function claudeApprovalGroup(pool:pg.Pool) {
       if (mode==='missing') await skipThrough(first)
       else await worker.runOnce()
       const expectState=async(state:'unknown'|'resolved')=>{
-        const shared={event_id:eventId,call_id:sent.call_ids[0],provider:'claude-code',state}
+        const shared={created_at:expect.any(Date),event_id:eventId,call_id:sent.call_ids[0],provider:'claude-code',state}
         const memberView=await service.list(group.id,member)
         expect(memberView.items).toEqual([])
         expect(memberView.shared_approvals.find(row=>row.event_id===eventId)).toEqual(shared)
@@ -119,6 +119,72 @@ async function claudeApprovalGroup(pool:pg.Pool) {
       }
     }
   } finally {vi.unstubAllEnvs()}
+ },30_000)
+ test('call owner grants cover existing and future native requests, stop, quotas and final receipts',async()=>{
+  vi.stubEnv('TEAM_COLLABORATION','on')
+  vi.stubEnv('ATTENTION_INBOX_V1','on')
+  const app=Fastify()
+  try {
+   const {owner,member,daemon,native,group,sent}=await claudeApprovalGroup(pool)
+   const call=sent.call_ids[0], router=new Router(pool)
+   app.addHook('onClose',async()=>router.stop())
+   const forwarded: Record<string,unknown>[]=[]
+   ;(router as any).daemons.set(daemon,{ws:{readyState:1,bufferedAmount:0,send:(raw:string)=>forwarded.push(JSON.parse(raw))},daemonId:daemon,userId:owner,lastHeartbeatAt:Date.now(),collaborationCapabilities:['team_private_interactions_v2']})
+   const repository=new AttentionInboxRepository(pool,'scope-test'), projection=createAttentionProjectionWorker({pool,repository})
+   const service=new TeamInteractionService(pool,new AttentionInboxService({mode:'on',repository,router}),repository)
+   registerTeamInteractionRoutes(app,{service,enabled:()=>true,verifyAccessToken:async token=>({userId:token==='owner'?owner:member})})
+   const route='/api/team/sessions/'+group.id+'/interactions'
+   const set=(mode:string,revision:number,token='owner')=>app.inject({method:'POST',url:route+'/calls/'+call+'/policy',headers:{authorization:'Bearer '+token},payload:{mode,expected_revision:revision}})
+   let seq=0
+   async function add(tool:string) {
+    const request={type:'approval_request',request_id:randomUUID(),session_id:native,seq:++seq,tool,input:{query:'test'}}
+    const source=(await pool.query('INSERT INTO events(session_id,event_type,payload) VALUES($1,$2,$3) RETURNING id',[native,request.type,request])).rows[0].id
+    await new TeamDispatchRepository(pool).projectDaemonEvent(daemon,owner,request,1,Number(source))
+    await projection.runOnce()
+    return request.request_id
+   }
+   const first=await add('WebSearch'), second=await add('Read')
+   expect((await set('all',0,'member')).statusCode).toBe(404)
+   await service.policies.runOnce()
+   expect(forwarded).toHaveLength(0)
+   expect((await set('search',0)).statusCode).toBe(200)
+   await Promise.all([service.policies.runOnce(),service.policies.runOnce()])
+   expect(forwarded.map(x=>x.request_id)).toEqual([first])
+   const snapshot=await service.list(group.id,owner)
+   expect(snapshot.approval_calls?.[0]).toMatchObject({mode:'search',remaining:19,approved:0})
+   expect(snapshot.items.find(i=>i.request_id===first)).toMatchObject({shared_state:'submitting'})
+   expect((await set('all',0)).statusCode).toBe(409)
+   expect((await set('all',1)).statusCode).toBe(200)
+   await service.policies.runOnce()
+   expect(forwarded.map(x=>x.request_id)).toEqual([first,second])
+   const later=await add('Write')
+   await service.policies.runOnce()
+   expect(forwarded.map(x=>x.request_id)).toEqual([first,second,later])
+   await pool.query("INSERT INTO events(session_id,event_type,payload) VALUES($1,'approval_resolved',$2)",[native,{request_id:first,approved:true}])
+   await projection.runOnce()
+   expect((await service.list(group.id,owner)).items.find(i=>i.request_id===first)).toMatchObject({auto_state:'sent',shared_state:'allowed'})
+   expect((await service.list(group.id,member)).shared_approvals.some(a=>a.automatic && a.state==='allowed')).toBe(true)
+   expect((await set('off',2)).statusCode).toBe(200)
+   await add('WebSearch')
+   await service.policies.runOnce()
+   expect(forwarded).toHaveLength(3)
+   expect((await set('search',3)).statusCode).toBe(200)
+   await pool.query("UPDATE team_call_approval_policies SET expires_at=now()-interval '1 second' WHERE call_id=$1",[call])
+   await service.policies.runOnce()
+   expect(forwarded).toHaveLength(3)
+   expect((await set('search',4)).statusCode).toBe(200)
+   await pool.query('UPDATE team_call_approval_policies SET remaining=1 WHERE call_id=$1',[call])
+   await add('WebSearch')
+   await Promise.all([service.policies.runOnce(),service.policies.runOnce()])
+   await service.policies.runOnce()
+   expect(forwarded).toHaveLength(4)
+   expect((await service.list(group.id,owner)).approval_calls?.[0]).toMatchObject({mode:'off',remaining:0})
+   expect((await set('all',5)).statusCode).toBe(200)
+   await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=now() WHERE call_id=$1",[call])
+   expect((await set('all',6)).statusCode).toBe(404)
+   await service.policies.runOnce()
+   expect(forwarded).toHaveLength(4)
+  } finally {await app.close();vi.unstubAllEnvs()}
  },30_000)
  test('an owner can approve from the group and the native session using the real projection and routing transactions',async()=>{
   vi.stubEnv('TEAM_COLLABORATION','on')
@@ -150,9 +216,9 @@ async function claudeApprovalGroup(pool:pg.Pool) {
     expect(notice?.event).toMatchObject({kind:'status',content:'waiting_owner',call_id:sent.call_ids[0]})
     const memberHeaders={authorization:'Bearer member'}
     const readAsMember=async()=>(await app.inject({url,headers:memberHeaders})).json()
-    const publicApproval={event_id:notice!.event.id,call_id:sent.call_ids[0],provider:'claude-code'}
+    const publicApproval={created_at:expect.any(String),event_id:notice!.event.id,call_id:sent.call_ids[0],provider:'claude-code'}
     // The member arrives before either the owner's GET or the Inbox projection.
-    expect(await readAsMember()).toEqual({items:[],private_cursor:'',shared_approvals:[{...publicApproval,state:'pending'}]})
+    expect(await readAsMember()).toEqual({approval_groups_v1:true,items:[],private_cursor:'',shared_approvals:[{...publicApproval,state:'pending'}]})
     await projection.runOnce()
     const headers={authorization:'Bearer owner'}
     const ownerItems=(await app.inject({url,headers})).json().items

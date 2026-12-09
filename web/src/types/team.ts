@@ -290,6 +290,8 @@ export interface TeamApiErrorBody {
 export type TeamApprovalState = 'pending' | 'submitting' | 'unknown' | 'allowed' | 'rejected' | 'timed_out' | 'expired' | 'resolved'
 
 export interface TeamSharedApproval {
+  automatic?: boolean
+  created_at?: string
   event_id: string
   call_id: string
   provider: TeamProvider
@@ -297,12 +299,24 @@ export interface TeamSharedApproval {
 }
 
 export interface TeamPrivateInteraction extends AttentionInboxItem {
+  auto_state?: 'reserved'|'sent'|'failed'|'skipped'
   call_id?: string | null
   event_id?: string | null
   shared_state?: TeamApprovalState
 }
 
+export interface TeamApprovalPolicy {
+  call_id: string
+  revision: number
+  mode: 'off' | 'all' | 'search'
+  remaining: number | null
+  expires_at: string | null
+  approved: number
+}
 export interface TeamInteractionList {
+  approval_groups_v1?: boolean
+  approval_calls?: TeamApprovalPolicy[]
+  more_approvals?: boolean
   items: TeamPrivateInteraction[]
   shared_approvals?: TeamSharedApproval[]
   private_cursor: string

@@ -479,8 +479,13 @@ export async function saveTeamAgentConfig(session:string,offer:string,input:{req
 }
 export function assignTeamTask(session:string,input:import('./teamTaskAssignmentJournal').TaskAssignmentInput,identity?:TeamRequestIdentity):Promise<import('./teamTaskAssignmentJournal').TaskAssignmentResult>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/tasks`,{method:'POST',body:input,timeoutMs:30000,identity})}
 export function findTeamTaskAssignment(session:string,request:string,identity?:TeamRequestIdentity):Promise<import('./teamTaskAssignmentJournal').TaskAssignmentReceipt>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/tasks/by-request/${encodeURIComponent(request)}`,{timeoutMs:15000,identity})}
-export function listTeamInteractions(session: string, identity?: TeamRequestIdentity): Promise<TeamInteractionList> {
-  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions`, { identity, timeoutMs: 15000 })
+export function listTeamInteractions(session: string, identity?: TeamRequestIdentity, limit=100): Promise<TeamInteractionList> {
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions${limit>100?'?limit='+limit:''}`, { identity, timeoutMs: 15000 })
+}
+export function setTeamApprovalPolicy(session: string, policy: import('../types/team').TeamApprovalPolicy, mode: 'off'|'all'|'search', identity: TeamRequestIdentity) {
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions/calls/${encodeURIComponent(policy.call_id)}/policy`, {
+    method:'POST',body:{mode,expected_revision:policy.revision},identity,timeoutMs:15000,
+  })
 }
 export function actTeamInteraction(session: string, item: string, key: string, revision: number, action: 'once' | 'reject', identity?: TeamRequestIdentity): Promise<unknown> {
   return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions/${encodeURIComponent(item)}/actions`, {

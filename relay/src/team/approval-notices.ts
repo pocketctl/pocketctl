@@ -25,6 +25,8 @@ export function approvalState(state: string, receipt: Receipt | null, claudeHook
 }
 
 interface ApprovalNotice {
+  auto_state: string | null
+  created_at: Date
   event_id: string
   call_id: string
   provider: TeamProvider
@@ -36,10 +38,10 @@ interface ApprovalNotice {
 
 // Start from the public waiting event. A reused native thread or a second
 // approval on the same call must never attach its decision to an earlier card.
-export async function readTeamApprovalNotices(client: pg.PoolClient, session: string) {
+export async function readTeamApprovalNotices(client: pg.PoolClient, session: string,limit=100) {
   const result = await client.query<ApprovalNotice>(`WITH recent AS (
        SELECT event_id FROM collaboration_events WHERE team_session_id=$1 AND kind='status'
-         AND content='waiting_owner' AND native_source_event_id IS NOT NULL ORDER BY event_seq DESC LIMIT 100
+         AND content='waiting_owner' AND native_source_event_id IS NOT NULL ORDER BY event_seq DESC LIMIT $2
      ), pending AS (
        SELECT notice.event_id FROM collaboration_sessions group_session
        JOIN team_agent_offers offer ON offer.team_id=group_session.team_id
@@ -49,9 +51,9 @@ export async function readTeamApprovalNotices(client: pg.PoolClient, session: st
          AND notice.team_session_id=group_session.team_session_id AND notice.author_offer_id=offer.offer_id
          AND notice.kind='status' AND notice.content='waiting_owner'
        WHERE group_session.team_session_id=$1
-       ORDER BY notice.event_seq DESC LIMIT 100
+       ORDER BY notice.event_seq DESC LIMIT $2
      ), visible AS (SELECT event_id FROM recent UNION SELECT event_id FROM pending)
-     SELECT notice.event_id, c.call_id, o.provider, i.item_id,
+     SELECT auto.state AS auto_state, notice.event_id, notice.created_at, c.call_id, o.provider, i.item_id,
        CASE WHEN receipt.id IS NOT NULL THEN 'resolved' ELSE COALESCE(i.state, CASE
          WHEN attention_approval_expiry_reason(s.status,s.archived_at) IS NOT NULL
            OR source.id<=s.approval_closed_through_event_id THEN 'expired'
@@ -71,6 +73,7 @@ export async function readTeamApprovalNotices(client: pg.PoolClient, session: st
      LEFT JOIN attention_items i ON i.user_id=o.owner_user_id AND i.daemon_id=o.daemon_id
        AND i.session_id=source.session_id AND i.kind='approval'
        AND (i.source_event_id=source.id OR i.request_id=source.payload->>'request_id')
+     LEFT JOIN team_call_approval_attempts auto ON auto.item_id=i.item_id AND auto.call_id=c.call_id
      LEFT JOIN LATERAL (
        SELECT r.id, jsonb_build_object('approved',r.payload->'approved','rejected',r.payload->'rejected',
          'action',r.payload->'action','reason',r.payload->'reason') AS verdict
@@ -94,6 +97,6 @@ export async function readTeamApprovalNotices(client: pg.PoolClient, session: st
        ORDER BY r.id LIMIT 1
      ) observed ON TRUE
      WHERE notice.team_session_id=$1 AND notice.kind='status' AND notice.content='waiting_owner'
-     ORDER BY notice.event_seq DESC`, [session])
+     ORDER BY notice.event_seq DESC`, [session,limit])
   return result.rows
 }

@@ -316,7 +316,7 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     expect(JSON.stringify(activity)).not.toContain('private tool input')
     expect(await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'tool_call', session_id: 'native-team-session', seq: 110, tool: 'another private tool',
-    })).toBeNull()
+    })).toMatchObject({event: {kind: 'status', content: 'using_tool'}})
     expect((await pool.query('SELECT state, outcome FROM collaboration_calls WHERE call_id=$1', [first!.callId])).rows[0])
       .toMatchObject({ state: 'accepted', outcome: null })
     expect(await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
