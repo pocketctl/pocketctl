@@ -121,6 +121,40 @@ func TestClaudeApprovalRegistryResolvedElsewhereTombstone(t *testing.T) {
 	}
 }
 
+func TestClaudeHookResolutionWireVerdict(t *testing.T) {
+	allow, deny := true, false
+	for _, tc := range []struct {
+		reason   approval.FinishReason
+		decision *bool
+		verdict  string
+	}{
+		{approval.FinishApproved, &allow, "approved"},
+		{approval.FinishDenied, &deny, "rejected"},
+		{approval.FinishTimedOut, nil, ""},
+		{approval.FinishHookDisconnected, nil, ""},
+	} {
+		t.Run(string(tc.reason), func(t *testing.T) {
+			payload, err := json.Marshal(claudeHookResolution(approval.Finished{Approved: tc.decision, Reason: tc.reason}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]any
+			if err := json.Unmarshal(payload, &fields); err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"approved", "rejected"} {
+				v, present := fields[field]
+				if present != (field == tc.verdict) || (present && v != true) {
+					t.Fatalf("unexpected verdict in %s", payload)
+				}
+			}
+			if tc.decision == nil && fields["reason"] != string(tc.reason) {
+				t.Fatalf("missing closure reason in %s", payload)
+			}
+		})
+	}
+}
+
 func TestClaudeApprovalFlagDefaultsOff(t *testing.T) {
 	t.Setenv("POCKETCTL_CLAUDE_APPROVAL_V2", "")
 	sm := NewSessionManager(make(chan protocol.DaemonEvent, 1))

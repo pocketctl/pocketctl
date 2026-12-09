@@ -191,8 +191,8 @@ async function resolveRequest(
      SET state = 'resolved',
          resolution_event_id = $6,
          resolution = $7::jsonb,
-         resolved_at = NOW(),
-         handled_at = NOW(),
+         resolved_at = CASE WHEN state='resolved' THEN resolved_at ELSE NOW() END,
+         handled_at = CASE WHEN state='resolved' THEN handled_at ELSE NOW() END,
          expires_at = CASE WHEN state='expired' AND resolution->>'source'='session_lifecycle' THEN NULL ELSE expires_at END,
          submitted_at = NULL,
          submission_deadline_at = NULL,
@@ -205,7 +205,11 @@ async function resolveRequest(
        AND session_id = $3
        AND request_id = $4
        AND kind = $5
-       AND (state NOT IN ('resolved', 'expired') OR (state='expired' AND resolution->>'source'='session_lifecycle'))
+       AND (state NOT IN ('resolved', 'expired') OR (state='expired' AND resolution->>'source'='session_lifecycle')
+         OR (state='resolved' AND provider='claude-code' AND kind='approval'
+           AND resolution->>'source'='daemon' AND resolution->>'reason'='claude_result_unconfirmed'
+           AND $6>COALESCE(resolution_event_id,source_event_id,0)
+           AND $7::jsonb->>'reason'='claude_progress_observed'))
      RETURNING item_id, user_id, revision`,
     [
       identity.userId,

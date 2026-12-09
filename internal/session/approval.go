@@ -96,6 +96,19 @@ func (sm *SessionManager) handleApprovalRequest(req approval.Request) {
 	}
 }
 
+// Encode either Hook decision explicitly. False boolean fields are omitted on the wire.
+func claudeHookResolution(finished approval.Finished) protocol.DaemonEvent {
+	resolved := protocol.DaemonEvent{Type: "approval_resolved", SessionID: finished.SessionID, RequestID: finished.RequestID}
+	if finished.Approved != nil {
+		resolved.Approved = *finished.Approved
+		resolved.Rejected = !*finished.Approved
+	}
+	if finished.Reason != approval.FinishApproved && finished.Reason != approval.FinishDenied {
+		resolved.Reason = string(finished.Reason)
+	}
+	return resolved
+}
+
 // handleLegacyApprovalFinished closes every default-path hook request from the
 // broker's authoritative lifecycle, including timeout, drain and disconnect.
 // The per-request ledger also retains concurrent approvals in the same session.
@@ -130,14 +143,7 @@ func (sm *SessionManager) handleLegacyApprovalFinished(finished approval.Finishe
 	}
 	sm.mu.Unlock()
 	_ = sm.persistClaudeApprovalReferences()
-	resolved := protocol.DaemonEvent{Type: "approval_resolved", SessionID: finished.SessionID, RequestID: finished.RequestID}
-	if finished.Approved != nil {
-		resolved.Approved = *finished.Approved
-	}
-	if finished.Reason != approval.FinishApproved && finished.Reason != approval.FinishDenied {
-		resolved.Reason = string(finished.Reason)
-	}
-	sm.outputCh <- resolved
+	sm.outputCh <- claudeHookResolution(finished)
 	if status != "" {
 		sm.outputCh <- protocol.DaemonEvent{Type: "session_status", SessionID: finished.SessionID, Status: status, LastActivityAt: now.UTC().Format(time.RFC3339)}
 	}

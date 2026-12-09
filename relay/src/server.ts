@@ -1456,8 +1456,8 @@ async function main() {
     verifyAccessToken: (token, authPool) => verifyAccessTokenWithRevocation(token, authPool),
   });
   registerTeamInteractionRoutes(app,{
-    service:new TeamInteractionService(pool,attentionService),
-    enabled:()=>teamConfig.collaboration==='on' && process.env.TEAM_PRIVATE_INTERACTIONS_V2==='on',
+    service:new TeamInteractionService(pool,attentionService,attentionRepository),
+    enabled:()=>teamConfig.collaboration==='on' && teamConfig.privateInteractions==='on' && attentionConfig.enabled,
     verifyAccessToken:token=>verifyAccessTokenWithRevocation(token,pool),
   })
   registerAttentionInboxRoutes(app, {

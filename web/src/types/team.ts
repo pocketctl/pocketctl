@@ -1,3 +1,5 @@
+import type { AttentionInboxItem } from './attentionInbox'
+
 export const TEAM_CONTRACT_VERSION = 'team-collaboration.v1' as const
 
 export type TeamID = string
@@ -282,7 +284,29 @@ export interface TeamApiErrorBody {
   }
 }
 
+export type TeamApprovalState = 'pending' | 'submitting' | 'unknown' | 'allowed' | 'rejected' | 'timed_out' | 'expired' | 'resolved'
+
+export interface TeamSharedApproval {
+  event_id: string
+  call_id: string
+  provider: TeamProvider
+  state: TeamApprovalState
+}
+
+export interface TeamPrivateInteraction extends AttentionInboxItem {
+  call_id?: string | null
+  event_id?: string | null
+  shared_state?: TeamApprovalState
+}
+
+export interface TeamInteractionList {
+  items: TeamPrivateInteraction[]
+  shared_approvals?: TeamSharedApproval[]
+  private_cursor: string
+}
+
 export interface TeamCallSummary {
+  native_session_id?: string | null
   id: string
   event_id: string
   offer_id: string

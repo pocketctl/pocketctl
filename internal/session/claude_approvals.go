@@ -259,19 +259,8 @@ func (sm *SessionManager) handleClaudeApprovalFinished(finished approval.Finishe
 	sm.mu.Unlock()
 
 	_ = sm.persistClaudeApprovalReferences()
-	resolved := protocol.DaemonEvent{
-		Type:      "approval_resolved",
-		SessionID: finished.SessionID,
-		RequestID: finished.RequestID,
-	}
-	if finished.Approved != nil {
-		resolved.Approved = *finished.Approved
-	}
-	if finished.Reason != approval.FinishApproved && finished.Reason != approval.FinishDenied {
-		resolved.Reason = string(finished.Reason)
-	}
 	sm.recordClaudeTelemetry("finish", string(finished.Reason))
-	sm.outputCh <- resolved
+	sm.outputCh <- claudeHookResolution(finished)
 	sm.outputCh <- protocol.DaemonEvent{
 		Type:           "session_status",
 		SessionID:      finished.SessionID,

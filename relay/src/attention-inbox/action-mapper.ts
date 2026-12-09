@@ -62,7 +62,9 @@ export function mapApprovalActions(source: ApprovalActionSource): AttentionActio
 	const enforced = Array.isArray(source.enforcedAllowedActions)
 		? new Set(source.enforcedAllowedActions)
 		: null
-  if (source.teamPrivate && source.provider==='claude-code') return [ACTIONS.once,ACTIONS.reject]
+  if (source.teamPrivate && source.provider === 'claude-code') {
+    return [ACTIONS.once, ACTIONS.reject].filter(action => enforced === null || enforced.has(action.id))
+  }
   if (source.provider === 'codex' || (source.teamPrivate && source.provider==='dsh')) {
     const seen = new Set<string>()
     const actions: AttentionAction[] = []

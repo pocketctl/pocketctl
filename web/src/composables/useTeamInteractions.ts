@@ -1,21 +1,128 @@
-import {computed,onBeforeUnmount,onMounted,ref,watch,type Ref} from 'vue'
-import {listTeamInteractions,actTeamInteraction} from '../services/teamClient'
-import type {AttentionInboxItem} from '../types/attentionInbox'
-import {useAuth} from './useAuth'
-import {useWebSocket} from './useWebSocket'
-export function useTeamInteractions(session:Readonly<Ref<string>>,enabled:Readonly<Ref<boolean>>=ref(true)){
- const privateItems=ref<AttentionInboxItem[]>([]),items=computed(()=>enabled.value?privateItems.value:[]),error=ref(''),busy=ref(''),{user}=useAuth(),{connected,onEvent}=useWebSocket()
- let timer:ReturnType<typeof setTimeout>|undefined,generation=0,disposed=false
- const keys=new Map<string,string>()
- async function refresh(){if(!enabled.value){privateItems.value=[];return}const g=generation,id=session.value;try{const result=await listTeamInteractions(id);if(g===generation&&!disposed)privateItems.value=result.items}catch(e){if(g===generation)privateItems.value=[]}finally{if(!disposed&&g===generation)timer=setTimeout(refresh,2000)}}
- function reset(){generation++;if(timer)clearTimeout(timer);privateItems.value=[];error.value='';keys.clear();if(!disposed)void refresh()}
- let detach:(()=>void)|undefined
- onMounted(()=>{detach=onEvent('connection_restored',reset);void refresh()});watch(session,reset);watch(enabled,reset,{flush:"sync"});watch(()=>user.value?.id,reset)
- onBeforeUnmount(()=>{disposed=true;generation++;if(timer)clearTimeout(timer);privateItems.value=[];detach?.()})
- async function act(item:AttentionInboxItem,action:'once'|'reject'){
-  if(!enabled.value||!connected.value||busy.value||!['open','snoozed'].includes(item.state))return
-  const k=`${item.item_id}:${item.revision}:${action}`,key=keys.get(k)??crypto.randomUUID();keys.set(k,key);busy.value=item.item_id;error.value=''
-  try{await actTeamInteraction(session.value,item.item_id,key,item.revision,action)}catch(e){error.value=e instanceof Error?e.message:'结果待核对'}finally{busy.value='';if(timer)clearTimeout(timer);await refresh()}
- }
- return {items,error,busy,connected,act,refresh}
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
+import { actTeamInteraction, listTeamInteractions, TeamApiError } from '../services/teamClient'
+import type { TeamPrivateInteraction, TeamSharedApproval } from '../types/team'
+import { useAuth } from './useAuth'
+import { getRelayOrigin } from './useEnv'
+import { useLocale } from './useLocale'
+import { useWebSocket } from './useWebSocket'
+
+function lostAccess(failure: unknown): boolean {
+  return failure instanceof TeamApiError && ([401, 403, 404].includes(failure.status) ||
+    ['team_feature_disabled', 'request_identity_changed'].includes(failure.code))
+}
+
+export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Readonly<Ref<boolean>>) {
+  const { user, accessToken } = useAuth()
+  const { t } = useLocale()
+  const { connected, onEvent } = useWebSocket()
+  const items = ref<TeamPrivateInteraction[]>([])
+  const sharedApprovals = ref<TeamSharedApproval[]>([])
+  const stale = ref(false)
+  const error = ref('')
+  const busy = ref('')
+  const keys = new Map<string, string>()
+  const canLoad = computed(() => !!(enabled.value && session.value && user.value?.id && accessToken.value))
+  let scopeGeneration = 0
+  let readGeneration = 0
+  let awaitingReceiptRead = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let mounted = false
+  let detach: (() => void) | undefined
+
+  function identity() {
+    const scope = scopeGeneration
+    return { userId: user.value!.id, origin: getRelayOrigin(), isCurrent: () => scope === scopeGeneration }
+  }
+
+  function clear() {
+    ++scopeGeneration
+    ++readGeneration
+    clearTimeout(timer)
+    items.value = []
+    sharedApprovals.value = []
+    stale.value = false
+    awaitingReceiptRead = false
+    busy.value = ''
+    error.value = ''
+    keys.clear()
+  }
+
+  function schedule() {
+    clearTimeout(timer)
+    if (mounted && canLoad.value) timer = setTimeout(refresh, 2000)
+  }
+
+  async function refresh() {
+    clearTimeout(timer)
+    const read = ++readGeneration
+    if (!mounted || !canLoad.value) return
+    try {
+      const result = await listTeamInteractions(session.value, identity())
+      if (read !== readGeneration) return
+      items.value = result.items
+      sharedApprovals.value = result.shared_approvals ?? []
+      stale.value = false
+    } catch (failure) {
+      if (read !== readGeneration) return
+      if (lostAccess(failure)) {
+        clear()
+        schedule()
+        return
+      }
+      stale.value = true
+    } finally {
+      if (read === readGeneration) {
+        if (awaitingReceiptRead) {
+          awaitingReceiptRead = false
+          busy.value = ''
+        }
+        schedule()
+      }
+    }
+  }
+
+  watch([session, enabled, () => user.value?.id, () => !!accessToken.value], () => {
+    clear()
+    void refresh()
+  }, { flush: 'sync' })
+  onMounted(() => {
+    mounted = true
+    detach = onEvent('connection_restored', refresh)
+    void refresh()
+  })
+  onBeforeUnmount(() => {
+    mounted = false
+    detach?.()
+    clear()
+  })
+
+  async function act(item: TeamPrivateInteraction, action: 'once' | 'reject') {
+    const current = items.value.find(row => row.item_id === item.item_id && row.revision === item.revision)
+    if (!canLoad.value || stale.value || !connected.value || busy.value || !current ||
+        (current.shared_state && current.shared_state !== 'pending') || !['open', 'snoozed'].includes(current.state) ||
+        !current.allowed_actions.some(option => option.id === action)) return
+    const request = [item.item_id, item.revision, action].join(':')
+    const key = keys.get(request) ?? crypto.randomUUID()
+    keys.set(request, key)
+    const scope = scopeGeneration
+    busy.value = item.item_id
+    error.value = ''
+    try {
+      await actTeamInteraction(session.value, item.item_id, key, item.revision, action, identity())
+    } catch (failure) {
+      if (scope !== scopeGeneration) return
+      if (lostAccess(failure)) {
+        clear()
+        schedule()
+        return
+      }
+      error.value = failure instanceof Error ? failure.message : t('attention.state_unknown')
+    } finally {
+      if (scope === scopeGeneration) {
+        awaitingReceiptRead = true
+        await refresh()
+      }
+    }
+  }
+  return { items, sharedApprovals, stale, error, busy, connected, act }
 }

@@ -650,10 +650,11 @@ export class TeamSessionService {
   async sharedHighWater(userId:number,sessionId:string):Promise<number> {
     return Number((await this.sessionFor(this.pool,sessionId,userId)).latest_event_seq)
   }
-  async listCalls(sessionId: string, actorUserId: number) {
+  async listCalls(sessionId: string, actorUserId: number, includeOwnNative = false) {
     await this.sessionFor(this.pool, sessionId, actorUserId)
     const result = await this.pool.query(
       `SELECT c.call_id AS id, c.event_id, c.offer_id, c.state,
+         ${includeOwnNative ? 'CASE WHEN o.owner_user_id=$2 THEN c.native_session_id END AS native_session_id,' : ''}
          CASE WHEN c.outcome = 'waiting_owner' THEN 'waiting_owner'
               WHEN c.state = 'failed' AND d.outcome = 'team_memory_context_unsupported_adapter'
                 THEN 'memory_adapter_unsupported'
@@ -662,9 +663,10 @@ export class TeamSessionService {
               ELSE NULL END AS outcome,
          c.created_at, c.updated_at
        FROM collaboration_calls c
+       ${includeOwnNative ? 'JOIN team_agent_offers o ON o.offer_id=c.offer_id' : ''}
        LEFT JOIN collaboration_context_deliveries d ON d.call_id = c.call_id
        WHERE c.team_session_id = $1
-       ORDER BY c.created_at DESC, c.call_id DESC LIMIT 100`, [sessionId],
+       ORDER BY c.created_at DESC, c.call_id DESC LIMIT 100`, includeOwnNative ? [sessionId, actorUserId] : [sessionId],
     )
     return result.rows
   }

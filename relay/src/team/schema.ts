@@ -513,15 +513,21 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
   // source FK is private metadata, never part of the shared event view.
   await db.query(`ALTER TABLE collaboration_events ADD COLUMN IF NOT EXISTS native_source_event_id BIGINT REFERENCES events(id) ON DELETE SET NULL`)
   await db.query(`CREATE INDEX IF NOT EXISTS idx_collaboration_events_native_source ON collaboration_events(native_source_event_id)`)
+  await db.query(`CREATE INDEX IF NOT EXISTS idx_collaboration_events_approval_notice
+    ON collaboration_events(team_session_id,event_seq DESC)
+    WHERE kind='status' AND content='waiting_owner' AND native_source_event_id IS NOT NULL`)
   await db.query(`WITH exact_links AS (
     SELECT e.event_id,MIN(i.materialized_event_id) source_id
     FROM collaboration_events e JOIN collaboration_calls c ON c.call_id=e.call_id
     JOIN team_agent_offers o ON o.offer_id=c.offer_id
     JOIN event_inbox i ON i.daemon_id=o.daemon_id AND i.user_id=o.owner_user_id
-      AND i.session_id=c.native_session_id AND i.event_type='agent_text'
+      AND i.session_id=c.native_session_id
+      AND ((e.kind='agent_message' AND i.event_type='agent_text')
+        OR (e.kind='status' AND e.content='waiting_owner' AND i.event_type='approval_request'))
       AND e.request_id='transport:'||i.daemon_id||':'||i.daemon_generation||':'||i.seq
     JOIN events source ON source.id=i.materialized_event_id AND source.session_id=c.native_session_id
-    WHERE e.kind='agent_message' AND e.native_source_event_id IS NULL
+      AND source.event_type=i.event_type
+    WHERE e.native_source_event_id IS NULL
     GROUP BY e.event_id HAVING count(DISTINCT i.materialized_event_id)=1
   ) UPDATE collaboration_events e SET native_source_event_id=l.source_id
     FROM exact_links l WHERE e.event_id=l.event_id AND e.native_source_event_id IS NULL`)

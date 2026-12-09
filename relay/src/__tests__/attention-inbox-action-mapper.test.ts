@@ -5,6 +5,11 @@ import { mapApprovalActions, mapQuestionActions } from '../attention-inbox/actio
 const ids = (actions: ReturnType<typeof mapApprovalActions>) => actions.map((action) => action.id)
 
 describe('Attention Inbox approval action mapping', () => {
+  test('a private team card respects Claude host action restrictions', () => {
+    expect(ids(mapApprovalActions({provider:'claude-code',teamPrivate:true,enforcedAllowedActions:['reject']}))).toEqual(['reject'])
+    expect(ids(mapApprovalActions({provider:'claude-code',teamPrivate:true,enforcedAllowedActions:[]}))).toEqual([])
+  })
+
   test('maps Codex native decisions and removes persistent scope under incomplete classification', () => {
     expect(ids(mapApprovalActions({
       provider: 'codex',

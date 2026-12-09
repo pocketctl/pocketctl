@@ -9,6 +9,7 @@ import type {
   AssignmentMaterialFailure,
   TeamCapabilities,
   TeamCallSummary,
+  TeamInteractionList,
   TeamContextSnapshot,
   TeamEvent,
   TeamInvitation,
@@ -334,7 +335,7 @@ export async function updateTeamSession(session: TeamSession, input: { title?: s
 }
 
 export async function listTeamCalls(sessionID: string): Promise<TeamCallSummary[]> {
-  return (await teamRequest<{ calls: TeamCallSummary[] }>(`/api/team/sessions/${encodeURIComponent(sessionID)}/calls`)).calls
+  return (await teamRequest<{ calls: TeamCallSummary[] }>(`/api/team/sessions/${encodeURIComponent(sessionID)}/calls?include_own_native=1`)).calls
 }
 
 export async function listTeamEvents(sessionID: string, afterSequence = 0, limit = 100): Promise<{ events: TeamEvent[]; next_cursor: number | null;shared_high_water?:number;completed_through?:number;reset_required?:boolean;retained_after_seq?:number }> {
@@ -472,8 +473,14 @@ export async function saveTeamAgentConfig(session:string,offer:string,input:{req
 }
 export function assignTeamTask(session:string,input:import('./teamTaskAssignmentJournal').TaskAssignmentInput,identity?:TeamRequestIdentity):Promise<import('./teamTaskAssignmentJournal').TaskAssignmentResult>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/tasks`,{method:'POST',body:input,timeoutMs:30000,identity})}
 export function findTeamTaskAssignment(session:string,request:string,identity?:TeamRequestIdentity):Promise<import('./teamTaskAssignmentJournal').TaskAssignmentReceipt>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/tasks/by-request/${encodeURIComponent(request)}`,{timeoutMs:15000,identity})}
-export function listTeamInteractions(session:string):Promise<{items:import('../types/attentionInbox').AttentionInboxItem[];private_cursor:string}>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions`)}
-export function actTeamInteraction(session:string,item:string,key:string,revision:number,action:'once'|'reject'):Promise<unknown>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions/${encodeURIComponent(item)}/actions`,{method:'POST',headers:{'Idempotency-Key':key},body:{expected_revision:revision,action_id:action}})}
+export function listTeamInteractions(session: string, identity?: TeamRequestIdentity): Promise<TeamInteractionList> {
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions`, { identity, timeoutMs: 15000 })
+}
+export function actTeamInteraction(session: string, item: string, key: string, revision: number, action: 'once' | 'reject', identity?: TeamRequestIdentity): Promise<unknown> {
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions/${encodeURIComponent(item)}/actions`, {
+    method: 'POST', headers: { 'Idempotency-Key': key }, body: { expected_revision: revision, action_id: action }, identity, timeoutMs: 15000,
+  })
+}
 
 // The caller persists the original request before sending. Retrying these helpers
 // never allocates a new id or substitutes a freshly read task revision.

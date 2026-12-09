@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import { teamPrivateInteractionsFlag } from '../team/config.js'
 
 import { projectAttentionEvent, type AttentionEventRow } from './projector.js'
 import type { AttentionProjection } from './types.js'
@@ -31,7 +32,7 @@ function dateValue(value: unknown): Date {
   return Number.isNaN(date.getTime()) ? new Date(0) : date
 }
 
-function mapEventRow(row: Record<string, unknown>): AttentionEventRow {
+export function mapAttentionEventRow(row: Record<string, unknown>): AttentionEventRow {
   return {
     eventId: Number(row.id),
     eventType: String(row.event_type ?? ''),
@@ -51,6 +52,7 @@ function mapEventRow(row: Record<string, unknown>): AttentionEventRow {
 }
 
 export function createAttentionProjectionWorker(dependencies: AttentionProjectionWorkerDependencies) {
+  const teamPrivate = teamPrivateInteractionsFlag(process.env) === 'on'
   const batchSize = Math.max(1, Math.min(500, Math.trunc(dependencies.batchSize ?? 100)))
 
   async function runOnce(): Promise<number> {
@@ -87,12 +89,24 @@ export function createAttentionProjectionWorker(dependencies: AttentionProjectio
         // eligibility must keep this cursor ahead of a proposed cold range.
         // A reset/lagging projection therefore stops explicitly for repair.
         if (rawRow.body_storage === 'cold') throw new Error('attention projection cursor requires cold reconciliation')
-        const mapped=mapEventRow(rawRow)
-        if(['claude-code','dsh'].includes(mapped.provider??'')) {
-          const trusted=await client.query(`SELECT 1 FROM collaboration_calls c JOIN team_agent_offers o ON o.offer_id=c.offer_id JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id
+        const mapped = mapAttentionEventRow(rawRow)
+        if (['approval_request', 'approval_resolved', 'question_request', 'question_resolved'].includes(mapped.eventType)
+          && ['claude-code', 'dsh'].includes(mapped.provider ?? '')) {
+          // Only Relay's call provenance can mark a native request as a Team interaction.
+          mapped.capabilities = mapped.capabilities.filter(value => value !== 'team_private_interactions_v2')
+          const trusted = await client.query(`SELECT 1 FROM collaboration_calls c
+            JOIN events source ON source.id=$6 AND source.session_id=c.native_session_id
+            JOIN team_agent_offers o ON o.offer_id=c.offer_id
+            JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id
             WHERE c.native_session_id=$1 AND o.owner_user_id=$2 AND o.daemon_id=$3
-              AND (($5::boolean AND d.collaboration_capabilities ? 'team_private_interactions_v2') OR ($4 IN ('approval_resolved','question_resolved') AND EXISTS(SELECT 1 FROM attention_items i WHERE i.session_id=$1 AND i.user_id=$2 AND i.daemon_id=$3 AND i.context->>'team_native_request'='true'))) LIMIT 1`,[mapped.sessionId,mapped.userId,mapped.daemonId,mapped.eventType,process.env.TEAM_PRIVATE_INTERACTIONS_V2==='on'])
-          if(trusted.rows[0])mapped.capabilities.push('team_private_interactions_v2')
+              AND (($5::boolean AND d.collaboration_capabilities ? 'team_private_interactions_v2'
+                AND COALESCE(c.dispatched_at,c.created_at)<=source.created_at AND (c.finished_at IS NULL OR source.created_at<=c.finished_at))
+                OR ($4 IN ('approval_resolved','question_resolved') AND EXISTS (
+                  SELECT 1 FROM attention_items i WHERE i.session_id=$1 AND i.user_id=$2 AND i.daemon_id=$3
+                    AND i.request_id=$7 AND i.context->>'team_native_request'='true')))
+            LIMIT 1`, [mapped.sessionId, mapped.userId, mapped.daemonId, mapped.eventType, teamPrivate,
+              mapped.eventId, mapped.payload.request_id])
+          if (trusted.rows.length) mapped.capabilities.push('team_private_interactions_v2')
         }
         const projection = projectAttentionEvent(mapped)
         if (projection) await dependencies.repository.applyProjection(client, projection)

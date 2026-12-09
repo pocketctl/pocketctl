@@ -203,7 +203,9 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
 
   app.get('/api/team/sessions/:sessionId/calls', async (request, reply) => {
     const identity = await actor(request.headers.authorization, reply, deps); if ('error' in identity) return identity.error
-    try { return { calls: await deps.service.listCalls(param(request.params, 'sessionId'), identity.userId) } }
+    const includeOwnNative = (request.query as {include_own_native?: string})?.include_own_native === '1'
+    if (includeOwnNative) reply.header('Cache-Control','private, no-store')
+    try { return { calls: await deps.service.listCalls(param(request.params, 'sessionId'), identity.userId, includeOwnNative) } }
     catch (error) { return mapError(error, reply) }
   })
 

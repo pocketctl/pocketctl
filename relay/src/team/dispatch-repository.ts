@@ -507,8 +507,9 @@ export class TeamDispatchRepository {
       // Never copy private terminal diagnostics into the shared stream.
       const content = agentText ? String(message.text) : dispatchTerminalStatus(message) ?? 'waiting_owner'
       // This ID comes from Relay materialization, never from daemon payload.
-      const source = agentText && Number.isSafeInteger(materializedEventId) && materializedEventId! > 0
-        ? (await client.query(`SELECT id FROM events WHERE id=$1 AND session_id=$2 AND event_type='agent_text'`, [materializedEventId, sessionId])).rows[0]?.id ?? null
+      const linkSource = agentText || message.type === 'approval_request'
+      const source = linkSource && Number.isSafeInteger(materializedEventId) && materializedEventId! > 0
+        ? (await client.query(`SELECT id FROM events WHERE id=$1 AND session_id=$2 AND event_type=$3`, [materializedEventId, sessionId, message.type])).rows[0]?.id ?? null
         : null
       const inserted = await client.query(
         `INSERT INTO collaboration_events
