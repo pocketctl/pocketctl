@@ -302,6 +302,45 @@ func jwtPayload(tokenStr string) ([]byte, error) {
 	return payload, nil
 }
 
+// ErrRegistrationCheckUnsupported identifies Relays predating the read-only probe.
+var ErrRegistrationCheckUnsupported = errors.New("relay does not support checking host registration")
+
+func CheckDaemonRegistration(ctx context.Context, baseURL, accessToken, daemonID string) (string, error) {
+	raw, err := json.Marshal(map[string]string{"daemon_id": daemonID})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/daemons/check-registration", bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	client := http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", ErrRegistrationCheckUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("registration check: HTTP %d", resp.StatusCode)
+	}
+	var result struct {
+		Allowed *bool  `json:"allowed"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result); err != nil {
+		return "", err
+	}
+	if result.Allowed == nil || (!*result.Allowed && result.Reason == "") || (*result.Allowed && result.Reason != "") {
+		return "", errors.New("invalid registration decision")
+	}
+	return result.Reason, nil
+}
+
 // ---- Helpers ----
 
 func postJSON(url string, body map[string]string) (map[string]any, error) {

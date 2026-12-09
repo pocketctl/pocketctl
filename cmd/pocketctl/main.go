@@ -58,7 +58,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.31"
+var version = "0.5.32"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -738,15 +738,14 @@ func cmdLogin(args []string) {
 		os.Exit(1)
 	}
 
-	// Save to config
-	if err := config.SaveAuth(wsURL, accessToken, refreshToken); err != nil {
-		fmt.Fprintln(os.Stderr, i18n.T("login.save_failed", err))
+	nextStep, err := finishDaemonLogin(apiURL, wsURL, accessToken, refreshToken)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, i18n.T("login.not_applied", err))
 		os.Exit(1)
 	}
-
 	fmt.Println(i18n.T("login.success"))
 	fmt.Println(i18n.T("login.token_saved"))
-	fmt.Println(i18n.T("login.next_step"))
+	fmt.Println(i18n.T(nextStep))
 }
 
 // ValidateExternalURL enforces the M-6 contract for any URL the CLI opens
@@ -1089,11 +1088,6 @@ func cmdDaemonStart(args []string) {
 		fmt.Fprintln(os.Stderr, i18n.T("error.token_required"))
 		os.Exit(1)
 	}
-	// Persist the identity that this daemon starts with. Status must not consult
-	// auth.json later: a subsequent `pocketctl login` may replace those tokens
-	// while this daemon is still connected as the original account.
-	accountEmail, _ := api.ParseJWTEmail(tok)
-	accountID, _ := api.ParseJWTAccountID(tok)
 
 	restartReadyFile := consumeRestartReadyEnv()
 	observedIntent, observedIntentExists, intentErr := daemon.ObserveStopIntent()
@@ -1134,15 +1128,7 @@ func cmdDaemonStart(args []string) {
 	// Determine daemon ID before forking so the launcher can print it and pass
 	// it to the child. This avoids the child re-deriving an ID that might differ
 	// if machine sources (hostname/MAC) changed since the last run.
-	preForkID := *daemonID
-	if preForkID == "" {
-		if existing, err := daemon.ReadState(); err == nil && existing.DaemonID != "" {
-			preForkID = existing.DaemonID
-		}
-		if preForkID == "" {
-			preForkID = daemon.MachineID()
-		}
-	}
+	preForkID := resolveDaemonID(*daemonID)
 
 	// Daemonize: fork into the background BEFORE any initialization. Doing this
 	// early prevents the launcher process from transiently opening the approval
@@ -1252,17 +1238,24 @@ func cmdDaemonStart(args []string) {
 		os.Exit(1)
 	}
 
-	id := *daemonID
-	if id == "" {
-		if envID := os.Getenv("POCKETCTL_DAEMON_ID"); envID != "" {
-			id = envID
-		} else if existing, err := daemon.ReadState(); err == nil && existing.DaemonID != "" {
-			id = existing.DaemonID
+	// The detached child and a concurrent login must agree on which saved
+	// account won startup. Resolve the stored token again after owning the
+	// instance, under the same lock used to check and replace credentials.
+	if *token == "" && os.Getenv("POCKETCTL_TOKEN") == "" {
+		var loadErr error
+		tok, loadErr = loadStartupToken()
+		if loadErr != nil {
+			fmt.Fprintln(os.Stderr, loadErr)
+			os.Exit(1)
 		}
-		if id == "" {
-			id = daemon.MachineID()
+		if tok == "" {
+			fmt.Fprintln(os.Stderr, i18n.T("error.token_required"))
+			os.Exit(1)
 		}
 	}
+	accountEmail, _ := api.ParseJWTEmail(tok)
+	accountID, _ := api.ParseJWTAccountID(tok)
+	id := resolveDaemonID(*daemonID)
 
 	daemonStartedAt := time.Now()
 	initialState := daemon.DaemonState{
@@ -1271,6 +1264,7 @@ func cmdDaemonStart(args []string) {
 		Version:              version,
 		RelayURL:             url,
 		AccountEmail:         accountEmail,
+		AccountID:            accountID,
 		ConnectionStatus:     string(ws.ConnectionReconnecting),
 		UpdatedAt:            daemonStartedAt.UTC(),
 		StartedAt:            daemonStartedAt,
@@ -1696,7 +1690,7 @@ func cmdDaemonStart(args []string) {
 	// Refresh failures retain their category so the connection loop can decide
 	// whether to retry or persist an actionable paused state.
 	client.OnTokenRefresh = func(ctx context.Context) (string, error) {
-		return refreshDaemonToken(ctx, daemon.MachineID(), config.LoadAuth, api.RefreshTokenContext, config.SaveAuth)
+		return refreshRunningDaemonToken(ctx, url, accountID, daemon.MachineID())
 	}
 
 	// Durable outbound spool: mirror unacked events to disk so a daemon process
@@ -1704,7 +1698,9 @@ func cmdDaemonStart(args []string) {
 	// POCKETCTL_SPOOL=0. A setup failure is non-fatal — fall back to in-memory.
 	spoolReady := false
 	if os.Getenv("POCKETCTL_SPOOL") != "0" {
-		if cfgDir, err := config.ConfigDir(); err == nil {
+		if cfgDir, err := daemonReplayDir(url, accountID); err != nil {
+			logger.Warn("outbound spool disabled", "error", err)
+		} else {
 			spoolDir := filepath.Join(cfgDir, "spool")
 			spoolPath := filepath.Join(spoolDir, id+".log")
 			if err := client.InitSpool(spoolPath); err != nil {

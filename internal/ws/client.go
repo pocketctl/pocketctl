@@ -110,6 +110,7 @@ const (
 
 // Refresh failures requiring operator intervention. Other errors are retryable.
 var (
+	ErrRefreshAccountChanged     = errors.New("saved credentials belong to another account or relay")
 	ErrRefreshLoginRequired      = errors.New("refresh requires login")
 	ErrRefreshStorageUnavailable = errors.New("credential storage unavailable")
 	ErrRefreshPersistenceFailed  = errors.New("refreshed credentials could not be saved")
@@ -257,7 +258,8 @@ type Client struct {
 	// free account exhausting its bound-host slots. Reconnecting with the same
 	// credentials cannot fix that state, so Run parks until the daemon is
 	// restarted after the user deletes a host or logs in again.
-	registrationRejected atomic.Bool
+	registrationRejected     atomic.Bool
+	registrationRejectReason atomic.Value // string, sanitized Relay reason code
 	// registrationRevoked distinguishes a terminal remote revocation from other
 	// registration rejections, which still report a stopped daemon.
 	registrationRevoked atomic.Bool
@@ -619,6 +621,8 @@ func (c *Client) Run(ctx context.Context) error {
 				}
 				status, reason := ConnectionAuthUncertain, "refresh_temporarily_unavailable"
 				switch {
+				case errors.Is(refreshErr, ErrRefreshAccountChanged):
+					status, reason = ConnectionStopped, "auth_account_changed"
 				case errors.Is(refreshErr, ErrRefreshLoginRequired):
 					status, reason = ConnectionLoginRequired, "refresh_rejected"
 				case errors.Is(refreshErr, ErrRefreshStorageUnavailable):
@@ -649,9 +653,13 @@ func (c *Client) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if c.registrationRejected.Load() {
-			c.logger.Error("relay rejected daemon registration; pausing reconnect until a host slot is released and the daemon is restarted")
+			reason, _ := c.registrationRejectReason.Load().(string)
+			if reason == "" {
+				reason = "registration_rejected"
+			}
+			c.logger.Error("daemon registration rejected; reconnect paused", "reason", reason)
 			if !c.registrationRevoked.Load() {
-				c.notifyConnectionStatus(ConnectionStopped, "registration_rejected")
+				c.notifyConnectionStatus(ConnectionStopped, reason)
 			}
 			<-ctx.Done()
 			return ctx.Err()
@@ -1050,7 +1058,7 @@ func (c *Client) handleWebSocketClose(closeErr *websocket.CloseError) {
 			"reason", closeErr.Text, "consecutive", n,
 		)
 	case 4008:
-		c.registrationRejected.Store(true)
+		c.recordRegistrationRejection(closeErr.Text)
 		c.logger.Error("relay rejected daemon registration", "reason", closeErr.Text)
 	case 4003, 4029:
 		c.fastReconnect.Store(false)
@@ -1991,9 +1999,18 @@ func (c *Client) handleRelayDisconnect(msg protocol.DisconnectMessage) error {
 	}
 }
 
+// Close frames can contain arbitrary text. Persist only protocol reason codes.
+func (c *Client) recordRegistrationRejection(reason string) {
+	switch reason {
+	case "daemon_owned_by_other_user", "host_quota_exceeded", "machine_already_online", "upgrade_required", "auth_required", "token_revoked":
+		c.registrationRejectReason.Store(reason)
+	}
+	c.registrationRejected.Store(true)
+}
+
 func (c *Client) handleRegisterRejected(msg protocol.RegisterRejectedMessage) {
 	if !msg.Retryable {
-		c.registrationRejected.Store(true)
+		c.recordRegistrationRejection(msg.Reason)
 		return
 	}
 	c.setServerRetryAfter(time.Duration(msg.RetryAfterMS) * time.Millisecond)

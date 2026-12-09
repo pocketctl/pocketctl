@@ -60,7 +60,7 @@ import { validateClient } from './config/clients.js';
 import { createDeviceAuthSessionStore, DeviceAuthStoreCapacityError, type DeviceAuthSessionStore } from './config/auth-sessions.js';
 import { createQrSessionStore, QrSessionStoreCapacityError, type QrSessionStore } from './config/qr-sessions.js';
 import { resolveEntitlements, resolveQuotaEnforcementMode } from './entitlements.js';
-import { getQuotaSnapshot } from './quota.js';
+import { checkBoundDaemonSlot, getQuotaSnapshot } from './quota.js';
 import { createPostgresWsTicketPersistence, createWsTicketStore, WsTicketStoreCapacityError } from './config/ws-tickets.js';
 import type { WsTicketPayload } from './config/ws-tickets.js';
 import { createHash } from 'crypto';
@@ -1922,6 +1922,22 @@ async function main() {
 
   // Get current user profile (including subscription plan)
   registerWebCacheKey(app, pool);
+  app.post<{ Body: { daemon_id: string } }>('/api/daemons/check-registration', {
+    schema: { body: { type: 'object', required: ['daemon_id'], properties: {
+      daemon_id: { type: 'string', minLength: 1, maxLength: 256 },
+    } } },
+  }, async (req, reply) => {
+    const header = req.headers.authorization;
+    const payload = header?.startsWith('Bearer ') && await verifyAccessTokenWithRevocation(header.slice(7), pool);
+    if (!payload) return reply.code(401).send({ error: 'authorization required' });
+    const machineId = stableMachineId(payload.machine_id);
+    if (!machineId) return reply.code(403).send({ error: 'machine-bound login required' });
+    const { plan, whitelist } = await getUserPlanAndWhitelist(pool, payload.userId);
+    const limit = resolveQuotaEnforcementMode() === 'enforce' ? resolveEntitlements(plan, whitelist).maxBoundDaemons : null;
+    const result = await checkBoundDaemonSlot(pool, { userId: payload.userId, daemonId: req.body.daemon_id, machineId, limit });
+    return result.allowed ? { allowed: true } : { allowed: false, reason: result.reason };
+  });
+
   app.get('/api/user/profile', async (req, reply) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) {

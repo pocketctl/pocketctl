@@ -230,3 +230,45 @@ func TestTransientRefreshHistoryDoesNotParkOnTransportClose(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistrationRejectionRetainsBindingReason(t *testing.T) {
+	for _, closeOnly := range []bool{false, true} {
+		upgrader := websocket.Upgrader{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			if !closeOnly {
+				_ = conn.WriteJSON(map[string]any{"type": "register_rejected", "reason": "daemon_owned_by_other_user", "retryable": false})
+			}
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4008, "daemon_owned_by_other_user"), time.Now().Add(time.Second))
+		}))
+		func() {
+			defer srv.Close()
+			c := newTestClient(wsURL(srv.URL))
+			stopped := make(chan string, 1)
+			c.OnConnectionStatus = func(status ConnectionStatus, reason string) {
+				if status == ConnectionStopped {
+					stopped <- reason
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			done := make(chan struct{})
+			go func() { defer close(done); _ = c.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			select {
+			case reason := <-stopped:
+				if reason != "daemon_owned_by_other_user" {
+					t.Fatalf("closeOnly=%v, reason=%q", closeOnly, reason)
+				}
+			case <-ctx.Done():
+				t.Fatalf("closeOnly=%v: missing stopped status", closeOnly)
+			}
+		}()
+	}
+}
