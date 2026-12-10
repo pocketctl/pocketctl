@@ -108,7 +108,7 @@ func startAgentTeams(ctx context.Context, relayURL, daemonID string, client *ws.
 		return nil, err
 	}
 	var prepareInputs func(context.Context, *protocol.CollaborationAuthorization, *protocol.CollaborationContext, string) ([]session.AgentTeamsInputFile, error)
-	steps, err := teamStepsOptIn(os.Getenv("POCKETCTL_TEAM_STEPS_V1"))
+	steps, err := teamStepsOptIn(config.DaemonSwitch("POCKETCTL_TEAM_STEPS_V1"))
 	if err != nil {
 		return nil, err
 	}

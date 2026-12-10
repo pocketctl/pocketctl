@@ -449,7 +449,7 @@ func effectiveTrustedActionPolicy(explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	inherited := strings.ToLower(strings.TrimSpace(os.Getenv("POCKETCTL_TRUSTED_ACTION_POLICY_V1")))
+	inherited := strings.ToLower(strings.TrimSpace(config.DaemonSwitch("POCKETCTL_TRUSTED_ACTION_POLICY_V1")))
 	switch inherited {
 	case "observe", "on":
 		return inherited
@@ -1032,6 +1032,9 @@ func cmdDaemonStart(args []string) {
 	codexHomes := multiFlag{}
 	fs.Var(&codexHomes, "codex-home", "Additional Codex home directory to watch (repeatable; merged with POCKETCTL_CODEX_HOMES env, PATH-style list)")
 	fs.Parse(args)
+	if err := config.LoadDaemonSwitches(); err != nil {
+		fmt.Fprintln(os.Stderr, "[daemon]", err)
+	}
 	mergeCodexHomeArgs(codexHomes)
 	if extra := strings.TrimSpace(os.Getenv("POCKETCTL_CODEX_HOMES")); extra != "" {
 		fmt.Printf("[daemon] additional codex homes: %s\n", extra)
@@ -1399,7 +1402,7 @@ func cmdDaemonStart(args []string) {
 	// the local operator only; relay clients cannot extend them.
 	sm.SetCwdPolicy(cwdPolicy)
 	sm.SetRemotePermissionPolicy(adapter.RemotePermissionPolicy{AllowDangerous: *allowDangerousRemotePermissions})
-	documentCaptureEnabled, documentCaptureConfigErr := sessiondocument.CaptureEnabled(os.Getenv("POCKETCTL_SESSION_DOCUMENT_CAPTURE"))
+	documentCaptureEnabled, documentCaptureConfigErr := sessiondocument.CaptureEnabled(config.DaemonSwitch("POCKETCTL_SESSION_DOCUMENT_CAPTURE"))
 	var documentCaptureQueue *sessiondocument.CaptureQueue
 	var documentRecordPump *sessiondocument.RecordPump
 
@@ -1709,7 +1712,7 @@ func cmdDaemonStart(args []string) {
 	// crash doesn't lose them (replayed on next start). Default on; disable with
 	// POCKETCTL_SPOOL=0. A setup failure is non-fatal — fall back to in-memory.
 	spoolReady := false
-	if os.Getenv("POCKETCTL_SPOOL") != "0" {
+	if config.DaemonSwitch("POCKETCTL_SPOOL") != "0" {
 		if cfgDir, err := daemonReplayDir(url, accountID); err != nil {
 			logger.Warn("outbound spool disabled", "error", err)
 		} else {
