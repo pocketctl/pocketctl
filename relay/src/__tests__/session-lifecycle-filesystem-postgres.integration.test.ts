@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type pg from 'pg'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
-import { initDB, getSessionAllEvents, advanceSessionActivity } from '../db.js'
+import { initDB, getSessionAllEvents, advanceSessionActivity, lockSessionMaterializationFence } from '../db.js'
 import { lifecycleTestPool } from './session-lifecycle-test-database.js'
 import { releasedConfig } from './session-lifecycle-release-fixture.js'
 import { sessionLifecycleConfig } from '../session-lifecycle/config.js'
@@ -15,6 +15,8 @@ import { withSessionHistoryScope } from '../session-history/postgres-reader.js'
 import { remainingHotBodiesSql } from '../session-lifecycle/remaining-hot-bodies.js'
 import { PurgePressure } from '../session-lifecycle/purge-pressure.js'
 import { maintenanceSlot, nextMaintenanceAt } from '../session-lifecycle/schedule.js'
+import { RELAY_SOURCE_CAPTURE_SQL } from '../shared-source/capture-contract.js'
+import { RELAY_SOURCE_HEADER_SQL } from '../shared-source/header-contract.js'
 import type { ArchiveStorage } from '../session-archive/storage.js'
 
 const suite = process.env.RUN_SESSION_LIFECYCLE_POSTGRES === '1' ? describe : describe.skip
@@ -31,6 +33,7 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     await pool.query('TRUNCATE users,daemons,sessions,events,subagents,deleted_sessions,extension_source_outbox,extension_feed RESTART IDENTITY CASCADE')
     await pool.query('TRUNCATE session_lifecycle_deletions,extension_session_deletions,session_archive_object_deletions')
     await pool.query('TRUNCATE session_lifecycle_scan_state,session_lifecycle_daily_runs')
+    await pool.query("UPDATE session_lifecycle_purge_control SET paused=false,next_page_at='-infinity',foreground_busy_until='-infinity'")
     userId = (await pool.query("INSERT INTO users(email,password_hash) VALUES('disk-release@test.invalid','x') RETURNING id")).rows[0].id
     await pool.query("INSERT INTO daemons(daemon_id,user_id,alias) VALUES('host',$1,'Disk fixture host')", [userId])
     await pool.query(`INSERT INTO sessions(session_id,user_id,daemon_id,status,title,last_activity_at,last_business_activity_at,activity_verified)
@@ -84,6 +87,125 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     installConfiguredHistoryReader(pool, sessionLifecycleConfig(env), env)
     const rows = await withSessionHistoryScope({ userId }, () => getSessionAllEvents(pool, 'root'))
     expect(rows.map(row => row.payload.text)).toEqual(['exact original 中文', 'exact original response'])
+  })
+  describe('cold publication under Memory row contention', () => {
+    beforeEach(async () => {
+      await pool.query(`CREATE SCHEMA IF NOT EXISTS shared;
+        CREATE TABLE shared.memory_source_contract(version int);
+        CREATE TABLE shared.memory_source_work(source_kind text,root_key text,revision bigint,
+          storage_revision bigint,updated_at timestamptz,PRIMARY KEY(source_kind,root_key));
+        CREATE SEQUENCE archive_publish_attempts;
+        CREATE FUNCTION count_archive_publish() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+          IF EXISTS(SELECT 1 FROM capture_new WHERE body_storage='cold') THEN
+            PERFORM nextval('public.archive_publish_attempts');
+          END IF;
+          RETURN NULL;
+        END $$;
+        CREATE TRIGGER archive_publish_observe AFTER UPDATE ON events REFERENCING NEW TABLE AS capture_new
+          FOR EACH STATEMENT EXECUTE FUNCTION count_archive_publish()`)
+      for (const sql of [...RELAY_SOURCE_HEADER_SQL, ...RELAY_SOURCE_CAPTURE_SQL]) await pool.query(sql)
+      await pool.query("INSERT INTO shared.memory_source_work VALUES('relay_event',$1,1,0,NOW())", [`${userId}:root`])
+    })
+    afterEach(async () => {
+      vi.restoreAllMocks()
+      await pool.query(`DROP TRIGGER IF EXISTS archive_publish_observe ON events;
+        DROP TRIGGER IF EXISTS memory_source_capture_body_marker ON events;
+        DROP TRIGGER IF EXISTS memory_source_capture_insert ON events;
+        DROP TRIGGER IF EXISTS memory_source_capture_update ON events;
+        DROP TRIGGER IF EXISTS memory_source_capture_delete ON events;
+        DROP FUNCTION IF EXISTS count_archive_publish();
+        DROP SEQUENCE IF EXISTS archive_publish_attempts;
+        DROP TABLE IF EXISTS shared.memory_source_work, shared.memory_source_contract`)
+    })
+
+    async function lockMemorySource() {
+      const db = await pool.connect()
+      try {
+        await db.query('BEGIN')
+        await db.query("SELECT 1 FROM shared.memory_source_work WHERE source_kind='relay_event' AND root_key=$1 FOR UPDATE", [`${userId}:root`])
+        return db
+      } catch (error) {
+        try { await db.query('ROLLBACK') } finally { db.release() }
+        throw error
+      }
+    }
+
+    test.each(['same session', 'new activity', 'expired lease'] as const)('rechecks publication after rollback (%s)', async scenario => {
+      const owner = await lockMemorySource()
+      const puts = vi.spyOn(storage, 'put')
+      const execution = run()
+      let commitChange = false
+      try {
+        // The statement trigger proves the UPDATE reached PostgreSQL. Reacquiring
+        // the transaction's user lock proves rollback released it before the retry.
+        await vi.waitFor(async () => {
+          const { rows: [row] } = await pool.query(`SELECT is_called AND pg_try_advisory_xact_lock($1::bigint) AS rolled_back
+            FROM archive_publish_attempts`, [userId])
+          expect(row.rolled_back).toBe(true)
+        }, { interval: 10, timeout: 5000 })
+        if (scenario === 'new activity') {
+          await lockSessionMaterializationFence(owner, 'root')
+          await advanceSessionActivity(owner, 'root', new Date())
+          commitChange = true
+        } else if (scenario === 'expired lease') {
+          await owner.query("UPDATE session_lifecycle_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE state='running'")
+          commitChange = true
+        }
+      } finally {
+        try { await owner.query(commitChange ? 'COMMIT' : 'ROLLBACK') } finally { owner.release(); await execution }
+      }
+      expect(puts).toHaveBeenCalledTimes(1)
+      const { rows: [job] } = await pool.query('SELECT state,attempt,result FROM session_lifecycle_jobs')
+      const expected = {
+        'same session': { state: 'succeeded', result: { publish_lock_retries: 1 } },
+        'new activity': { state: 'cancelled', result: { reason: 'business_activity' } },
+        'expired lease': { state: 'running', result: null },
+      }
+      expect(job).toMatchObject({ ...expected[scenario], attempt: 1 })
+      const { rows: [manifest] } = await pool.query("SELECT count(*)::int AS published FROM session_archive_manifests WHERE state='published'")
+      expect(manifest.published).toBe(scenario === 'same session' ? 1 : 0)
+      const { rows: [source] } = await pool.query('SELECT storage_revision::int AS revision FROM shared.memory_source_work')
+      expect(source.revision).toBe(scenario === 'same session' ? 1 : 0)
+      expect((await withSessionHistoryScope({ userId }, () => getSessionAllEvents(pool, 'root'))).map(row => row.payload.text))
+        .toEqual(['exact original 中文', 'exact original response'])
+    })
+
+    test.each([[60_000, 3], [1000, 1]])('falls back after the allowed attempts (budget=%s ms)', async (runBudgetMs, attempts) => {
+      const owner = await lockMemorySource()
+      const puts = vi.spyOn(storage, 'put')
+      const config = { ...releasedConfig(storage.namespace!, {}, env), runBudgetMs }
+      try {
+        expect(await run(config)).toMatchObject({ scheduledAction: 'archive', executed: 1, dailyRunComplete: true })
+        const { rows: [job] } = await pool.query('SELECT state,attempt,result,next_attempt_at FROM session_lifecycle_jobs')
+        expect(job).toMatchObject({ state: 'partial', attempt: 1, next_attempt_at: nextMaintenanceAt('archive', new Date()),
+          result: { reason: 'cold_transfer_failed', stage: 'archive_publish', sqlstate: '55P03', publish_lock_retries: attempts - 1 } })
+        expect((await pool.query('SELECT last_value::int AS attempts FROM archive_publish_attempts')).rows[0].attempts).toBe(attempts)
+        expect(puts).toHaveBeenCalledTimes(1)
+        expect((await pool.query('SELECT 1 FROM session_archive_manifests')).rowCount).toBe(0)
+        expect((await withSessionHistoryScope({ userId }, () => getSessionAllEvents(pool, 'root'))).map(row => row.payload.text))
+          .toEqual(['exact original 中文', 'exact original response'])
+        vi.spyOn(PurgePressure.prototype, 'allows').mockReturnValue(true)
+        await pool.query("UPDATE session_lifecycle_purge_control SET paused=false,next_page_at='-infinity',foreground_busy_until='-infinity'")
+        expect(await run()).toMatchObject({ scheduledAction: 'purge', dailyRunComplete: true })
+      } finally {
+        try { await owner.query('ROLLBACK') } finally { owner.release() }
+      }
+    })
+
+    test('an unrelated SQLSTATE 55P03 does not retry archive publication', async () => {
+      await pool.query(`CREATE OR REPLACE FUNCTION count_archive_publish() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        IF EXISTS(SELECT 1 FROM capture_new WHERE body_storage='cold') THEN
+          PERFORM nextval('public.archive_publish_attempts');
+          RAISE EXCEPTION 'another resource is busy' USING ERRCODE='55P03';
+        END IF;
+        RETURN NULL;
+      END $$`)
+      expect(await run()).toMatchObject({ scheduledAction: 'archive', executed: 1, dailyRunComplete: true })
+      expect((await pool.query('SELECT state,result FROM session_lifecycle_jobs')).rows).toEqual([
+        { state: 'partial', result: { reason: 'cold_transfer_failed' } },
+      ])
+      expect((await pool.query('SELECT last_value::int AS attempts FROM archive_publish_attempts')).rows[0].attempts).toBe(1)
+    })
   })
   test('final publication checks only the hot index range after a frequent session loses its last hot events',async()=>{
     const db=await pool.connect()

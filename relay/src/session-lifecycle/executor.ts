@@ -1,6 +1,7 @@
 import {lockPurgeIngress} from '../ingress/deleted-sessions.js'
 import {assertNoSourceProcessingPins,SourceProcessingPurgeBlocked} from '../shared-source/processing-pins.js'
 import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 import type pg from 'pg'
 import { lockSessionMaterializationFence,deleteSessionInTransaction } from '../db.js'
 import { AttentionNotificationRepository } from '../attention-inbox/notification-repository.js'
@@ -19,6 +20,12 @@ import { acquirePurgePage, purgeRetryDelay, purgeTransaction, runAcceptedPurge, 
 
 class Superseded extends Error {}
 interface StagedChunk {manifest:ArchiveChunkManifest;events?:ArchiveEventBody[];document?:Record<string,any>}
+const publishLockRetryDelaysMs = [1_000, 2_000]
+
+function isArchiveStorageLockConflict(error:unknown):boolean {
+  const failure=error as {code?:string;where?:string}|null
+  return failure?.code==='55P03' && (failure.where?.includes('mark_memory_source_storage_changed(text,text)')??false)
+}
 
 /** External transfer runs without session/SQL locks. Every authoritative
  * mutation rechecks the lease, epoch, dependency closure and current owner. */
@@ -31,10 +38,34 @@ export class SessionLifecycleExecutor {
     this.jobs=new LifecycleJobRepository(pool)
     this.notifications=new AttentionNotificationRepository(pool,secret)
   }
-  private async transaction<T>(work:(db:pg.PoolClient)=>Promise<T>):Promise<T>{
+  private async transaction<T>(work:(db:pg.PoolClient)=>Promise<T>,retryDeadline?:number):Promise<T>{
     const db=await this.pool.connect()
-    try{await db.query('BEGIN');await db.query("SET LOCAL lock_timeout='2s'");const value=await work(db);await db.query('COMMIT');return value}
-    catch(error){await db.query('ROLLBACK');throw error}finally{db.release()}
+    let broken=false
+    try{
+      await db.query('BEGIN')
+      await db.query("SET LOCAL lock_timeout='2s'")
+      let client=db
+      const capRetryStatement=async (deadline:number)=>{
+        const remaining=Math.floor(deadline-performance.now())
+        if(remaining<1)throw new Error('archive publication retry deadline exceeded')
+        // PostgreSQL 13 restarts statement_timeout for every statement.
+        await db.query(`SELECT set_config('statement_timeout',
+          least(NULLIF((extract(epoch FROM current_setting('statement_timeout')::interval)*1000)::int,0),$1::int)::text,true)`,[remaining])
+      }
+      if(retryDeadline!==undefined){
+        client=Object.create(db) as pg.PoolClient
+        client.query=(async (sql:string,params?:unknown[])=>{
+          await capRetryStatement(retryDeadline)
+          return db.query(sql,params)
+        }) as typeof db.query
+      }
+      const value=await work(client)
+      await client.query('COMMIT')
+      return value
+    }catch(error){
+      try{await db.query('ROLLBACK')}catch(rollbackError){broken=true;throw rollbackError}
+      throw error
+    }finally{db.release(broken)}
   }
   private async fenced(db:pg.PoolClient,lease:LifecycleJob,expected?:LifecycleEligibility):Promise<LifecycleEligibility>{
     const preliminary=expected??await inspectLifecycleEligibility(db,lease.sessionId,this.config)
@@ -106,6 +137,8 @@ export class SessionLifecycleExecutor {
     if(lease.action==='purge')return this.purge(lease,deleteOptions)
     if(!['archive','cool'].includes(lease.action))throw new Error('unsupported archive executor action')
     let snapshot:LifecycleEligibility|undefined,manifestId:string|undefined,archived=false
+    let publishLockRetries=0
+    let publishLockConflict=false
     try{
       snapshot=await this.transaction(async db=>{
         let current=await this.fenced(db,lease)
@@ -127,8 +160,8 @@ export class SessionLifecycleExecutor {
         SELECT $1::uuid,$2::int,$3::varchar,$4::bigint,1,'gzip','uploading',COALESCE(max(id),0),$5::text,$6::uuid,NOW()+interval '10 minutes' FROM events WHERE session_id=$3::varchar AND NOT owner_retired AND (user_id=$2::int OR user_id IS NULL)`,
         [manifestId,lease.userId,lease.sessionId,lease.activityEpoch,this.storage.namespace,lease.operationId])
       const limits={maxRawBytes:this.config.maxChunkBytes,maxCompressedBytes:this.config.maxCompressedBytes,maxRecords:1000},chunks:StagedChunk[]=[]
-      let bytesTransferred=0,after='0',ordinal=0,budgetReached=false,publishedPartial=false
-      const deadline=Date.now()+this.config.runBudgetMs
+      let bytesTransferred=0,after='0',ordinal=0,budgetReached=false
+      const deadline=performance.now()+this.config.runBudgetMs
       const check=async()=>{
         if(!await this.jobs.renew(lease,this.leaseMs))throw new Superseded()
         if(!(await this.pool.query(`SELECT 1 FROM sessions s JOIN daemons d USING(daemon_id) WHERE s.session_id=$1 AND s.user_id=$2
@@ -136,7 +169,7 @@ export class SessionLifecycleExecutor {
       }
       const upload=async(encoded:{bytes:Buffer;manifest:ArchiveChunkManifest},data:Omit<StagedChunk,'manifest'>)=>{
         const m=encoded.manifest,key=archiveObjectKey(m.manifestId,m.ordinal)
-        if(chunks.length&&(bytesTransferred+m.rawBytes>this.config.batchBytes||Date.now()>=deadline)){
+        if(chunks.length&&(bytesTransferred+m.rawBytes>this.config.batchBytes||performance.now()>=deadline)){
           budgetReached=true
           return
         }
@@ -175,9 +208,11 @@ export class SessionLifecycleExecutor {
           {documentId:d.document_id,versionId:d.version_id,byteSize:Number(d.byte_size),sha256:d.sha256},d.content_bytes,limits),{document:d})
         documentAfter=d.version_id
       }
-      await this.transaction(async db=>{
+      const publish=(retryDeadline?:number)=>this.transaction(async db=>{
         const current=await this.fenced(db,lease,snapshot)
-        await db.query("UPDATE session_archive_manifests SET state='published',published_at=NOW(),upload_deadline=NULL WHERE manifest_id=$1 AND state='uploading'",[manifestId])
+        const manifest=await db.query(`UPDATE session_archive_manifests SET state='published',published_at=NOW(),upload_deadline=NULL
+          WHERE manifest_id=$1 AND operation_id=$2 AND state='uploading'`,[manifestId,lease.operationId])
+        if(manifest.rowCount!==1)throw new Error('staged archive manifest unavailable')
         for(const chunk of chunks){
           const m=chunk.manifest
           if(chunk.events){
@@ -206,20 +241,34 @@ export class SessionLifecycleExecutor {
         const remaining=(await db.query(remainingHotBodiesSql,[lease.sessionId,lease.userId])).rows[0]
         const hot=remaining.eligible
         if(hot&&!budgetReached)throw new Superseded()
-        publishedPartial=hot
         // Retained originals keep their physical hot custody. They are not
         // current-owner work and must not cause a permanent partial retry.
         await db.query("UPDATE sessions SET content_state=$2,cooling_operation_id=NULL,updated_at=NOW() WHERE session_id=$1",[lease.sessionId,remaining.physical?'mixed':'cold'])
         await this.record(db,lease,current,hot?'partial':'succeeded',hot?'transfer_budget_reached':'inactivity_7_days',{archive:archived?'succeeded':'not_applicable',cool:hot?'pending':'succeeded'})
-        if(!await new LifecycleJobRepository(db).finish(lease,hot?'partial':'succeeded',{reason:hot?'transfer_budget_reached':'inactivity_7_days',chunks:chunks.length,bytes:bytesTransferred}))throw new Superseded()
+        if(!await new LifecycleJobRepository(db).finish(lease,hot?'partial':'succeeded',{
+          reason:hot?'transfer_budget_reached':'inactivity_7_days',chunks:chunks.length,bytes:bytesTransferred,
+          ...(publishLockRetries>0?{publish_lock_retries:publishLockRetries}:{})
+        }))throw new Superseded()
         if (!hot && lease.action==='archive') {
           await db.query(`UPDATE session_lifecycle_jobs SET state='cancelled',result='{"reason":"superseded"}',updated_at=NOW()
             WHERE user_id=$1 AND session_id=$2 AND activity_epoch=$3 AND policy_version=$4
               AND action='cool' AND state IN ('queued','failed','partial')`,
             [lease.userId,lease.sessionId,lease.activityEpoch,lease.policyVersion])
         }
-      })
-      return publishedPartial?'partial':'succeeded'
+        return hot?'partial':'succeeded'
+      },retryDeadline)
+      for(;;){
+        try{return await publish(publishLockRetries>0?deadline:undefined)}catch(error){
+          publishLockConflict=isArchiveStorageLockConflict(error)
+          const delay=publishLockRetryDelaysMs[publishLockRetries]
+          if(!publishLockConflict||delay===undefined||performance.now()+delay>=deadline)throw error
+          // Rollback has released the transaction and client. Reuse the verified
+          // chunks and reacquire all publication fences after the backoff.
+          await sleep(delay)
+          if(performance.now()>=deadline)throw error
+          publishLockRetries++
+        }
+      }
     }catch(error){
       this.onError?.(error)
       const cancelled=error instanceof Superseded,state=cancelled?'cancelled':'partial'
@@ -231,7 +280,11 @@ export class SessionLifecycleExecutor {
           OR EXISTS(SELECT 1 FROM session_document_versions v WHERE v.session_id=s.session_id AND body_storage='cold') THEN 'mixed' ELSE 'hot' END,cooling_operation_id=NULL
           WHERE cooling_operation_id=$1 AND content_state='cooling'`,[lease.operationId])
         if(snapshot&&!cancelled)await this.record(db,lease,snapshot,state,'cold_transfer_failed',{archive:archived?'succeeded':'not_applicable',cool:'failed'})
-        await new LifecycleJobRepository(db).finish(lease,state,{reason:cancelled?'superseded':'cold_transfer_failed'},
+        await new LifecycleJobRepository(db).finish(lease,state,{
+          reason:cancelled?'superseded':'cold_transfer_failed',
+          ...(publishLockConflict?{stage:'archive_publish',sqlstate:'55P03'}:{}),
+          ...(publishLockConflict||publishLockRetries>0?{publish_lock_retries:publishLockRetries}:{})
+        },
           cancelled ? undefined : nextMaintenanceAt('archive',new Date()))
       })
       // Deferred collector, rather than synchronous remote deletion, is the
