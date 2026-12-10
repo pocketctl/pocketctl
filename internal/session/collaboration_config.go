@@ -331,35 +331,10 @@ func (sm *SessionManager) teamCodexModels(ctx context.Context) ([]protocol.Model
 	if !ok {
 		return nil, ""
 	}
-	var result struct {
-		Data []struct {
-			ID            string `json:"id"`
-			Model         string `json:"model"`
-			IsDefault     bool   `json:"isDefault"`
-			DefaultEffort string `json:"defaultReasoningEffort"`
-			Efforts       []struct {
-				Value string `json:"reasoningEffort"`
-			} `json:"supportedReasoningEfforts"`
-		} `json:"data"`
-	}
-	if err = client.Call(ctx, "model/list", map[string]any{"limit": 100}, &result); err != nil {
+	models, err := listRuntimeCodexModels(ctx, client)
+	if err != nil {
 		slog.Warn("Team Codex model discovery failed", "error", err)
 		return nil, ""
-	}
-	models := []protocol.ModelOption{}
-	for _, m := range result.Data {
-		id := m.Model
-		if id == "" {
-			id = m.ID
-		}
-		if id == "" {
-			continue
-		}
-		option := protocol.ModelOption{Alias: id, Name: id, IsDefault: m.IsDefault, DefaultReasoningEffort: m.DefaultEffort}
-		for _, e := range m.Efforts {
-			option.SupportedReasoningEfforts = append(option.SupportedReasoningEfforts, e.Value)
-		}
-		models = append(models, option)
 	}
 	return models, mode
 }

@@ -471,8 +471,8 @@
           </div>
           <div v-else-if="msg.type === 'session_model_changed'" class="model-switch-notice" role="status">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 1v6M12 17v6M4.22 4.22l4.24 4.24M15.54 15.54l4.24 4.24M1 12h6M17 12h6M4.22 19.78l4.24-4.24M15.54 8.46l4.24-4.24"/></svg>
-            <span>{{ t('session.model_changed') }}</span>
-            <code>{{ msg.content }}</code>
+            <span>{{ t(msg.effortOnly && currentSessionAgent === 'codex' ? 'session.model_picker.effort_changed' : 'session.model_changed') }}</span>
+            <code>{{ msg.modelChange ? modelChangeSummary(msg.modelChange, currentSessionAgent === 'codex' ? pickerEffortLabel : undefined) : msg.content }}</code>
           </div>
 
           <!-- Command execution receipt -->
@@ -698,8 +698,10 @@
                   :disabled="dshSettingsDisabled" :disabled-reason="dshSettingsDisabledReason"
                   :pending="!!dshSettingsPending" :error="dshSettingsError"
                   @select="changeDSHModel" />
-                <!-- Current model (resolved from session_meta) -->
-                <span v-if="currentModel && currentSessionAgent !== 'dsh'" class="model-pill" :title="t('session.current_model') + ': ' + currentModel">
+                <CodexModelPicker v-if="hasCodexModelPicker" ref="codexModelPicker" :key="modelPickerScope"
+                  :session-id="sessionId" :model="currentModel" :effort="currentEffort"
+                  :disabled="!canChangeCodexModel" :disabled-reason="modelPickerDisabledReason" :send="send" @confirmed="confirmCodexModel" />
+                <span v-else-if="currentModel && currentSessionAgent !== 'dsh'" class="model-pill" :title="t('session.current_model') + ': ' + currentModel">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v6M12 17v6M4.22 4.22l4.24 4.24M15.54 15.54l4.24 4.24M1 12h6M17 12h6M4.22 19.78l4.24-4.24M15.54 8.46l4.24-4.24"/></svg>
                   <span class="model-name">{{ currentModel }}</span>
                 </span>
@@ -746,6 +748,8 @@
         <div v-else-if="isDisconnected" class="host-offline-notice" role="status" aria-live="polite">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18A2 2 0 0 0 3.53 21h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
           <span>{{ catalogConnection === 'unconfirmed' ? t('session.catalog_check_unconfirmed') : t('session.host_offline_notice') }}</span>
+          <CodexModelPicker v-if="hasCodexModelPicker" disabled :disabled-reason="t('session.daemon_offline')" :session-id="sessionId"
+            :model="currentModel" :effort="currentEffort" :send="send" />
           <button v-if="catalogHint" class="btn" :disabled="!!catalogRequestId" @click="requestInvocations">{{ catalogRefreshLabel }}</button>
         </div>
         <div v-else-if="isSubagent || focusedSubAgentId" class="readonly-hint">{{ t('session.subagent_readonly') }}</div>
@@ -858,6 +862,8 @@ import AgentBadge from '../components/AgentBadge.vue'
 import CommandPopover from '../components/CommandPopover.vue'
 import SessionAgentPicker from '../components/SessionAgentPicker.vue'
 import DSHModelSettings from '../components/DSHModelSettings.vue'
+import CodexModelPicker from '../components/CodexModelPicker.vue'
+import { codexEffortLabel, modelChangeSummary } from '../utils/codexModelSettings'
 import CommandReceiptCard from '../components/CommandReceiptCard.vue'
 import CommandHelpModal from '../components/CommandHelpModal.vue'
 import MessageUser from '../components/messages/MessageUser.vue'
@@ -1370,6 +1376,9 @@ const subagentMessages = ref<Record<string, any[]>>({})
 // P1a: children token map keyed by agentId
 const childrenToken = ref<Record<string, { tokenIn: number; tokenOut: number; tokenCache: number; tokenCacheCreate: number }>>({})
 const invocationEnabled = ref(false)
+const modelCommandListed = ref(false)
+const modelCatalogFresh = ref(false)
+const codexModelPicker = ref<InstanceType<typeof CodexModelPicker>>()
 const skillMentionCatalog = ref<SkillMentionItem[] | null>(null)
 const skillMentionCatalogConfirmed = ref(false)
 const skillMentionSelection = ref<SkillMentionItem | null>(null)
@@ -1406,7 +1415,8 @@ function finishCatalogRequest() {
   recoveredDuringCatalogRequest = false
 }
 function interruptCatalogRequest(state: 'offline' | 'unconfirmed' = 'unconfirmed') {
-  if (catalogRequestId.value || skillMentionCatalog.value) catalogConnection.value = state
+  if (catalogRequestId.value || skillMentionCatalog.value || modelCommandListed.value) catalogConnection.value = state
+  modelCatalogFresh.value = false
   skillMentionCatalogConfirmed.value = false
   finishCatalogRequest()
   retriedCatalogOnRecovery = false
@@ -1421,7 +1431,8 @@ function requestInvocations() {
   catalogRequestId.value = id
   // Relay expires invocation requests after 20s. Also release the button if its reply is lost.
   catalogTimer = setTimeout(() => {
-    if (!recoveredDuringCatalogRequest || (skillMentionCatalog.value && !skillMentionCatalogConfirmed.value)) {
+    if (!recoveredDuringCatalogRequest || (skillMentionCatalog.value && !skillMentionCatalogConfirmed.value)
+      || (modelCommandListed.value && !modelCatalogFresh.value)) {
       catalogConnection.value = 'unconfirmed'
     }
     finishCatalogRequest()
@@ -1452,13 +1463,15 @@ function invokeDraft(text: string, id?: string) {
 function chooseInvocation(args: string) { invocationDialog.value=null;messageInput.value='/'+invocationName+(args?' '+args:'');invokeDraft(messageInput.value, invocationSelection.value?.id) }
 function handleInvocationResult(msg: any) {
   if (msg.session_id!==sessionId.value) return
+  if (codexModelPicker.value?.receive?.(msg)) return
   if (catalogRequestId.value && msg.request_id === catalogRequestId.value) {
     const recovered = recoveredDuringCatalogRequest
     finishCatalogRequest()
     catalogError.value = ''
     if (msg.code === 'daemon_unreachable' || msg.code === 'invocation_timeout') {
+      modelCatalogFresh.value = false
       skillMentionCatalogConfirmed.value = false
-      if (!recovered || skillMentionCatalog.value) catalogConnection.value = msg.code === 'daemon_unreachable' ? 'offline' : 'unconfirmed'
+      if (!recovered || skillMentionCatalog.value || modelCommandListed.value) catalogConnection.value = msg.code === 'daemon_unreachable' ? 'offline' : 'unconfirmed'
       return
     }
     catalogConnection.value = null
@@ -1469,6 +1482,9 @@ function handleInvocationResult(msg: any) {
         commandsCache.value = []
         invocationSelection.value = null
       }
+      modelCommandListed.value = !unsupported && Array.isArray(msg.invocation.commands) && msg.invocation.commands.some((item: CommandItem) =>
+        item.id === 'command:model' && item.name === 'model' && item.kind === 'command' && !item.unavailable)
+      modelCatalogFresh.value = modelCommandListed.value
       invocationEnabled.value = !unsupported
       if (!unsupported) commandsCache.value = msg.invocation.commands || []
       skillMentionCatalog.value = !unsupported && msg.invocation.skill_mentions === true
@@ -1482,6 +1498,7 @@ function handleInvocationResult(msg: any) {
       }
       if (currentHostId.value && !confirmedHostOnline.value) setDaemonConnectivity(currentHostId.value, true)
     } else if (msg.error) {
+      modelCatalogFresh.value = false
       catalogError.value = msg.error
     }
     return
@@ -1524,6 +1541,8 @@ watch([sessionId, () => user.value?.id], () => {
   for (const pending of nativeCommandMessages.values()) clearTimeout(pending.timer)
   nativeCommandMessages.clear()
   invocationEnabled.value = false
+  modelCommandListed.value = false
+  modelCatalogFresh.value = false
   skillMentionCatalog.value = null
   skillMentionCatalogConfirmed.value = false
   skillMentionSelection.value = null
@@ -2624,6 +2643,28 @@ const isTurnActive = computed(() => runtimeSnapshotReady.value && statusReady.va
 const composerTurnActive = computed(() => runtimeSnapshotReady.value ? isTurnActive.value
   : isTurnActiveStatus(sessionRuntimeStatus(currentSession.value)))
 const isExecuting = computed(() => runtimeSnapshotReady.value && statusReady.value && isExecutingStatus(status.value))
+const pickerEffortLabel = (effort: string) => codexEffortLabel(effort, t)
+const modelPickerScope = computed(() => JSON.stringify([user.value?.id, currentHostId.value, sessionId.value]))
+const hasCodexModelPicker = computed(() => {
+  const row = currentSession.value
+  return currentSessionAgent.value === 'codex' && row?.source === 'daemon' && modelCommandListed.value
+    && sessionComposerAccess(row) === 'writable' && !personalTeamBinding.value && !row.team_binding
+    && !row.team_id && !row.shared && !row.share_id && !row.parent_session_id && !row.archived_at
+    && browseScope.value.type === 'personal' && !returnTeamSessionID.value && !returnTeamID.value
+    && !isSubagent.value && !focusedSubAgentId.value && !archivedView.value && !accessDenied.value && !cachePrivacyBlocked.value
+})
+const canChangeCodexModel = computed(() => hasCodexModelPicker.value && modelCatalogFresh.value
+  && composerState.value.sendEnabled && !composerTurnActive.value && !awaitingStart.value)
+const modelPickerDisabledReason = computed(() => {
+  if (canChangeCodexModel.value) return ''
+  if (!connected.value || isDisconnected.value) return t('session.daemon_offline')
+  if (composerTurnActive.value || awaitingStart.value) return t('session.model_picker.busy')
+  return t('session.composer_connecting')
+})
+function confirmCodexModel(model: string, effort: string) {
+  currentModel.value = model
+  currentEffort.value = effort
+}
 const isTurnWorking = computed(() => runtimeSnapshotReady.value && !isDisconnected.value && (isTurnActive.value || awaitingStart.value))
 
 const showExecutionMark = computed(() => isTurnWorking.value && (isExecuting.value || awaitingStart.value))
@@ -4506,14 +4547,15 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     const previousModel = evt.previous_model || evt.payload?.previous_model || ''
     const previousEffort = evt.previous_effort || evt.payload?.previous_effort || ''
     const effort = evt.effort || evt.payload?.effort || ''
-    const transition = previousModel && previousModel !== model ? `${previousModel} → ${model}`
-      : previousEffort && effort && previousEffort !== effort ? `${model} · ${previousEffort} → ${effort}` : model
-    if (!historical && evt.session_id === sessionId.value) currentModel.value = model
+    const modelChange = { previousModel, model, previousEffort, effort }
+    const effortOnly = previousModel === model && !!previousEffort && !!effort && previousEffort !== effort
+    const transition = modelChangeSummary(modelChange, value => value)
+    if (!historical && evt.resync !== true && evt.payload?.resync !== true && evt.session_id === sessionId.value) currentModel.value = model
     if ((evt.reason || evt.payload?.reason) === 'initial_model') return
     const eventId = evt.event_id || evt.payload?.event_id
     if (eventId && target.some((message: any) => message.type === type && message.eventId === eventId)) return
     if (!eventId && isDuplicate(type, transition, target)) return
-    target.push({ id: nextId('model'), type, role: 'agent', content: transition, eventId, ...eventWithTurnMetadata(evt) })
+    target.push({ id: nextId('model'), type, role: 'agent', content: transition, modelChange, effortOnly, eventId, ...eventWithTurnMetadata(evt) })
   } else if (type === 'user_text') {
     const text = evt.text || evt.content || evt.payload?.text || evt.payload?.content || ''
     if (!text) return
@@ -5418,7 +5460,11 @@ onMounted(() => {
   // session_model_changed: the daemon detected a /model switch mid-session
   // (from the next assistant message's model field). Refresh the badge live.
   cleanups.push(onEvent('session_model_changed', (msg: any) => {
-    if (msg.session_id !== sessionId.value) return
+    if (msg.session_id !== sessionId.value || accessDenied.value || cachePrivacyBlocked.value) return
+    if (msg.resync === true || msg.payload?.resync === true) {
+      processImmediateLiveEvent(msg, { scroll: true })
+      return
+    }
     if (typeof msg.effort === 'string') currentEffort.value = msg.effort
     if (currentSessionAgent.value === 'dsh' && msg.request_id === dshSettingsPending.value) dshSettingsPending.value = ''
     if (msg.model) currentModel.value = msg.model
@@ -6359,6 +6405,7 @@ onMounted(() => {
   .perm-dropdown { grid-column: 1; grid-row: 2; }
   .input-actions { grid-column: 2; grid-row: 2; }
   .input-meta .model-pill { max-width: 120px; }
+  .input-meta:has(.codex-model-picker) { justify-content: flex-end; }
   .effort-prefix { display: none; }
 }
 .send-btn { background: var(--accent); color: #fff; }

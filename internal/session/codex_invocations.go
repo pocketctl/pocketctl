@@ -468,28 +468,21 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 		raw, _ := json.MarshalIndent(result, "", "  ")
 		return textResult(string(raw)), nil
 	case "model":
-		var result struct {
-			Data []struct {
-				Model                     string `json:"model"`
-				DisplayName               string `json:"displayName"`
-				DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
-				SupportedReasoningEfforts []struct {
-					ReasoningEffort string `json:"reasoningEffort"`
-				} `json:"supportedReasoningEfforts"`
-			} `json:"data"`
-		}
-		if err = client.Call(ctx, "model/list", map[string]any{"limit": 100}, &result); err != nil {
+		models, err := listRuntimeCodexModels(ctx, client)
+		if err != nil {
 			return nil, err
 		}
 		var options []map[string]any
-		for _, model := range result.Data {
-			options = append(options, choice(model.Model, model.Model))
+		for _, model := range models {
+			options = append(options, choice(model.Alias, model.Alias))
 			for _, effort := range model.SupportedReasoningEfforts {
-				options = append(options, choice(model.Model+" · "+effort.ReasoningEffort, model.Model+" "+effort.ReasoningEffort))
+				options = append(options, choice(model.Alias+" · "+effort, model.Alias+" "+effort))
 			}
 		}
 		if args == "" {
-			return choices("选择模型与推理强度", options), nil
+			catalog := choices("选择模型与推理强度", options)
+			catalog["models"] = models
+			return catalog, nil
 		}
 		valid := false
 		for _, o := range options {
@@ -502,8 +495,8 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 		}
 		model, effort, _ := strings.Cut(args, " ")
 		if effort == "" {
-			for _, available := range result.Data {
-				if available.Model == model {
+			for _, available := range models {
+				if available.Alias == model {
 					effort = available.DefaultReasoningEffort
 					break
 				}
