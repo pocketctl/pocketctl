@@ -2498,7 +2498,7 @@ async function readBackwardReplayHeads(
 ): Promise<any[]> {
   const filter = completeReplayFilter(sessionId, beforeId, agentId);
   const result = await pool.query(
-    `SELECT id, session_id, event_type, payload, created_at, ${EVENT_BODY_COLUMNS}
+    `SELECT id, session_id, event_type, payload, created_at, xmin::text AS replay_version, logical_source_session_id, ${EVENT_BODY_COLUMNS}
      FROM events
      WHERE ${filter.where}
      ORDER BY id DESC LIMIT $${filter.params.length + 1}`,
@@ -2551,9 +2551,10 @@ export async function getCompleteBackwardReplayPage(
   beforeId: number | undefined,
   logicalLimit: number,
   agentId?: string,
+  smallInitialPage = false,
 ): Promise<CompleteBackwardReplayPage> {
   const limit = Math.max(1, Math.trunc(logicalLimit));
-  const baseLimit = Math.max(100, limit * 2);
+  const baseLimit = Math.max(smallInitialPage && beforeId === undefined ? 24 : 100, limit * 2);
   const longStreamBatchSize = 256;
   const scan = new BackwardReplayScan();
   const rowsDesc: any[] = [];
@@ -2640,7 +2641,7 @@ async function scanForwardReplayEvents(
 ): Promise<any[]> {
   const filter = completeForwardReplayFilter(sessionId, afterId, agentId);
   const result = await pool.query(
-    `SELECT id, session_id, event_type, payload, created_at, ${EVENT_BODY_COLUMNS}
+    `SELECT id, session_id, event_type, payload, created_at, xmin::text AS replay_version, logical_source_session_id, ${EVENT_BODY_COLUMNS}
      FROM events
      WHERE ${filter.where}
      ORDER BY id ASC LIMIT $${filter.params.length + 1}`,

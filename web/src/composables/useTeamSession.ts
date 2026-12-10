@@ -18,6 +18,7 @@ import {
   supplementTeamRun,
 } from '../services/teamClient'
 import type { TeamCallSummary, TeamCapabilities, TeamContextSnapshot, TeamEvent, TeamMessageTargetMode, TeamRun, TeamSession, TeamTask } from '../types/team'
+import { matchesTeamHistory, participantVersion, RecentTeamHistory, type TeamHistoryWindow } from '../utils/teamHistoryWindow'
 import { useAuth } from './useAuth'
 import { getRelayOrigin } from './useEnv'
 import { teamOutbox,TeamContinuousCursor,type TeamOutboxMessage } from '../services/teamOutbox'
@@ -38,6 +39,10 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   const continuous=new TeamContinuousCursor()
   const contiguousEventSeq=ref(0)
   let syncPromise:Promise<void>|undefined
+  const recentHistory = new RecentTeamHistory()
+  let confirmed: TeamHistoryWindow | undefined
+  let historyScope = ''
+  let historyReady = false
   let flushing=false
   const scope = computed(() => ({ type: 'team' as const, teamId: teamID.value }))
   const { draft, clearDraft } = useScopedSessionDraft(scope, sessionID, accountScope)
@@ -79,40 +84,128 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   })
   const canSend = computed(() => !loading.value && !sending.value && !readOnlyReason.value)
 
-  function mergeEvents(nextEvents: TeamEvent[]): void {
-    const byID = new Map(events.value.map(event => [event.id, event]))
+  function mergeEvents(nextEvents: TeamEvent[], advance = true): void {
+    if (!nextEvents.length) return
+    const last = events.value.at(-1)?.event_seq ?? 0
+    const append = nextEvents.every((event, i) => event.event_seq > (i ? nextEvents[i - 1].event_seq : last))
     for (const event of nextEvents) {
-      byID.set(event.id,event)
-      contiguousEventSeq.value=continuous.receive(event.event_seq)
+      if (advance) contiguousEventSeq.value = continuous.receive(event.event_seq)
       if(event.request_id && event.author_user_id===user.value?.id){
         const pending=pendingMessages.value.find(p=>p.request_id===event.request_id)
         if(pending){pendingMessages.value=pendingMessages.value.filter(p=>p.key!==pending.key);void teamOutbox.remove(pending.key).catch(()=>{})}
       }
     }
-    events.value = [...byID.values()].sort((left, right) => left.event_seq - right.event_seq)
+    if (append) events.value = events.value.concat(nextEvents)
+    else {
+      const byID = new Map(events.value.map(event => [event.id, event]))
+      for (const event of nextEvents) byID.set(event.id, event)
+      events.value = [...byID.values()].sort((left, right) => left.event_seq - right.event_seq)
+    }
   }
 
-  async function catchUp(afterSequence = contiguousEventSeq.value):Promise<void>{
-    if(syncPromise)return syncPromise
-    const currentGeneration=generation,currentSessionID=sessionID.value
-    const run=async()=>{
-      let cursor:number|null=afterSequence
-      do{
-        const before=cursor
-        const page=await listTeamEvents(currentSessionID,cursor,100)
-        if(currentGeneration!==generation||accessRevoked.value)return
-        if(page.reset_required){events.value=[];continuous.reset(page.retained_after_seq??0);contiguousEventSeq.value=continuous.value}
+  async function catchUp(afterSequence = contiguousEventSeq.value, saved?: TeamHistoryWindow, latest = 0): Promise<void> {
+    if (syncPromise) return syncPromise
+    const currentGeneration = generation, room = sessionID.value
+    const current = () => currentGeneration === generation && room === sessionID.value && !accessRevoked.value
+    const run = async () => {
+      let cursor: number | null = saved?.through ?? Math.min(afterSequence, confirmed?.through ?? afterSequence)
+      const tailIds = new Set<string>()
+      if (!saved && cursor === 0 && latest > 100) {
+        // Expose the recent conversation while its older pages load. A tail alone
+        // cannot advance the contiguous read receipt or the saved history cursor.
+        const tail = await listTeamEvents(room, latest - 40, 40)
+        if (!current()) return
+        if (tail.shared_high_water !== undefined && !tail.reset_required) {
+          for (const event of tail.events) tailIds.add(event.id)
+          mergeEvents(tail.events, false)
+        }
+      }
+      do {
+        let before: number = cursor
+        const page: Awaited<ReturnType<typeof listTeamEvents>> = saved ? await listTeamEvents(room, cursor, 100, saved.after) : await listTeamEvents(room, cursor, 100)
+        if (!current()) return
+        const floor = page.retained_after_seq ?? 0
+        const through = page.completed_through
+        const certified = Number.isSafeInteger(page.shared_high_water) && Number.isSafeInteger(through) &&
+          Number.isSafeInteger(floor) && floor >= 0 && typeof page.reset_required === 'boolean' &&
+          through! >= floor && through! <= page.shared_high_water!
+        if (saved) {
+          const retained = saved.rows.filter(row => row.event_seq > floor)
+          const valid = certified && !page.reset_required && through! >= saved.through && await matchesTeamHistory(retained, page.window_version)
+          if (!current()) return
+          if (valid) {
+            confirmed = { ...saved, after: floor, rows: retained }
+            continuous.reset(saved.through)
+            contiguousEventSeq.value = saved.through
+            mergeEvents(retained)
+          } else if (!page.reset_required || !certified) {
+            recentHistory.delete(historyScope)
+            saved = undefined
+            cursor = 0
+            continue
+          }
+          saved = undefined
+        }
+        if (page.reset_required) {
+          events.value = []
+          continuous.reset(floor)
+          contiguousEventSeq.value = floor
+          before = floor
+          if (confirmed) confirmed = { ...confirmed, after: floor, through: floor, rows: [] }
+        } else if (floor > 0 && events.value.some(row => row.event_seq <= floor)) {
+          events.value = events.value.filter(row => row.event_seq > floor)
+        }
+        for (const event of page.events) tailIds.delete(event.id)
+        if (page.next_cursor === null && tailIds.size) events.value = events.value.filter(row => !tailIds.has(row.id))
         mergeEvents(page.events)
-        if(page.completed_through!==undefined)contiguousEventSeq.value=continuous.completed(page.completed_through)
-        cursor=page.next_cursor
-        if(cursor!==null&&cursor<=before)throw new Error('消息历史未推进，请重试同步')
-      }while(cursor!==null)
+        if (through !== undefined) contiguousEventSeq.value = continuous.completed(through)
+        if (confirmed) {
+          if (!certified || before > Math.max(confirmed.through, floor) ||
+              page.events.some(row => row.team_session_id !== room || !/^[0-9a-f]{32}$/.test(row.history_token ?? ''))) {
+            confirmed = undefined
+          } else {
+            if (confirmed.after < floor) {
+              confirmed.after = floor
+              confirmed.rows = confirmed.rows.filter(row => row.event_seq > floor)
+            }
+            confirmed.rows.push(...page.events.filter(row => row.event_seq > confirmed!.through))
+            confirmed.through = Math.max(confirmed.through, through!)
+            if (confirmed.rows.length > 2000) confirmed = undefined
+          }
+        }
+        cursor = page.next_cursor
+        if (cursor !== null && cursor <= before) throw new Error('消息历史未推进，请重试同步')
+      } while (cursor !== null)
     }
-    const work=run();syncPromise=work
-    let success=false
-    try{await work;success=true}finally{if(syncPromise===work)syncPromise=undefined;if(success&&currentGeneration===generation&&events.value.some(e=>e.event_seq>contiguousEventSeq.value))queueMicrotask(()=>void catchUp().catch(f=>{error.value=errorMessage(f)}))}
+    const work = run()
+    syncPromise = work
+    try {
+      await work
+      if (current() && events.value.some(event => event.event_seq > contiguousEventSeq.value)) {
+        queueMicrotask(() => { if (current()) void catchUp().catch(() => {}) })
+      }
+    } catch (failure) {
+      if (current()) { authorityFailure(failure); error.value = errorMessage(failure) }
+      throw failure
+    } finally {
+      if (syncPromise === work) syncPromise = undefined
+    }
   }
-  function revokeAccess(){void teamDeliveryCache.purge(deliveryCacheScope(user.value?.id||0,getRelayOrigin()),{session:sessionID.value}).catch(()=>{});void teamOutbox.blockScope(accountScope.value).catch(()=>{});generation++;pendingMessages.value=[];clearCallPoll();clearSessionPoll();clearRunPoll();calls.value=[];events.value=[];session.value=null;context.value=null;runs.value=[];task.value=null;draft.value='';accessRevoked.value=true;subscribed.value=false;unsubscribeTeamSession(sessionID.value)}
+
+  function revokeAccess() {
+    recentHistory.delete(accountScope.value)
+    confirmed = undefined
+    historyReady = false
+    void teamDeliveryCache.purge(deliveryCacheScope(user.value?.id || 0, getRelayOrigin()), { session: sessionID.value }).catch(() => {})
+    void teamOutbox.blockScope(accountScope.value).catch(() => {})
+    generation++
+    pendingMessages.value = []; calls.value = []; events.value = []; session.value = null; context.value = null
+    capabilities.value = null; runs.value = []; runContext.value = null; task.value = null; draft.value = ''
+    continuous.reset(); contiguousEventSeq.value = 0; syncPromise = undefined
+    clearCallPoll(); clearSessionPoll(); clearRunPoll()
+    accessRevoked.value = true; subscribed.value = false; loading.value = false
+    unsubscribeTeamSession(sessionID.value)
+  }
   function authorityFailure(failure:unknown){if(failure instanceof TeamApiError && [401,403,404].includes(failure.status)){revokeAccess();return true}return false}
   async function restoreOutbox(){
     const scope=accountScope.value,g=generation
@@ -311,73 +404,81 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     }
   }
 
+  function subscribeAuthorizedRoom(room: string): void {
+    if (capabilities.value?.collaboration && historyReady) subscribeTeamSession(room)
+  }
+
   async function load(): Promise<void> {
-    const currentGeneration = ++generation
+    if (historyScope && historyReady && confirmed && !accessRevoked.value) recentHistory.put(historyScope, confirmed)
+    const currentGeneration = ++generation, room = sessionID.value
+    const current = () => generation === currentGeneration && sessionID.value === room
+    const report = (failure: unknown) => { if (current()) { authorityFailure(failure); error.value = errorMessage(failure) } }
+    historyScope = accountScope.value
+    confirmed = undefined
+    historyReady = false
     loading.value = true
-    error.value = ''
-    runError.value = ''
-    accessRevoked.value = false
-    events.value = []
-    continuous.reset();contiguousEventSeq.value=0;syncPromise=undefined;pendingMessages.value=[]
+    error.value = ''; runError.value = ''; accessRevoked.value = false; subscribed.value = false
+    session.value = null; context.value = null; capabilities.value = null
+    events.value = []; calls.value = []; runs.value = []; runContext.value = null; task.value = null
+    continuous.reset(); contiguousEventSeq.value = 0; syncPromise = undefined; pendingMessages.value = []
+    clearCallPoll(); clearSessionPoll(); clearRunPoll()
     connect()
-    calls.value = []
-    clearCallPoll()
-    clearSessionPoll()
-    runs.value = []
-    runContext.value = null
-    task.value = null
-    clearRunPoll()
+    const outbox = restoreOutbox().catch(report)
     try {
-      await restoreOutbox().catch(failure => { if (currentGeneration === generation) error.value = errorMessage(failure) })
-      if (currentGeneration !== generation) return
-      const [nextSession, nextContext, nextCapabilities, nextRuns] = await Promise.all([
-        getTeamSession(sessionID.value),
-        getTeamContext(sessionID.value),
-        getTeamCapabilities(),
-        listTeamRuns(sessionID.value),
-      ])
-      if (currentGeneration !== generation) return
+      const nextSession = await getTeamSession(room)
+      if (!current()) return
+      if (nextSession.id !== room || nextSession.team_id !== teamID.value) { revokeAccess(); return }
       session.value = nextSession
-      context.value = nextContext
-      capabilities.value = nextCapabilities
-      runs.value = nextRuns
-      const currentRun = nextRuns[0]
-      const nextRunContext = currentRun && currentRun.context_version === nextContext?.version
-        ? nextContext
-        : currentRun ? await getTeamContext(sessionID.value, currentRun.context_version) : null
-      if (currentGeneration !== generation) return
-      runContext.value = nextRunContext
+      const member = participantVersion(nextSession, user.value?.id)
+      const saved = recentHistory.get(historyScope)
+      if (member) confirmed = { member, after: 0, through: 0, rows: [] }
+      void getTeamContext(room).then(snapshot => {
+        if (!current()) return
+        context.value = snapshot
+        if (snapshot && latestRun.value?.context_version === snapshot.version) runContext.value = snapshot
+      }).catch(report)
+      void refreshRuns().then(() => { if (current()) scheduleRunPoll() })
       void loadLinkedTask(nextSession, currentGeneration)
-      await catchUp(0)
-      await restoreOutbox().catch(failure => { if (currentGeneration === generation) error.value = errorMessage(failure) })
-      void flushOutbox()
-      if (currentGeneration !== generation) return
-      connect()
-      if(nextCapabilities.collaboration)subscribeTeamSession(sessionID.value)
-      scheduleRunPoll()
+      void getTeamCapabilities().then(async caps => {
+        if (!current()) return
+        capabilities.value = caps
+        subscribeAuthorizedRoom(room)
+        await outbox
+        if (current() && historyReady) void flushOutbox()
+      }).catch(report)
+      await catchUp(0, member && saved?.member === member ? saved : undefined, nextSession.latest_event_seq)
+      if (!current()) return
+      historyReady = true
+      loading.value = false
+      subscribeAuthorizedRoom(room)
       scheduleSessionPoll()
       void refreshCalls()
+      await outbox
+      if (current()) void flushOutbox()
     } catch (failure) {
-      if (currentGeneration === generation) {authorityFailure(failure);error.value = errorMessage(failure)}
+      report(failure)
     } finally {
-      if (currentGeneration === generation) loading.value = false
+      if (current()) loading.value = false
     }
   }
 
   function recoverOnline(): void {
     if (accessRevoked.value || loading.value || disposed) return
-    if (!session.value || !capabilities.value) { void load(); return }
+    if (!historyReady || !session.value || !capabilities.value) { void load(); return }
     void restoreOutbox().then(flushOutbox).catch(failure => { error.value = errorMessage(failure) })
   }
 
   async function reloadSession(): Promise<void> {
+    const g = generation, room = sessionID.value
     try {
-      session.value = await getTeamSession(sessionID.value)
-      context.value = await getTeamContext(sessionID.value)
+      const [next, snapshot] = await Promise.all([getTeamSession(room), getTeamContext(room)])
+      if (generation !== g || room !== sessionID.value) return
+      session.value = next
+      context.value = snapshot
       await refreshRuns()
-      if (session.value) await loadLinkedTask(session.value, generation)
+      if (g === generation && session.value) await loadLinkedTask(session.value, g)
     } catch (failure) {
-      error.value = errorMessage(failure)
+      if (g === generation) { authorityFailure(failure); error.value = errorMessage(failure) }
     }
   }
 
@@ -486,13 +587,13 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   function installSubscriptionHandlers(): void {
     disposers = [
       onEvent('team_collaboration_event', message => {
-        if (accessRevoked.value || message.team_session_id !== sessionID.value || !message.event) return
+        if (!historyReady || accessRevoked.value || message.team_session_id !== sessionID.value || !message.event) return
         mergeEvents([message.event])
         if(message.event.event_seq>contiguousEventSeq.value)void catchUp().catch(f=>{error.value=errorMessage(f)})
         if (['run', 'status', 'agent_message'].includes(message.event.kind)) void refreshRuns().finally(scheduleRunPoll)
       }),
       onEvent('team_collaboration_subscription', message => {
-        if(message.team_session_id===sessionID.value){subscribed.value=message.subscribed===true;if(subscribed.value)void catchUp().catch(f=>{error.value=errorMessage(f)})}
+        if(historyReady && message.team_session_id===sessionID.value){subscribed.value=message.subscribed===true;if(subscribed.value)void catchUp().catch(f=>{error.value=errorMessage(f)})}
       }),
       onEvent('team_collaboration_subscription_error', message => {
         if (message.team_session_id !== sessionID.value) return
@@ -506,11 +607,13 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         }).catch(failure=>{if(g===generation){authorityFailure(failure);error.value=errorMessage(failure)}})
       }),
       onEvent('team_collaboration_access_revoked', message => {
+        recentHistory.evictRoom(message.team_session_id ?? '')
         if (message.team_session_id !== sessionID.value) return
         revokeAccess()
       }),
       onEvent('connection_restored', () => {
-        if (!session.value || !capabilities.value) { recoverOnline(); return }
+        if (loading.value || accessRevoked.value) return
+        if (!historyReady || !session.value || !capabilities.value) { recoverOnline(); return }
         if(capabilities.value?.collaboration)subscribeTeamSession(sessionID.value)
         const latestSequence = contiguousEventSeq.value
         void catchUp(latestSequence).catch(failure => { error.value = errorMessage(failure) })
@@ -520,14 +623,14 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     ]
   }
 
-  watch(sessionID, (next, previous) => {
+  watch([teamID, sessionID], ([, next], [, previous]) => {
     if (previous) unsubscribeTeamSession(previous)
     if (next) void load()
   })
 
   watch(() => connected.value, online => { if (online) recoverOnline() })
 
-  watch(()=>user.value?.id,()=>{generation++;pendingMessages.value=[];events.value=[];session.value=null;accessRevoked.value=true;unsubscribeTeamSession(sessionID.value)})
+  watch(()=>user.value?.id,()=>{recentHistory.clear();confirmed=undefined;historyReady=false;generation++;pendingMessages.value=[];events.value=[];session.value=null;accessRevoked.value=true;unsubscribeTeamSession(sessionID.value)})
   onMounted(() => {
     disposed = false
     installSubscriptionHandlers()

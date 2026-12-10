@@ -308,6 +308,34 @@ describe('SessionDetail processEvent integration', () => {
     wrapper.unmount()
   })
 
+  test('opens a desktop session with twelve logical items', () => {
+    const wrapper = shallowMount(SessionDetail)
+    expect(websocketMock.send).toHaveBeenCalledWith(expect.objectContaining({type:'replay', direction:'backward', limit:12}))
+    wrapper.unmount()
+  })
+
+  test('fills a desktop viewport when twelve tools collapse into one short row despite tall surrounding UI', async () => {
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { callback(performance.now()); return 1 })
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      const vm = wrapper.vm as any
+      vm.allSessions = [{session_id:'ses_1', daemon_id:'daemon-1',status:'idle'}]
+      await wrapper.vm.$nextTick()
+      const pane = wrapper.get('.chat-messages').element as HTMLElement
+      Object.defineProperties(pane, {clientHeight:{get:()=>800},scrollHeight:{get:()=>1600}})
+      const replay = (type:string, fields:object) => websocketMock.handlers.get(type)!({session_id:'ses_1',req_id:1,direction:'backward',...fields})
+      replay('replay_batch',{events:Array.from({length:12},(_,i)=>({type:'tool_call',call_id:'dense-'+i,name:'read_file',input:{path:'file-'+i}}))})
+      await wrapper.vm.$nextTick()
+      for (const row of pane.querySelectorAll<HTMLElement>('.unified-reply, .session-timeline-entry > *')) {
+        row.getBoundingClientRect = () => ({top:60,bottom:94,height:34} as DOMRect)
+      }
+      websocketMock.send.mockClear()
+      replay('replay_end',{has_more:true,last_seq:900,newest_seq:911})
+      await flushPromises()
+      expect(websocketMock.send).toHaveBeenCalledWith(expect.objectContaining({type:'replay',direction:'backward',last_seq:900,limit:50}))
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
   test('continues initial replay when the rendered timeline underfills the current viewport', async () => {
     vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
       callback(performance.now())
@@ -333,7 +361,7 @@ describe('SessionDetail processEvent integration', () => {
     await Promise.resolve()
 
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
+      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
     })
     wrapper.unmount()
     vi.unstubAllGlobals()
@@ -362,7 +390,7 @@ describe('SessionDetail processEvent integration', () => {
 
     await wrapper.get('.chat-messages').trigger('scroll')
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', direction: 'backward', last_seq: 1_000, limit: 50, req_id: 2,
+      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 1_000, limit: 50, req_id: 2,
     })
     websocketMock.send.mockClear()
 
@@ -375,7 +403,7 @@ describe('SessionDetail processEvent integration', () => {
     await Promise.resolve()
 
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', direction: 'backward', last_seq: 900, limit: 50, req_id: 3,
+      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 3,
     })
     wrapper.unmount()
     vi.unstubAllGlobals()
@@ -414,7 +442,7 @@ describe('SessionDetail processEvent integration', () => {
     await vi.advanceTimersByTimeAsync(400)
 
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
+      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
     })
     wrapper.unmount()
     vi.unstubAllGlobals()
@@ -549,7 +577,7 @@ describe('SessionDetail processEvent integration', () => {
     await vi.advanceTimersByTimeAsync(400)
 
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
+      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
     })
     wrapper.unmount()
     vi.unstubAllGlobals()

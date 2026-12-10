@@ -303,6 +303,45 @@ describe('SessionDetail history loading', () => {
     wrapper.unmount()
   })
 
+
+  test('ten personal rooms resume at their confirmed cursor and recover an invalidated window', async () => {
+    vi.spyOn(personalReadCache, 'canShowMemoryPreview').mockReturnValue(true)
+    vi.spyOn(personalReadCache, 'read').mockResolvedValue(null)
+    const first = 'session-http-lan'
+    const ids = [first, ...Array.from({ length: 9 }, (_, i) => 'room-' + i)]
+    const wrapper = shallowMount(SessionDetail)
+    const emit = (type: string, payload: object) => websocketMock.handlers.get(type)?.(payload)
+    const lastRead = () => websocketMock.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'replay').at(-1)!
+    const proof = { first: 10, last: 10, count: 1, version: 'a'.repeat(64) }
+    emit('session_list', { sessions: ids.map(session_id => ({ session_id })) })
+    for (const id of ids) {
+      routeMock.current.params.id = id
+      await flushPromises()
+      const req_id = lastRead().req_id
+      emit('replay_batch', { req_id, session_id: id, direction: 'backward', events: [{session_id:id,type:'user_text',event_id:'q',text:'Question '+id}] })
+      emit('replay_end', { req_id, session_id: id, newest_seq:10,last_seq:10,has_more:false,history_window:proof })
+      await flushPromises()
+    }
+    routeMock.current.params.id = first
+    await flushPromises()
+    const request = lastRead()
+    expect(request).toMatchObject({direction:'forward',last_seq:10,resume_from:[proof]})
+    expect((wrapper.vm as any).renderMessages.map((row:any)=>row.content)).toEqual(['Question '+first])
+    emit('replay_resume_accepted', {req_id: request.req_id,session_id:first})
+    emit('replay_batch', {req_id:request.req_id,session_id:first,direction:'forward',events:[{session_id:first,type:'agent_text',event_id:'a',text:'New answer'}]})
+    emit('replay_end', {req_id:request.req_id,session_id:first,last_seq:11,newest_seq:11,has_more:false,history_window:{...proof,first:11,last:11},status:'idle'})
+    await flushPromises()
+    expect((wrapper.vm as any).messages.map((m:any)=>m.content)).toEqual(['Question '+first,'New answer'])
+    routeMock.current.params.id = ids[1]
+    await flushPromises()
+    const stale = lastRead()
+    emit('replay_end', {req_id:stale.req_id,session_id:ids[1],history_reset_required:true})
+    await flushPromises()
+    expect(lastRead()).toMatchObject({direction:'backward',session_id:ids[1]})
+    expect(lastRead().req_id).not.toBe(stale.req_id)
+    wrapper.unmount()
+  })
+
   test('refresh action follows the forward cursor, keeps history and ignores live overlap and late pages', async () => {
     const wrapper = shallowMount(SessionDetail)
     await flushPromises()

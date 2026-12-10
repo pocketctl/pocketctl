@@ -344,8 +344,8 @@ export async function listTeamCalls(sessionID: string): Promise<TeamCallSummary[
   return (await teamRequest<{ calls: TeamCallSummary[] }>(`/api/team/sessions/${encodeURIComponent(sessionID)}/calls?include_own_native=1`)).calls
 }
 
-export async function listTeamEvents(sessionID: string, afterSequence = 0, limit = 100): Promise<{ events: TeamEvent[]; next_cursor: number | null;shared_high_water?:number;completed_through?:number;reset_required?:boolean;retained_after_seq?:number }> {
-  return teamRequest(`/api/team/sessions/${encodeURIComponent(sessionID)}/events?after_seq=${afterSequence}&limit=${limit}`)
+export async function listTeamEvents(sessionID: string, afterSequence = 0, limit = 100, verifyFrom?: number): Promise<{ events: TeamEvent[]; next_cursor: number | null;window_version?: string;shared_high_water?:number;completed_through?:number;reset_required?:boolean;retained_after_seq?:number }> {
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(sessionID)}/events?after_seq=${afterSequence}&limit=${limit}&web_history=1${verifyFrom === undefined ? '' : '&verify_from=' + verifyFrom}`)
 }
 
 export async function appendTeamMessage(sessionID: string, input: { content: string; targetMode: TeamMessageTargetMode; targetOfferIDs?: string[]; referenceEventID?: string | null;requestID?:string;contextVersion?:number }): Promise<{ event: TeamEvent; call_ids: string[] }> {

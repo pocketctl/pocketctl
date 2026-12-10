@@ -834,6 +834,7 @@ import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import { personalReadCache } from '../services/personalReadCache'
 import { forgetReceipts, moveReceipts, pendingReceiptIds, rememberReceipt } from '../services/sessionReceiptJournal'
 import { getSessionMessageReceipts, type SessionReceiptStatus } from '../services/sessionOrganization'
+import { HistoryPageCapture, extendWarmPages, type HistoryPage, type WarmHistory } from '../utils/warmHistory'
 import { navigationSessions, historyPreview, restoreCodexPreviewRows, cacheReadDenied } from '../services/sessionCacheProjection'
 import ShareLinkDialog from '../components/sharing/ShareLinkDialog.vue'
 import InvocationDialog from '../components/InvocationDialog.vue'
@@ -1232,7 +1233,11 @@ const listedSessions = computed(() => navigationFresh.value ? allSessions.value 
 type PreviewTicket = ReturnType<typeof personalReadCache.ticket>
 type ReadingAnchor = { id: string; top: number }
 type HistoryPreview = { version: 2; codexInputsPaired?: boolean; rows: any[]; anchor?: ReadingAnchor; groups: Record<string, boolean> }
-type RecentView = HistoryPreview & { ticket: PreviewTicket }
+type RecentView = HistoryPreview & { ticket: PreviewTicket; bytes: number; history?: WarmHistory }
+let warmPages: HistoryPage[] | undefined
+let pageCapture: HistoryPageCapture | undefined
+let latestCapture: HistoryPageCapture | undefined
+let pendingResume: { history: WarmHistory; ticket: PreviewTicket; accepted: boolean; live: any[]; overlap: Set<string> } | undefined
 const recentViews = new Map<string, RecentView>()
 const openToolGroups = ref<Record<string, boolean>>(Object.create(null))
 let previewOwner: { session: string; ticket: PreviewTicket } | undefined
@@ -1261,8 +1266,18 @@ function rememberRecentView() {
   const snapshot = captureHistoryPreview(session)
   if (!snapshot) return
   recentViews.delete(session)
-  recentViews.set(session, { ...snapshot, ticket })
-  if (recentViews.size > 3) recentViews.delete(recentViews.keys().next().value!)
+  const history = warmPages?.length && warmPages.at(-1)!.proof.last === latestCursor.value
+    && !isLoading.value && !isLoadingBackward.value && !pendingResume
+    ? { pages: warmPages, hasMore: hasMore.value } : undefined
+  const bytes = new TextEncoder().encode(JSON.stringify(snapshot)).length + (history?.pages.reduce((n, p) => n + p.bytes, 0) ?? 0)
+  recentViews.set(session, { ...snapshot, ticket, bytes, history })
+  let used = [...recentViews.values()].reduce((n, entry) => n + entry.bytes, 0)
+  for (const [id, entry] of recentViews) {
+    if (recentViews.size <= 12 && used <= 8 * 1024 * 1024) break
+    if (id === sessionId.value && id !== session) continue
+    recentViews.delete(id)
+    used -= entry.bytes
+  }
   void personalReadCache.write(historyCacheName(session), snapshot, ticket)
 }
 
@@ -1276,7 +1291,7 @@ function scheduleHistoryPreview() {
   if (historyCacheTimer) clearTimeout(historyCacheTimer)
   historyCacheTimer = setTimeout(saveHistoryPreview, 500)
 }
-function hydrateHistoryPreview() {
+function hydrateHistoryPreview(allowPreview: boolean) {
   const request = ++historyCacheRequest, key = loadKey.value, ticket = personalReadCache.ticket()
   cachedHistory.value = []; historyCacheReady.value = false
   historyPreviewRead = undefined
@@ -1300,11 +1315,13 @@ function hydrateHistoryPreview() {
       else if (autoScroll.value) scrollToBottom()
     })
   }
+  if (!allowPreview) return
   const recent = recentViews.get(sessionId.value)
   if (recent && personalReadCache.canShowMemoryPreview(recent.ticket)) {
     previewSource = 'memory'
+    if (recent.history) pendingResume = { history: recent.history, ticket: recent.ticket, accepted: false, live: [], overlap: new Set() }
     showPreview(recent)
-    return
+    return recent.history
   }
   historyPreviewRead = personalReadCache.read<any[] | HistoryPreview>(historyCacheName(), ticket).then(snapshot => {
     if (!snapshot || !personalReadCache.valid(ticket) || key !== loadKey.value) return
@@ -1605,7 +1622,8 @@ const isSlowLoading = ref(false)
 const HISTORY_SLOW_THRESHOLD_MS = 8_000
 let historySlowTimer: ReturnType<typeof setTimeout> | null = null
 // session-history-pagination: backward pagination state
-const pageSize = computed(() => isMobile.value ? 20 : 50)  // session-history-pagination: 一次加载 50 条（平衡首屏/翻页性能）
+const initialPageSize = computed(() => isMobile.value ? 20 : 12)
+const pageSize = computed(() => isMobile.value ? 20 : 50)
 const loadedMinId = ref(0)      // oldest loaded event id (backward cursor)
 // Forward requests have a separate ID range and cursor so they can finish
 // independently of an older-page read and its scroll anchor.
@@ -1626,6 +1644,7 @@ function overlapKey(event: any): string | undefined {
 }
 
 function finishLatest(notice = '') {
+  latestCapture = undefined
   clearTimeout(latestTimer)
   latestRequest.value = null
   latestEvents.reset()
@@ -1634,6 +1653,7 @@ function finishLatest(notice = '') {
 }
 
 function requestLatestPage() {
+  latestCapture = warmPages && previewOwner ? new HistoryPageCapture() : undefined
   clearTimeout(latestTimer)
   latestRequest.value = --latestSequence
   latestNotice.value = 'session.refreshing_latest'
@@ -1641,7 +1661,7 @@ function requestLatestPage() {
   const agent = focusedSubAgentId.value
   if (!send({
     type: agent ? 'replay_subagent' : 'replay', session_id: sessionId.value,
-    ...(agent ? { agent_id: agent } : {}), direction: 'forward',
+    ...(agent ? { agent_id: agent } : { web_history: true }), direction: 'forward',
     last_seq: latestCursor.value, limit: pageSize.value, req_id: latestRequest.value,
   })) finishLatest('session.history_read_failed')
 }
@@ -1787,6 +1807,7 @@ function armHistoryPageTimeout() {
   const request = replayReqId.value
   historyPageTimer = setTimeout(() => {
     if (request !== replayReqId.value) return
+    if (pendingResume) { loadHistory(false); return }
     replayReqId.value++
     resetReplayTrustBuffers()
     historyReadFailed.value = historyViewportFill.mode === 'initial'
@@ -3136,10 +3157,13 @@ function settleReplayLocalMessage(message: any, target: any[], canonicalEcho = t
   if (index >= 0) target.push(...target.splice(index, 1))
 }
 
-function loadHistory() {
+function loadHistory(allowPreview = true) {
+  pendingResume = undefined
+  warmPages = []
   historyLoadStart = performance.now()
   resetLatest()
-  hydrateHistoryPreview()
+  const savedHistory = hydrateHistoryPreview(allowPreview)
+  pageCapture = previewOwner ? new HistoryPageCapture() : undefined
   clearTaskSnapshotTimer()
   taskSnapshotError.value = false
   taskSnapshotReqId = -1
@@ -3185,7 +3209,10 @@ function loadHistory() {
     send({ type: 'replay_subagent', session_id: sessionId.value, agent_id: focusedSubAgentId.value, limit: pageSize.value, req_id: replayReqId.value })
   } else {
     taskSnapshotReqId = replayReqId.value
-    send({ type: 'replay', session_id: sessionId.value, direction: 'backward', limit: pageSize.value, req_id: replayReqId.value, task_snapshot: true })
+    send({ type: 'replay', session_id: sessionId.value, req_id: replayReqId.value, task_snapshot: true, web_history: true,
+      ...(savedHistory ? { direction: 'forward', last_seq: savedHistory.pages.at(-1)!.proof.last,
+        resume_from: savedHistory.pages.map(page => page.proof), limit: pageSize.value }
+        : { direction: 'backward', limit: initialPageSize.value }) })
     try {
       send({ type: 'list_commands', session_id: sessionId.value }); requestInvocations()
     } catch (error) {
@@ -3201,7 +3228,7 @@ function clearHistorySlowTimer() {
 }
 
 function retryHistory() {
-  loadHistory()
+  loadHistory(false)
 }
 
 function finishHistoryViewportFill(mode = historyViewportFill.mode, publishAcceptedPage = isLoadingBackward.value): void {
@@ -3220,7 +3247,7 @@ function finishHistoryViewportFill(mode = historyViewportFill.mode, publishAccep
   if (mode === 'initial' || mode === 'resize') nextTick(() => { if (autoScroll.value) scrollToBottom() })
 }
 
-function requestOlderHistoryPage(cursor: number): boolean {
+function requestOlderHistoryPage(cursor: number, limit = pageSize.value): boolean {
   const element = messagesEl.value
   olderReadingAnchor = historyReadingAnchor()
   if (element) {
@@ -3228,15 +3255,16 @@ function requestOlderHistoryPage(cursor: number): boolean {
     olderReplayScrollTop = element.scrollTop
   }
   isLoadingBackward.value = true
+  pageCapture = warmPages && previewOwner ? new HistoryPageCapture() : undefined
   replayReqId.value++
   const sent = focusedSubAgentId.value
     ? send({
         type: 'replay_subagent', session_id: sessionId.value, agent_id: focusedSubAgentId.value,
-        last_seq: cursor, limit: pageSize.value, req_id: replayReqId.value,
+        last_seq: cursor, limit, req_id: replayReqId.value,
       })
     : send({
-        type: 'replay', session_id: sessionId.value, direction: 'backward',
-        last_seq: cursor, limit: pageSize.value, req_id: replayReqId.value,
+        type: 'replay', session_id: sessionId.value, direction: 'backward', web_history: true,
+        last_seq: cursor, limit, req_id: replayReqId.value,
       })
   if (!sent) {
     finishHistoryViewportFill()
@@ -3247,6 +3275,23 @@ function requestOlderHistoryPage(cursor: number): boolean {
 
 function nextHistoryLayoutFrame(): Promise<void> {
   return new Promise(resolve => requestAnimationFrame(() => resolve()))
+}
+
+// Only rendered conversation blocks count toward the desktop first screen. The
+// scroll container also includes banners, loading feedback and composer clearance.
+function renderedTimelineHeight(element: HTMLElement): number {
+  const blocks = element.querySelectorAll<HTMLElement>('.unified-reply, .session-timeline-entry > *')
+  let top: number | undefined
+  for (const block of blocks) {
+    const rect = block.getBoundingClientRect()
+    if (rect.height > 0) { top = rect.top; break }
+  }
+  if (top === undefined) return 0
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const rect = blocks[i].getBoundingClientRect()
+    if (rect.height > 0) return Math.max(0, rect.bottom - top)
+  }
+  return 0
 }
 
 async function settleHistoryReplayPage(msg: any): Promise<void> {
@@ -3263,9 +3308,11 @@ async function settleHistoryReplayPage(msg: any): Promise<void> {
   const reading = cachedReadingAnchor ?? (cachedHistory.value.length && !autoScroll.value ? historyReadingAnchor() : undefined)
   const preview = reading && cachedHistory.value.find(row => row.id === reading.id)
   const needsAnchor = preview && !replayMatch(preview)
+  const desktopInitial = mode === 'initial' && !isMobile.value && !focusedSubAgentId.value
+  const visibleHeight = desktopInitial && !cachedHistory.value.length && element ? renderedTimelineHeight(element) : undefined
   const decision = historyViewportFill.recordPage({
     viewportHeight: element?.clientHeight ?? 0,
-    contentHeight: element?.scrollHeight ?? 0,
+    contentHeight: visibleHeight ?? element?.scrollHeight ?? 0,
     hasMore: hasMore.value,
     cursor: replayCursor,
     minimumVisibleMessages: needsAnchor ? Infinity : cachedHistory.value.length ? Math.max(20, Math.ceil((element?.clientHeight || window.innerHeight) / 40) + 8) : undefined,
@@ -3277,7 +3324,8 @@ async function settleHistoryReplayPage(msg: any): Promise<void> {
     })(),
   })
   if (decision.kind === 'continue') {
-    requestOlderHistoryPage(decision.cursor)
+    const stillSparse = isLoadingBackward.value && visibleHeight !== undefined && element && visibleHeight < element.clientHeight * 0.6
+    requestOlderHistoryPage(decision.cursor, stillSparse ? 100 : pageSize.value)
     return
   }
   if (['page_limit_reached', 'time_limit_reached'].includes(decision.reason)) {
@@ -4484,7 +4532,7 @@ const turnMetadataKeys = ['retry_of_turn_id', 'turn_id', 'source_turn_id', 'turn
 function eventWithTurnMetadata(evt: any): Record<string, unknown> {
   const payload = evt.payload && typeof evt.payload === 'object' ? evt.payload : {}
   const metadata: Record<string, unknown> = {}
-  const eventId = evt.event_id ?? payload.event_id
+  const eventId = evt.replay_reading_event_id ?? payload.replay_reading_event_id ?? evt.event_id ?? payload.event_id
   if (typeof eventId === 'string' && eventId) metadata.reading_event_id = eventId
   for (const key of turnMetadataKeys) {
     const value = evt[key] ?? payload[key]
@@ -4515,6 +4563,11 @@ function findAffectedFileChangeCard(target: any[], evt: any): any | undefined {
 }
 
 function processEvent(evt: any, target: any[] = messages.value, subagentOverride?: Record<string, any[]>, historical = false) {
+  if (pendingResume && !historical && target === messages.value) {
+    if (pendingResume.live.length < 512) { pendingResume.live.push(evt); return }
+    // A very busy room can outgrow a pending resume. Rebuild from its current head.
+    loadHistory(false)
+  }
   const type = evt.type || evt.event_type
   if (type === 'user_message_receipt') {
     applySendReceipt({ ...evt.payload, ...evt }, historical)
@@ -5247,6 +5300,8 @@ onMounted(() => {
   document.addEventListener('visibilitychange', saveReadingPositionOnHide)
   cleanups.push(() => document.removeEventListener('visibilitychange', saveReadingPositionOnHide))
   cleanups.push(personalReadCache.onInvalidate(() => {
+    const wasResuming = !!pendingResume
+    pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined
     recentViews.clear(); openToolGroups.value = Object.create(null); previewOwner = undefined; cachedReadingAnchor = undefined
     cachedSessions.value = []; cachedHosts.value = {}; cachedOrganization.value = null; cachedHistory.value = []
     historyCacheRequest++
@@ -5260,7 +5315,7 @@ onMounted(() => {
       cachePrivacyBlocked.value = true; navigationRequest++
       messages.value = []; subagentMessages.value = {}; allSessions.value = []; projects.value = []; sidebarBuckets.value = {}; daemons.value = {}
       messageInput.value = ''; historyCacheReady.value = false; statusReady.value = false; runtimeSnapshotReady.value = false
-    }
+    } else if (wasResuming) loadHistory(false)
   }))
 	cleanups.push(onEvent('session_organization_changed', () => {
     void personalReadCache.evict('navigation')
@@ -5471,9 +5526,22 @@ onMounted(() => {
     processImmediateLiveEvent(msg, { scroll: true })
   }))
 
+  cleanups.push(onEvent('replay_resume_accepted', (msg: any) => {
+    const resume = pendingResume
+    if (!resume || resume.accepted || msg.session_id !== sessionId.value || msg.req_id !== replayReqId.value ||
+        accessDenied.value || cachePrivacyBlocked.value || !personalReadCache.canShowMemoryPreview(resume.ticket)) return
+    resume.accepted = true
+    warmPages = resume.history.pages.slice()
+    const context = replaySessionTrustContext()
+    for (const page of warmPages) progressiveReplayEvents.append(context, page.events)
+    for (const event of progressiveReplayEvents.takeFinal(context)) processEvent(event, messages.value, undefined, true)
+    for (const row of sourceMessages.value) loadedHistoryIDs.add(String(row.id))
+    loadedMinId.value = warmPages[0].proof.first
+  }))
   cleanups.push(onEvent('replay_batch', (msg: any) => {
     if (msg.session_id !== sessionId.value || accessDenied.value) return
     if (latestRequest.value !== null && msg.req_id === latestRequest.value) {
+      if (Array.isArray(msg.events)) latestCapture?.append(msg.events)
       latestEvents.append(replaySessionTrustContext(), Array.isArray(msg.events) ? msg.events : [])
       return
     }
@@ -5481,7 +5549,13 @@ onMounted(() => {
     const isBackward = msg.direction === 'backward'
     // Relay sends every replay batch in id ASC order. Keeping this order across
     // batch boundaries lets stream assemblers receive chunk zero before later chunks.
+    if (pendingResume && !pendingResume.accepted) return
     const evts = Array.isArray(msg.events) ? msg.events : []
+    pageCapture?.append(evts)
+    if (pendingResume) for (const event of evts) {
+      const key = overlapKey(event)
+      if (key) pendingResume.overlap.add(key)
+    }
     if (isLoadingBackward.value && isBackward) {
       olderReplayEvents.append(replaySessionTrustContext(), evts)
     } else {
@@ -5528,6 +5602,7 @@ onMounted(() => {
         latestHadUpdates = true
         processEvent(event, messages.value, undefined, true)
       }
+      if (next > (latestCursor.value ?? 0)) warmPages = extendWarmPages(warmPages, latestCapture?.finish(msg.history_window), false)
       latestCursor.value = Math.max(latestCursor.value ?? 0, next)
       if (autoScroll.value) nextTick(() => { if (autoScroll.value) scrollToBottom() })
       if (!historyCacheReady.value) {
@@ -5544,11 +5619,28 @@ onMounted(() => {
     }
     if (accessDenied.value || (msg.req_id !== undefined && msg.req_id !== replayReqId.value)) return
     if (historyPageTimer) clearTimeout(historyPageTimer)
+    const resume = pendingResume
+    if (resume && !cacheReadDenied(msg.error) && (msg.history_reset_required || !resume.accepted || !personalReadCache.canShowMemoryPreview(resume.ticket))) {
+      recentViews.delete(sessionId.value)
+      if (msg.history_reset_required) void personalReadCache.remove(historyCacheName())
+      loadHistory(false)
+      return
+    }
+    const moreNewer = !!resume && msg.has_more === true
+    if (resume) {
+      msg = { ...msg, last_seq: resume.history.pages[0].proof.first, has_more: resume.history.hasMore }
+    }
+    if (!msg.error && (!resume || msg.history_window || msg.count !== 0)) {
+      warmPages = extendWarmPages(warmPages, pageCapture?.finish(msg.history_window), isLoadingBackward.value)
+    }
+    pageCapture = undefined
     if (msg.req_id === taskSnapshotReqId) {
       if (msg.task_snapshot_status === 'pending') armTaskSnapshotDeadline()
       else if (msg.task_snapshot_status === 'error') taskSnapshotError.value = true
     }
     if (msg.error) {
+      pendingResume = undefined
+      warmPages = undefined
       const denied = cacheReadDenied(msg.error)
       if (denied) denySessionAccess()
       resetReplayTrustBuffers()
@@ -5578,6 +5670,16 @@ onMounted(() => {
     } else {
       for (const evt of progressiveReplayEvents.takeFinal(replayContext)) processEvent(evt, messages.value, undefined, true)
       nextTick(() => { if (autoScroll.value) scrollToBottom() })
+    }
+    if (resume) {
+      liveContentBatcher.flushNow()
+      pendingResume = undefined
+      for (const event of resume.live) {
+        const key = overlapKey(event)
+        if (!key || !resume.overlap.delete(key)) processEvent(event)
+        else liveOverlap.delete(key)
+      }
+      for (const key of resume.overlap) replayOverlap.add(key)
     }
     for (const message of sourceMessages.value) if (!previousIDs.has(message.id)) loadedHistoryIDs.add(String(message.id))
     if (!wasLoadingBackward) {
@@ -5637,6 +5739,7 @@ onMounted(() => {
     saveHistoryPreview()
     if (hasMore.value) void settleHistoryReplayPage(msg)
     else finishHistoryViewportFill(historyViewportFill.mode, true)
+    if (moreNewer) refreshLatestMessages()
   }))
 
   cleanups.push(onEvent('user_message_ack', (msg: any) => {
@@ -5848,7 +5951,7 @@ onMounted(() => {
       replayReqId.value++
       isLoading.value = true
       taskSnapshotReqId = replayReqId.value
-      send({ type: 'replay', session_id: msg.session_id, direction: 'backward', limit: pageSize.value, req_id: replayReqId.value, task_snapshot: true })
+      send({ type: 'replay', session_id: msg.session_id, direction: 'backward', limit: initialPageSize.value, req_id: replayReqId.value, task_snapshot: true, web_history: true })
     }
   }))
 
@@ -6002,6 +6105,7 @@ function onPinned(sessionId: string, pinned: boolean) {
 }
 
 function denySessionAccess() {
+  pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined
   bindingGeneration++
   personalTeamBinding.value = null
   deniedSessions.value.add(sessionId.value)

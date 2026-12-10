@@ -134,3 +134,53 @@ export function findCompleteForwardReplayBoundary(rowsAsc: any[], logicalLimit: 
 
   return null
 }
+
+const textMetadata = new Set(['session_id', 'stream_id', 'turn_id', 'source_turn_id', 'turn_status', 'turn_reason',
+  'turn_origin', 'turn_confidence', 'previous_turn_id', 'continuation_reason', 'actor_scope', 'flow_scope',
+  'content_class', 'classifier_version', 'dialogue_message_id', 'message_phase', 'agent_id', 'message_id', 'part_id'])
+const chunkFields = new Set(['type', 'text', 'chunk_seq', 'byte_offset', 'seq', 'streaming', 'final',
+  'total_bytes', 'content_hash', 'usage', 'event_id'])
+
+/** Only the negotiated backward wire representation changes. Durable rows and paging cursors stay physical. */
+export function compactCompletedText(rows: any[], maxPayloadBytes: number): any[] {
+  const output: any[] = []
+  const streamOf = (row: any) => row?.payload?.type === 'agent_text' && typeof row.payload.stream_id === 'string' && row.payload.stream_id
+  for (let start = 0; start < rows.length;) {
+    const stream = streamOf(rows[start])
+    let end = start + 1
+    if (stream) while (end < rows.length && streamOf(rows[end]) === stream) end++
+    const first = rows[start].payload
+    const last = rows[end - 1].payload
+    let complete = end - start >= 2 && first.chunk_seq === 0 && last.final === true
+    const pieces: string[] = []
+    let bytes = 0
+    let readingId: string | undefined
+    for (let i = start; complete && i < end; i++) {
+      const chunk = rows[i].payload
+      const terminal = i === end - 1
+      complete = chunk.chunk_seq === i - start && chunk.byte_offset === bytes && chunk.streaming === true &&
+        (chunk.final === true) === terminal && (chunk.text === undefined || typeof chunk.text === 'string') &&
+        (terminal || (chunk.total_bytes === undefined && chunk.content_hash === undefined && chunk.usage === undefined)) &&
+        Object.keys(chunk).every(key => chunkFields.has(key) || textMetadata.has(key) && chunk[key] === first[key]) &&
+        Object.keys(first).every(key => !textMetadata.has(key) || chunk[key] === first[key])
+      if (!complete) break
+      const text = chunk.text ?? ''
+      pieces.push(text)
+      bytes += Buffer.byteLength(text)
+      if (!readingId && bytes > 0 && typeof chunk.event_id === 'string') readingId = chunk.event_id || undefined
+      if (bytes > maxPayloadBytes) complete = false
+    }
+    if (complete && bytes > 0 && bytes === last.total_bytes) {
+      const payload = { ...last, chunk_seq: 0, byte_offset: 0, text: pieces.join(''),
+        ...(readingId ? { replay_reading_event_id: readingId } : {}) }
+      if (Buffer.byteLength(JSON.stringify(payload)) <= maxPayloadBytes) {
+        output.push({ ...rows[end - 1], replay_first_id: rows[start].id, payload })
+        start = end
+        continue
+      }
+    }
+    for (let i = start; i < end; i++) output.push(rows[i])
+    start = end
+  }
+  return output
+}

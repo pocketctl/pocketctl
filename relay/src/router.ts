@@ -1,3 +1,5 @@
+import { compactCompletedText } from './replay-page.js';
+import { makeHistoryWindow, validateHistoryWindows } from './history-window.js';
 import { acceptOwnedSessionDeletion } from './session-lifecycle/manual-purge.js';
 import { slowAckReporter, purgeAckDelayMs } from './session-lifecycle/purge-pressure.js'
 import { adoptionCommands, adoptionTarget, publicAdoption, validAdoptionCommand } from './session-adoption.js';
@@ -2928,7 +2930,7 @@ export class Router {
       }
       if (msg.type !== 'user_message' && msg.type !== 'session_document_resolve') client.subscribedSessions.add(msg.session_id);
     }
-    if (msg.type === 'replay') { withSessionHistoryScope({ userId: client.userId! }, () => this.handleReplay(clientWs, msg.session_id, msg.last_seq, msg.req_id, msg.direction, msg.limit, msg.task_snapshot === true)); return; }
+    if (msg.type === 'replay') { withSessionHistoryScope({ userId: client.userId! }, () => this.handleReplay(clientWs, msg.session_id, msg.last_seq, msg.req_id, msg.direction, msg.limit, msg.task_snapshot === true, msg.web_history === true, msg.resume_from)); return; }
     if (msg.type === 'replay_task_snapshot') { withSessionHistoryScope({ userId: client.userId! }, () => this.sendTaskSnapshot(clientWs, msg.session_id, msg.req_id)); return; }
     if (msg.type === 'replay_subagent') { withSessionHistoryScope({ userId: client.userId! }, () => this.handleReplaySubagent(clientWs, msg.session_id, msg.agent_id, msg.last_seq, msg.req_id, msg.limit, msg.direction)); return; }
     if (msg.type === 'list_sessions') { this.handleListSessions(clientWs, client.userId, msg); return; }
@@ -3646,17 +3648,17 @@ export class Router {
     }));
   }
 
-  private handleReplay(clientWs: WebSocket, sessionId: string, lastSeq: number, reqId?: number, direction?: string, limit?: number, independentTasks = false): Promise<void> {
+  private handleReplay(clientWs: WebSocket, sessionId: string, lastSeq: number, reqId?: number, direction?: string, limit?: number, independentTasks = false, webHistory = false, resumeFrom?: unknown): Promise<void> {
     return this.shareReplayReply(clientWs, this.replayReplies,
-      JSON.stringify([this.clients.get(clientWs)?.userId, sessionId, lastSeq ?? 0, reqId, direction, limit, independentTasks]),
-      () => this.performReplay(clientWs, sessionId, lastSeq, reqId, direction, limit, independentTasks)).catch(() => {
+      JSON.stringify([this.clients.get(clientWs)?.userId, sessionId, lastSeq ?? 0, reqId, direction, limit, independentTasks, webHistory, resumeFrom]),
+      () => this.performReplay(clientWs, sessionId, lastSeq, reqId, direction, limit, independentTasks, webHistory, resumeFrom)).catch(() => {
         this.send(clientWs, { type: 'replay_end', session_id: sessionId,
           ...(reqId === undefined ? {} : { req_id: reqId }), count: 0, last_seq: lastSeq,
           has_more: false, error: 'history_unavailable', retryable: true });
       });
   }
 
-  private async performReplay(clientWs: WebSocket, sessionId: string, lastSeq: number, reqId?: number, direction?: string, limit?: number, independentTasks = false): Promise<void> {
+  private async performReplay(clientWs: WebSocket, sessionId: string, lastSeq: number, reqId?: number, direction?: string, limit?: number, independentTasks = false, webHistory = false, resumeFrom?: unknown): Promise<void> {
     const startedAt = Date.now();
     const owner = this.clients.get(clientWs)?.userId;
     const withReq = (obj: any) => reqId !== undefined ? { ...obj, req_id: reqId } : obj;
@@ -3665,7 +3667,8 @@ export class Router {
     const isInitial = isBackward && (!lastSeq || lastSeq <= 0);
     const lim = (isBackward || isPagedForward) && limit && limit > 0 ? limit : 100;
     try {
-      const key = JSON.stringify([owner, sessionId, lastSeq ?? 0, direction ?? '', lim, isPagedForward]);
+      const smallInitialPage = webHistory && isInitial && lim <= 20;
+      const key = JSON.stringify([owner, sessionId, lastSeq ?? 0, direction ?? '', lim, isPagedForward, smallInitialPage]);
       const pageKind = isInitial ? 'initial' : isBackward ? 'backward' : isPagedForward ? 'forward' : 'catchup';
       replayPageReads.inc({ page: pageKind, result: this.replayReads.has(key) ? 'shared' : 'requested' });
       let { runtime, currentStatus, events, logicalCount, replayLastSeq, replayNewestSeq, hasMore } =
@@ -3682,7 +3685,7 @@ export class Router {
               this.pool,
               sessionId,
               lastSeq && lastSeq > 0 ? lastSeq : undefined,
-              lim,
+              lim, undefined, smallInitialPage,
             );
             events = page.events;
             logicalCount = page.logicalCount;
@@ -3709,10 +3712,22 @@ export class Router {
           return { runtime, currentStatus, events, logicalCount, replayLastSeq, replayNewestSeq, hasMore };
         });
       if (owner == null || this.clients.get(clientWs)?.userId !== owner) return;
+      if (resumeFrom !== undefined) {
+        if (!webHistory || !isPagedForward || !await validateHistoryWindows(this.pool, owner, sessionId, Number(lastSeq), resumeFrom)) {
+          this.send(clientWs, withReq({ type: 'replay_end', session_id: sessionId, history_reset_required: true }));
+          return;
+        }
+        if (this.clients.get(clientWs)?.userId !== owner) return;
+        this.send(clientWs, withReq({ type: 'replay_resume_accepted', session_id: sessionId }));
+      }
+      const historyWindow = webHistory ? makeHistoryWindow(events, owner, sessionId) : undefined;
       replayNewestSeq = events.reduce((newest: number, event: any) => Math.max(newest, event.id), replayNewestSeq);
-      const { frames: batches, bytes } = this.buildReplayBatches<any>(events, row => row.payload, (payloads, first, last) => withReq({
+      const batchHeader = Buffer.byteLength(JSON.stringify(withReq({ type: 'replay_batch', session_id: sessionId,
+        events: [], last_seq: Number.MAX_SAFE_INTEGER, direction: 'backward' })));
+      const wireEvents = webHistory && isBackward ? compactCompletedText(events, this.replayBatchMaxBytes - batchHeader) : events;
+      const { frames: batches, bytes } = this.buildReplayBatches<any>(wireEvents, row => row.payload, (payloads, first, last) => withReq({
         type: 'replay_batch', session_id: sessionId, events: payloads,
-        last_seq: isBackward ? first.id : last.id,
+        last_seq: isBackward ? (first.replay_first_id ?? first.id) : last.id,
         direction: direction || 'forward',
       }));
       replayPageBytes.observe({ page: pageKind }, bytes);
@@ -3723,7 +3738,7 @@ export class Router {
       for (const batch of batches) this.send(clientWs, batch);
       let taskFields = {};
       let supplementalCount = 0;
-      if (isInitial) {
+      if (isInitial || resumeFrom !== undefined) {
         if (independentTasks) taskFields = { task_snapshot_status: 'pending' };
         else {
           try {
@@ -3743,11 +3758,11 @@ export class Router {
       }
       if (this.clients.get(clientWs)?.userId !== owner) return;
       this.send(clientWs, withReq({ type: 'replay_end', session_id: sessionId,
-        count: events.length + supplementalCount, logical_count: logicalCount,
+        count: events.length + supplementalCount, logical_count: logicalCount, ...(historyWindow ? { history_window: historyWindow } : {}),
         last_seq: isBackward ? replayLastSeq : (events.at(-1)?.id ?? replayLastSeq),
         newest_seq: replayNewestSeq, has_more: hasMore, status: currentStatus,
         turn_started_at: runtime.turnStartedAt, last_activity_at: runtime.lastActivityAt, ...taskFields }));
-      if (isInitial && independentTasks) await this.sendTaskSnapshot(clientWs, sessionId, reqId);
+      if ((isInitial || resumeFrom !== undefined) && independentTasks) await this.sendTaskSnapshot(clientWs, sessionId, reqId);
     } catch (err) {
       console.error('replay error:', err);
       this.send(clientWs, withReq({ type: 'replay_end', session_id: sessionId, count: 0, last_seq: lastSeq, has_more: false, error: 'history_unavailable', retryable: true }));
