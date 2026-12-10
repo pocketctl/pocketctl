@@ -161,6 +161,14 @@ func (t *codexTurnTracker) decorate(raw codexLine, payload codexPayload, events 
 		if started, ok := t.begin(payload.TurnID); ok {
 			return append([]protocol.DaemonEvent{started}, events...)
 		}
+	case "turn_aborted":
+		t.receipt = nil
+		if ended, ok := t.end(payload.TurnID, protocol.TurnStateInterrupted, "turn_aborted_event"); ok {
+			return append([]protocol.DaemonEvent{ended}, events...)
+		}
+		if t.activeLogical != "" {
+			return nil
+		} // Delayed abort for an earlier turn.
 	case "task_complete":
 		t.receipt = nil
 		// Stamp the terminal diagnostic before end clears the active identity.

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
@@ -30,15 +31,24 @@ const (
 	defaultCodexReplayLookback = 24 * time.Hour
 )
 
+type terminalRollout struct {
+	id       string
+	modified time.Time
+}
+
 type CodexSessionWatcher struct {
-	sessionsDirs    []string
-	eventsCh        chan SessionEvent
-	seen            map[string]bool // rollout path → already processed
-	seenSubagentIDs map[string]bool // subagent session id → discovery emitted (dedupes mirrored homes)
-	replayCursor    *CodexReplayCursorStore
-	replayNotBefore time.Time
-	readMetadata    func(string) (adapter.CodexRolloutMetadata, bool)
-	listProcesses   func() ([]platform.ProcessSnapshot, error)
+	// Recovery considers previously active native sessions even outside the freshness window.
+	PriorTerminalStates map[string]string
+	HasExitedTerminal   func(string) bool
+	terminalPaths       map[string]terminalRollout
+	sessionsDirs        []string
+	eventsCh            chan SessionEvent
+	seen                map[string]bool // rollout path → already processed
+	seenSubagentIDs     map[string]bool // subagent session id → discovery emitted (dedupes mirrored homes)
+	replayCursor        *CodexReplayCursorStore
+	replayNotBefore     time.Time
+	readMetadata        func(string) (adapter.CodexRolloutMetadata, bool)
+	listProcesses       func() ([]platform.ProcessSnapshot, error)
 }
 
 // NewCodexSessionWatcher creates a watcher over the CODEX_HOME-aware sessions
@@ -56,7 +66,7 @@ func NewCodexSessionWatcherWithReplayCursor(cursor *CodexReplayCursorStore) *Cod
 		seenSubagentIDs: make(map[string]bool),
 		replayCursor:    cursor,
 		readMetadata:    adapter.ReadCodexRolloutMetadata,
-		listProcesses:   platform.NewProcessInspector().List,
+		listProcesses:   ListNativeCodexTerminals,
 	}
 }
 
@@ -74,6 +84,7 @@ func (cw *CodexSessionWatcher) Start(ctx context.Context) error {
 	go func() {
 		cw.scanHistoricalSubagents()
 		cw.scan(time.Now())
+		cw.PriorTerminalStates = nil
 		cw.loop(ctx)
 	}()
 	return nil
@@ -96,14 +107,46 @@ func (cw *CodexSessionWatcher) loop(ctx context.Context) {
 // Codex created a rollout, not whether it is still active, so freshness comes
 // exclusively from the rollout file's mtime.
 func (cw *CodexSessionWatcher) scan(now time.Time) {
+	// Share one process census across all rollouts discovered in this pass.
+	list := cw.listProcesses
+	if list != nil {
+		cw.listProcesses = sync.OnceValues(list)
+		defer func() { cw.listProcesses = list }()
+	}
 	cutoff := now.Add(-codexFreshWindow)
 	cw.forEachRollout(func(path string) {
 		info, err := os.Stat(path)
-		if err != nil || info.IsDir() || info.ModTime().Before(cutoff) {
+		if err != nil || info.IsDir() {
 			return
+		}
+		if info.ModTime().Before(cutoff) && !cw.recoverRollout(info.Name()) {
+			return
+		}
+		if previous, ok := cw.terminalPaths[path]; ok && info.ModTime().After(previous.modified) {
+			previous.modified = info.ModTime()
+			cw.terminalPaths[path] = previous
+			if cw.HasExitedTerminal != nil && cw.HasExitedTerminal(previous.id) {
+				meta, ok := cw.readMetadata(path)
+				if ok && meta.ID == previous.id {
+					resumed := cw.projectSession(path, meta)
+					if resumed.Pid > 0 {
+						cw.eventsCh <- SessionEvent{Action: "discovered", Session: resumed, Filepath: path}
+					}
+				}
+			}
 		}
 		cw.inspectRollout(path, true)
 	})
+}
+
+func (cw *CodexSessionWatcher) recoverRollout(name string) bool {
+	// Rollout names end in the native UUID (36 ASCII bytes) and .jsonl.
+	const suffix = 36 + len(".jsonl")
+	if len(name) < suffix {
+		return false
+	}
+	_, ok := cw.PriorTerminalStates[name[len(name)-suffix:len(name)-len(".jsonl")]]
+	return ok
 }
 
 // forEachRollout enumerates only valid Codex date leaves across every watched
@@ -256,6 +299,14 @@ func (cw *CodexSessionWatcher) inspectRollout(path string, fresh bool) {
 		return
 	}
 	session := cw.projectSession(path, meta)
+	if cw.HasExitedTerminal != nil && session.AgentType == adapter.AgentCodex && session.Source == "terminal" {
+		if info, err := os.Stat(path); err == nil {
+			if cw.terminalPaths == nil {
+				cw.terminalPaths = make(map[string]terminalRollout)
+			}
+			cw.terminalPaths[path] = terminalRollout{meta.ID, info.ModTime()}
+		}
+	}
 	cw.eventsCh <- SessionEvent{
 		Action:   "discovered",
 		Session:  session,
@@ -285,9 +336,18 @@ func (cw *CodexSessionWatcher) projectSession(path string, meta adapter.CodexRol
 		agentType = adapter.AgentCodex
 	}
 	pid := 0
+	status := "busy"
 	if agentType == adapter.AgentCodex && source == "terminal" && !meta.IsSubagent && cw.listProcesses != nil {
+		// A fresh file is history evidence; keep a known lifecycle while
+		// establishing the current process binding.
+		if previous := cw.PriorTerminalStates[meta.ID]; previous != "" {
+			status = previous
+		}
 		if processes, err := cw.listProcesses(); err == nil {
 			pid = NativeCodexTerminalPID(processes, meta.Cwd)
+			if len(processes) == 0 {
+				status = "exited"
+			}
 		}
 	}
 	session := DiscoveredSession{
@@ -295,7 +355,7 @@ func (cw *CodexSessionWatcher) projectSession(path string, meta adapter.CodexRol
 		StartedAt:       meta.StartedAt,
 		Cwd:             meta.Cwd,
 		Pid:             pid,
-		Status:          "busy",
+		Status:          status,
 		ParentSessionID: meta.ParentThreadID,
 		RootSessionID:   meta.RootSessionID,
 		IsSubagent:      meta.IsSubagent,

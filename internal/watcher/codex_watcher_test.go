@@ -60,6 +60,7 @@ func TestCodexWatcher_DiscoversFreshSkipsHistorical(t *testing.T) {
 		`{"type":"session_meta","payload":{"id":"sess-old","cwd":"/work/b"}}`+"\n", now.Add(-10*time.Minute))
 
 	cw := NewCodexSessionWatcher()
+	cw.listProcesses = func() ([]platform.ProcessSnapshot, error) { return nil, nil }
 	cw.scan(now)
 
 	got := drainEvents(cw.eventsCh)
@@ -67,7 +68,7 @@ func TestCodexWatcher_DiscoversFreshSkipsHistorical(t *testing.T) {
 		t.Fatalf("want 1 discovered event, got %d: %+v", len(got), got)
 	}
 	if ev := got[0]; ev.Action != "discovered" || ev.Session.SessionID != "sess-fresh" ||
-		ev.Session.Cwd != "/work/a" || ev.Session.Status != "busy" {
+		ev.Session.Cwd != "/work/a" || ev.Session.Status != "exited" {
 		t.Fatalf("unexpected event: %+v", ev)
 	}
 
@@ -419,5 +420,39 @@ func TestCodexWatcherWaitsForSubagentParent(t *testing.T) {
 	cw.scan(now)
 	if events := drainEvents(cw.eventsCh); len(events) != 1 || events[0].Action != "subagent_discovered" {
 		t.Fatalf("completed child relation = %v", events)
+	}
+}
+
+func TestCodexWatcherRecoversOldSessionAndRebindsOnResume(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("CODEX_HOME", tmp)
+	cw := NewCodexSessionWatcher()
+	const id = "01a23b1e-1e3f-7461-a27a-569ee81dad5b"
+	cw.PriorTerminalStates = map[string]string{id: "idle"}
+	cw.HasExitedTerminal = func(session string) bool { return session == id }
+	cw.listProcesses = func() ([]platform.ProcessSnapshot, error) { return nil, nil }
+	now := time.Now()
+	path := writeRollout(t, filepath.Join(tmp, "sessions", "2026", "12", "09"), "rollout-example-"+id+".jsonl",
+		`{"type":"session_meta","payload":{"id":"`+id+`","originator":"codex-tui","cwd":"/project"}}`+"\n", now.Add(-24*time.Hour))
+	cw.scan(now)
+	got := drainEvents(cw.eventsCh)
+	if len(got) != 1 || got[0].Session.Status != "exited" {
+		t.Fatalf("restored %+v", got)
+	}
+	cw.PriorTerminalStates = nil
+	cw.listProcesses = func() ([]platform.ProcessSnapshot, error) {
+		return []platform.ProcessSnapshot{{PID: 77, Executable: "codex", CWD: "/project"}}, nil
+	}
+	if err := os.Chtimes(path, now, now); err != nil {
+		t.Fatal(err)
+	}
+	cw.scan(now)
+	got = drainEvents(cw.eventsCh)
+	if len(got) != 1 || got[0].Session.Pid != 77 || got[0].Session.Status == "exited" {
+		t.Fatalf("resumed %+v", got)
+	}
+	cw.scan(now)
+	if got := drainEvents(cw.eventsCh); len(got) != 0 {
+		t.Fatalf("duplicate resume %+v", got)
 	}
 }

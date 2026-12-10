@@ -120,7 +120,7 @@ func testStepInputControl(t *testing.T, control string) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go handleCommands(ctx, client, sm, logger, &atomic.Bool{}, memorymcp.NewWsBroker(client), grants, nil)
+	go handleCommands(ctx, client, sm, logger, &atomic.Bool{}, memorymcp.NewWsBroker(client), grants, nil, sm.BusyForDaemonUpdate)
 	inputHash := sha256.Sum256([]byte("[]"))
 	value := &protocol.CollaborationContext{SchemaVersion: 1, ContentHash: strings.Repeat("a", 64), StableText: "step", StepInputHash: hex.EncodeToString(inputHash[:])}
 	payload := sha256.Sum256([]byte(value.StableText + "\nstep-inputs:" + value.StepInputHash))

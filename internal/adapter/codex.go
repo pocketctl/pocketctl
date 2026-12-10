@@ -716,6 +716,8 @@ func convertCodexEventMsg(p codexPayload) []protocol.DaemonEvent {
 			Status: protocol.StatusRunning,
 		}}
 
+	case "turn_aborted":
+		return []protocol.DaemonEvent{{Type: "session_status", Status: protocol.StatusIdle}}
 	case "task_complete":
 		// task_complete ends one Codex turn, not the interactive terminal session.
 		events := make([]protocol.DaemonEvent, 0, 2)
