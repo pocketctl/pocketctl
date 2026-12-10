@@ -3186,6 +3186,7 @@
   "stats.reason.before_forward_coverage": "区间早于新采集起点，历史覆盖不完整。",
   "stats.reason.coverage_gap": "区间存在采集缺口或历史事实已撤回。",
   "stats.reason.source_cutoff_incomplete": "数据源尚未覆盖整个区间。",
+  "stats.reason.awaiting_completed_hour": "所选时段的第一个小时尚未结束。",
   "stats.reason.memory_source_unavailable": "Memory 数据源暂时无法读取；相关指标不可用。",
   "stats.reason.memory_actor_limit_exceeded": "Memory 归属数据超出可核对范围，使用指标覆盖不完整。",
   "stats.reason.memory_actor_owner_unknown": "部分 Memory 调用缺少稳定用户归属。",

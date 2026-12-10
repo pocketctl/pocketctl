@@ -187,18 +187,21 @@ suite('contiguous worker batching', () => {
         const cost = { sql: queryCount, commits, fetchedRows, ms: Math.round(performance.now() - started) }
         const rows = (await pool.query(`SELECT i.seq::int,i.status,i.attempts,r.seq::int receipt,
           e.id,e.effect_step,e.effect_status,e.payload,e.event_hash,e.logical_source_session_id,e.source_classification,
-          e.canonical_payload_hash,e.source_sequence,o.delivery_key,o.payload AS delivered,f.kind,f.source_id,f.occurred_at
+          e.canonical_payload_hash,e.source_sequence,o.delivery_key,o.payload AS delivered
           FROM event_inbox i JOIN event_inbox_receipt r USING(inbox_id)
           JOIN events e ON e.id=i.materialized_event_id JOIN realtime_outbox o USING(inbox_id)
-          LEFT JOIN platform_statistics_facts f ON f.source_id='event:'||e.id
           ORDER BY o.outbox_id`)).rows
         const capture = await pool.query(`SELECT revision::int,event_append_revision::int FROM live_capture_test.memory_source_work
           WHERE source_kind='relay_event' AND root_key=$1`, [userId + ':replay-session'])
         expect(capture.rows).toEqual([{revision:9,event_append_revision:9}])
         expect(rows).toHaveLength(9)
         expect(rows.every(r => r.seq === r.receipt && r.effect_step === 1 && r.status === 2 && r.attempts === 1
-          && r.effect_status === 'completed' && r.canonical_payload_hash !== null && r.source_sequence !== null
-          && (r.seq === 6 ? r.kind === null : r.kind === 'session'))).toBe(true)
+          && r.effect_status === 'completed' && r.canonical_payload_hash !== null && r.source_sequence !== null)).toBe(true)
+        const hours = await pool.query(`SELECT occurred_at FROM platform_statistics_facts
+          WHERE user_id=$1 AND session_id='replay-session' AND kind='session' ORDER BY occurred_at`, [userId])
+        expect(hours.rows.map(row => row.occurred_at.toISOString())).toEqual([
+          '2026-01-01T15:59:59.000Z', '2026-01-01T16:00:00.600Z',
+        ])
         const session = (await pool.query('SELECT last_activity_at,last_business_activity_at,activity_verified,activity_epoch FROM sessions')).rows
         const journal = (await pool.query('SELECT source_id,session_id,occurred_at,payload FROM extension_source_outbox ORDER BY source_id')).rows
         const postCommitProjections = f.teamEventProjector.mock.calls.length

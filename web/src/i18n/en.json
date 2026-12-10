@@ -3186,6 +3186,7 @@
   "stats.reason.before_forward_coverage": "The period starts before forward collection; historical coverage is incomplete.",
   "stats.reason.coverage_gap": "The period contains collection gaps or withdrawn historical facts.",
   "stats.reason.source_cutoff_incomplete": "The source has not covered the full period.",
+  "stats.reason.awaiting_completed_hour": "The first hour of the selected period is still in progress.",
   "stats.reason.memory_source_unavailable": "The Memory source cannot be read; related metrics are unavailable.",
   "stats.reason.memory_actor_limit_exceeded": "Memory attribution exceeds the verifiable limit; usage coverage is incomplete.",
   "stats.reason.memory_actor_owner_unknown": "Some Memory calls lack stable user attribution.",

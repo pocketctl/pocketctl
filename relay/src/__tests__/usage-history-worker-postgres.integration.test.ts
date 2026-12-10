@@ -120,11 +120,11 @@ test('projection key, metadata and fact corrections dirty original legacy dates'
   const changes = await pool.query(`SELECT from_at::text, to_exclusive::text,
     (from_at AT TIME ZONE 'UTC')::date::text AS day, to_exclusive-from_at = interval '24 hours' AS full_day
     FROM usage_scope_changes WHERE owner_user_id=$1 AND legacy_day`, [owner])
-  expect(changes.rows).toHaveLength(8)
+  expect(changes.rows).toHaveLength(1)
   expect(changes.rows.every(change => change.day === yesterday && change.full_day)).toBe(true)
   await daily(day(today))
   const count = await pool.query('SELECT count(*)::int AS count FROM usage_scope_changes WHERE owner_user_id=$1 AND legacy_day', [owner])
-  expect(count.rows[0].count).toBe(8)
+  expect(count.rows[0].count).toBe(1)
 
   await expect(deleteUserAccount(pool, owner)).resolves.toBe(true)
   expect(await state(day())).toBeUndefined()
@@ -295,7 +295,7 @@ test('deferred invalidation dedupes a transaction and leaves no pending work aft
     await client.query('COMMIT')
     expect((await state(day())).revision).toBe(String(BigInt(ready.revision) + 1n))
     const changes = await client.query('SELECT count(*)::int AS n FROM usage_scope_changes WHERE owner_user_id=$1 AND legacy_day', [owner])
-    expect(changes.rows[0].n).toBe(2)
+    expect(changes.rows[0].n).toBe(1)
     expect((await client.query('SELECT 1 FROM usage_history_private.invalidations')).rowCount).toBe(0)
   } finally {
     await client.query('ROLLBACK')
@@ -355,5 +355,39 @@ test('first enrollment timeout leaves neither enrollment nor queued days', async
   } finally {
     await writer.query('ROLLBACK')
     writer.release()
+  }
+})
+
+test('hour markers coalesce per transaction and expire only closed out-of-window markers for this host', async () => {
+  const { owner, daemon } = await fixture(false)
+  await pool.query(`INSERT INTO usage_scope_changes(owner_user_id,daemon_id,from_at,to_exclusive)
+    VALUES($1,$2,now()-interval '400 days',now()-interval '400 days'+interval '1 second')`, [owner, daemon])
+  await pool.query(`INSERT INTO usage_scope_changes(owner_user_id,daemon_id,from_at,to_exclusive,hourly_marker)
+    VALUES($1,$2,now()-interval '400 days',now()-interval '400 days'+interval '1 hour',true)`, [owner, daemon])
+  const read = () => pool.query('SELECT hourly_marker,revision FROM usage_scope_changes WHERE owner_user_id=$1 ORDER BY hourly_marker', [owner])
+  expect((await read()).rows.map(row => row.hourly_marker)).toEqual([false])
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query(`INSERT INTO usage_call_facts(owner_user_id,daemon_id,runtime,source_session,invocation_id,
+        tool_kind,tool_name,occurred_at,received_at,outcome,has_start,quality)
+      SELECT $1,$2,'fixture','s',i::text,'builtin','read',date_trunc('hour',now()),now(),'success',true,'fixture'
+      FROM generate_series(1,1000) i`, [owner, daemon])
+    expect((await client.query('SELECT count(*)::int AS n FROM usage_history_private.pending_hours WHERE xid=txid_current()')).rows[0].n).toBe(1)
+    await client.query('COMMIT')
+    const initial = (await read()).rows
+    expect(initial.map(row => row.hourly_marker)).toEqual([false,true])
+    await client.query('BEGIN')
+    await client.query("UPDATE usage_call_facts SET outcome='failure' WHERE owner_user_id=$1 AND invocation_id='2'", [owner])
+    await client.query('ROLLBACK')
+    expect((await read()).rows).toEqual(initial)
+    await client.query("UPDATE usage_call_facts SET outcome='failure' WHERE owner_user_id=$1 AND invocation_id='2'", [owner])
+    const updated = (await read()).rows
+    expect(updated).toHaveLength(2)
+    expect(updated[0]).toEqual(initial[0])
+    expect(BigInt(updated[1].revision)).toBeGreaterThan(BigInt(initial[1].revision))
+  } finally {
+    await client.query('ROLLBACK')
+    client.release()
   }
 })

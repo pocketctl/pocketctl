@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import pg from 'pg'
 import { createHash, randomUUID } from 'node:crypto'
 import { ensurePlatformStatisticsSchema } from './schema.js'
-import { recordHumanDecision, recordMaterializedActivity, recordRegistration } from './facts.js'
+import { recordHumanDecision, recordLiveTextActivity, recordMaterializedActivity, recordRegistration } from './facts.js'
 import { platformStatisticsConfig } from './config.js'
 import { parseStatisticsRange } from './range.js'
 import { readPlatformStatistics } from './service.js'
@@ -68,6 +68,32 @@ describe.skipIf(!dsn)('platform statistics PostgreSQL durable facts', () => {
     await recordMaterializedActivity(pool, output(), 1)
     expect((await pool.query('SELECT kind FROM platform_statistics_facts')).rows).toHaveLength(2)
   })
+  it('coalesces 1000 fragments and competing earlier receipts into one hourly membership', async () => {
+    const start = Date.parse('2026-11-01T03:00:00Z')
+    const batch = Array.from({ length: 1000 }, (_, i) => output({ receivedAt: new Date(start+10_000+i) }))
+    await recordLiveTextActivity(pool, 1, 'main', batch, batch.map((_, i) => i+1))
+    const rows = async () => (await pool.query("SELECT occurred_at,xmin::text AS version FROM platform_statistics_facts WHERE kind='session'")).rows
+    const initial = await rows()
+    expect(initial).toHaveLength(1)
+    await recordLiveTextActivity(pool, 1, 'main', batch, [])
+    expect(await rows()).toEqual(initial)
+    await Promise.all([1000, 100].map(offset =>
+      recordMaterializedActivity(pool, output({receivedAt: new Date(start+offset)}), 1001+offset)))
+    expect((await rows()).map(row => row.occurred_at)).toEqual([new Date(start+100)])
+    await pool.query("INSERT INTO platform_statistics_facts VALUES ('session','event:42',1,'main',$1)", [new Date(start+50)])
+    const stats = await readPlatformStatistics(pool, config, range, async () => memory(), now)
+    expect(stats.metrics.sessions.value).toBe(1)
+  })
+  it('reports the first incomplete Shanghai hour without calling Memory', async () => {
+    const at = new Date('2026-11-01T16:45:00Z')
+    const first = parseStatisticsRange({ from: '2026-11-02', to: '2026-11-02' }, at)
+    let upstreamReads = 0
+    const stats = await readPlatformStatistics(pool, config, first, async () => { upstreamReads++; return memory() }, at)
+    expect(upstreamReads).toBe(0)
+    expect(stats.reportThrough).toBe('2026-11-01T16:00:00.000Z')
+    expect(Object.values(stats.metrics).every(metric => metric.value === null && metric.reason === 'awaiting_completed_hour')).toBe(true)
+    expect(stats.warnings).toContain('awaiting_completed_hour')
+  })
   it('counts period distinct independently and combines verified Memory human actors', async () => {
     await recordHumanDecision(pool, { userId: 1,sessionId: 'main',requestId: 'first',type: 'approval_response' }, new Date('2026-11-01T03:00:00Z'))
     await recordHumanDecision(pool, { userId: 1,sessionId: 'main',requestId: 'second',type: 'question_response' }, new Date('2026-11-02T03:00:00Z'))
@@ -101,13 +127,13 @@ describe.skipIf(!dsn)('platform statistics PostgreSQL durable facts', () => {
   it('deduplicates Shanghai days inside the exact elapsed bounds of both periods', async () => {
     await pool.query(`INSERT INTO platform_statistics_facts(kind,source_id,user_id,session_id,occurred_at) VALUES
       ('session','previous-start',1,'shared','2026-11-04 00:00+08'),
-      ('session','previous-repeat',1,'shared','2026-11-05 12:29:59.999999+08'),
-      ('session','previous-end',1,'outside','2026-11-05 12:30+08'),
+      ('session','previous-repeat',1,'shared','2026-11-05 11:59:59.999999+08'),
+      ('session','previous-end',1,'outside','2026-11-05 12:00+08'),
       ('session','between-periods',2,'gap','2026-11-05 23:59:59+08'),
       ('session','current-start',1,'shared','2026-11-06 00:00+08'),
       ('session','current-repeat',1,'shared','2026-11-07 00:00+08'),
-      ('session','current-last',2,'another','2026-11-07 12:29:59.999999+08'),
-      ('session','current-end',2,'outside','2026-11-07 12:30+08'),
+      ('session','current-last',2,'another','2026-11-07 11:59:59.999999+08'),
+      ('session','current-end',2,'outside','2026-11-07 12:00+08'),
       ('session','excluded',3,'excluded','2026-11-06 10:00+08'),
       ('session','missing-id',1,NULL,'2026-11-06 11:00+08'),
       ('human','relay-human',1,NULL,'2026-11-06 10:00+08'),
@@ -133,7 +159,7 @@ describe.skipIf(!dsn)('platform statistics PostgreSQL durable facts', () => {
     expect(oneDay.daily[0].activeUsers.value).toBe(1)
     expect(oneDay.previous.sessions.value).toBe(1)
   })
-  it('shows the first observed session immediately, then keeps it in historical daily and distinct totals', async () => {
+  it('publishes the first observed session after the hour closes, then keeps it in historical daily and distinct totals', async () => {
     const started = '2026-11-01T02:40:00Z'
     await pool.query('UPDATE platform_statistics_coverage SET starts_at=$1', [started])
     const snapshot = memory()
@@ -143,7 +169,10 @@ describe.skipIf(!dsn)('platform statistics PostgreSQL durable facts', () => {
     const dayRange = parseStatisticsRange({ from: '2026-11-01', to: '2026-11-01' }, today)
     const live = await readPlatformStatistics(pool, config, dayRange, async () => snapshot, today)
     const observed = { value: 1, status: 'partial', reason: 'before_forward_coverage' }
-    expect(live.metrics.sessions).toMatchObject(observed)
+    expect(live.metrics.sessions).toMatchObject({ ...observed, value: 0 })
+    const next = new Date('2026-11-01T04:01:00Z')
+    const published = parseStatisticsRange({ from: dayRange.from, to: dayRange.to }, next)
+    expect((await readPlatformStatistics(pool, config, published, async () => snapshot, next)).metrics.sessions).toMatchObject(observed)
     expect(live.metrics.memory).toMatchObject({ value: 0, status: 'partial' })
     expect(live.previous.sessions).toMatchObject({ value: null, status: 'unavailable' })
 
@@ -254,6 +283,25 @@ describe.skipIf(!dsn)('platform statistics PostgreSQL durable facts', () => {
     const resumed = await readPlatformStatistics(pool, config, range, async () => memory(), now)
     expect(resumed.metrics.sessions).toMatchObject({ value: 0,status: 'partial' })
     expect((await pool.query("SELECT 1 FROM platform_statistics_gaps WHERE reason='collector_interrupted'")).rowCount).toBe(2)
+  })
+  it('a CSV exported after the next hour retains the report cutoff and its session count', async () => {
+    const app = Fastify()
+    let clock = now
+    const headers = { authorization: 'Bearer owner' }
+    const dates = 'from=2026-11-07&to=2026-11-07'
+    registerPlatformStatisticsRoutes(app, { pool, env, now: () => clock, verifyAccessToken: async () => ({ userId: 1 }) })
+    try {
+      await recordMaterializedActivity(pool, output({ receivedAt: new Date('2026-11-07T04:10:00Z') }), 1)
+      const read = async () => (await app.inject({ url: '/api/admin/statistics?'+dates, headers })).json()
+      const shown = await read()
+      expect(shown.metrics.sessions.value).toBe(0)
+      clock = new Date('2026-11-07T05:02:00Z')
+      expect((await read()).metrics.sessions.value).toBe(1)
+      const csv = await app.inject({ url: '/api/admin/statistics/export.csv?'+dates+'&through='+encodeURIComponent(shown.reportThrough), headers })
+      expect(csv.statusCode).toBe(200)
+      expect(csv.body).toContain('"reportThrough","2026-11-07T04:00:00.000Z"')
+      expect(csv.body).toContain('"current","","sessions","0"')
+    } finally { await app.close() }
   })
   it('reruns aggregate-only summary and CSV with owner auth and no-store', async () => {
     const app = Fastify()

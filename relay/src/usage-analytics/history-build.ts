@@ -11,10 +11,10 @@ export interface HistoryDayPayload {
 
 // Return JSON as text; pg must not decode exact PG numeric totals into JS Number.
 export async function buildHistoryDay(
- db: Pick<pg.Pool,'query'>, owner: number, daemon: string, day: string,
+ db: Pick<pg.Pool,'query'>, owner: number, daemon: string, day: string, through?: Date,
 ): Promise<HistoryDayPayload> {
  const from=new Date(day+'T00:00:00Z').toISOString()
- const toExclusive=new Date(Date.parse(from)+DAY).toISOString()
+ const toExclusive=(through ?? new Date(Date.parse(from)+DAY)).toISOString()
  const result=await db.query<HistoryDayPayload>(`
  WITH ${scopeWindowsSQL},live_windows AS (SELECT * FROM scope_windows),${historyResidualSQL},
  token_rows AS (

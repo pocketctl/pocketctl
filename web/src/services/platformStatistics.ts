@@ -20,7 +20,7 @@ async function request<T>(path:string,signal?:AbortSignal,csv=false):Promise<T>{
  if(!response.ok){const body=await response.json().catch(()=>({}));guard();throw new PlatformStatisticsError(response.status,body.code||'request_failed')}
  const body=csv?await response.blob():await response.json();guard();return body as T
 }
-const query=(range?:StatisticsRange)=>range?`?${new URLSearchParams({from:range.from,to:range.to})}`:''
+const query=(range?:StatisticsRange & {through?:string})=>range?`?${new URLSearchParams({from:range.from,to:range.to,...(range.through?{through:range.through}:{})})}`:''
 export const getPlatformStatisticsAccess=(signal?:AbortSignal)=>request<{allowed:boolean}>('/access',signal)
 export const getPlatformStatistics=(range?:StatisticsRange,signal?:AbortSignal)=>request<PlatformStatistics>(query(range),signal)
-export const exportPlatformStatistics=(range:StatisticsRange,signal?:AbortSignal)=>request<Blob>(`/export.csv${query(range)}`,signal,true)
+export const exportPlatformStatistics=(range:StatisticsRange & {through?:string},signal?:AbortSignal)=>request<Blob>(`/export.csv${query(range)}`,signal,true)

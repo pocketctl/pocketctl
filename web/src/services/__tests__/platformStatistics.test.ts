@@ -14,9 +14,10 @@ test('summary refreshes auth once and passes abort, no-store and exact dates',as
  expect(fetcher.mock.calls[1][1]).toMatchObject({cache:'no-store',credentials:'include',signal,headers:{Authorization:'Bearer two'}})
 })
 test('export requests fresh server CSV and rejects denied response',async()=>{
+ const through='2026-11-02T05:00:00.000Z'
  const fetcher=vi.fn().mockResolvedValueOnce(new Response('server csv')).mockResolvedValueOnce(new Response('',{status:403}));vi.stubGlobal('fetch',fetcher)
- expect(await (await exportPlatformStatistics({from:'2026-11-01',to:'2026-11-02'})).text()).toBe('server csv')
- expect(fetcher.mock.calls[0][0]).toContain('/export.csv?from=2026-11-01&to=2026-11-02')
+ expect(await (await exportPlatformStatistics({from:'2026-11-01',to:'2026-11-02',through})).text()).toBe('server csv')
+ expect(new URL(fetcher.mock.calls[0][0]).searchParams.get('through')).toBe(through)
  await expect(exportPlatformStatistics({from:'2026-11-01',to:'2026-11-02'})).rejects.toMatchObject({status:403})
 })
 test('identity or Relay change during request prevents returned body and auth retry',async()=>{

@@ -1,3 +1,4 @@
+import { completedHour } from '../reporting-hour.js'
 import type pg from 'pg'
 import type {FastifyInstance,FastifyReply,FastifyRequest} from 'fastify'
 import {UsageError} from './contracts.js'
@@ -34,7 +35,7 @@ export async function personalUsageQuery(
  if(typeof daemon!=='string'||daemon.length>64||!daemon)throw new UsageError('invalid_daemon')
  if(q.snapshot_token!==undefined&&typeof q.snapshot_token!=='string')throw new UsageError('invalid_query')
  const snapshot=typeof q.snapshot_token==='string'?readSnapshot(q.snapshot_token,actor,daemon,range):null
- const asOf=snapshot?new Date(snapshot.as_of):new Date()
+ const asOf=snapshot?new Date(snapshot.as_of):completedHour(new Date())
  const measure=<T>(phase:Parameters<UsageTiming['measure']>[0],fn:()=>Promise<T>)=>timing?timing.measure(phase,fn):fn()
  let client:pg.PoolClient
  try { client=await measure('pool',()=>pool.connect()) }
@@ -47,11 +48,11 @@ export async function personalUsageQuery(
  try{
   await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
   await client.query("SET LOCAL statement_timeout='5s'")
-  const {historyWatermark,historyComponents}=await measure('readiness',()=>readUsageAnalyticsSchemaCapabilities(client)).catch(error=>{
+  const {historyWatermark,historyComponents,hourlyHistory}=await measure('readiness',()=>readUsageAnalyticsSchemaCapabilities(client)).catch(error=>{
    if((error as {code?:string}).code==='57014')throw error
    throw new UsageError('usage_schema_not_ready',503)
   })
-  const history=historyWatermark&&(historyComponents||endpoint==='calls'||endpoint==='object')&&endpoint!=='coverage'&&historyEnabled(actor)&&await measure('readiness',async()=>(
+  const history=hourlyHistory&&historyWatermark&&(historyComponents||endpoint==='calls'||endpoint==='object')&&endpoint!=='coverage'&&historyEnabled(actor)&&await measure('readiness',async()=>(
    await client.query('SELECT 1 FROM usage_history_owners WHERE owner_user_id=$1',[actor])
   ).rowCount===1)
   if(timing)timing.history=history
@@ -59,8 +60,8 @@ export async function personalUsageQuery(
   const scopeWindow=rangeWindow('all',asOf)
   const scope=await measure('authorization',()=>resolvePersonalUsageScope(client,actor,daemon,scopeWindow))
   if(snapshot&&snapshot.authorization_revision!==scope.authorizationRevision)throw new UsageError('snapshot_authorization_changed',409)
-  // The ledger only appends until account deletion. SUM detects late commits
-  // with lower allocated sequence values as well as newly allocated ones.
+  // Legacy entries are immutable. Committed hourly markers advance monotonically.
+  // SUM also detects out-of-order commits to different scope keys.
   // Personal scope gives every authorized host this same 365-day window.
   const revision=await measure('snapshot',async()=>String((await client.query(`
    SELECT COALESCE(${historyWatermark?'SUM':'MAX'}(c.revision),0)::text AS revision FROM usage_scope_changes c
