@@ -57,6 +57,61 @@ func TestTeamConfigDiscoveryAndFailClosedAuthorization(t *testing.T) {
 		t.Fatal("permission escalation accepted")
 	}
 }
+func TestClaudeTeamModelDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, envModel string
+		opus, sonnet, haiku   string
+		wantDefault           string
+		wantModels            int
+	}{
+		{name: "m3 aliases share one model", opus: "GLM-5.4[1M]", sonnet: "GLM-5.4[1M]", haiku: "GLM-5.4[1M]", wantDefault: "GLM-5.4", wantModels: 1},
+		{name: "explicit alias uses model ID", model: "sonnet", opus: "model-b", sonnet: "model-a", wantDefault: "model-a", wantModels: 2},
+		{name: "environment model selects a mapped ID", envModel: "model-b", opus: "model-b", haiku: "model-a", wantDefault: "model-b", wantModels: 2},
+		{name: "divergent aliases", opus: "model-a", sonnet: "model-b", haiku: "model-a"},
+		{name: "unmapped alias", opus: "model-a", sonnet: "model-a"},
+		{name: "display labels only"},
+		{name: "explicit default outside catalog", model: "other", opus: "model-a", sonnet: "model-a", haiku: "model-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			dir := filepath.Join(home, ".claude")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			settings := map[string]any{"env": map[string]string{
+				"ANTHROPIC_DEFAULT_OPUS_MODEL": tc.opus, "ANTHROPIC_DEFAULT_SONNET_MODEL": tc.sonnet,
+				"ANTHROPIC_DEFAULT_HAIKU_MODEL": tc.haiku, "ANTHROPIC_MODEL": tc.envModel,
+				"ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "Friendly name", "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "Friendly name",
+			}}
+			if tc.model != "" {
+				settings["model"] = tc.model
+			}
+			data, err := json.Marshal(settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "settings.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			sm := NewSessionManager(make(chan protocol.DaemonEvent, 1))
+			cap := sm.TeamConfigCapabilities(context.Background(), adapter.AgentClaude)
+			if tc.wantDefault == "" {
+				if cap != nil {
+					t.Fatalf("unexpected capability: %+v", cap)
+				}
+				return
+			}
+			if cap == nil || cap.DefaultConfig.Model != tc.wantDefault || len(cap.Models) != tc.wantModels {
+				t.Fatalf("capability=%+v, want default %q and %d models", cap, tc.wantDefault, tc.wantModels)
+			}
+			if err := validateTeamRuntimeConfig(&cap.DefaultConfig, cap); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestTeamConfigReceiptUsesActualProcessState(t *testing.T) {
 	sm := NewSessionManager(make(chan protocol.DaemonEvent, 10))
 	sm.sessions["private"] = &ProcessState{SessionID: "private", Agent: adapter.AgentClaude, Model: "actual-model", Permission: &protocol.PermissionConfig{Agent: adapter.AgentClaude, Mode: "manual"}}

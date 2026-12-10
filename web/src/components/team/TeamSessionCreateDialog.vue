@@ -32,6 +32,7 @@
           </option>
         </select></ActionSelect></label
       >
+      <TeamReplySettings v-if="settingsReady" v-model:auto-reply="autoReply" v-model:budget="roundBudget" v-model:remember="rememberReply" creation :disabled="!!created" />
       <h3>{{ t('replica.session_members') }}</h3>
       <p>{{ t('replica.session_members_copy') }}</p>
       <label v-for="member in members" :key="member.id" class="person-choice"
@@ -57,7 +58,9 @@
           :disabled="!offer.managed_callable || !!created"
         />
         <span
-          ><AgentBadge :agent="offer.provider" size="md" />
+          ><span class="offer-agent"><AgentBadge :agent="offer.provider" size="md" />
+            <small v-if="selected.includes(offer.id) && agentConfigEnabled">{{ runtimeSummary(offer.id) }}</small>
+          </span>
           <small
             >{{
               members.find((member) => member.user_id === offer.owner_user_id)
@@ -66,7 +69,7 @@
             · {{ offer.host_display_name || offer.daemon_id }}</small
           ></span
         >
-        <small>{{ t(offer.managed_callable ? 'team.online' : 'replica.agent_not_callable') }}</small><button v-if="selected.includes(offer.id) && agentConfigEnabled" type="button" @click.prevent="configuring=offer">配置</button>
+        <small>{{ t(offer.managed_callable ? 'team.online' : 'replica.agent_not_callable') }}</small><button v-if="selected.includes(offer.id) && agentConfigEnabled" type="button" @click.prevent="configuring=offer">{{ t('team.runtime_settings') }}</button><small v-else-if="selected.includes(offer.id)">{{ t('team.runtime_host_default') }}</small>
       </label>
       <p v-if="!loading && !offers.some((offer) => offer.managed_callable)">
         {{ t('replica.no_callable_agents') }}
@@ -87,19 +90,21 @@
         ><button
           class="btn primary"
           type="submit" form="team-shared-session-create-form"
-          :disabled="busy || loading || !title"
+          :disabled="busy || loading || !loaded || !title"
         >
           {{ t(busy ? 'common.loading' : created ? 'replica.retry_session_setup' : 'replica.create_session') }}
         </button>
       </template>
   </TeamOverlay>
-  <TeamAgentConfigPanel v-if="configuring" :team-i-d="teamId" :offer="configuring" :current-user-i-d="user?.id??0" :initial="agentConfigs[configuring.id]" @saved="agentConfigs[configuring!.id]=$event" @close="configuring=null" />
+  <TeamAgentConfigPanel v-if="configuring" :team-i-d="teamId" :offer="configuring" :current-user-i-d="user?.id??0" :initial="agentConfigs[configuring.id]" @saved="saveDraft" @close="configuring=null" />
 </template>
 <script setup lang="ts">
 import { onMounted, ref,computed,watch } from "vue";
+import { teamEffortLabel } from '../../utils/teamLabels';
 import { useAuth } from '../../composables/useAuth';
 import TeamAgentConfigPanel, {type TeamConfigDraft} from './TeamAgentConfigPanel.vue';
 import { useRouter } from "vue-router";
+import TeamReplySettings from './TeamReplySettings.vue';
 import TeamOverlay from "./TeamOverlay.vue";
 import ActionSelect from "../ActionSelect.vue";
 import AgentBadge from "../AgentBadge.vue";
@@ -107,13 +112,16 @@ import {useLocale} from "../../composables/useLocale";
 import {
   createTeamContext,
   createTeamSession,
+  getTeamAgentCapabilities,
   getTeamContext,
   getTeamSession,
+  getTeamSessionDefaults,
   listTeamAgentOffers,
   listTeamMembers,
   listTeamTasks,
 } from "../../services/teamClient";
 import type {
+  TeamRuntimeConfig,
   TeamAgentOffer,
   TeamMember,
   TeamSession,
@@ -134,11 +142,43 @@ const selected = ref<string[]>([]),
   title = ref(""),
   goal = ref(""),
   busy = ref(false),
+  loaded = ref(false),
   loading = ref(true),
   error = ref(""),
   created = ref<TeamSession | null>(null);
+const settingsReady = ref(false), autoReply = ref(false), roundBudget = ref(3), rememberReply = ref(true);
 const requiredMembers=computed(()=>new Set([user.value?.id??0,...offers.value.filter(o=>selected.value.includes(o.id)).map(o=>o.owner_user_id)]));
 watch(requiredMembers,ids=>{selectedMembers.value=[...new Set([...selectedMembers.value,...ids])].filter(id=>id>0)});
+const previews = ref<Record<string, TeamRuntimeConfig | null>>({});
+const savedPreviews = ref<Record<string, TeamRuntimeConfig>>({});
+const pendingPreviews = new Set<string>();
+watch(selected, (ids, previous) => {
+  if (!props.agentConfigEnabled) return;
+  for (const id of ids.filter(id => !previous.includes(id) && !savedPreviews.value[id])) {
+    loadPreview(id);
+  }
+});
+async function loadPreview(id: string) {
+  if (pendingPreviews.has(id)) return;
+  pendingPreviews.add(id);
+  try {
+    previews.value[id] = (await getTeamAgentCapabilities('', id, props.teamId)).default_config;
+  } catch {
+    previews.value[id] = null;
+  } finally {
+    pendingPreviews.delete(id);
+  }
+}
+function saveDraft(draft: TeamConfigDraft, runtime: TeamRuntimeConfig) {
+  if (!configuring.value) return;
+  agentConfigs.value[configuring.value.id] = draft;
+  savedPreviews.value[configuring.value.id] = runtime;
+}
+function runtimeSummary(id: string) {
+  const runtime = savedPreviews.value[id] ?? previews.value[id];
+  if (!runtime) return t(runtime === null ? 'team.runtime_preview_unavailable' : 'common.loading');
+  return [runtime.model, runtime.reasoning_effort ? teamEffortLabel(runtime.reasoning_effort) : t('team.effort_by_model')].join(' · ');
+}
 let retrying = false;
 onMounted(async () => {
   try {
@@ -146,7 +186,14 @@ onMounted(async () => {
       listTeamAgentOffers(props.teamId),
       listTeamMembers(props.teamId),
       listTeamTasks(props.teamId),
+      getTeamSessionDefaults(props.teamId),
     ]);
+    if (result[3]) {
+      autoReply.value = result[3].auto_reply;
+      roundBudget.value = result[3].round_budget;
+      settingsReady.value = true;
+    }
+    loaded.value = true;
     offers.value = result[0].filter((offer) => offer.state === "active");
     members.value = result[1];
     tasks.value = result[2].filter(
@@ -159,13 +206,14 @@ onMounted(async () => {
   }
 });
 async function create() {
-  if (busy.value || !title.value)
+  if (busy.value || !loaded.value || !title.value)
     return;
   busy.value = true;
   error.value = "";
   try {
     if (!created.value)
       created.value = await createTeamSession(props.teamId, {
+        ...(settingsReady.value ? {settings:{auto_reply:autoReply.value, round_budget:roundBudget.value, remember_reply:rememberReply.value}} : {}),
         title: title.value,
         offerIDs: selected.value,
         participantUserIDs:selectedMembers.value,agentConfigs:Object.fromEntries(Object.entries(agentConfigs.value).filter(([id])=>selected.value.includes(id))),requestID:creationRequestID,
@@ -246,6 +294,7 @@ h3 {
   flex: 1;
   min-width: 0;
 }
+.offer-agent { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .offer-choice strong {
   font-weight: 550;
 }

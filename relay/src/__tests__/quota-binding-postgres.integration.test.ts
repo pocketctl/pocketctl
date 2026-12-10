@@ -7,6 +7,8 @@ import { InboxRepository } from '../ingress/inbox-repository.js'
 import { EventMaterializer } from '../materialization/event-materializer.js'
 import { RealtimeOutboxWriter } from '../materialization/realtime-outbox.js'
 import {
+  checkBoundDaemonSlot,
+  claimBoundDaemonSlot,
   getQuotaSnapshot,
   markQuotaReservationUncertain,
   reserveConcurrentSession,
@@ -51,6 +53,23 @@ describeWithDatabase('quota reservation binding PostgreSQL integration', () => {
        VALUES ('quota-daemon-a', 'a', 'online', $1), ('quota-daemon-b', 'b', 'online', $1)`,
       [userId],
     )
+  })
+
+  test('login checks ownership and quota without creating a binding; registration rechecks both', async () => {
+    const target = await pool.query<{ id: number }>(
+      "INSERT INTO users (email, password_hash) VALUES ('target@test.invalid', 'x') RETURNING id",
+    )
+    const probe = { userId: target.rows[0]!.id, daemonId: 'quota-daemon-a', limit: 1 }
+    await expect(checkBoundDaemonSlot(pool, probe)).resolves.toMatchObject({ allowed: false, reason: 'daemon_owned_by_other_user' })
+    await expect(checkBoundDaemonSlot(pool, { ...probe, userId })).resolves.toMatchObject({ allowed: true, reconnect: true })
+    await pool.query('DELETE FROM daemons WHERE user_id = $1 AND daemon_id = $2', [userId, probe.daemonId])
+    await expect(checkBoundDaemonSlot(pool, probe)).resolves.toMatchObject({ allowed: true })
+    const remaining = await pool.query('SELECT 1 FROM daemons WHERE daemon_id = $1', [probe.daemonId])
+    expect(remaining.rows).toHaveLength(0)
+    const registration = { ...probe, hostname: 'test-host', agents: [] }
+    await claimBoundDaemonSlot(pool, { ...registration, daemonId: 'last-slot' })
+    await expect(claimBoundDaemonSlot(pool, registration)).resolves.toMatchObject({ allowed: false, reason: 'host_quota_exceeded' })
+    await expect(checkBoundDaemonSlot(pool, probe)).resolves.toMatchObject({ allowed: false, reason: 'host_quota_exceeded' })
   })
 
   async function createReservation(requestId = 'request-create'): Promise<QuotaReservationBinding> {

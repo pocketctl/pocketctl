@@ -1,3 +1,4 @@
+import { TeamContextDeliveryService } from '../team/context-delivery.js'
 import Fastify from 'fastify'
 import pg from 'pg'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest'
@@ -92,6 +93,60 @@ describeWithDatabase('Team Context version restoration (PostgreSQL)', () => {
     return (await pool.query(`SELECT context_version_id, version::int, content_hash, goal
       FROM collaboration_context_versions WHERE team_session_id = $1 ORDER BY version`, [sessionId])).rows
   }
+
+  test('group reply defaults are account scoped and the last round is spent once across concurrent messages', async () => {
+    const initial = await sessions.getSession(sessionId, owner)
+    const team = initial.team_id
+    expect(await sessions.sessionDefaults(team, owner)).toEqual({auto_reply:false, round_budget:3})
+    const group = await sessions.createSession({teamId:team, actorUserId:owner, requestId:'remember',
+      title:'Budget', taskId:null, offerIds:initial.agent_bindings.map(b => b.offer_id),
+      roundBudget:2, autoReply:true, rememberReply:true})
+    expect((await sessions.sessionDefaults(team, owner)).auto_reply).toBe(true)
+    expect((await sessions.sessionDefaults(team, member)).auto_reply).toBe(false)
+    const inherited = await sessions.createSession({teamId:team, actorUserId:owner, requestId:'inherit',
+      title:'Next group', taskId:null, offerIds:[]})
+    expect(inherited.auto_reply).toBe(true)
+    const send = (id:string, mode:'session_default'|'discussion'|'offers', offers:string[] = []) => sessions.appendMessage({
+      sessionId:group.id, actorUserId:owner, requestId:id, content:id, targetMode:mode, targetOfferIds:offers, referenceEventId:null
+    })
+    expect((await send('human-mention','discussion')).call_ids).toHaveLength(0)
+    expect((await send('mentioned','offers',[offerId])).call_ids).toHaveLength(1)
+    const lastRound = await Promise.all([send('ordinary-a','session_default'),send('ordinary-b','session_default')])
+    expect(lastRound.map(x => x.call_ids.length).sort()).toEqual([0,2])
+    expect((await send('ordinary-a','session_default')).call_ids).toEqual(lastRound[0].call_ids)
+    expect((await sessions.getSession(group.id,owner)).rounds_used).toBe(2)
+    await expect(send('extra','offers',[offerId])).rejects.toMatchObject({code:'budget_exhausted'})
+    const settings = {sessionId:group.id, actorUserId:owner, expectedRevision:group.revision, requestId:'modify'}
+    await expect(sessions.updateSession({...settings, roundBudget:1})).rejects.toMatchObject({code:'invalid_request'})
+    await expect(sessions.updateSession({...settings, actorUserId:member, autoReply:false})).rejects.toMatchObject({code:'creator_required'})
+    await sessions.updateSession({...settings, roundBudget:4, autoReply:false})
+    expect((await send('discussion','session_default')).call_ids).toHaveLength(0)
+    expect((await sessions.sessionDefaults(team, owner)).auto_reply).toBe(true)
+    expect((await send('extra','offers',[offerId])).call_ids).toHaveLength(1)
+    expect((await sessions.getSession(sessionId,owner)).rounds_used).toBe(0)
+  })
+
+  test('pins a quoted reply outside the history window and freezes its streamed content at mention time', async () => {
+    const ask = (requestId: string, referenceEventId: string | null) => sessions.appendMessage({
+      sessionId, actorUserId: owner, requestId, content: 'Please review', targetMode: 'offers', targetOfferIds: [offerId], referenceEventId,
+    })
+    const original = await ask('first-turn', null)
+    const start = original.event.event_seq + 1
+    await pool.query(`INSERT INTO collaboration_events (event_id,team_session_id,event_seq,kind,author_offer_id,call_id,content)
+      SELECT 'fixture-' || i,$1,$4::int+i,'agent_message',$2,$3,('part ' || i) FROM generate_series(0,1) i`,
+      [sessionId, offerId, original.call_ids[0], start])
+    await pool.query(`INSERT INTO collaboration_events (event_id,team_session_id,event_seq,kind,content)
+      SELECT 'noise-' || i,$1,$2::int+i,'system','unrelated' FROM generate_series(2,105) i`, [sessionId, start])
+    await pool.query('UPDATE collaboration_sessions SET latest_event_seq=$2 WHERE team_session_id=$1', [sessionId, start+105])
+    const mention = await ask('quoted-turn', 'fixture-0')
+    await pool.query(`INSERT INTO collaboration_events (event_id,team_session_id,event_seq,kind,author_offer_id,call_id,content)
+      VALUES ('late',$1,$4,'agent_message',$2,$3,'late private-to-this-snapshot')`, [sessionId, offerId, original.call_ids[0], mention.event.event_seq+1])
+    const service = new TeamContextDeliveryService(pool)
+    const delivery = await service.prepare(mention.call_ids[0])
+    expect(delivery.stable_text).toContain(`Quoted group message #${start} (agent_message): part 0part 1`)
+    expect(delivery.stable_text).not.toContain('late private-to-this-snapshot')
+    expect((await service.prepare(mention.call_ids[0])).payload_hash).toBe(delivery.payload_hash)
+  })
 
   test('A → B → A and another A create distinct immutable versions with the same content hash', async () => {
     const saved = []

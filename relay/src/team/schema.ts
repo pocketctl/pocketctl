@@ -239,7 +239,7 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       kind VARCHAR(24) NOT NULL CHECK (kind IN ('member_message', 'agent_message', 'status', 'context', 'run', 'system')),
       author_user_id INT REFERENCES users(id) ON DELETE SET NULL,
       author_offer_id TEXT REFERENCES team_agent_offers(offer_id) ON DELETE SET NULL,
-      target_mode VARCHAR(16) CONSTRAINT collaboration_events_target_mode_v2 CHECK (target_mode IN ('offers', 'all', 'discussion', 'readonly_offer')),
+      target_mode VARCHAR(16) CONSTRAINT collaboration_events_target_mode_v3 CHECK (target_mode IN ('offers', 'all', 'discussion', 'readonly_offer', 'session_default')),
       target_offer_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
       reference_event_id TEXT REFERENCES collaboration_events(event_id) ON DELETE SET NULL,
       reference_event_seq BIGINT,
@@ -418,6 +418,14 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       ADD COLUMN IF NOT EXISTS applied_call_event_seq BIGINT NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS config_capability_revision TEXT,
       ADD COLUMN IF NOT EXISTS config_status VARCHAR(16) NOT NULL DEFAULT 'unresolved' CHECK (config_status IN ('unresolved','pending','applied','rejected'));
+    ALTER TABLE collaboration_sessions
+      ADD COLUMN IF NOT EXISTS round_budget INT NOT NULL DEFAULT 3 CHECK (round_budget BETWEEN 1 AND 1000),
+      ADD COLUMN IF NOT EXISTS rounds_used INT NOT NULL DEFAULT 0 CHECK (rounds_used >= 0),
+      ADD COLUMN IF NOT EXISTS auto_reply BOOLEAN NOT NULL DEFAULT false;
+    CREATE TABLE IF NOT EXISTS collaboration_session_preferences (
+      user_id INT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      auto_reply BOOLEAN NOT NULL
+    );
     ALTER TABLE collaboration_sessions ADD COLUMN IF NOT EXISTS retained_after_seq BIGINT NOT NULL DEFAULT 0 CHECK (retained_after_seq >= 0);
     ALTER TABLE collaboration_calls
       ADD COLUMN IF NOT EXISTS task_id TEXT REFERENCES team_tasks(task_id) ON DELETE RESTRICT,
@@ -481,6 +489,40 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_team_private_interaction_owner ON team_private_interaction_links(owner_user_id,team_session_id);
+    CREATE TABLE IF NOT EXISTS team_call_approval_policies (
+      call_id TEXT PRIMARY KEY REFERENCES collaboration_calls(call_id) ON DELETE CASCADE,
+      owner_user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      revision INT NOT NULL,
+      mode TEXT NOT NULL CHECK(mode IN ('off','all','search')),
+      scope_key TEXT NOT NULL,
+      remaining INT, expires_at TIMESTAMPTZ,
+      last_scan TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_team_auto_approval_scan ON team_call_approval_policies(last_scan) WHERE mode <> 'off';
+    CREATE TABLE IF NOT EXISTS team_call_approval_attempts (
+      item_id UUID PRIMARY KEY REFERENCES attention_items(item_id) ON DELETE CASCADE,
+      call_id TEXT NOT NULL REFERENCES collaboration_calls(call_id) ON DELETE CASCADE,
+      policy_revision INT NOT NULL,
+      action_key UUID NOT NULL DEFAULT gen_random_uuid(),
+      item_revision INT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','sent','skipped','failed'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_team_auto_approval_call ON team_call_approval_attempts(call_id,policy_revision,state);
+    -- Existing shared installations run migrations with a separate role.
+    -- Carry over the Relay writer's approval permissions for the new tables.
+    DO $approval_roles$ DECLARE writer TEXT; BEGIN
+      FOR writer IN
+        SELECT DISTINCT r.rolname FROM pg_class c
+        CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl,acldefault('r',c.relowner))) a
+        JOIN pg_roles r ON r.oid=a.grantee
+        WHERE c.oid='team_private_interaction_links'::regclass AND a.privilege_type='INSERT'
+          AND r.rolname<>current_user
+          AND has_table_privilege(r.oid,to_regclass('attention_action_receipts'),'INSERT')
+          AND has_table_privilege(r.oid,to_regclass('attention_items'),'UPDATE')
+      LOOP
+        EXECUTE format('GRANT SELECT,INSERT,UPDATE ON team_call_approval_policies,team_call_approval_attempts TO %I',writer);
+      END LOOP;
+    END $approval_roles$;
     -- A trigger covers every event writer, including native projection and Run
     -- workers. No private payload or fabricated ingress inbox enters this log.
     CREATE OR REPLACE FUNCTION journal_team_event() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -502,10 +544,11 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
   // Existing installations have the original inline CHECK. Replace it once.
   await db.query(`DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='collaboration_events'::regclass
-      AND conname='collaboration_events_target_mode_v2') THEN
+      AND conname='collaboration_events_target_mode_v3') THEN
+      ALTER TABLE collaboration_events DROP CONSTRAINT IF EXISTS collaboration_events_target_mode_v2;
       ALTER TABLE collaboration_events DROP CONSTRAINT IF EXISTS collaboration_events_target_mode_check;
-      ALTER TABLE collaboration_events ADD CONSTRAINT collaboration_events_target_mode_v2
-        CHECK (target_mode IN ('offers', 'all', 'discussion', 'readonly_offer'));
+      ALTER TABLE collaboration_events ADD CONSTRAINT collaboration_events_target_mode_v3
+        CHECK (target_mode IN ('offers', 'all', 'discussion', 'readonly_offer', 'session_default'));
     END IF;
   END $$`)
 
@@ -513,15 +556,21 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
   // source FK is private metadata, never part of the shared event view.
   await db.query(`ALTER TABLE collaboration_events ADD COLUMN IF NOT EXISTS native_source_event_id BIGINT REFERENCES events(id) ON DELETE SET NULL`)
   await db.query(`CREATE INDEX IF NOT EXISTS idx_collaboration_events_native_source ON collaboration_events(native_source_event_id)`)
+  await db.query(`CREATE INDEX IF NOT EXISTS idx_collaboration_events_approval_notice
+    ON collaboration_events(team_session_id,event_seq DESC)
+    WHERE kind='status' AND content='waiting_owner' AND native_source_event_id IS NOT NULL`)
   await db.query(`WITH exact_links AS (
     SELECT e.event_id,MIN(i.materialized_event_id) source_id
     FROM collaboration_events e JOIN collaboration_calls c ON c.call_id=e.call_id
     JOIN team_agent_offers o ON o.offer_id=c.offer_id
     JOIN event_inbox i ON i.daemon_id=o.daemon_id AND i.user_id=o.owner_user_id
-      AND i.session_id=c.native_session_id AND i.event_type='agent_text'
+      AND i.session_id=c.native_session_id
+      AND ((e.kind='agent_message' AND i.event_type='agent_text')
+        OR (e.kind='status' AND e.content='waiting_owner' AND i.event_type='approval_request'))
       AND e.request_id='transport:'||i.daemon_id||':'||i.daemon_generation||':'||i.seq
     JOIN events source ON source.id=i.materialized_event_id AND source.session_id=c.native_session_id
-    WHERE e.kind='agent_message' AND e.native_source_event_id IS NULL
+      AND source.event_type=i.event_type
+    WHERE e.native_source_event_id IS NULL
     GROUP BY e.event_id HAVING count(DISTINCT i.materialized_event_id)=1
   ) UPDATE collaboration_events e SET native_source_event_id=l.source_id
     FROM exact_links l WHERE e.event_id=l.event_id AND e.native_source_event_id IS NULL`)

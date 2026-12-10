@@ -16,6 +16,7 @@ vi.mock('../../composables/useLocale', async () => {
 const api = vi.hoisted(() => ({
   getTeamCapabilities: vi.fn(), listTeams: vi.fn(), getTeam: vi.fn(), listTeamMembers: vi.fn(),
   listTeamAgentOffers: vi.fn(), listTeamInvitations: vi.fn(), listTeamAgentCandidates: vi.fn(),
+  getTeamSessionDefaults: vi.fn(), getTeamAgentCapabilities: vi.fn(),
   listTeamSessions: vi.fn(), listTeamTasks: vi.fn(), listMyTeamAgentCandidates: vi.fn(), createTeamWorkspace: vi.fn(),
 }))
 vi.mock('../../services/teamClient', () => api)
@@ -48,6 +49,8 @@ beforeEach(() => {
   api.listTeamMembers.mockImplementation(async (id: string) => [{ id: `member-${id}`, team_id: id, user_id: 7, display_label: `member-${id}`, state: 'active', revision: 1, joined_at: '', ended_at: null }])
   api.listTeamAgentOffers.mockResolvedValue([]); api.listTeamInvitations.mockResolvedValue([]); api.listTeamAgentCandidates.mockResolvedValue([]); api.listTeamSessions.mockResolvedValue([])
   api.listMyTeamAgentCandidates.mockResolvedValue([offlineAgent, occupiedAgent])
+  api.getTeamSessionDefaults.mockResolvedValue({ auto_reply: false, round_budget: 3 })
+  api.getTeamAgentCapabilities.mockResolvedValue({ default_config: { model: 'codex-model', reasoning_effort: null } })
   api.listTeamTasks.mockResolvedValue([])
   api.createTeamWorkspace.mockResolvedValue({ team: { ...teams[0], id: 'ctm_new', name: 'New team' }, warnings: [] })
 })
@@ -88,7 +91,13 @@ describe('TeamsView', () => {
     await wrapper.get('.sessions-panel .panel-intro button').trigger('click')
     await flushPromises()
     await wrapper.get('.offer-choice input').setValue(true)
-    expect(wrapper.findAll('.offer-choice button').map(button => button.text())).toEqual(enabled ? ['配置'] : [])
+    await flushPromises()
+    expect(wrapper.findAll('.offer-choice button').map(button => button.text())).toEqual(enabled ? ['模型、思考强度与权限'] : [])
+    if (enabled) {
+      expect(api.getTeamAgentCapabilities).toHaveBeenCalledWith('', 'offer-online', 'ctm_a')
+    } else {
+      expect(api.getTeamAgentCapabilities).not.toHaveBeenCalled()
+    }
     wrapper.unmount()
   })
   test('shows the access notice without loading Team data for an account that is not enabled', async () => {

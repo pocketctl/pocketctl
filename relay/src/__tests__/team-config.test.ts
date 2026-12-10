@@ -44,6 +44,21 @@ describe('Team collaboration configuration', () => {
       expect(() => evidenceConnectors({TEAM_EVIDENCE_CONNECTORS_JSON:typeof value==='string'?value:JSON.stringify(value)})).toThrow('invalid TEAM_EVIDENCE_CONNECTORS_JSON')
     }
   })
+  test('inline owner approvals follow Team and actionable Inbox with an explicit off switch', () => {
+    const env = { TEAM_COLLABORATION: 'on', ATTENTION_INBOX_V1: 'on' }
+    const enabled = (values: Record<string, string | undefined>) =>
+      teamCapabilitySnapshot(resolveTeamCollaborationConfig(values), { memoryExtensionAvailable: false }).private_interactions_v2
+    expect(enabled(env)).toBe(true)
+    expect(enabled({...env, TEAM_PRIVATE_INTERACTIONS_V2:'off'})).toBe(false)
+    expect(enabled({...env, ATTENTION_INBOX_V1:'observe'})).toBeFalsy()
+    expect(enabled({...env, TEAM_COLLABORATION:'off'})).toBeFalsy()
+  })
+
+  test('an explicit opt-out overrides the shared session configuration default', () => {
+    const config = resolveTeamCollaborationConfig({TEAM_COLLABORATION:'on', TEAM_AGENT_CONFIG_V2:'off'})
+    expect(teamCapabilitySnapshot(config, {memoryExtensionAvailable:false}).agent_config_v2).toBe(false)
+  })
+
   test('is fully disabled by default', () => {
     const config = resolveTeamCollaborationConfig({})
     expect(config).toEqual({ collaboration: 'off', autorun: 'off', memoryBridge: 'off' })
@@ -126,6 +141,7 @@ describe('GET /api/team/capabilities', () => {
     })
     expect(response.statusCode).toBe(200)
     expect(response.json()).toEqual({
+      agent_config_v2: true,
       schema_version: 1,
       contract_version: 'team-collaboration.v1',
       collaboration: true,

@@ -42,7 +42,7 @@ describe('durable Team event projection', () => {
       { type: 'agent_text', text: 'old', resync: true },
       { type: 'turn_status', turn_status: 'completed', is_subagent: true },
       { type: 'agent_text', text: 'private', agent_id: 'child' },
-      { type: 'tool_call' }, { type: 'agent_reasoning' }, { type: 'session_created' },
+      { type: 'tool_call', resync: true }, { type: 'agent_reasoning', is_subagent: true }, { type: 'tool_result' }, { type: 'session_created' },
     ]) await project(input(payload))
     await project({ ...input({ type: 'approval_request' }), userId: null })
     await project({ ...input({ type: 'approval_request' }), eventType: 'tool_call' })

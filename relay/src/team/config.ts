@@ -53,9 +53,22 @@ function strictFlag(
   return value
 }
 
+// An explicit rollout override takes precedence over the standard Team + Inbox setup.
+export function teamPrivateInteractionsFlag(env: Record<string, string | undefined>): TeamFeatureFlag | undefined {
+  if (env.TEAM_PRIVATE_INTERACTIONS_V2?.trim()) return strictFlag(env, 'TEAM_PRIVATE_INTERACTIONS_V2')
+  if (env.TEAM_COLLABORATION?.trim() === 'on' && env.ATTENTION_INBOX_V1?.trim().toLowerCase() === 'on') return 'on'
+  return undefined
+}
+
+export function sessionAgentConfigFlag(env: Record<string, string | undefined> = process.env): TeamFeatureFlag {
+  if (env.TEAM_AGENT_CONFIG_V2 !== undefined) return strictFlag(env, 'TEAM_AGENT_CONFIG_V2')
+  return strictFlag(env, 'TEAM_COLLABORATION')
+}
+
 export function resolveTeamCollaborationConfig(
   env: Record<string, string | undefined> = process.env,
 ): TeamCollaborationConfig {
+  const privateInteractions = teamPrivateInteractionsFlag(env)
   const config: TeamCollaborationConfig = {
     ...(env.TEAM_EXTERNAL_EXECUTOR_V1 !== undefined ? {externalExecutor: strictFlag(env, 'TEAM_EXTERNAL_EXECUTOR_V1'), externalExecutorTeams: [...new Set((env.TEAM_EXTERNAL_EXECUTOR_TEAMS ?? '').split(',').map(s => s.trim()).filter(Boolean))]} : {}),
     ...(env.TEAM_TASK_READINESS_V1 !== undefined ? {taskReadiness:strictFlag(env,'TEAM_TASK_READINESS_V1')} : {}),
@@ -66,9 +79,9 @@ export function resolveTeamCollaborationConfig(
     ...(env.TEAM_TASK_STEP_DELIVERY_V1 !== undefined ? { stepDelivery: strictFlag(env, 'TEAM_TASK_STEP_DELIVERY_V1') } : {}),
     ...(env.TEAM_TASK_PLAN_DRAFT_V1 !== undefined ? { planDraft: strictFlag(env, 'TEAM_TASK_PLAN_DRAFT_V1') } : {}),
     ...(env.TEAM_TASK_DELIVERY_V1 !== undefined ? {delivery: strictFlag(env, 'TEAM_TASK_DELIVERY_V1'), deliveryTeams: (env.TEAM_TASK_DELIVERY_TEAMS ?? '').split(',').map(s => s.trim()).filter(Boolean)} : {}),
-    ...(env.TEAM_AGENT_CONFIG_V2!==undefined ? {agentConfig:strictFlag(env,'TEAM_AGENT_CONFIG_V2')} : {}),
+    ...(env.TEAM_AGENT_CONFIG_V2 !== undefined || env.TEAM_COLLABORATION === 'on' ? {agentConfig: sessionAgentConfigFlag(env)} : {}),
     ...(env.TEAM_DISCUSSIONS_V2!==undefined ? {discussionsV2:strictFlag(env,'TEAM_DISCUSSIONS_V2')} : {}),
-    ...(env.TEAM_PRIVATE_INTERACTIONS_V2!==undefined ? {privateInteractions:strictFlag(env,'TEAM_PRIVATE_INTERACTIONS_V2')} : {}),
+    ...(privateInteractions ? {privateInteractions} : {}),
     collaboration: strictFlag(env, 'TEAM_COLLABORATION'),
     autorun: strictFlag(env, 'TEAM_AUTORUN'),
     memoryBridge: strictFlag(env, 'TEAM_MEMORY_BRIDGE'),

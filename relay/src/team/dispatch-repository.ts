@@ -1,3 +1,4 @@
+import { sessionAgentConfigFlag } from './config.js'
 import {CODEX_FRESH_TEAM_CONTEXT, supportsProviderContext} from './agent-offers.js'
 import {workspaceReceipt} from './code-workspace-receipt.js'
 import {stableDigest} from './delivery-contract.js'
@@ -74,8 +75,27 @@ export function dispatchProjectionKind(message: Record<string, unknown>): 'agent
   // Native subagent streams remain private. Only the selected receiver's
   // root answer and lifecycle can settle its shared Team call.
   if (message.resync === true || message.is_subagent === true || (typeof message.agent_id === 'string' && message.agent_id.length > 0)) return null
-  if (message.type === 'agent_text' && typeof message.text === 'string' && message.text.length > 0) return 'agent_message'
-  if (dispatchTerminalStatus(message) || message.type === 'interactive_prompt' || message.type === 'approval_request') return 'status'
+  if (message.type === 'agent_text') {
+    if (message.message_phase === 'commentary' || message.flow_scope === 'auxiliary' || message.actor_scope === 'subagent'
+      || ['execution', 'interaction', 'telemetry', 'lifecycle'].includes(String(message.content_class))) return null
+    return typeof message.text === 'string' && message.text.length > 0 ? 'agent_message' : null
+  }
+  if (dispatchActivityStatus(message) || dispatchTerminalStatus(message) || message.type === 'interactive_prompt' || message.type === 'approval_request') return 'status'
+  return null
+}
+
+const toolActivity: ReadonlyMap<string, string> = new Map([
+  ['read', 'reading_files'], ['read_file', 'reading_files'], ['edit', 'editing_files'], ['write', 'editing_files'],
+  ['apply_patch', 'editing_files'], ['grep', 'searching'], ['glob', 'searching'], ['bash', 'running_command'],
+  ['exec_command', 'running_command'], ['shell', 'running_command'],
+])
+
+function dispatchActivityStatus(message: Record<string, unknown>): string | null {
+  if (message.type === 'agent_reasoning') return 'thinking'
+  if (message.type === 'tool_call') {
+    const name = typeof message.tool === 'string' ? message.tool.toLowerCase() : ''
+    return toolActivity.get(name) ?? 'using_tool'
+  }
   return null
 }
 
@@ -196,7 +216,7 @@ export class TeamDispatchRepository {
       }
       let frozen: Awaited<ReturnType<TeamAgentConfigService['freeze']>> = null
       if (row.config_hash || row.execution_mode === 'discussion' || row.execution_mode === 'review') {
-        if(process.env.TEAM_AGENT_CONFIG_V2!=='on'){await client.query(`UPDATE collaboration_calls SET state='blocked',outcome='team_config_disabled',finished_at=NOW() WHERE call_id=$1`,[callId]);return null}
+        if(sessionAgentConfigFlag() !== 'on'){await client.query(`UPDATE collaboration_calls SET state='blocked',outcome='team_config_disabled',finished_at=NOW() WHERE call_id=$1`,[callId]);return null}
         try {
           frozen = await new TeamAgentConfigService(this.pool).freeze(client,row.team_session_id,row.offer_id,Number(row.initiator_user_id),row.execution_mode??undefined)
           if (!frozen || frozen.config_revision !== Number(row.config_revision) || frozen.config_hash !== row.config_hash) throw new Error('config_revision_stale')
@@ -415,7 +435,8 @@ export class TeamDispatchRepository {
     const terminal = dispatchTerminalStatus(message) !== null
     const agentText = projectionKind === 'agent_message'
     const nativeIdentity = [sessionId, daemonId, ownerUserId]
-    if (agentText) {
+    const activity = dispatchActivityStatus(message)
+    if (agentText || activity) {
       const probe = await this.pool.query<{ found: boolean }>(
         `SELECT EXISTS (SELECT 1 ${activeNativeCall}) AS found`, nativeIdentity,
       )
@@ -505,10 +526,11 @@ export class TeamDispatchRepository {
       )
       const digest = createHash('sha256').update(`${call.call_id}:${projectionKey}`).digest('hex').slice(0, 32)
       // Never copy private terminal diagnostics into the shared stream.
-      const content = agentText ? String(message.text) : dispatchTerminalStatus(message) ?? 'waiting_owner'
+      const content = agentText ? String(message.text) : activity ?? dispatchTerminalStatus(message) ?? 'waiting_owner'
       // This ID comes from Relay materialization, never from daemon payload.
-      const source = agentText && Number.isSafeInteger(materializedEventId) && materializedEventId! > 0
-        ? (await client.query(`SELECT id FROM events WHERE id=$1 AND session_id=$2 AND event_type='agent_text'`, [materializedEventId, sessionId])).rows[0]?.id ?? null
+      const linkSource = agentText || message.type === 'approval_request'
+      const source = linkSource && Number.isSafeInteger(materializedEventId) && materializedEventId! > 0
+        ? (await client.query(`SELECT id FROM events WHERE id=$1 AND session_id=$2 AND event_type=$3`, [materializedEventId, sessionId, message.type])).rows[0]?.id ?? null
         : null
       const inserted = await client.query(
         `INSERT INTO collaboration_events
@@ -517,7 +539,7 @@ export class TeamDispatchRepository {
         [`cev_${digest}`, call.team_session_id, Number(sequence.rows[0].latest_event_seq), agentText ? 'agent_message' : 'status',
           call.offer_id, call.call_id, content, projectionKey, source],
       )
-      if (!terminal) {
+      if (!terminal && !activity) {
         await client.query(`UPDATE collaboration_calls SET outcome = $2, updated_at = NOW() WHERE call_id = $1`,
           [call.call_id, agentText ? null : 'waiting_owner'])
       }

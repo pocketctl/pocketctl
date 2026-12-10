@@ -24,6 +24,9 @@ func refreshDaemonToken(ctx context.Context, machineID string,
 ) (string, error) {
 	relayURL, _, refreshToken, err := load()
 	if err != nil {
+		if errors.Is(err, ws.ErrRefreshAccountChanged) {
+			return "", err
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			return "", ws.ErrRefreshLoginRequired
 		}
@@ -71,6 +74,10 @@ func renderDaemonAuthNotice(out io.Writer, state daemon.DaemonState) {
 		recovery = true
 	case state.ConnectionStatus == string(ws.ConnectionStopped):
 		switch state.ConnectionReason {
+		case "auth_account_changed":
+			key = "login.reload_runtime"
+		case "daemon_owned_by_other_user", "host_quota_exceeded", "machine_already_online", "upgrade_required":
+			fmt.Fprintln(out, registrationGuidance(state.ConnectionReason, state.DaemonID))
 		case "auth_storage_unavailable":
 			key = "status.auth_storage_notice"
 			recovery = true

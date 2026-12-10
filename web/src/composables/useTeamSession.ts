@@ -148,9 +148,10 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     const g=generation,scope=accountScope.value
     try{
       // Reauthorize after reconnect before even the first persisted send.
-      await getTeamSession(sessionID.value)
+      let authorizedSession = await getTeamSession(sessionID.value)
       for(const row of [...pendingMessages.value]){
         if(g!==generation||scope!==accountScope.value||accessRevoked.value||!connected.value)break
+        if (row.state === 'failed' && authorizedSession.round_budget !== undefined && authorizedSession.rounds_used === authorizedSession.round_budget) continue
         if(row.state!=='queued')break
         row.state='sending';await teamOutbox.put({...row})
         try{
@@ -162,6 +163,10 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
           row.state=failure instanceof TeamApiError && failure.status>=400 && failure.status<500 ? 'failed':'unknown'
           row.error=errorMessage(failure);await teamOutbox.put({...row})
           if(g===generation)error.value=row.error
+          if (failure instanceof TeamApiError && failure.code === 'budget_exhausted') {
+            authorizedSession = await getTeamSession(sessionID.value)
+            continue
+          }
           break // preserve queue order until the preceding result is resolved
         }
       }
@@ -463,7 +468,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
 
   async function sendMessage(input:{targetMode:TeamMessageTargetMode;targetOfferIDs?:string[];referenceEventID?:string|null}):Promise<boolean>{
     const content=draft.value.trim()
-    if(!content||!canSend.value||!user.value||(input.targetMode!=='discussion'&&!callableBindings.value.length))return false
+    if(!content||!canSend.value||!user.value||(!['discussion','session_default'].includes(input.targetMode)&&!callableBindings.value.length))return false
     const question = input.targetMode === 'readonly_offer'
     if (question && (!input.targetOfferIDs?.length || input.targetOfferIDs.length > 16 || input.targetOfferIDs.some(id => !callableBindings.value.some(b => b.offer_id === id && b.read_only_question)))) return false
     sending.value=true;error.value=''

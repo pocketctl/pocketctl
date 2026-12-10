@@ -136,6 +136,7 @@
 
     <!-- Chat Main Area -->
     <div class="chat-area session-reading-pane">
+      <a v-if="teamReturnRoute" class="team-return-banner" :href="router.resolve(teamReturnRoute).href" @click.prevent="returnToTeamSession">{{ t('workspace.return_shared_session') }}</a>
       <!-- The session list can arrive after the replay request on a direct URL. -->
       <div
         v-if="hasNoSessions && isLoading"
@@ -289,7 +290,6 @@
         @touchstart.passive="onHistoryTouchStart"
         @touchend.passive="onHistoryTouchEnd"
       >
-        <button v-if="returnTeamSessionID && returnTeamID && !personalTeamBinding" type="button" class="banner banner-info team-return-banner" @click="returnToTeamSession"> {{ t('workspace.return_shared_session') }} </button>
         <div v-if="!isComposerVisible" class="messages-bottom-spacer" aria-hidden="true"></div>
         <!-- Exit Banner -->
         <div v-if="status === 'exited'" class="banner banner-info" style="flex-shrink:0;">
@@ -604,7 +604,6 @@
         </div>
         <div v-if="personalTeamBinding && !focusedSubAgentId" class="team-bound-notice">
           <span role="status">{{ t(personalTeamBinding.state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active') }}</span>
-          <a v-if="boundTeamRoute" :href="router.resolve(boundTeamRoute).href" @click.prevent="openBoundTeam">{{ t('session.open_team_conversation') }}</a>
         </div>
         <template v-else-if="isComposerVisible">
           <div class="chat-input-container" :class="{ focused: isInputFocused, 'composer-pending': composerAccess === 'pending' }" @transitionend.self="handleComposerTransitionEnd">
@@ -955,20 +954,22 @@ const sessionId = computed(() => String(route.params.id || 'default'))
 provide(sessionDocumentLinkKey, path => router.resolve({ name: 'session-document-link', params: { id: sessionId.value } }).href + '#path=' + encodeURIComponent(path))
 const returnTeamSessionID = computed(() => typeof route.query.return_team_session === 'string' ? route.query.return_team_session : '')
 const returnTeamID = computed(() => typeof route.query.team === 'string' ? route.query.team : '')
-function returnToTeamSession(): void {
-  if (!returnTeamSessionID.value || !returnTeamID.value) return
-  void router.push({ name: 'team-session', params: { teamId: returnTeamID.value, id: returnTeamSessionID.value }, query: { from_native: '1' } })
-}
 const sessionScope = computed<SessionScope>(() => ({ type: 'personal' }))
 type PersonalTeamBinding = {
   state: 'active' | 'paused' | 'restricted'
   target: { team_id: string; team_session_id: string } | null
 }
 const personalTeamBinding = ref<PersonalTeamBinding | null>(null)
-const boundTeamRoute = computed(() => {
+const teamReturnRoute = computed(() => {
   const binding = personalTeamBinding.value
-  if (!binding?.target || binding.state === 'restricted') return null
-  return { name: 'team-session', params: { teamId: binding.target.team_id, id: binding.target.team_session_id } }
+  const origin = returnTeamID.value && returnTeamSessionID.value
+    ? { team_id: returnTeamID.value, team_session_id: returnTeamSessionID.value } : null
+  if (binding && (!binding.target || binding.state === 'restricted')) return null
+  if (binding?.target && origin &&
+      (binding.target.team_id !== origin.team_id || binding.target.team_session_id !== origin.team_session_id)) return null
+  const target = binding?.target ?? origin
+  if (!target) return null
+  return { name: 'team-session', params: { teamId: target.team_id, id: target.team_session_id }, query: { from_native: '1' } }
 })
 let bindingGeneration = 0
 let pendingSummary: { id: string; generation: number; promise: ReturnType<typeof getSessionSummary> } | null = null
@@ -1001,11 +1002,15 @@ function handleTeamBindingRejection() {
   personalTeamBinding.value = { state: 'restricted', target: null }
   void refreshTeamBinding()
 }
-async function openBoundTeam() {
-  const route = boundTeamRoute.value
-  if (!route || !await refreshTeamBinding()) return
-  const current = boundTeamRoute.value
-  if (current?.params.teamId === route.params.teamId && current.params.id === route.params.id) void router.push(current)
+async function returnToTeamSession() {
+  const destination = teamReturnRoute.value
+  const source = sessionId.value
+  if (!destination) return
+  if (personalTeamBinding.value && (!await refreshTeamBinding() || !personalTeamBinding.value?.target)) return
+  const current = teamReturnRoute.value
+  if (sessionId.value === source && current?.params.teamId === destination.params.teamId && current.params.id === destination.params.id) {
+    void router.push(current)
+  }
 }
 const browseScope = ref<SessionScope>({type:'personal'})
 const browseTeams = ref<TeamSummary[]>([])
@@ -6688,7 +6693,6 @@ onMounted(() => {
 
 <style scoped>
 .team-bound-notice { pointer-events: auto; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border: 1px solid var(--border); border-radius: 12px; color: var(--fg); background: var(--surface); }
-.team-bound-notice a { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent); text-decoration: underline; }
 .message-delivery { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; text-align: end; }
 
 .session-timeline-entry { display: contents; }
@@ -6704,7 +6708,8 @@ onMounted(() => {
 .session-search-toggle svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.5; }
 .session-browser-search { padding:4px 10px 8px; }
 .session-browser-search input { width:100%; padding:9px; border:1px solid var(--border-light); border-radius:6px; background:var(--bg); color:var(--fg); font:12px var(--font-body); }
-.team-return-banner { width: 100%; font: inherit; text-align: left; cursor: pointer; }
+.team-return-banner { display: flex; align-items: center; flex: none; min-height: 44px; padding: 0 16px; border-bottom: 1px solid var(--border); background: var(--surface); color: var(--accent); font-weight: 600; text-decoration: none; }
+.team-return-banner:hover { text-decoration: underline; }
 .invocation-hint{pointer-events:auto;font-size:12px;color:var(--fg-secondary);margin:0 12px 6px;overflow-wrap:anywhere}.invocation-hint button{background:none;border:0;color:var(--accent);cursor:pointer}
 .chat-messages > .session-message-row { width:100%; max-width:none; align-self:stretch; }
 

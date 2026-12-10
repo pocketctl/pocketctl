@@ -23,6 +23,7 @@ type DaemonState struct {
 	RuntimeInstanceToken string         `json:"runtime_instance_token,omitempty"`
 	Version              string         `json:"version"`
 	RelayURL             string         `json:"relay_url"`
+	AccountID            string         `json:"account_id,omitempty"`
 	AccountEmail         string         `json:"account_email,omitempty"`
 	Connected            bool           `json:"connected"`
 	ConnectionStatus     string         `json:"connection_status,omitempty"`

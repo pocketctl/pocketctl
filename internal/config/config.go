@@ -10,10 +10,11 @@ import (
 
 // authFile holds the persisted authentication data.
 type authFile struct {
-	RelayURL     string `json:"relay_url"`
-	ProdRelayURL string `json:"prod_relay_url,omitempty"`
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
+	LegacyReplayOwner string `json:"legacy_replay_owner,omitempty"`
+	RelayURL          string `json:"relay_url"`
+	ProdRelayURL      string `json:"prod_relay_url,omitempty"`
+	AccessToken       string `json:"access_token"`
+	RefreshToken      string `json:"refresh_token"`
 }
 
 // ConfigDir returns the pocketctl config directory (~/.pocketctl/).
@@ -174,6 +175,12 @@ func approvalSocketPathFor(goos, home string) string {
 
 // SaveAuth persists relay URL and tokens to disk, preserving prod_relay_url if present.
 func SaveAuth(relayURL, accessToken, refreshToken string) error {
+	return SaveAuthWithReplayOwner(relayURL, accessToken, refreshToken, "")
+}
+
+// SaveAuthWithReplayOwner pins the legacy outbound queue to its original
+// owner when first known, atomically with publishing the new pair.
+func SaveAuthWithReplayOwner(relayURL, accessToken, refreshToken, legacyOwner string) error {
 	path, err := AuthPath()
 	if err != nil {
 		return err
@@ -184,7 +191,12 @@ func SaveAuth(relayURL, accessToken, refreshToken string) error {
 	// Read existing data to preserve prod_relay_url
 	data := authFile{}
 	if raw, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(raw, &data)
+		if err := json.Unmarshal(raw, &data); err != nil {
+			data = authFile{}
+		}
+	}
+	if data.LegacyReplayOwner == "" {
+		data.LegacyReplayOwner = legacyOwner
 	}
 	data.RelayURL = relayURL
 	data.AccessToken = accessToken
@@ -209,21 +221,31 @@ func SaveAuth(relayURL, accessToken, refreshToken string) error {
 	return nil
 }
 
-// LoadAuth reads the persisted auth data from disk.
-func LoadAuth() (relayURL, accessToken, refreshToken string, err error) {
+func readAuthFile() (authFile, error) {
+	var data authFile
 	path, err := AuthPath()
 	if err != nil {
-		return "", "", "", err
+		return data, err
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return "", "", "", fmt.Errorf("read auth: %w", err)
+		return data, fmt.Errorf("read auth: %w", err)
 	}
-	var data authFile
 	if err := json.Unmarshal(raw, &data); err != nil {
-		return "", "", "", fmt.Errorf("parse auth: %w", err)
+		return authFile{}, fmt.Errorf("parse auth: %w", err)
 	}
-	return data.RelayURL, data.AccessToken, data.RefreshToken, nil
+	return data, nil
+}
+
+// LoadAuth reads the persisted auth data from disk.
+func LoadAuth() (relayURL, accessToken, refreshToken string, err error) {
+	data, err := readAuthFile()
+	return data.RelayURL, data.AccessToken, data.RefreshToken, err
+}
+
+func LoadLegacyReplayOwner() (string, error) {
+	data, err := readAuthFile()
+	return data.LegacyReplayOwner, err
 }
 
 // LoadToken returns the stored access token, or empty string if not found.

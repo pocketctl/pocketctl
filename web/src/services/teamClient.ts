@@ -9,6 +9,7 @@ import type {
   AssignmentMaterialFailure,
   TeamCapabilities,
   TeamCallSummary,
+  TeamInteractionList,
   TeamContextSnapshot,
   TeamEvent,
   TeamInvitation,
@@ -321,20 +322,26 @@ export async function getTeamSession(sessionID: string): Promise<TeamSession> {
   return (await teamRequest<{ session: TeamSession }>(`/api/team/sessions/${encodeURIComponent(sessionID)}`)).session
 }
 
-export async function createTeamSession(teamID: string, input: { title: string; taskID?: string | null; offerIDs: string[];participantUserIDs?:number[];agentConfigs?:Record<string,{mode:'default'|'custom';override?:Partial<import('../types/team').TeamRuntimeConfig>;capability_revision?:string}>;requestID?:string }): Promise<TeamSession> {
+export type TeamChatSettings = {auto_reply: boolean; round_budget: number}
+export async function getTeamSessionDefaults(teamID: string): Promise<TeamChatSettings | null> {
+  try { return await teamRequest<TeamChatSettings>(`/api/team/teams/${encodeURIComponent(teamID)}/session-defaults`) }
+  catch (error) { if (error instanceof TeamApiError && error.status === 404) return null; throw error }
+}
+
+export async function createTeamSession(teamID: string, input: { settings?: TeamChatSettings & {remember_reply:boolean}; title: string; taskID?: string | null; offerIDs: string[];participantUserIDs?:number[];agentConfigs?:Record<string,{mode:'default'|'custom';override?:Partial<import('../types/team').TeamRuntimeConfig>;capability_revision?:string}>;requestID?:string }): Promise<TeamSession> {
   return (await teamRequest<{ session: TeamSession }>(`/api/team/teams/${encodeURIComponent(teamID)}/sessions`, {
-    method: 'POST', body: { request_id: input.requestID ?? requestID(), title: input.title, task_id: input.taskID ?? null, offer_ids: input.offerIDs,participant_user_ids:input.participantUserIDs??[],...(input.agentConfigs?{agent_configs:input.agentConfigs}:{}) },
+    method: 'POST', body: { request_id: input.requestID ?? requestID(), ...input.settings, title: input.title, task_id: input.taskID ?? null, offer_ids: input.offerIDs,participant_user_ids:input.participantUserIDs??[],...(input.agentConfigs?{agent_configs:input.agentConfigs}:{}) },
   })).session
 }
 
-export async function updateTeamSession(session: TeamSession, input: { title?: string; state?: TeamSessionState }): Promise<TeamSession> {
+export async function updateTeamSession(session: TeamSession, input: Partial<TeamChatSettings> & { title?: string; state?: TeamSessionState }): Promise<TeamSession> {
   return (await teamRequest<{ session: TeamSession }>(`/api/team/sessions/${encodeURIComponent(session.id)}`, {
     method: 'PATCH', body: { request_id: requestID(), expected_revision: session.revision, ...input },
   })).session
 }
 
 export async function listTeamCalls(sessionID: string): Promise<TeamCallSummary[]> {
-  return (await teamRequest<{ calls: TeamCallSummary[] }>(`/api/team/sessions/${encodeURIComponent(sessionID)}/calls`)).calls
+  return (await teamRequest<{ calls: TeamCallSummary[] }>(`/api/team/sessions/${encodeURIComponent(sessionID)}/calls?include_own_native=1`)).calls
 }
 
 export async function listTeamEvents(sessionID: string, afterSequence = 0, limit = 100): Promise<{ events: TeamEvent[]; next_cursor: number | null;shared_high_water?:number;completed_through?:number;reset_required?:boolean;retained_after_seq?:number }> {
@@ -472,8 +479,19 @@ export async function saveTeamAgentConfig(session:string,offer:string,input:{req
 }
 export function assignTeamTask(session:string,input:import('./teamTaskAssignmentJournal').TaskAssignmentInput,identity?:TeamRequestIdentity):Promise<import('./teamTaskAssignmentJournal').TaskAssignmentResult>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/tasks`,{method:'POST',body:input,timeoutMs:30000,identity})}
 export function findTeamTaskAssignment(session:string,request:string,identity?:TeamRequestIdentity):Promise<import('./teamTaskAssignmentJournal').TaskAssignmentReceipt>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/tasks/by-request/${encodeURIComponent(request)}`,{timeoutMs:15000,identity})}
-export function listTeamInteractions(session:string):Promise<{items:import('../types/attentionInbox').AttentionInboxItem[];private_cursor:string}>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions`)}
-export function actTeamInteraction(session:string,item:string,key:string,revision:number,action:'once'|'reject'):Promise<unknown>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions/${encodeURIComponent(item)}/actions`,{method:'POST',headers:{'Idempotency-Key':key},body:{expected_revision:revision,action_id:action}})}
+export function listTeamInteractions(session: string, identity?: TeamRequestIdentity, limit=100): Promise<TeamInteractionList> {
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions${limit>100?'?limit='+limit:''}`, { identity, timeoutMs: 15000 })
+}
+export function setTeamApprovalPolicy(session: string, policy: import('../types/team').TeamApprovalPolicy, mode: 'off'|'all'|'search', identity: TeamRequestIdentity) {
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions/calls/${encodeURIComponent(policy.call_id)}/policy`, {
+    method:'POST',body:{mode,expected_revision:policy.revision},identity,timeoutMs:15000,
+  })
+}
+export function actTeamInteraction(session: string, item: string, key: string, revision: number, action: 'once' | 'reject', identity?: TeamRequestIdentity): Promise<unknown> {
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions/${encodeURIComponent(item)}/actions`, {
+    method: 'POST', headers: { 'Idempotency-Key': key }, body: { expected_revision: revision, action_id: action }, identity, timeoutMs: 15000,
+  })
+}
 
 // The caller persists the original request before sending. Retrying these helpers
 // never allocates a new id or substitutes a freshly read task revision.

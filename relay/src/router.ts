@@ -2845,9 +2845,14 @@ export class Router {
           });
           return;
         }
-        await this.handleClientMessageWithRuntimePolicy(clientWs, msg, policy);
+        await this.handleClientMessageWithRuntimePolicy(clientWs, msg, policy, lockedClient);
       });
     } catch {
+      if (['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(msg.type)) {
+        this.send(clientWs, { type: 'error', operation: msg.type, session_id: sessionId,
+          request_id: msg.request_id, code: 'session_control_unavailable', error: 'Interaction result unavailable' });
+        return;
+      }
       this.send(clientWs, {
         type: 'error', session_id: sessionId, error: 'session not found or not owned',
         ...(msg.type === 'invoke_command' ? { request_id: msg.request_id, code: 'invocation_timeout' } : {}),
@@ -2859,6 +2864,7 @@ export class Router {
     clientWs: WebSocket,
     msg: any,
     sessionRuntimePolicy: db.SessionRuntimePolicy | null,
+    controlTransaction?: pg.PoolClient,
   ): Promise<void> {
     const client = this.clients.get(clientWs);
     if (!client) return;
@@ -3447,13 +3453,14 @@ export class Router {
           if (platformStatisticsConfig().enabled && client.userId !== null
             && ['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(msg.type)
             && typeof msg.request_id === 'string' && msg.request_id.length > 0) {
-            await db.withSessionMaterializationFence(this.controlPool, msg.session_id, async lockedClient => {
-              const currentPolicy = await db.getSessionRuntimePolicy(lockedClient as unknown as pg.Pool, msg.session_id, client.userId!);
-              if (!currentPolicy || isObserverAgentType(currentPolicy.agentType)
-                || daemon.ws.readyState !== 1 || daemon.ws.bufferedAmount > 4 * 1024 * 1024) return;
-              this.send(daemon.ws, outbound);
-              await recordHumanDecision(lockedClient, { userId: client.userId!, sessionId: msg.session_id, requestId: msg.request_id, type: msg.type });
-            });
+            // Drive commands already hold this session's fence while validating its runtime policy.
+            if (!controlTransaction || daemon.ws.readyState !== 1 || daemon.ws.bufferedAmount > 4 * 1024 * 1024) {
+              this.send(clientWs, { type: 'error', operation: msg.type, session_id: msg.session_id,
+                request_id: msg.request_id, code: 'daemon_unreachable', error: 'Interaction delivery unavailable' });
+              return;
+            }
+            this.send(daemon.ws, outbound);
+            await recordHumanDecision(controlTransaction, { userId: client.userId, sessionId: msg.session_id, requestId: msg.request_id, type: msg.type });
           } else this.send(daemon.ws, outbound);
           // L2 (web-post-send-feedback): ack so the web client clears its ack-timeout.
           if (msg.type === 'user_message' && msg.msg_id) {
@@ -3498,6 +3505,7 @@ export class Router {
   async submitAttentionInboxInteraction(
     userId: number,
     command: AttentionInteractionCommand,
+    automatic = false,
   ): Promise<AttentionInteractionRouteResult> {
     try {
       return await db.withSessionMaterializationFence(
@@ -3531,7 +3539,7 @@ export class Router {
             // this path. The outbox carries delivery, never approval truth.
             await lockedClient.query(`INSERT INTO team_private_command_outbox(owner_user_id,daemon_id,session_id,request_id,command)
               VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(owner_user_id,session_id,request_id) DO NOTHING`,[userId,daemonId,command.session_id,command.request_id,JSON.stringify(command)]);
-            await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
+            if (!automatic) await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
             return {accepted:true};
           }
 
@@ -3554,7 +3562,7 @@ export class Router {
               request_id: command.request_id,
             });
           }
-          await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
+          if (!automatic) await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
           return { accepted: true };
         },
       );

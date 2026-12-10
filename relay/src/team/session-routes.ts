@@ -24,6 +24,13 @@ function fail(reply: Reply, status: number, code: string, message: string, retry
   reply.code(status)
   return { error: { code, message, retryable, ...(currentRevision === undefined ? {} : { current_revision: currentRevision }) } }
 }
+function sessionSettings(input: Record<string, unknown>) {
+  const budget = input.round_budget
+  const autoReply = input.auto_reply
+  if (budget !== undefined && (typeof budget !== 'number' || !Number.isInteger(budget) || budget < 1 || budget > 1000)) return null
+  if (autoReply !== undefined && typeof autoReply !== 'boolean') return null
+  return { ...(budget === undefined ? {} : {roundBudget: budget}), ...(autoReply === undefined ? {} : {autoReply}) }
+}
 function mapError(error: unknown, reply: Reply) {
   if (error instanceof TeamAssignmentMaterialError) {
     const retryable = error.reason === 'verification_unavailable'
@@ -111,12 +118,20 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
     catch (error) { return mapError(error, reply) }
   })
 
+  app.get('/api/team/teams/:teamId/session-defaults', async (request, reply) => {
+    const identity = await actor(request.headers.authorization, reply, deps); if ('error' in identity) return identity.error
+    try { return await deps.service.sessionDefaults(param(request.params, 'teamId'), identity.userId) }
+    catch (error) { return mapError(error, reply) }
+  })
+
   app.post('/api/team/teams/:teamId/sessions', async (request, reply) => {
     const identity = await actor(request.headers.authorization, reply, deps); if ('error' in identity) return identity.error
     const disabled = writable(reply, deps); if (disabled) return disabled
     const parsed = mutation(request.body, reply, false); if ('error' in parsed) return parsed.error
     const title = typeof parsed.parsed.title === 'string' ? parsed.parsed.title.trim() : ''
     const taskId = parsed.parsed.task_id === undefined || parsed.parsed.task_id === null ? null : typeof parsed.parsed.task_id === 'string' ? parsed.parsed.task_id : undefined
+    const settings = sessionSettings(parsed.parsed)
+    if (!settings || (parsed.parsed.remember_reply !== undefined && (typeof parsed.parsed.remember_reply !== 'boolean' || settings.autoReply === undefined))) return fail(reply,400,'invalid_request','无效的群聊设置')
     const agentConfigs = parsed.parsed.agent_configs
     const offerIds = parsed.parsed.offer_ids ?? []
     const participantUserIds = parsed.parsed.participant_user_ids ?? []
@@ -128,7 +143,7 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
     if(agentConfigs!==undefined&&body(agentConfigs)&&Object.keys(agentConfigs as object).length&&deps.config.agentConfig!=='on')return fail(reply,503,'team_feature_disabled','Agent configuration is disabled',true)
     if (agentConfigs !== undefined && (!body(agentConfigs) || Object.values(agentConfigs as object).some(c => !validConfig(c)))) return fail(reply,400,'invalid_request','invalid Agent configuration')
     try {
-      const session = await deps.service.createSession({ teamId: param(request.params, 'teamId'), actorUserId: identity.userId, title, taskId, offerIds: [...new Set(offerIds)], participantUserIds: [...new Set(participantUserIds)], ...(agentConfigs === undefined ? {} : {agentConfigs:agentConfigs as Parameters<TeamSessionService['createSession']>[0]['agentConfigs']}), requestId: parsed.requestId })
+      const session = await deps.service.createSession({ ...settings, ...(parsed.parsed.remember_reply === true ? {rememberReply:true} : {}), teamId: param(request.params, 'teamId'), actorUserId: identity.userId, title, taskId, offerIds: [...new Set(offerIds)], participantUserIds: [...new Set(participantUserIds)], ...(agentConfigs === undefined ? {} : {agentConfigs:agentConfigs as Parameters<TeamSessionService['createSession']>[0]['agentConfigs']}), requestId: parsed.requestId })
       reply.code(201); return { session }
     } catch (error) { return mapError(error, reply) }
   })
@@ -144,9 +159,11 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
     const disabled = writable(reply, deps); if (disabled) return disabled
     const parsed = mutation(request.body, reply); if ('error' in parsed) return parsed.error
     const title = parsed.parsed.title === undefined ? undefined : typeof parsed.parsed.title === 'string' ? parsed.parsed.title.trim() : null
+    const settings = sessionSettings(parsed.parsed)
+    if (!settings) return fail(reply,400,'invalid_request','无效的群聊设置')
     const state = parsed.parsed.state as TeamSessionState | undefined
-    if ((title !== undefined && (!title || title.length > 240)) || (state !== undefined && !['active', 'paused', 'ended', 'archived'].includes(state)) || (title === undefined && state === undefined)) return fail(reply, 400, 'invalid_request', 'session update is invalid')
-    try { return { session: await deps.service.updateSession({ sessionId: param(request.params, 'sessionId'), actorUserId: identity.userId, ...(title === undefined ? {} : { title }), ...(state === undefined ? {} : { state }), expectedRevision: parsed.expectedRevision, requestId: parsed.requestId }) } }
+    if ((title !== undefined && (!title || title.length > 240)) || (state !== undefined && !['active', 'paused', 'ended', 'archived'].includes(state)) || (title === undefined && state === undefined && !Object.keys(settings).length)) return fail(reply, 400, 'invalid_request', 'session update is invalid')
+    try { return { session: await deps.service.updateSession({ ...settings, sessionId: param(request.params, 'sessionId'), actorUserId: identity.userId, ...(title === undefined ? {} : { title }), ...(state === undefined ? {} : { state }), expectedRevision: parsed.expectedRevision, requestId: parsed.requestId }) } }
     catch (error) { return mapError(error, reply) }
   })
 
@@ -203,7 +220,9 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
 
   app.get('/api/team/sessions/:sessionId/calls', async (request, reply) => {
     const identity = await actor(request.headers.authorization, reply, deps); if ('error' in identity) return identity.error
-    try { return { calls: await deps.service.listCalls(param(request.params, 'sessionId'), identity.userId) } }
+    const includeOwnNative = (request.query as {include_own_native?: string})?.include_own_native === '1'
+    if (includeOwnNative) reply.header('Cache-Control','private, no-store')
+    try { return { calls: await deps.service.listCalls(param(request.params, 'sessionId'), identity.userId, includeOwnNative) } }
     catch (error) { return mapError(error, reply) }
   })
 
@@ -226,7 +245,7 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
     if(rawTargets!==undefined && (!Array.isArray(rawTargets)||!rawTargets.every((id:unknown)=>typeof id==='string')))return fail(reply,400,'invalid_request','target_offer_ids must contain strings')
     const targetOfferIds = (rawTargets??[]) as string[]
     const referenceEventId = parsed.parsed.reference_event_id === undefined || parsed.parsed.reference_event_id === null ? null : typeof parsed.parsed.reference_event_id === 'string' ? parsed.parsed.reference_event_id : undefined
-    if (!content || content.length > 64_000 || !['offers', 'all', 'discussion', 'readonly_offer'].includes(targetMode) || referenceEventId === undefined) return fail(reply, 400, 'invalid_request', 'message content or targets are invalid')
+    if (!content || content.length > 64_000 || !['offers', 'all', 'discussion', 'readonly_offer', 'session_default'].includes(targetMode) || referenceEventId === undefined) return fail(reply, 400, 'invalid_request', 'message content or targets are invalid')
     const contextVersion = parsed.parsed.context_version
     if (targetMode === 'readonly_offer' && (targetOfferIds.length < 1 || targetOfferIds.length > 16 || new Set(targetOfferIds).size !== targetOfferIds.length || targetOfferIds.some(id => !id.trim())
       || !Number.isSafeInteger(contextVersion) || Number(contextVersion) < 0)) {

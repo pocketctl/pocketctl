@@ -49,6 +49,7 @@ vi.mock('../../composables/useSessionRename', () => ({
 
 const mounted: Array<ReturnType<typeof shallowMount>> = []
 beforeEach(() => {
+  routeMock.push.mockClear()
   vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('Unexpected network request in managed Codex fixture') }))
   routeMock.current = reactive({ params: { id: 'thr_1' }, query: {} as Record<string, string> })
 })
@@ -565,12 +566,12 @@ describe('SessionDetail managed Codex terminal control', () => {
     await flushPromises()
 
     expect(wrapper.get('.team-bound-notice').text()).toContain('session.team_binding_active')
-    const link = wrapper.get('.team-bound-notice a')
+    const link = wrapper.get('.team-return-banner')
     expect(link.attributes('href')).toContain('/team/ctm_history/session/css_origin')
     vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id: 'thr_1', team_binding: { state: 'active', target } })
     await link.trigger('click')
     await flushPromises()
-    expect(routeMock.push).toHaveBeenCalledWith({ name: 'team-session', params: { teamId: 'ctm_history', id: 'css_origin' } })
+    expect(routeMock.push).toHaveBeenCalledWith({ name: 'team-session', params: { teamId: 'ctm_history', id: 'css_origin' }, query: { from_native: '1' } })
     routeMock.push.mockClear()
     expect(wrapper.find('textarea.chat-textarea').exists()).toBe(false)
     expect(wrapper.find('.status-copy-btn').exists()).toBe(false)
@@ -586,6 +587,35 @@ describe('SessionDetail managed Codex terminal control', () => {
     expect(wrapper.get('textarea.chat-textarea').attributes('disabled')).toBeUndefined()
   })
 
+  test('returns directly to the source Team even while personal history is loading', async () => {
+    routeMock.current.query = { team:'ctm_origin', return_team_session:'css_origin' }
+    const wrapper = mountSession()
+    const link = wrapper.get('.chat-area > .team-return-banner')
+    expect(link.attributes('href')).toContain('/team/ctm_origin/session/css_origin')
+    expect(wrapper.find('.chat-messages .team-return-banner').exists()).toBe(false)
+    await link.trigger('click')
+    expect(routeMock.push).toHaveBeenCalledWith({ name:'team-session', params:{teamId:'ctm_origin',id:'css_origin'}, query:{from_native:'1'} })
+  })
+  test('does not navigate on a stale origin when rechecking a binding returns unbound', async () => {
+    const target = {team_id:'ctm_origin',team_session_id:'css_origin'}
+    routeMock.current.query = {team:target.team_id, return_team_session:target.team_session_id}
+    vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id:'thr_1', team_binding:{state:'active',target} })
+    const wrapper = mountSession()
+    await flushPromises()
+    vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id:'thr_1', team_binding:null })
+    await wrapper.get('.team-return-banner').trigger('click')
+    await flushPromises()
+    expect(routeMock.push).not.toHaveBeenCalled()
+  })
+  test('drops a mismatching origin after the binding loads', async () => {
+    routeMock.current.query = { team:'ctm_origin', return_team_session:'css_wrong' }
+    vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id:'thr_1', team_binding:{state:'active',target:{team_id:'ctm_origin',team_session_id:'css_bound'}} })
+    const wrapper = mountSession()
+    setTerminalSession({ control_mode:'managed', capabilities:['message_acceptance_receipt'] })
+    await flushPromises()
+    expect(wrapper.find('.team-return-banner').exists()).toBe(false)
+    expect(wrapper.find('textarea.chat-textarea').exists()).toBe(false)
+  })
   test('shares a foreground summary check and drops the link if the owner loses group access', async () => {
     const target = { team_id: 'ctm_history', team_session_id: 'css_origin' }
     const summary = vi.mocked(getSessionSummary)
@@ -595,12 +625,12 @@ describe('SessionDetail managed Codex terminal control', () => {
     await flushPromises()
     const before = summary.mock.calls.length
     summary.mockResolvedValueOnce({ session_id: 'thr_1', team_binding: { state: 'restricted', target: null } })
-    const click = wrapper.get('.team-bound-notice a').trigger('click')
+    const click = wrapper.get('.team-return-banner').trigger('click')
     window.dispatchEvent(new Event('focus'))
     await click
     await flushPromises()
     expect(summary.mock.calls).toHaveLength(before + 1)
-    expect(wrapper.find('.team-bound-notice a').exists()).toBe(false)
+    expect(wrapper.find('.team-return-banner').exists()).toBe(false)
     expect(wrapper.find('textarea.chat-textarea').exists()).toBe(false)
     expect(routeMock.push).not.toHaveBeenCalled()
   })
@@ -611,7 +641,7 @@ describe('SessionDetail managed Codex terminal control', () => {
     setTerminalSession({ control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })
     await flushPromises()
     expect(wrapper.get('.team-bound-notice').text()).toContain(state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active')
-    expect(wrapper.find('.team-bound-notice a').exists()).toBe(false)
+    expect(wrapper.find('.team-return-banner').exists()).toBe(false)
     expect(wrapper.find('textarea.chat-textarea').exists()).toBe(false)
   })
 

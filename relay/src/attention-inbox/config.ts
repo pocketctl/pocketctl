@@ -1,3 +1,4 @@
+import { teamPrivateInteractionsFlag } from '../team/config.js'
 import type { AttentionInboxConfig, AttentionInboxMode } from './types.js'
 
 function parseMode(value: string | undefined, variable: string): AttentionInboxMode {
@@ -21,6 +22,7 @@ export function attentionInboxConfig(
   }
   const projection = mode !== 'off'
   const remoteResponse = mode === 'on'
+  const teamProjection = projection && teamPrivateInteractionsFlag(env) === 'on'
   return {
     schemaVersion: 1,
     mode,
@@ -29,8 +31,8 @@ export function attentionInboxConfig(
     providers: {
       codex: { projection, remoteResponse },
       opencode: { projection, remoteResponse },
-      'claude-code': { projection: projection && env.TEAM_PRIVATE_INTERACTIONS_V2==='on', remoteResponse: remoteResponse },
-      dsh:{projection:projection && env.TEAM_PRIVATE_INTERACTIONS_V2==='on',remoteResponse},
+      'claude-code': { projection: teamProjection, remoteResponse },
+      dsh: { projection: teamProjection, remoteResponse },
     },
     recovery: {
       mode: recoveryMode,

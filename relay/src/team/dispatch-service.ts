@@ -325,7 +325,7 @@ export class TeamDispatchService {
   async handleDaemonEvent(daemonId: string, ownerUserId: number, message: Record<string, unknown>, daemonGeneration?: number, materializedEventId?: number | null): Promise<void> {
     const projected = await this.repository.projectDaemonEvent(daemonId, ownerUserId, message, daemonGeneration, materializedEventId)
     if (projected) {
-      if (projected.event.call_id) this.clearReceiptTimer(projected.event.call_id)
+      if (projected.event.call_id && message.type !== 'tool_call' && message.type !== 'agent_reasoning') this.clearReceiptTimer(projected.event.call_id)
       this.notifier.event?.(projected.event.team_session_id, projected.participantUserIds, projected.event)
       return
     }

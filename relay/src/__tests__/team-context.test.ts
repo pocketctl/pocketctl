@@ -3,6 +3,21 @@ import { describe, expect, test } from 'vitest'
 import { buildTeamContextStableText, TEAM_CONTEXT_INPUT_BUDGET_BYTES } from '../team/context-delivery.js'
 
 describe('Team context delivery', () => {
+  test('quotes a member before optional history, without duplicating it or splitting UTF-8', () => {
+    const content = '引用📝'.repeat(100)
+    const input = { goal: 'later', consensus: [], openQuestions: [], references: [],
+      quote: { seq: 8, kind: 'member_message', content, eventSeqs: new Set([8]) },
+      history: [{ event_seq: 8, kind: 'member_message', content }] }
+    const full = buildTeamContextStableText(input)
+    expect(full.stableText).toContain('Quoted group message #8 (member_message): ' + content)
+    expect(full.stableText).not.toContain('History #8')
+    const clipped = buildTeamContextStableText(input, 190)
+    expect(clipped.truncated).toBe(true)
+    expect(clipped.stableText).toContain(' […]')
+    expect(clipped.stableText).not.toContain('\uFFFD')
+    expect(Buffer.byteLength(clipped.stableText)).toBeLessThanOrEqual(190)
+  })
+
   test('keeps priority fields and newest evidence within the UTF-8 budget', () => {
     const result = buildTeamContextStableText({
       goal: 'Ship safely',

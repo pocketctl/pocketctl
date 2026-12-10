@@ -3,7 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, test, vi } from 'vitest'
 import TeamSessionParticipants from './TeamSessionParticipants.vue'
 
-const api = vi.hoisted(() => ({ getTeamSession: vi.fn(), setTeamSessionAgentBinding: vi.fn(), setTeamSessionParticipant: vi.fn(), getTeamAgentCapabilities: vi.fn() }))
+const api = vi.hoisted(() => ({ updateTeamSession: vi.fn(), getTeamSession: vi.fn(), setTeamSessionAgentBinding: vi.fn(), setTeamSessionParticipant: vi.fn(), getTeamAgentCapabilities: vi.fn() }))
 vi.mock('../../services/teamClient', () => api)
 const session: any = { id: 'css_1', creator_user_id: 7, state: 'active', revision: 2, participants: [], agent_bindings: [] }
 const offers: any[] = [
@@ -83,4 +83,62 @@ test('adds selected members sequentially using each returned revision', async ()
   expect(api.setTeamSessionParticipant.mock.calls.map(([current,userID,active])=>[current.revision,userID,active])).toEqual([[8,8,true],[9,9,true]])
   expect(wrapper.emitted('updated')?.map(([current]:any[])=>current.revision)).toEqual([9,10])
   wrapper.unmount()
+})
+
+
+test('enables the footer action for valid edits and disables it after saving', async () => {
+  const original = { ...session, round_budget: 3, rounds_used: 2, auto_reply: false }
+  const updated = { ...original, round_budget: 4, revision: 3 }
+  api.updateTeamSession.mockResolvedValue(updated)
+  const wrapper = mount(TeamSessionParticipants, {
+    attachTo: document.body,
+    props: { session: original, members: [], currentUserId: 7, writesEnabled: true },
+    global: { stubs: { RouterLink: true } },
+  })
+  try {
+    await flushPromises()
+    const panel = document.querySelector<HTMLElement>('.workspace-action-list')!
+    const save = panel.querySelector<HTMLButtonElement>('footer button')!
+    const input = panel.querySelector<HTMLInputElement>('input[type=number]')!
+    async function enterBudget(value: string) {
+      input.value = value
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+    }
+    expect(save.form).toBe(input.form)
+    expect(save.disabled).toBe(true)
+    await enterBudget('1')
+    expect(save.disabled).toBe(true)
+    await enterBudget('4')
+    expect(save.disabled).toBe(false)
+    save.click()
+    await flushPromises()
+    expect(api.updateTeamSession).toHaveBeenCalledWith(original, { round_budget: 4, auto_reply: false })
+    expect(wrapper.emitted('updated')?.[0]).toEqual([updated])
+    await wrapper.setProps({ session: updated })
+    expect(save.disabled).toBe(true)
+    await wrapper.setProps({ writesEnabled: false })
+    expect(panel.querySelector('footer')).toBeNull()
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+test('groups a bound Agent’s actions together and lists only remaining offers below it', () => {
+  const binding = { id: 'b', offer_id: 'mine', owner_user_id: 7, state: 'active', provider: 'codex', daemon_id: 'docker', availability: 'online' }
+  const roomOffers = [{ ...offers[0], host_display_name: 'Office Mac' }, { ...offers[0], id: 'second', host_display_name: 'Laptop' }]
+  const wrapper = mount(TeamSessionParticipants, {
+    props: { session: { ...session, agent_bindings: [binding] }, members: [], currentUserId: 7, offers: roomOffers, writesEnabled: true, agentConfigEnabled: true },
+    global: { stubs: { Teleport: true, RouterLink: true } },
+  })
+  try {
+    const rows = wrapper.findAll('.agent-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.text()).toContain('Office Mac')
+    expect(rows[0]!.findAll('button').map(button => button.text())).toEqual(['配置详情', '撤回'])
+    expect(rows[1]!.text()).toContain('Laptop')
+    expect(rows[1]!.get('button').text()).toBe('加入会话')
+  } finally {
+    wrapper.unmount()
+  }
 })

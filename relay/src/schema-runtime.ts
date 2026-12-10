@@ -1,3 +1,4 @@
+import {teamPrivateInteractionsFlag} from './team/config.js'
 import {assertHistorySchema} from './usage-analytics/history-schema.js'
 import {assertUsageAnalyticsSchema} from './usage-analytics/schema.js'
 import {assertNativeInputStartSchema} from './shared-source/input-start.js'
@@ -71,6 +72,12 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
   for(const [table,columns] of Object.entries({events:['id','session_id','event_type','payload','effect_status','user_id'],sessions:['session_id','user_id'],daemons:['daemon_id'],event_inbox:['inbox_id'],realtime_outbox:['outbox_id']})){
    const actual=(await c.query('SELECT attname FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped',['public.'+table])).rows.map(r=>r.attname)
    if(columns.some(column=>!actual.includes(column)))throw new Error('relay_schema_contract_missing')
+  }
+  if (teamPrivateInteractionsFlag(process.env) === 'on') {
+   const access = await c.query(`SELECT bool_and(COALESCE(has_table_privilege(to_regclass(name), privilege),false)) AS ready
+     FROM unnest(ARRAY['public.team_call_approval_policies','public.team_call_approval_attempts']) AS tables(name)
+     CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE']) AS required(privilege)`)
+   if (!access.rows[0]?.ready) throw Error('team_call_approval_migrator_required')
   }
   const revocation=(await c.query(`SELECT
     COALESCE(has_table_privilege(to_regclass('public.session_usage_revocations'),'SELECT'),false)

@@ -1,3 +1,5 @@
+import type { AttentionInboxItem } from './attentionInbox'
+
 export const TEAM_CONTRACT_VERSION = 'team-collaboration.v1' as const
 
 export type TeamID = string
@@ -15,7 +17,7 @@ export type TeamAgentAvailability = 'online' | 'offline' | 'unsupported' | 'unma
 export type TeamTaskState = 'open' | 'in_progress' | 'completed' | 'archived' | 'deleted'
 export type TeamSessionState = 'active' | 'paused' | 'ended' | 'archived'
 export type TeamRunState = 'ready' | 'running' | 'waiting_input' | 'blocked' | 'paused' | 'completed' | 'failed' | 'cancelled'
-export type TeamMessageTargetMode = 'offers' | 'all' | 'discussion' | 'readonly_offer'
+export type TeamMessageTargetMode = 'offers' | 'all' | 'discussion' | 'readonly_offer' | 'session_default'
 export const TEAM_PROVIDERS = ['codex', 'claude-code', 'dsh'] as const
 export type TeamProvider = typeof TEAM_PROVIDERS[number]
 export function isTeamProvider(value: unknown): value is TeamProvider {
@@ -152,6 +154,9 @@ export interface TeamSessionAgentBinding {
 }
 
 export interface TeamSessionSummary {
+  round_budget?: number
+  rounds_used?: number
+  auto_reply?: boolean
   group_plans?:boolean
   group_assignments?:boolean
   current_user_role?: TeamRole
@@ -282,7 +287,43 @@ export interface TeamApiErrorBody {
   }
 }
 
+export type TeamApprovalState = 'pending' | 'submitting' | 'unknown' | 'allowed' | 'rejected' | 'timed_out' | 'expired' | 'resolved'
+
+export interface TeamSharedApproval {
+  automatic?: boolean
+  created_at?: string
+  event_id: string
+  call_id: string
+  provider: TeamProvider
+  state: TeamApprovalState
+}
+
+export interface TeamPrivateInteraction extends AttentionInboxItem {
+  auto_state?: 'reserved'|'sent'|'failed'|'skipped'
+  call_id?: string | null
+  event_id?: string | null
+  shared_state?: TeamApprovalState
+}
+
+export interface TeamApprovalPolicy {
+  call_id: string
+  revision: number
+  mode: 'off' | 'all' | 'search'
+  remaining: number | null
+  expires_at: string | null
+  approved: number
+}
+export interface TeamInteractionList {
+  approval_groups_v1?: boolean
+  approval_calls?: TeamApprovalPolicy[]
+  more_approvals?: boolean
+  items: TeamPrivateInteraction[]
+  shared_approvals?: TeamSharedApproval[]
+  private_cursor: string
+}
+
 export interface TeamCallSummary {
+  native_session_id?: string | null
   id: string
   event_id: string
   offer_id: string

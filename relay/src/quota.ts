@@ -385,49 +385,76 @@ export async function countBoundDaemonsLocked(client: Pick<pg.PoolClient, 'query
   return Number(result.rows[0]?.count || 0)
 }
 
+type DaemonAdmissionInput = Pick<ClaimBoundDaemonInput, 'userId' | 'daemonId' | 'machineId' | 'limit'>
+
+async function inspectBoundDaemonSlot(
+  client: pg.PoolClient, input: DaemonAdmissionInput, forRegistration: boolean,
+): Promise<BoundDaemonDecision> {
+  const existing = await client.query(`SELECT user_id FROM daemons WHERE daemon_id = $1`, [input.daemonId])
+  const existingOwner = existing.rows[0]?.user_id
+  if (existingOwner != null && Number(existingOwner) !== input.userId) {
+    return { allowed: false, reason: 'daemon_owned_by_other_user', used: 0, limit: input.limit }
+  }
+
+  const reconnect = existing.rows.length > 0 && Number(existingOwner) === input.userId
+  let replacesOfflineMachine = false
+  if (!reconnect && isStableMachineID(input.machineId)) {
+    const machineRows = await client.query(
+      `SELECT status
+       FROM daemons
+       WHERE user_id = $1
+         AND daemon_id <> $2
+         AND (
+           machine_id = $3
+           OR (COALESCE(machine_id, '') IN ('', 'unknown') AND daemon_id = $3)
+         )
+       ${forRegistration ? 'FOR UPDATE' : ''}`,
+      [input.userId, input.daemonId, input.machineId],
+    )
+    if (machineRows.rows.some((row: { status?: string | null }) => row.status === 'online')) {
+      return { allowed: false, reason: 'machine_already_online', used: 0, limit: input.limit }
+    }
+    replacesOfflineMachine = machineRows.rows.some((row: { status?: string | null }) => row.status === 'offline')
+  }
+  const used = await countBoundDaemonsLocked(client, input.userId)
+  if (!reconnect && !replacesOfflineMachine && input.limit !== null && used >= input.limit) {
+    return { allowed: false, reason: 'host_quota_exceeded', used, limit: input.limit }
+  }
+  return {
+    allowed: true,
+    reconnect,
+    used: reconnect || replacesOfflineMachine ? used : used + 1,
+    limit: input.limit,
+  }
+}
+
+// A login probe takes a consistent snapshot without reserving a slot. The WS
+// registration re-evaluates these rules under its normal transaction locks.
+export async function checkBoundDaemonSlot(pool: pg.Pool, input: DaemonAdmissionInput): Promise<BoundDaemonDecision> {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    const decision = await inspectBoundDaemonSlot(client, input, false)
+    await client.query('COMMIT')
+    return decision
+  } catch (err) {
+    await client.query('ROLLBACK')
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
 export async function claimBoundDaemonSlot(pool: pg.Pool, input: ClaimBoundDaemonInput): Promise<BoundDaemonDecision> {
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
     await client.query('SELECT pg_advisory_xact_lock($1)', [input.userId])
-    const existing = await client.query(`SELECT user_id FROM daemons WHERE daemon_id = $1`, [input.daemonId])
-    const existingOwner = existing.rows[0]?.user_id
-    if (existingOwner != null && Number(existingOwner) !== input.userId) {
-      await client.query('COMMIT')
-      return { allowed: false, reason: 'daemon_owned_by_other_user', used: 0, limit: input.limit }
-    }
-
-    const reconnect = existing.rows.length > 0 && Number(existingOwner) === input.userId
-    let replacesOfflineMachine = false
-    if (!reconnect && isStableMachineID(input.machineId)) {
-      const machineRows = await client.query(
-        `SELECT status
-         FROM daemons
-         WHERE user_id = $1
-           AND daemon_id <> $2
-           AND (
-             machine_id = $3
-             OR (COALESCE(machine_id, '') IN ('', 'unknown') AND daemon_id = $3)
-           )
-         FOR UPDATE`,
-        [input.userId, input.daemonId, input.machineId],
-      )
-      if (machineRows.rows.some((row: { status?: string | null }) => row.status === 'online')) {
-        await client.query('COMMIT')
-        return { allowed: false, reason: 'machine_already_online', used: 0, limit: input.limit }
-      }
-      replacesOfflineMachine = machineRows.rows.some((row: { status?: string | null }) => row.status === 'offline')
-    }
-    const used = await countBoundDaemonsLocked(client, input.userId)
-    if (!reconnect && !replacesOfflineMachine && input.limit !== null && used >= input.limit) {
-      await client.query('COMMIT')
-      return { allowed: false, reason: 'host_quota_exceeded', used, limit: input.limit }
-    }
-
+    const decision = await inspectBoundDaemonSlot(client, input, true)
     // Admission owns only the durable account binding. Connection metadata,
     // online status, incarnation, and token are committed later by Router's
     // generation-guarded activation transaction.
-    if (!reconnect) {
+    if (decision.allowed && !decision.reconnect) {
       await client.query(
         `INSERT INTO daemons (daemon_id, user_id, machine_id, status)
          VALUES ($1, $2, $3, 'offline')
@@ -436,12 +463,7 @@ export async function claimBoundDaemonSlot(pool: pg.Pool, input: ClaimBoundDaemo
       )
     }
     await client.query('COMMIT')
-    return {
-      allowed: true,
-      reconnect,
-      used: reconnect || replacesOfflineMachine ? used : used + 1,
-      limit: input.limit,
-    }
+    return decision
   } catch (error) {
     await client.query('ROLLBACK')
     throw error

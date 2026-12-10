@@ -35,7 +35,7 @@
       <div class="people-strip">
         <div class="participant-avatars"><span v-for="member in members.filter(item => session?.participants.some(participant => participant.user_id === item.user_id && participant.state === 'active'))" :key="member.id">{{ member.display_label.slice(0,1) }}</span></div>
         <button @click="showParticipants = !showParticipants; showContext = false; showRun = false">{{ t('workspace.participants_count', {count:session?.participants.filter(item => item.state === 'active').length || 0}) }}</button>
-        <span class="strip-divider"></span><button v-for="binding in session?.agent_bindings.filter(item => item.state === 'active')" :key="binding.id" class="agent-chip" @click="showParticipants = true; showContext = false; showRun = false"><i :class="{online:binding.availability === 'online'}"></i>{{ teamProviderLabel(binding.provider) }} · {{ members.find(member => member.user_id === binding.owner_user_id)?.display_label || t('team.member') }}</button>
+        <span class="strip-divider"></span><button v-for="binding in session?.agent_bindings.filter(item => item.state === 'active')" :key="binding.id" class="agent-chip" @click="showParticipants = true; showContext = false; showRun = false"><i :class="{online:binding.availability === 'online'}"></i><template v-if="binding.owner_user_id === implicitAgentOwnerID">{{ agentLabel(binding.offer_id) }}</template><template v-else>{{ teamProviderLabel(binding.provider) }} · {{ members.find(member => member.user_id === binding.owner_user_id)?.display_label || t('team.member') }}</template></button>
         <span class="strip-divider"></span>
           <button v-if="autorunEnabled || latestRun" type="button" :class="{ active: showRun }" @click="showRun = !showRun; showContext = false; showParticipants = false"> {{ t('workspace.autorun') }} </button>
           <button type="button" :class="{ active: showParticipants }" @click="showParticipants = !showParticipants; showContext = false; showRun = false"> {{ t('workspace.my_agents') }} </button>
@@ -44,26 +44,32 @@
       <div v-if="error" class="error-banner" role="status">{{ error }}</div>
       <section ref="messagesElement" :style="{'--composer-reserve':composerHeight + 'px'}" class="messages" @scroll="saveReadingPosition">
         <div v-if="loading && !events.length" class="empty"> {{ t('workspace.loading_collaboration') }} </div>
-        <div v-else-if="!events.length" class="empty"><strong> {{ t('workspace.start_team_discussion') }} </strong><span> {{ t('workspace.team_discussion_hint') }} </span></div>
+        <div v-else-if="!events.length && !interactions.items.value.length && !interactions.sharedApprovals.value.length" class="empty"><strong> {{ t('workspace.start_team_discussion') }} </strong><span> {{ t('workspace.team_discussion_hint') }} </span></div>
         <article v-for="event in displayEvents" :id="`team-event-${event.id}`" :key="event.id" :class="['event', event.kind, { 'own-message': event.kind === 'member_message' && event.author_user_id === currentUserID }]">
           <span v-if="event.kind === 'member_message' || event.kind === 'agent_message'" :class="['message-avatar',{agent:event.kind === 'agent_message'}]">{{ authorLabel(event).slice(0,1) }}</span>
           <div class="event-body">
           <div class="event-meta">
-            <span>{{ authorLabel(event) }}</span><small v-if="event.author_offer_id">{{ t('workspace.owners_agent', {owner:members.find(member => member.user_id === offers.find(offer => offer.id === event.author_offer_id)?.owner_user_id)?.display_label || t('team.member')}) }}</small><time :datetime="event.completedAt || event.shownAt">{{ event.kind === 'agent_message' ? t(event.completedAt ? 'workspace.reply_completed' : 'workspace.last_output') : t('workspace.sent_at') }} {{ formatTime(event.completedAt || event.shownAt) }}</time>
+            <span>{{ authorLabel(event) }}</span><time :datetime="event.completedAt || event.shownAt">{{ event.kind === 'agent_message' ? t(event.completedAt ? 'workspace.reply_completed' : 'workspace.last_output') : t('workspace.sent_at') }} {{ formatTime(event.completedAt || event.shownAt) }}</time>
             <time v-if="timeline.latestReplyByPrompt.has(event.id)" :datetime="timeline.latestReplyByPrompt.get(event.id)">{{ t('workspace.reply_completed') }} {{ formatTime(timeline.latestReplyByPrompt.get(event.id)!) }}</time>
           </div>
           <button v-if="event.reference" type="button" class="reference" @click="scrollToEvent(event.reference.event_id)">{{ referenceLabel(event.reference.event_id) }}</button>
           <MessageUser v-if="event.kind === 'member_message'" :content="event.content" />
           <MessageAgent v-else-if="event.kind === 'agent_message'" :content="event.content" :agent-type="agentProvider(event.author_offer_id)" />
-          <div v-else class="system-event"><strong>{{ kindLabel(event.kind) }}</strong><span>{{ event.kind === 'status' ? statusLabel(event.content) : teamSystemEventText(event) }}</span><template v-if="event.kind === 'status'"><span v-if="event.occurrences > 1" class="status-count"> ×{{ event.occurrences }}</span> <time :datetime="event.shownAt">{{ formatTime(event.shownAt) }}</time></template></div>
+          <div v-else-if="event.content !== 'waiting_owner' || (!placement.byAnchor.has(event.id) && !approvalsByEvent.get(event.id)?.every(settled))" class="system-event" :class="{'active-activity':event.active}"><strong>{{ kindLabel(event.kind) }}</strong><span><template v-if="event.kind === 'status' && event.author_offer_id">{{ authorLabel(event) }} · </template>{{ event.kind === 'status' ? (event.active === false ? t('workspace.activity_' + event.content) : statusLabel(event.content)) : teamSystemEventText(event) }}<template v-if="event.activityOutcome"> · {{ statusLabel(event.activityOutcome) }}</template></span><template v-if="event.kind === 'status'"><span v-if="event.occurrences > 1" class="status-count"> ×{{ event.occurrences }}</span> <time :datetime="event.shownAt">{{ formatTime(event.shownAt) }}</time></template></div>
           <div v-for="call in callsByEvent.get(event.id) ?? []" :key="call.id" :class="['call-status', call.state]" role="status">
             <span>{{ agentProvider(call.offer_id) }} · {{ callLabel(call) }}</span>
             <small v-if="call.state === 'uncertain'"> {{ t('workspace.call_result_unknown') }} </small>
-            <RouterLink v-if="ownerNativeLink(call.offer_id)" :to="ownerNativeLink(call.offer_id)!"> {{ t('workspace.open_own_native_session') }} </RouterLink>
+            <RouterLink v-if="call.native_session_id" :to="nativeSessionRoute(call.native_session_id)"> {{ t('workspace.open_own_native_session') }} </RouterLink>
           </div>
+          <TeamCallApprovalCard v-for="bundle in placement.byAnchor.get(event.id)" :key="bundle.call" :cards="bundle.cards"
+            :policy="interactions.policies.value.find(p=>p.call_id===bundle.call)" :connected="interactions.connected.value"
+            :stale="interactions.stale.value" :busy="interactions.busy.value" :native-route="nativeSessionRoute"
+            @act="interactions.act" @batch="interactions.batch(bundle.call,$event)" @policy="interactions.setPolicy" />
+          <TeamApprovalList :cards="approvalsByEvent.get(event.id) ?? []" :native-route="nativeSessionRoute" :stale="interactions.stale.value"
+            :connected="interactions.connected.value" :busy="interactions.busy.value" @act="interactions.act" />
           <TeamSessionDeliveryCard v-for="card in deliveriesByEvent.get(event.id) || []" :key="card.task_id" :item="card" :cached="deliveryCards.cached.value" :reviewer="deliveryReviewer(card.reviewer_user_id)" @open="deliveryTaskID=$event" />
           <small v-if="event.author_user_id===currentUserID && event.kind==='member_message'">已发送</small>
-          <div class="event-actions">
+          <div v-if="event.kind === 'member_message' || event.kind === 'agent_message'" class="event-actions">
             <span v-if="event.target_mode">{{ targetLabel(event) }}</span>
             <button v-if="event.context_version" class="context-receipt" @click="openContextVersion(event.context_version)">Context v{{ event.context_version }}</button>
             <button v-if="session?.group_assignments && event.kind==='agent_message'" class="post-assignment" @click="groupSource=event">方案与分工</button>
@@ -75,7 +81,15 @@
         <TeamSessionDeliveryCard v-for="card in unanchoredDeliveries" :key="card.task_id" :item="card" :cached="deliveryCards.cached.value" :reviewer="deliveryReviewer(card.reviewer_user_id)" @open="deliveryTaskID=$event" />
         <button v-if="deliveryCards.more.value" class="btn" :disabled="deliveryCards.loading.value" @click="deliveryCards.loadMore()">更多任务交付</button>
         <article v-for="pending in pendingMessages" :key="pending.request_id" class="event member_message own-message"><div class="event-body"><strong>我</strong> <time :datetime="pending.created_at">{{ formatTime(pending.created_at) }}</time><MessageUser :content="pending.content" /><small role="status">{{ ({queued:'待发送',sending:'发送中',failed:'发送失败',unknown:'结果未知'})[pending.state] }}</small><button v-if="pending.state==='failed'" type="button" @click="retryMessage(pending.request_id)">重试</button><button v-if="pending.state==='failed' && pending.target_mode==='readonly_offer'" type="button" @click="cancelFailedQuestion(pending.request_id)">{{ t('workspace.cancel_pending_question') }}</button><button v-if="pending.state==='unknown'" type="button" @click="reconcileMessage(pending.request_id)">核对结果</button></div></article>
-        <TeamPrivateApprovalCard v-for="item in interactions.items.value" :key="item.item_id" :item="item" :connected="interactions.connected.value" :busy="interactions.busy.value===item.item_id" @act="interactions.act(item,$event)" />
+        <TeamCallApprovalCard v-for="bundle in placement.byAnchor.get(null)" :key="bundle.call" :cards="bundle.cards"
+            :policy="interactions.policies.value.find(p=>p.call_id===bundle.call)" :connected="interactions.connected.value"
+            :stale="interactions.stale.value" :busy="interactions.busy.value" :native-route="nativeSessionRoute"
+            @act="interactions.act" @batch="interactions.batch(bundle.call,$event)" @policy="interactions.setPolicy" />
+          <TeamApprovalList :cards="approvalsByEvent.get(null) ?? []" :native-route="nativeSessionRoute" :stale="interactions.stale.value"
+            :connected="interactions.connected.value" :busy="interactions.busy.value" @act="interactions.act" />
+        <p v-if="interactions.stale.value && !interactions.items.value.length && !interactions.sharedApprovals.value.length" role="status">{{ t('workspace.approval_refresh_pending') }}</p>
+        <button v-if="interactions.more.value" type="button" @click="interactions.loadMore">{{ t('workspace.approval_more') }}</button>
+        <p v-if="interactions.feedback.value" role="status">{{ interactions.feedback.value }}</p>
         <p v-if="interactions.error.value" role="alert">{{ interactions.error.value }}</p>
       </section>
       <button v-if="newMessageCount" type="button" class="new-team-messages" @click="scrollToBottom();newMessageCount=0;markRead()">{{ newMessageCount }} 条新消息 ↓</button>
@@ -86,16 +100,17 @@
         <div v-if="referenceEvent" class="reply-preview"><span>{{ authorLabel(referenceEvent) }} · {{ referenceEvent.content.slice(0,160) }}</span><button type="button" @click="referenceEvent = null">×</button></div>
         <div class="composer-row">
           <TeamAgentTargetPicker v-model="mentions" v-model:text="draft" :height="textareaHeight" :disabled="!!readOnlyReason || sending" :placeholder="readOnlyReason || t('workspace.team_composer_placeholder')"
-            :bindings="session?.agent_bindings ?? []" :members="members" :participant-ids="session?.participants.filter(p=>p.state==='active').map(p=>p.user_id) ?? []" @send="send" />
+            :bindings="session?.agent_bindings ?? []" :agent-label="agentLabel" :members="members" :participant-ids="session?.participants.filter(p=>p.state==='active').map(p=>p.user_id) ?? []" @send="send" />
         </div>
         <div class="composer-controls"><button type="button" class="composer-tool" :disabled="!!readOnlyReason||!session?.agent_bindings.some(b=>b.availability==='online')" @click="openTaskDraft()">分派任务</button><span class="composer-context">Context v{{ session?.current_context_version || 0 }}</span><button class="materials-button" @click="historyContext = null; showContext = true; showParticipants = false; showRun = false"> {{ t('workspace.materials') }} </button>
           <button type="button" class="send-button" :disabled="!canSend || !draft.trim() || !!targetUnavailableReason" data-testid="team-session-send" @click="send">{{ sending ? '…' : '↑' }}</button>
         </div>
         </div>
         <div class="composer-footnote">
+        <p v-if="budgetWarning" role="status" class="composer-status composer-problem">{{ budgetWarning }}</p>
         <p v-if="readOnlyReason" role="status" class="composer-status composer-problem">{{ readOnlyReason }}</p>
         <p v-else-if="targetUnavailableReason" role="status" class="composer-status composer-problem">{{ targetUnavailableReason }}</p>
-        <p v-else class="composer-status">{{ target.mode === 'discussion' ? t('workspace.discussion_only_hint') : t('workspace.agent_context_hint') }}</p>
+        <p v-else class="composer-status">{{ target.mode === 'discussion' ? t(!mentions.length && session?.auto_reply && !budgetExhausted ? 'team.reply_auto_hint' : 'workspace.discussion_only_hint') : t('workspace.agent_context_hint') }}</p>
         </div>
       </footer>
     </main>
@@ -142,7 +157,9 @@
 import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import ActionList from '../components/ActionList.vue'
 import TeamTaskAssignPanel from '../components/team/TeamTaskAssignPanel.vue'
-import TeamPrivateApprovalCard from '../components/team/TeamPrivateApprovalCard.vue'
+import TeamCallApprovalCard from '../components/team/TeamCallApprovalCard.vue'
+import TeamApprovalList from '../components/team/TeamApprovalList.vue'
+import { settled, type ApprovalCard } from '../utils/teamApprovalGroups'
 import {useTeamInteractions} from '../composables/useTeamInteractions'
 
 import { teamProviderLabel } from '../utils/teamProvider'
@@ -164,7 +181,7 @@ import { useSessionDeliveries } from '../composables/useSessionDeliveries'
 import type { SessionDeliveryCard } from '../types/teamDelivery'
 import TeamGroupAssignment from '../components/team/TeamGroupAssignment.vue'
 import TeamOverlay from '../components/team/TeamOverlay.vue'
-import { teamTimeline } from '../utils/teamTimeline'
+import { teamTimeline, teamActivityLabels } from '../utils/teamTimeline'
 import { teamMentionTarget, type TeamMention } from '../utils/teamMentions'
 import TeamAgentTargetPicker from '../components/team/TeamAgentTargetPicker.vue'
 import TeamContextPanel from '../components/team/TeamContextPanel.vue'
@@ -207,7 +224,10 @@ const {
   autorunEnabled, readOnlyReason, canSend, sendMessage, createRun, controlRun, supplementRunInput,
   suggestRunPause, withdrawAgent,
 } = useTeamSession(teamID, sessionID)
-const interactions=useTeamInteractions(sessionID,computed(()=>session.value!==null))
+const interactions = useTeamInteractions(sessionID, computed(() =>
+  teamAccess.capabilities.value?.private_interactions_v2 === true &&
+  session.value?.id === sessionID.value && session.value.team_id === teamID.value &&
+  session.value.participants.some(participant => participant.user_id === user.value?.id && participant.state === 'active')))
 const deliveryTaskID=ref('')
 const deliveryCards=useSessionDeliveries(sessionID,teamID)
 function assignedDelivery(id:string){deliveryTaskID.value=id;void deliveryCards.refresh()}
@@ -249,10 +269,18 @@ const mentions = computed<TeamMention[]>({
   },
   set: value => { recipientDraft.value = value.length ? JSON.stringify(value) : '' },
 })
+const remainingRounds = computed(() => (session.value?.round_budget ?? Infinity) - (session.value?.rounds_used ?? 0))
+const budgetExhausted = computed(() => remainingRounds.value <= 0)
+const budgetWarning = computed(() => {
+  const total = session.value?.round_budget
+  if (!total || remainingRounds.value > Math.ceil(total / 5)) return ''
+  return budgetExhausted.value ? t('team.round_spent') : t('team.round_left', {left:remainingRounds.value,total})
+})
 const target = computed(() => teamMentionTarget(mentions.value))
 const messagesElement = ref<HTMLElement | null>(null)
 const targetUnavailableReason = computed(() => {
   if (target.value.mode === 'discussion') return ''
+  if (budgetExhausted.value) return t('team.round_spent')
   const callable = session.value?.agent_bindings.filter(binding => binding.state === 'active' && binding.availability === 'online') ?? []
   if (!callable.length) return t('workspace.no_callable_agents')
   if (target.value.mode === 'readonly_offer' && target.value.offerIDs.some(id => !callable.some(b => b.offer_id === id && b.read_only_question))) return t('workspace.readonly_unavailable')
@@ -260,14 +288,76 @@ const targetUnavailableReason = computed(() => {
   return ''
 })
 const currentUserID = computed(() => user.value?.id ?? 0), isCreator = computed(() => session.value?.creator_user_id === currentUserID.value && session.value?.current_user_role !== 'viewer' && teamAccess.capabilities.value?.writes_enabled === true)
+const implicitAgentOwnerID = computed(() => {
+  const group = session.value
+  if (!group || group.creator_user_id !== user.value?.id) return null
+  const active = group.agent_bindings.filter(binding => binding.state === 'active')
+  return active.length && active.every(binding => binding.owner_user_id === group.creator_user_id)
+    ? group.creator_user_id : null
+})
 // Keep immutable source events for references and cursors; only coalesce display.
-const timeline = computed(() => teamTimeline(events.value, calls?.value))
+const approvalCards = computed<ApprovalCard[]>(() => [
+  ...interactions.items.value.map(owner => ({owner})),
+  ...interactions.sharedApprovals.value.map(shared => ({shared})),
+])
+const pendingWaits = computed(() => new Set(approvalCards.value.flatMap(card => {
+  const id = (card.owner ?? card.shared!).event_id
+  return id && !settled(card) && !unified(card) ? [id] : []
+})))
+const timeline = computed(() => teamTimeline(events.value, calls?.value, pendingWaits.value))
 const displayEvents = computed(() => timeline.value.rows)
 const callsByEvent = computed(() => {
   const byEvent = new Map<string, TeamCallSummary[]>()
   for (const call of calls?.value ?? []) byEvent.set(call.event_id, [...(byEvent.get(call.event_id) ?? []), call])
   return byEvent
 })
+function unified(card: ApprovalCard) {
+  const item=card.owner ?? card.shared!
+  return interactions.grouped.value && item.provider==='claude-code' && item.call_id && (!card.owner || card.owner.kind==='approval')
+}
+const placement = computed(() => {
+  const raw = new Map(events.value.map(event => [event.id, event]))
+  const anchorByCall = new Map<string, string>()
+  for (const call of calls?.value ?? []) {
+    const source = timeline.value.anchorById.get(call.event_id)
+    if (source) anchorByCall.set(call.id, source)
+  }
+  for (const event of displayEvents.value) {
+    if (event.kind === 'status' && event.content === 'waiting_owner' && event.call_id) {
+      anchorByCall.set(event.call_id, event.id)
+    }
+  }
+  const groups = new Map<string | null, ApprovalCard[]>()
+  const bundles = new Map<string,{call:string;cards:ApprovalCard[];anchor:string|null}>()
+  const ordered = approvalCards.value.map(card => {
+    const item = card.owner ?? card.shared!
+    const event = item.event_id && raw.get(item.event_id)
+    const time = Date.parse((event && event.created_at) || item.created_at || '')
+    return {card, item, time: Number.isFinite(time) ? time : 0, seq: (event && event.event_seq) || 0}
+  }).sort((a,b) => a.time - b.time || a.seq - b.seq)
+  for (const {card, item} of ordered) {
+    const anchor = (item.event_id ? timeline.value.anchorById.get(item.event_id) : item.call_id && anchorByCall.get(item.call_id)) || null
+    if (unified(card) && item.call_id) {
+      const bundle=bundles.get(item.call_id) ?? {call:item.call_id,cards:[] as ApprovalCard[],anchor:anchorByCall.get(item.call_id) ?? anchor}
+      bundle.cards.push(card)
+      bundles.set(item.call_id,bundle)
+      continue
+    }
+    const group = groups.get(anchor)
+    if (group) group.push(card)
+    else groups.set(anchor, [card])
+  }
+  for (const p of interactions.policies.value) {
+    if (!bundles.has(p.call_id)) bundles.set(p.call_id,{call:p.call_id,cards:[],anchor:anchorByCall.get(p.call_id) ?? null})
+  }
+  const byAnchor = new Map<string|null,Array<{call:string;cards:ApprovalCard[]}>>()
+  for (const bundle of bundles.values()) {
+    const list=byAnchor.get(bundle.anchor) ?? []
+    list.push(bundle); byAnchor.set(bundle.anchor,list)
+  }
+  return {groups,byAnchor}
+})
+const approvalsByEvent=computed(()=>placement.value.groups)
 function callLabel(call: TeamCallSummary): string {
   if (call.state === 'failed' && call.outcome === 'start_fail') return t('workspace.call_start_failed')
   if (call.state === 'failed' && call.outcome === 'codex_project_skills_invalid') return t('workspace.call_skills_invalid')
@@ -275,9 +365,8 @@ function callLabel(call: TeamCallSummary): string {
   if (call.outcome === 'waiting_owner' && ['accepted', 'dispatched'].includes(call.state)) return t('workspace.waiting_agent_owner')
   return ({ pending: t('workspace.call_pending'), dispatched: t('workspace.call_dispatched'), accepted: t('session.tool_group_running'), completed: t('team.task_state.completed'), failed: t('session.execution_failed'), blocked: t('workspace.call_blocked'), uncertain: t('attention.state_unknown') })[call.state]
 }
-function ownerNativeLink(offerID: string) {
-  const binding = session.value?.agent_bindings.find(item => item.offer_id === offerID && item.owner_user_id === currentUserID.value)
-  return binding?.native_session_id ? { path: `/session/${binding.native_session_id}`, query: { team: teamID.value, return_team_session: sessionID.value } } : null
+function nativeSessionRoute(nativeID: string) {
+  return { path: `/session/${encodeURIComponent(nativeID)}`, query: { team: teamID.value, return_team_session: sessionID.value } }
 }
 const returnNotice = computed(() => route.query.from_native === '1')
 const listLink = computed(() => ({ name: 'team-sessions', params: { teamId: browseScope.value.type === 'team' ? browseScope.value.teamId || teamID.value : teamID.value }, query: browseScope.value.type === 'personal' ? { scope:'personal' } : {} }))
@@ -285,23 +374,30 @@ let listGeneration = 0
 let restoredSessionID = ''
 
 function stateLabel(state: string): string { return ({ active: t('workspace.chat_label'), paused: t('team.session_state.paused'), ended: t('team.session_state.ended'), archived: t('team.task_filter.archived') } as Record<string,string>)[state] ?? state }
-function statusLabel(status: string): string { return ({ waiting_owner: t('workspace.waiting_agent_owner'), completed: t('team.task_state.completed'), failed: t('session.execution_failed'), interrupted: t('workspace.interrupted'), abandoned: t('workspace.abandoned') } as Record<string, string>)[status] ?? status }
+function statusLabel(status: string): string {
+  const activity = teamActivityLabels.get(status)
+  if (activity) return t(activity)
+  return ({ waiting_owner: t('workspace.waiting_agent_owner'), completed: t('team.task_state.completed'), failed: t('session.execution_failed'), interrupted: t('workspace.interrupted'), abandoned: t('workspace.abandoned') } as Record<string, string>)[status] ?? status }
 function kindLabel(kind: string): string { return ({ status: t('workspace.agent_status'), context: t('workspace.context_updated'), run: t('workspace.collaboration_run'), system: t('workspace.system_event') } as Record<string,string>)[kind] ?? kind }
 const timestampFormat = new Intl.DateTimeFormat(undefined, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 function formatTime(value: string): string { return Number.isFinite(Date.parse(value)) ? timestampFormat.format(new Date(value)) : '—' }
 function authorLabel(event: TeamEvent): string {
   if (event.author_user_id) return members.value.find(member => member.user_id === event.author_user_id)?.display_label ?? t('workspace.member_id', {id:event.author_user_id})
-  if (event.author_offer_id) return teamProviderLabel(agentProvider(event.author_offer_id))
+  if (event.author_offer_id) return agentLabel(event.author_offer_id)
   return t('hosts.os')
 }
 function referenceLabel(id: string): string {
-  const original = events.value.find(event => event.id === id)
-  if (!original) return t('workspace.reference_unavailable')
-  const content = original.kind === 'agent_message' && original.call_id
-    ? events.value.filter(event => event.kind === 'agent_message' && event.call_id === original.call_id && event.author_offer_id === original.author_offer_id && event.team_session_id === original.team_session_id)
-      .sort((a, b) => a.event_seq - b.event_seq).map(event => event.content).join('')
-    : original.content
-  return `${authorLabel(original)} · ${content.slice(0,160)}`
+  const anchor = timeline.value.anchorById.get(id)
+  const original = displayEvents.value.find(event => event.id === anchor)
+  return original ? `${authorLabel(original)} · ${original.content.slice(0,160)}` : t('workspace.reference_unavailable')
+}
+function agentLabel(offerID: string): string {
+  const offer = offers.value.find(item => item.id === offerID)
+  const agent = offer ?? session.value?.agent_bindings.find(item => item.offer_id === offerID)
+  if (!agent) return 'Agent'
+  const owner = members.value.find(member => member.user_id === agent.owner_user_id)
+  const ownerLabel = agent.owner_user_id === implicitAgentOwnerID.value ? null : owner?.display_label || t('workspace.member_id', { id: agent.owner_user_id })
+  return [teamProviderLabel(agent.provider), ownerLabel, offer?.host_display_name].filter(Boolean).join(' · ')
 }
 function agentProvider(offerID: string | null): string { return offers.value.find(offer => offer.id === offerID)?.provider ?? 'agent' }
 function targetLabel(event: TeamEvent): string {
@@ -332,8 +428,7 @@ function draftPeerReview(event: TeamEvent) {
   const selected: TeamMention[] = []
   let text = ''
   for (const id of event.target_offer_ids) {
-    const b = session.value.agent_bindings.find(binding => binding.offer_id === id)
-    const token = '@' + t('workspace.mention_readonly') + ' · ' + (b ? [teamProviderLabel(b.provider), members.value.find(m => m.user_id === b.owner_user_id)?.display_label, b.daemon_id].filter(Boolean).join(' · ') : id)
+    const token = '@' + t('workspace.mention_readonly') + ' · ' + agentLabel(id)
     selected.push({id, kind: 'question', token, start: text.length})
     text += token + ' '
   }
@@ -344,7 +439,7 @@ function draftPeerReview(event: TeamEvent) {
 }
 async function send(): Promise<void> {
   if (targetUnavailableReason.value) return
-  const sent = await sendMessage({ targetMode: target.value.mode, targetOfferIDs: target.value.offerIDs, referenceEventID: referenceEvent.value?.id ?? null })
+  const sent = await sendMessage({ targetMode: !mentions.value.length && session.value?.auto_reply !== undefined ? 'session_default' : target.value.mode, targetOfferIDs: target.value.offerIDs, referenceEventID: referenceEvent.value?.id ?? null })
   if (sent) { mentions.value = []; referenceEvent.value = null; await nextTick(); scrollToBottom() }
 }
 function scrollToEvent(eventID: string): void {
@@ -424,9 +519,9 @@ watch([() => events.value.at(-1)?.id, () => displayEvents.value.length], async (
   }
 })
 function restoreReadingPosition(): void {
-  if (restoredSessionID === sessionID.value || !messagesElement.value || loading.value) return
+  if (restoredSessionID === sessionID.value || !messagesElement.value || !session.value || loading.value) return
   restoredSessionID = sessionID.value
-  const position = getScopedReadingPosition(scope.value, sessionID.value)
+  const position = returnNotice.value || route.meta?.fromPersonalSession ? null : getScopedReadingPosition(scope.value, sessionID.value)
   nextTick(() => { if (messagesElement.value) messagesElement.value.scrollTop = position ?? messagesElement.value.scrollHeight })
 }
 watch([teamID, daemonID, provider], () => { void loadList() })
@@ -499,5 +594,10 @@ onBeforeUnmount(()=>{historyGeneration++;saveReadingPosition()})
 }
 @media(max-width:768px) {
   .composer-footnote { padding-bottom:max(12px,env(safe-area-inset-bottom)); }
+}
+.active-activity::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-inline-end: 6px; border-radius: 50%; background: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .active-activity::before { animation: team-activity-pulse 1.3s ease-in-out infinite alternate; }
+  @keyframes team-activity-pulse { to { opacity: .35; } }
 }
 </style>

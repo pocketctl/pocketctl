@@ -30,78 +30,53 @@ func stripModelSuffix(s string) string {
 	return s
 }
 
-// resolveCleanModel reads ~/.claude/settings.json, resolves the active model
-// alias (opus/sonnet/haiku) to its concrete model name via the
-// ANTHROPIC_DEFAULT_*_MODEL env mapping, and strips any invalid [...] suffix.
-// Returns "" if settings.json is missing or unparseable (claude falls back to
-// its own defaults).
-func resolveCleanModel() string {
-	home, err := config.HomeDir()
-	if err != nil {
-		return ""
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
-	if err != nil {
-		return ""
-	}
-	var cfg struct {
-		Model string            `json:"model"`
-		Env   map[string]string `json:"env"`
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return ""
-	}
-
-	switch strings.ToLower(strings.TrimSpace(cfg.Model)) {
-	case "opus":
-		return stripModelSuffix(cfg.Env["ANTHROPIC_DEFAULT_OPUS_MODEL"])
-	case "sonnet":
-		return stripModelSuffix(cfg.Env["ANTHROPIC_DEFAULT_SONNET_MODEL"])
-	case "haiku":
-		return stripModelSuffix(cfg.Env["ANTHROPIC_DEFAULT_HAIKU_MODEL"])
-	default:
-		if cfg.Model == "" {
-			return ""
-		}
-		return stripModelSuffix(cfg.Model)
-	}
+type claudeModelSettings struct {
+	Model string            `json:"model"`
+	Env   map[string]string `json:"env"`
 }
 
-// ListAvailableModels reads ~/.claude/settings.json and returns the opus/sonnet/haiku
-// alias→concrete-model mapping so the web client can populate its model picker with
-// the host's actual available models (not hardcoded aliases). Returns nil if
-// settings.json is missing/unparseable.
-func ListAvailableModels() []protocol.ModelOption {
+var claudeModelSlots = [...]string{"opus", "sonnet", "haiku"}
+
+func readClaudeModelSettings() claudeModelSettings {
 	home, err := config.HomeDir()
 	if err != nil {
-		return nil
+		return claudeModelSettings{}
 	}
 	data, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
-	if err != nil {
-		return nil
+	var settings claudeModelSettings
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		return claudeModelSettings{}
 	}
-	var cfg struct {
-		Env map[string]string `json:"env"`
+	return settings
+}
+
+func (s claudeModelSettings) modelID(model string) string {
+	switch alias := strings.ToLower(strings.TrimSpace(model)); alias {
+	case "opus", "sonnet", "haiku":
+		model = s.Env["ANTHROPIC_DEFAULT_"+strings.ToUpper(alias)+"_MODEL"]
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil
-	}
-	type slot struct{ alias, nameKey, modelKey string }
-	slots := []slot{
-		{"opus", "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME", "ANTHROPIC_DEFAULT_OPUS_MODEL"},
-		{"sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME", "ANTHROPIC_DEFAULT_SONNET_MODEL"},
-		{"haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME", "ANTHROPIC_DEFAULT_HAIKU_MODEL"},
-	}
+	return stripModelSuffix(strings.TrimSpace(model))
+}
+
+// resolveCleanModel returns the explicit host model used by personal Claude sessions.
+func resolveCleanModel() string {
+	settings := readClaudeModelSettings()
+	return settings.modelID(settings.Model)
+}
+
+// ListAvailableModels returns the display labels for the host's Claude model picker.
+func ListAvailableModels() []protocol.ModelOption {
+	settings := readClaudeModelSettings()
 	var out []protocol.ModelOption
-	for _, s := range slots {
-		name := strings.TrimSpace(cfg.Env[s.nameKey])
+	for _, alias := range claudeModelSlots {
+		key := "ANTHROPIC_DEFAULT_" + strings.ToUpper(alias) + "_MODEL_NAME"
+		name := strings.TrimSpace(settings.Env[key])
 		if name == "" {
-			name = stripModelSuffix(cfg.Env[s.modelKey]) // fall back to raw key, strip any [...] suffix
+			name = settings.modelID(alias)
 		}
-		if name == "" {
-			continue
+		if name != "" {
+			out = append(out, protocol.ModelOption{Alias: alias, Name: name})
 		}
-		out = append(out, protocol.ModelOption{Alias: s.alias, Name: name})
 	}
 	return out
 }

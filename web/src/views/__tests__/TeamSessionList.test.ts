@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 enableAutoUnmount(afterEach)
 afterEach(() => vi.useRealTimers())
 
-const api = vi.hoisted(() => ({ updateTeamSession:vi.fn(),getTeamSession:vi.fn(),getTeamContext:vi.fn(async()=>null),createTeamContext:vi.fn(async()=>({})),listTeamTasks:vi.fn(async()=>[]),listTeamMembers:vi.fn(async()=>[]),listTeamAgentCandidates: vi.fn(), listTeams: vi.fn(), listTeamAgentOffers: vi.fn(), listTeamSessions: vi.fn(), createTeamSession: vi.fn() }))
+const api = vi.hoisted(() => ({ getTeamSessionDefaults: vi.fn(), updateTeamSession:vi.fn(),getTeamSession:vi.fn(),getTeamContext:vi.fn(async()=>null),createTeamContext:vi.fn(async()=>({})),listTeamTasks:vi.fn(async()=>[]),listTeamMembers:vi.fn(async()=>[]),listTeamAgentCandidates: vi.fn(), listTeams: vi.fn(), listTeamAgentOffers: vi.fn(), listTeamSessions: vi.fn(), createTeamSession: vi.fn() }))
 vi.mock('../../services/teamClient', () => api)
 
 vi.mock('../../composables/useAuth', async()=>{const {ref}=await import('vue');return {useAuth:()=>({user:ref({id:7}),accessToken:ref('token')})}})
@@ -41,6 +41,7 @@ beforeEach(() => {
   api.listTeams.mockResolvedValue([{ id: 'ctm_1', name: 'Alpha' }, { id: 'ctm_2', name: 'Beta' }])
   api.listTeamAgentCandidates.mockResolvedValue([{daemon_id:'d1',hostname:'Host One',online:true},{daemon_id:'d2',hostname:'Host Two',online:true}])
   api.listTeamAgentOffers.mockResolvedValue([{ id: 'offer-1', state:'active', daemon_id: 'd1', provider: 'codex', managed_callable: true, online:true, availability: 'online' }, {id:'offer-2',state:'active',daemon_id:'d2',provider:'claude-code',managed_callable:false,online:true,availability:'unmanaged'}])
+  api.getTeamSessionDefaults.mockResolvedValue({ auto_reply: false, round_budget: 3 })
   api.listTeamSessions.mockResolvedValue([session])
   api.createTeamSession.mockResolvedValue(session)
   api.getTeamSession.mockResolvedValue(session)
@@ -146,7 +147,7 @@ describe('team session list', () => {
     await wrapper.get('.offer-choice input:not(:disabled)').setValue(true)
     await wrapper.get('[data-testid="team-session-create"]').trigger('submit')
     await flushPromises()
-    expect(api.createTeamSession).toHaveBeenCalledWith('ctm_1', { title: 'Joint review', offerIDs: ['offer-1'], taskID: undefined,participantUserIDs:[7],agentConfigs:{},requestID:expect.any(String) })
+    expect(api.createTeamSession).toHaveBeenCalledWith('ctm_1', { title: 'Joint review', offerIDs: ['offer-1'], taskID: undefined,participantUserIDs:[7],agentConfigs:{},requestID:expect.any(String),settings:{auto_reply:false,round_budget:3,remember_reply:true} })
     expect(router.currentRoute.value.name).toBe('team-session')
   })
   test('retries unfinished Context setup without creating a duplicate session', async () => {

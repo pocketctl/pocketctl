@@ -1,0 +1,112 @@
+.participants-roster {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  padding: 8px 4px 4px;
+  font-size: 13px;
+}
+.participants-roster section { margin: 0 }
+.participants-roster .roster-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.participants-roster .roster-heading h3,
+.participants-roster legend {
+  margin: 0;
+  color: var(--fg);
+  font: 600 14px/1.5 var(--font-body);
+}
+.participants-roster legend { margin-bottom: 8px }
+.participants-roster .roster-heading h3 span {
+  margin-inline-start: 4px;
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+.participants-roster .roster-list {
+  padding-inline: 12px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md, 8px);
+}
+.participants-roster .person-row,
+.participants-roster .agent-row,
+.participants-roster .member-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 46px;
+  padding-block: 7px;
+  box-sizing: border-box;
+}
+.participants-roster .roster-list > * + *,
+.participants-roster .member-option + .member-option { border-top: 1px solid var(--border-light) }
+.participants-roster .avatar {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: 50%;
+  color: var(--accent);
+  background: var(--accent-muted);
+  font-weight: 600;
+}
+.participants-roster strong { color: var(--fg); font-size: 13px; font-weight: 600; overflow-wrap: anywhere }
+.participants-roster small,
+.participants-roster .agent-status { color: var(--fg-secondary); font-size: 12px }
+.participants-roster .person-row > button { margin-inline-start: auto }
+.participants-roster .agent-row { flex-wrap: wrap; justify-content: space-between }
+.participants-roster .agent-identity { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere }
+.participants-roster .agent-identity small { display: block; line-height: 1.5 }
+.participants-roster .agent-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: 8px;
+}
+.participants-roster .availability-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-tertiary) }
+.participants-roster .availability-dot.online { background: var(--success) }
+.participants-roster .availability-dot.occupied { background: var(--warning) }
+.participants-roster .roster-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px }
+.participants-roster .roster-actions:empty { display: none }
+.participants-roster .roster-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 3px 9px;
+  box-sizing: border-box;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm, 6px);
+  color: var(--accent);
+  background: var(--surface);
+  font: 500 12px/1.4 var(--font-body);
+  text-decoration: none;
+  cursor: pointer;
+}
+.participants-roster .roster-button.quiet { border-color: transparent; color: var(--fg-secondary) }
+.participants-roster .roster-button:hover:enabled,
+.participants-roster a.roster-button:hover { background: var(--surface-hover) }
+.participants-roster .roster-button:disabled,
+.participants-roster .member-option.joined { opacity: .5; cursor: default }
+.participants-roster .roster-note { margin: 7px 0 0; font-size: 12px; line-height: 1.5; color: var(--fg-secondary) }
+.participants-roster .panel-error { color: var(--error) }
+.participants-roster .member-option { margin: 0; cursor: pointer }
+.participants-roster .member-option input { width: 16px; height: 16px; accent-color: var(--accent) }
+.participants-roster .member-option span:last-child { display: grid }
+.participants-roster .member-option:has(input:checked) { background: var(--accent-muted) }
+.participants-roster .settings-group + .settings-group { margin-top: -1px; border-radius: 0 0 8px 8px }
+.participants-roster .settings-group:first-of-type { border-radius: 8px 8px 0 0 }
+.participants-roster label.settings-row { display: flex; margin: 0 }
+.participants-roster .budget-control input[type=number] { width: 6.5em }
+@media (max-width: 767px) {
+  .participants-roster { padding-inline: 2px }
+  .participants-roster .agent-row:has(.roster-actions:not(:empty)) { align-items: start; flex-direction: column; gap: 4px }
+  .participants-roster .agent-row:has(.roster-actions:not(:empty)) .agent-identity { flex: none; max-width: 100% }
+  .participants-roster .roster-button { min-height: 44px }
+}

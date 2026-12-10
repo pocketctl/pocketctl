@@ -29,7 +29,7 @@ import {getTeamAgentCapabilities,saveTeamAgentConfig,saveTeamConfigPolicy} from 
 import type {TeamAgentOffer,TeamSessionAgentBinding,TeamSession,TeamRuntimeConfig,TeamAgentConfigCapabilities,SessionAgentConfig} from '../../types/team'
 export interface TeamConfigDraft{mode:'default'|'custom';override:Partial<TeamRuntimeConfig>;capability_revision:string}
 const props=defineProps<{teamID:string;offer:TeamAgentOffer|TeamSessionAgentBinding;session?:TeamSession;currentUserID:number;initial?:TeamConfigDraft}>()
-const emit=defineEmits<{close:[];saved:[config:TeamConfigDraft]}>()
+const emit=defineEmits<{close:[];saved:[config:TeamConfigDraft, runtime:TeamRuntimeConfig]}>()
 const capability=ref<TeamAgentConfigCapabilities|null>(null),bindingConfig=ref<SessionAgentConfig|null>('config' in props.offer?props.offer.config??null:null)
 const mode=ref<'default'|'custom'>(props.initial?.mode??bindingConfig.value?.mode??'default')
 const delegateModel=ref(false),delegateEffort=ref(false),policyNotice=ref('')
@@ -51,7 +51,7 @@ async function save(){if(!capability.value||!snapshot.value||busy.value)return;b
  if(mode.value==='custom')for(const key of ['model','reasoning_effort','permission_profile'] as const){if(runtime.value[key]!==snapshot.value[key])Object.assign(override,{[key]:runtime.value[key]})}
  const draft:TeamConfigDraft={mode:mode.value,override,capability_revision:capability.value.revision}
  if(props.session){const signature=JSON.stringify(draft);if(saveSignature!==signature){saveSignature=signature;saveKey=crypto.randomUUID()};bindingConfig.value=await saveTeamAgentConfig(props.session.id,offerID.value,{...draft,request_id:saveKey,expected_config_revision:bindingConfig.value?.config_revision??1})}
- emit('saved',draft);emit('close')
+ emit('saved',draft,{...runtime.value});emit('close')
  }catch(e){error.value=e instanceof Error?e.message:'配置保存失败'}finally{busy.value=false}}
 onMounted(load)
 </script>

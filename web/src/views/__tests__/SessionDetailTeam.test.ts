@@ -2,8 +2,13 @@ import { useLocale } from '../../composables/useLocale'
 import { DOMWrapper, enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { computed, ref } from 'vue'
+import { useWebSocket } from '../../composables/useWebSocket'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import View from '../TeamSessionDetail.vue'
+import { useAuth } from '../../composables/useAuth'
+import { TeamApiError } from '../../services/teamClient'
+
+import { setScopedReadingPosition } from '../../composables/useScopedSessionState'
 
 // Compile the view during module collection, outside the first test's timeout.
 // Always unmount, including when an assertion fails or a test times out.
@@ -11,7 +16,9 @@ enableAutoUnmount(afterEach)
 
 const sendMessage = vi.hoisted(() => vi.fn())
 const extraEvents: any[] = []
+const sessionLoading = ref(false)
 const calls = ref<any[]>([])
+const teamCapabilities = ref({ writes_enabled: true, private_interactions_v2: true })
 const teamSession = {
   id: 'css_1', team_id: 'ctm_1', creator_user_id: 7, task_id: null, title: 'Review', state: 'active', revision: 2,
   latest_event_seq: 2, current_context_version: 1, created_at: '', updated_at: '',
@@ -26,46 +33,54 @@ const events = [
   { id: 'e2', team_session_id: 'css_1', event_seq: 2, kind: 'agent_message', author_user_id: null, author_offer_id: 'offer-1', target_mode: null, target_offer_ids: [], reference: null, context_version: 1, call_id: 'call-1', content: 'Reviewed', created_at: '2026-09-25T00:01:00Z' },
 ] as const
 
-vi.mock('../../composables/useAuth', () => ({ useAuth: () => ({ user: ref({ id: 7 }), accessToken: ref('token') }) }))
+vi.mock('../../composables/useAuth', async () => {
+  const { ref } = await import('vue')
+  const auth = { user: ref({ id: 7 }), accessToken: ref('token') }
+  return { useAuth: () => auth }
+})
 vi.mock('../../composables/useTeamSession', () => ({ useTeamSession: () => {
   const session = ref<any>({ ...teamSession, agent_bindings: teamSession.agent_bindings.map(item => ({ ...item })) })
   return {
     pendingMessages:ref([]),retryMessage:vi.fn(),reconcileMessage:vi.fn(),markRead:vi.fn(async()=>{}),
-    session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), loading: ref(false), sending: ref(false), error: ref(''),
+    session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), loading: sessionLoading, sending: ref(false), error: ref(''),
     readOnlyReason: computed(() => ''), canSend: computed(() => true), sendMessage,
   }
 } }))
-vi.mock('../../composables/useTeamAccess', async()=>{const {ref}=await import('vue');return {useTeamAccess:()=>({capabilities:ref({writes_enabled:true})})}})
-const api = vi.hoisted(() => ({ listTeamInteractions:vi.fn(async()=>({items:[]})),actTeamInteraction:vi.fn(), getTeamContext:vi.fn(), listTeamAgentCandidates: vi.fn(async()=>[]), listTeams: vi.fn(), listTeamMembers: vi.fn(), listTeamAgentOffers: vi.fn(), listTeamSessions: vi.fn(), updateTeamSession: vi.fn() }))
+vi.mock('../../composables/useTeamAccess', () => ({useTeamAccess: () => ({capabilities: teamCapabilities})}))
+const api = vi.hoisted(() => ({ listTeamInteractions:vi.fn<() => Promise<{ items: any[]; shared_approvals?: any[] }>>(),actTeamInteraction:vi.fn(), getTeamContext:vi.fn(), listTeamAgentCandidates: vi.fn(async()=>[]), listTeams: vi.fn(), listTeamMembers: vi.fn(), listTeamAgentOffers: vi.fn(), listTeamSessions: vi.fn(), updateTeamSession: vi.fn() }))
 vi.mock('../../services/teamClient', async original => ({ ...await original<typeof import('../../services/teamClient')>(), ...api }))
 vi.mock('../../services/teamDeliveryClient', async original => ({
   ...await original<typeof import('../../services/teamDeliveryClient')>(),
   getSessionDeliveryCards: vi.fn(async () => ({team_id:'ctm_1',team_session_id:'css_1',items:[],next_cursor:null})),
 }))
 
-async function render(attachTo?: HTMLElement) {
+async function render(attachTo?: HTMLElement, query = '') {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/team/:teamId/session/:id', name: 'team-session', component: View },
     { path: '/team/:teamId/sessions', name: 'team-sessions', component: { template: '<div />' } },
     { path: '/sessions', component: { template: '<div />' } },
     { path: '/session/:id', component: { template: '<div />' } },
   ] })
-  await router.push('/team/ctm_1/session/css_1'); await router.isReady()
-  const wrapper = mount(View, { attachTo, global: { plugins: [router] } })
+  await router.push('/team/ctm_1/session/css_1' + query); await router.isReady()
+  const wrapper = mount({ template: '<RouterView />' }, { attachTo, global: { plugins: [router] } })
   await flushPromises()
   return { wrapper, router }
 }
 
 beforeEach(() => {
   useLocale().setLocale('zh')
-  extraEvents.length = 0; calls.value = []
+  extraEvents.length = 0; calls.value = []; sessionLoading.value = false
+  useAuth().accessToken.value = 'token'
+  useWebSocket().connected.value = false
+  teamCapabilities.value.private_interactions_v2 = true
+  api.listTeamInteractions.mockResolvedValue({ items: [] })
   vi.clearAllMocks(); sendMessage.mockResolvedValue(true)
   api.listTeams.mockResolvedValue([{ id: 'ctm_1', name: 'Alpha' }])
   api.listTeamMembers.mockResolvedValue([{ id: 'm1', team_id: 'ctm_1', user_id: 7, display_label: 'Me', state: 'active', revision: 1, joined_at: '', ended_at: null }])
-  api.listTeamAgentOffers.mockResolvedValue(teamSession.agent_bindings.map(binding => ({ id: binding.offer_id, provider: binding.provider, daemon_id: binding.daemon_id, managed_callable: true })))
+  api.listTeamAgentOffers.mockResolvedValue(teamSession.agent_bindings.map(binding => ({ id: binding.offer_id, provider: binding.provider, owner_user_id: binding.owner_user_id, host_display_name: binding.offer_id === 'offer-1' ? 'Build Mac' : 'mini.local', managed_callable: true })))
   api.listTeamSessions.mockResolvedValue([teamSession])
 })
-afterEach(() => { document.body.innerHTML = '' })
+afterEach(() => { document.body.innerHTML = ''; vi.useRealTimers() })
 
 describe('team session detail', () => {
   test('toggles fullscreen on the existing timeline and lets the mention list handle Escape first', async () => {
@@ -100,7 +115,7 @@ describe('team session detail', () => {
     )
     const { wrapper } = await render()
     for (const id of ['reply-stream', 'reply-later-chunk']) {
-      expect(wrapper.find(`#team-event-${id} .reference`).text()).toBe('Codex · Reviewed completely')
+      expect(wrapper.find(`#team-event-${id} .reference`).text()).toBe('Codex · Me · Build Mac · Reviewed completely')
     }
     wrapper.unmount()
   })
@@ -123,6 +138,272 @@ describe('team session detail', () => {
     }
     expect(wrapper.get('.people-strip').text()).not.toContain('Context v')
   })
+  test('groups Claude approvals by call and shows automatic history only for a confirmed allowance', async () => {
+    const waiting = { ...events[1], kind:'status', content:'waiting_owner', author_offer_id:'offer-2' }
+    extraEvents.push({...waiting,id:'w1',event_seq:3},{...waiting,id:'w2',event_seq:4},{...waiting,id:'w3',call_id:'other',event_seq:5})
+    const result = {approval_groups_v1:true,items:[],shared_approvals:[
+      {event_id:'w2',call_id:'call-1',provider:'claude-code',state:'submitting'},
+      {event_id:'w1',call_id:'call-1',provider:'claude-code',state:'allowed',automatic:true},
+      {event_id:'w3',call_id:'other',provider:'claude-code',state:'pending'}
+    ]}
+    api.listTeamInteractions.mockResolvedValue(result)
+    const {wrapper} = await render()
+    const cards = wrapper.findAll('.call-card')
+    expect(cards).toHaveLength(2)
+    const history = wrapper.get('.call-card .approval-history')
+    expect(history.get('summary').text()).toContain('已审批 · 1')
+    expect(history.element.hasAttribute('open')).toBe(false)
+    expect(history.text()).toContain('自动同意')
+    expect(wrapper.get('#team-event-w1 .call-card').text()).toContain('提交中')
+    expect(wrapper.get('#team-event-w3 .call-card').text()).toContain('待审批 1 项')
+    expect(wrapper.find('.call-card button').exists()).toBe(false)
+  })
+  test('anchors private decisions to the exact call, preserving shared notices, original actions and legacy items', async () => {
+    const approval = {item_id:'private-1', call_id:'call-1', revision:4, state:'open', provider:'codex',
+      kind:'approval', session:{id:'original-native'}, title:'Owner approval', summary:'', context:{command:'check-one'}, allowed_actions:[{id:'once'}, {id:'reject'}]}
+    const second = {...approval, item_id:'second', call_id:'call-2', context:{command:'second-command'}}
+    const legacy = {...approval, item_id:'legacy', call_id:undefined, context:{command:'legacy-command'}, state:'expired'}
+    const wait = {...events[1], kind:'status', content:'waiting_owner'}
+    extraEvents.push({...wait, id:'waiting', event_seq:3}, {...wait, id:'again', event_seq:4},
+      {...wait, id:'another-wait', call_id:'other-call', event_seq:5})
+    calls.value = [{id:'call-2',event_id:'e1',offer_id:'offer-2',state:'accepted',outcome:'waiting_owner'}]
+    api.listTeamInteractions.mockResolvedValue({ items:[approval,second,legacy] })
+    useWebSocket().connected.value = true
+    const { wrapper } = await render()
+    expect(wrapper.findAll('.private-approval')).toHaveLength(3)
+    const card = wrapper.get('#team-event-waiting .private-approval')
+    expect(card.text()).toContain('check-one')
+    expect(card.get('a').attributes('href')).toBe('/session/original-native?team=ctm_1&return_team_session=css_1')
+    expect(wrapper.get('#team-event-e1 .private-approval').text()).toContain('second-command')
+    expect(wrapper.find('#team-event-another-wait .private-approval').exists()).toBe(false)
+    expect(wrapper.get('.messages > .approval-history summary').text()).toContain('已过期')
+    expect(wrapper.text()).not.toContain('legacy-command')
+    expect(wrapper.find('.messages > .private-approval button').exists()).toBe(false)
+    expect(wrapper.find('#team-event-e1 button[aria-label="消息操作"]').exists()).toBe(true)
+    expect(wrapper.find('#team-event-e2 button[aria-label="消息操作"]').exists()).toBe(true)
+    expect(wrapper.find('.event.status .event-actions').exists()).toBe(false)
+    await wrapper.get('#team-event-waiting .system-event').trigger('contextmenu')
+    expect(document.querySelector('.post-options')).toBeNull()
+    api.actTeamInteraction.mockRejectedValueOnce(new Error('offline'))
+    await card.get('.primary').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('offline')
+    const first = api.actTeamInteraction.mock.calls[0].slice(0,5)
+    expect(first).toEqual(['css_1','private-1',expect.any(String),4,'once'])
+    api.listTeamInteractions.mockResolvedValue({ items:[{...approval,state:'resolved',revision:5},second,legacy] })
+    await card.get('.primary').trigger('click')
+    await flushPromises()
+    expect(api.actTeamInteraction.mock.calls[1].slice(0,5)).toEqual(first)
+    expect(wrapper.get('#team-event-waiting details summary').text()).toContain('已处理')
+    expect(wrapper.find('#team-event-waiting .private-approval button').exists()).toBe(false)
+    api.listTeamInteractions.mockResolvedValue({ items:[] })
+    await wrapper.get('#team-event-e1 .private-approval button:last-child').trigger('click')
+    await flushPromises()
+    expect(api.actTeamInteraction.mock.calls[2].slice(0,5)).toEqual(['css_1','second',expect.any(String),4,'reject'])
+    expect(wrapper.find('.private-approval').exists()).toBe(false)
+    expect(wrapper.get('#team-event-waiting').text()).toContain('等待 Agent 所有者确认')
+    useWebSocket().connected.value = false
+  })
+  const ownerItem = { item_id: 'mine', event_id: 'e1', call_id: 'call-1', revision: 1, provider: 'codex',
+    state: 'open', title: 'Owner approval', context: { command: 'private owner command' }, allowed_actions: [{ id: 'once' }] }
+  const sharedItem = { event_id: 'e2', call_id: 'call-2', provider: 'claude-code', state: 'pending' }
+
+  test('displays one public status per approval and anchors through merged notices without exposing private fields', async () => {
+    const wait = { ...events[1], kind: 'status', content: 'waiting_owner' }
+    extraEvents.push({ ...wait, id: 'wait-a', event_seq: 3 }, { ...wait, id: 'wait-b', event_seq: 4 })
+    api.listTeamInteractions.mockResolvedValue({ items: [], shared_approvals: [
+      { ...sharedItem, call_id: 'call-1', event_id: 'wait-a', state: 'allowed' },
+      { ...sharedItem, call_id: 'call-1', event_id: 'wait-b', state: 'pending',
+        title: 'PRIVATE_TITLE', context: { command: 'PRIVATE_COMMAND' }, session: { id: 'PRIVATE_NATIVE' }, allowed_actions: [{ id: 'once' }] },
+      { ...sharedItem, call_id: 'call-1', event_id: 'not-loaded', state: 'rejected' },
+    ] })
+    const { wrapper } = await render()
+    const cards = [wrapper.get('#team-event-wait-a details .shared-approval'), wrapper.get('#team-event-wait-b .shared-approval')]
+    expect(cards.map(card => card.get('[role="status"]').text())).toEqual(['已允许本次操作', '等待所有者审批'])
+    expect(cards[1].get('strong').text()).toBe('Claude Code 审批')
+    expect(wrapper.get('.messages > details .shared-approval').text()).toContain('已拒绝')
+    expect(wrapper.findAll('.shared-approval button,.shared-approval a,.private-approval')).toHaveLength(0)
+    expect(wrapper.html()).not.toContain('PRIVATE_')
+    useLocale().setLocale('en')
+    await flushPromises()
+    expect(cards[1].text()).toContain('Awaiting owner approval')
+  })
+
+  test('orders mixed approved requests by creation and keeps a newer pending request below their folded reasons', async () => {
+    const wait = { ...events[1], kind:'status', content:'waiting_owner' }
+    extraEvents.push(...['w1','w2','w3'].map((id,i) => ({...wait,id,event_seq:3+i,created_at:`2026-10-16T02:00:0${i}Z`})))
+    api.listTeamInteractions.mockResolvedValue({items:[
+      {...ownerItem,event_id:'w3',item_id:'open'},
+      {...ownerItem,event_id:'w2',item_id:'done',shared_state:'allowed',context:{command:'RAW',input:{description:'检查文档'}}},
+    ],shared_approvals:[{...sharedItem,event_id:'w1',call_id:'call-1',state:'rejected'}]})
+    const {wrapper} = await render()
+    const history = wrapper.get('#team-event-w1 details')
+    expect(history.attributes('open')).toBeUndefined()
+    expect(history.get('summary').text()).toContain('×2')
+    expect(history.findAll('[role="status"]').map(x=>x.text())).toEqual(['已拒绝本次操作','已允许本次操作'])
+    expect(history.text()).toContain('检查文档')
+    expect(history.text()).not.toContain('RAW')
+    expect(wrapper.get('#team-event-w3 .private-approval').text()).toContain('private owner command')
+  })
+
+  test('uses owner receipt details for every terminal state and hides actions', async () => {
+    const states = ['allowed', 'rejected', 'timed_out', 'expired', 'resolved', 'unknown', 'submitting']
+    api.listTeamInteractions.mockResolvedValue({ items: states.map((state, index) =>
+      ({ ...ownerItem, event_id: index === 0 ? 'e2' : 'missing', item_id: String(index), shared_state: state })) })
+    const { wrapper } = await render()
+    const labels = wrapper.findAll('.private-approval [role="status"]').map(el => el.text())
+    expect(labels).toEqual(['已允许本次操作', '已拒绝本次操作', '已超时', '已过期', '已处理', '审批结果待确认', '提交中'])
+    expect(wrapper.findAll('.private-approval button')).toHaveLength(0)
+    expect(wrapper.findAll('.messages > .private-approval')).toHaveLength(2)
+    const history = wrapper.get('.messages > details')
+    expect(history.attributes('open')).toBeUndefined()
+    expect(history.findAll('.private-approval')).toHaveLength(4)
+  })
+
+  test('preserves both cards on a transient read failure and enables decisions only after fresh state arrives', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    useWebSocket().connected.value = true
+    const grants = { items: [ownerItem], shared_approvals: [sharedItem] }
+    api.listTeamInteractions.mockResolvedValue(grants)
+    const { wrapper } = await render()
+    const owner = wrapper.get('.private-approval')
+    const shared = wrapper.get('.shared-approval')
+    api.listTeamInteractions.mockRejectedValueOnce(new TeamApiError(503, { error: { code: 'unavailable' } }))
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+    expect(owner.text()).toContain('private owner command')
+    expect(owner.get('[role="status"]').text()).toBe('审批状态待刷新')
+    expect(shared.get('[role="status"]').text()).toBe('审批状态待刷新')
+    expect(owner.get('button').attributes('disabled')).toBeDefined()
+    await owner.get('button').trigger('click')
+    expect(api.actTeamInteraction).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+    expect(owner.get('button').attributes('disabled')).toBeUndefined()
+    expect(shared.text()).toContain('等待所有者审批')
+  })
+
+  test.each([[401, 'invalid_token'], [403, 'team_access_denied'], [404, 'team_not_found'], [503, 'team_feature_disabled']] as const)(
+    'removes both cards after authoritative %s %s, even if an older action later completes', async (status, code) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      useWebSocket().connected.value = true
+      api.listTeamInteractions.mockResolvedValue({ items: [ownerItem], shared_approvals: [sharedItem] })
+      const { wrapper } = await render()
+      let finish!: () => void
+      api.actTeamInteraction.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+      await wrapper.get('.private-approval button').trigger('click')
+      api.listTeamInteractions.mockRejectedValueOnce(new TeamApiError(status, { error: { code } }))
+      await vi.advanceTimersByTimeAsync(2000)
+      await flushPromises()
+      expect(wrapper.find('.team-approval').exists()).toBe(false)
+      finish()
+      await flushPromises()
+      expect(api.listTeamInteractions).toHaveBeenCalledTimes(2)
+      expect(wrapper.text()).not.toContain('private owner command')
+    })
+
+  test.each(['capability', 'logout', 'scope', 'membership', 'mutation denial'])('invalidates earlier poll after %s', async change => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    useWebSocket().connected.value = true
+    const grants = { items: [ownerItem], shared_approvals: [sharedItem] }
+    api.listTeamInteractions.mockResolvedValue(grants)
+    const { wrapper, router } = await render()
+    let finish!: (value: typeof grants) => void
+    api.listTeamInteractions.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await vi.advanceTimersByTimeAsync(2000)
+    if (change === 'capability') teamCapabilities.value.private_interactions_v2 = false
+    if (change === 'logout') useAuth().accessToken.value = ''
+    if (change === 'scope') await router.push('/team/ctm_1/session/css_other')
+    if (change === 'membership') wrapper.findComponent({ name: 'TeamSessionBrowser' }).vm.$emit('updated', {
+      ...teamSession, participants: [{ ...teamSession.participants[0], state: 'removed' }],
+    })
+    if (change === 'mutation denial') {
+      api.actTeamInteraction.mockRejectedValueOnce(new TeamApiError(403, { error: { code: 'team_access_denied' } }))
+      await wrapper.get('.private-approval button').trigger('click')
+    }
+    await flushPromises()
+    expect(wrapper.find('.team-approval').exists()).toBe(false)
+    finish(grants)
+    await flushPromises()
+    expect(wrapper.find('.team-approval').exists()).toBe(false)
+  })
+
+  test('previews Claude hook and channel approvals without displaying the full tool input', async () => {
+    const requests = [
+      { tool:'Edit', input:{ file_path:'src/hello.ts', old_string:'PRIVATE_EDIT_BODY', new_string:'PRIVATE_NEW_BODY' } },
+      { tool:'Read', input:{ file_path:'docs/report.md', offset:20 } },
+      { tool:'Bash', input:'npm test -- approval' },
+      { tool:'Bash', input:{ command:'git status', env:{ token:'PRIVATE_TOKEN' } } },
+      { description:'Apply patch', files:['lib/one.ts','lib/two.ts'] },
+      { tool:'Tool', input:'x'.repeat(1400) + 'PRIVATE_SUFFIX' },
+      { tool:'Opaque', input:{ nested:{token:'PRIVATE_NESTED'} } },
+      { tool:'mcp__reader__webReader', input:'{"description":"核对来源","input":"PRIVATE_INPUT","output":"PRIVATE_OUTPUT"}' },
+    ]
+    api.listTeamInteractions.mockResolvedValue({items:requests.map((context, index) => ({
+      item_id:'claude-'+index, revision:1, provider:'claude-code', kind:'approval', state:'open',
+      title:'Claude Code approval', summary:'Personal session title', context, allowed_actions:[{id:'once'}],
+    }))})
+    const { wrapper } = await render()
+    const previews = wrapper.findAll('.private-approval pre').map(el=>el.element.textContent)
+    expect(previews.slice(0,5)).toEqual([
+      'Edit\nsrc/hello.ts','Read\ndocs/report.md','Bash\nnpm test -- approval',
+      'Bash\ngit status','Apply patch\nlib/one.ts\nlib/two.ts',
+    ])
+    expect(previews[5]).toHaveLength(1200)
+    expect(previews[5]).toMatch(/…$/)
+    expect(previews[6]).toBe('Opaque')
+    expect(previews[7]).toBe('核对来源')
+    expect(wrapper.text()).not.toContain('PRIVATE_')
+    expect(wrapper.text()).not.toContain('Personal session title')
+  })
+  test('skips private polling when unsupported and keeps the authorized native route', async () => {
+    teamCapabilities.value.private_interactions_v2 = false
+    calls.value = [{id:'call-1',event_id:'e1',offer_id:'offer-1',native_session_id:'older-native',state:'accepted',outcome:'waiting_owner'}]
+    const { wrapper, router } = await render()
+    expect(api.listTeamInteractions).not.toHaveBeenCalled()
+    await wrapper.get('#team-event-e1 .call-status a').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/session/older-native')
+    expect(router.currentRoute.value.query).toEqual({team:'ctm_1',return_team_session:'css_1'})
+  })
+  test.each([['', 240], ['?from_native=1', 3200]] as const)('restores the reading position or opens the newest message after loading %s', async (query, expected) => {
+    sessionLoading.value = true
+    const { wrapper } = await render(undefined, query)
+    const stream = wrapper.get('.messages').element as HTMLElement
+    Object.defineProperty(stream, 'scrollHeight', { value: 3200 })
+    setScopedReadingPosition({ type: 'team', teamId: 'ctm_1' }, 'css_1', 240)
+    sessionLoading.value = false
+    await flushPromises()
+    expect(stream.scrollTop).toBe(expected)
+  })
+  test('merges repeated activities and animates only the latest activity of a call', async () => {
+    for (const [i, content] of ['thinking', 'reading_files', 'thinking'].entries()) {
+      extraEvents.push({ ...events[1], id: 'activity-' + i, event_seq: i + 3, kind: 'status', content })
+    }
+    const { wrapper } = await render()
+    const rows = wrapper.findAll('.status .system-event > span:first-of-type').map(row => row.text())
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toMatch(/Codex.*正在思考/)
+    expect(rows[1]).toMatch(/Codex.*读取文件/)
+    expect(wrapper.get('.active-activity').text()).toContain('×2')
+  })
+  test('shows the conclusion and settles the last grouped tool hint with its latest time', async () => {
+    const tool = {...events[1], kind:'status', content:'using_tool'}
+    extraEvents.push({...tool, id:'tool-1', event_seq:3}, {...tool, id:'tool-2', event_seq:4, created_at:'2026-10-16T02:00:04Z'},
+      {...events[1], id:'trace', event_seq:5, content:'{"tool":"webReader","input":"PRIVATE_INPUT","output":"PRIVATE_OUTPUT"}'},
+      {...events[1], id:'answer', event_seq:6, content:'已核实结论。'},
+      {...tool, id:'done', event_seq:7, content:'completed'},
+      {...events[0], id:'quote', event_seq:8, content:'查看结论', reference:{event_id:'answer',event_seq:6}})
+    const {wrapper} = await render()
+    const hint = wrapper.get('#team-event-tool-1 .system-event')
+    expect(hint.text()).toMatch(/工具调用.*已完成.*×2/)
+    expect(hint.get('time').attributes('datetime')).toBe('2026-10-16T02:00:04Z')
+    expect(wrapper.find('.active-activity').exists()).toBe(false)
+    expect(wrapper.get('.agent_message .md-prose').text()).toContain('已核实结论。')
+    expect(wrapper.get('#team-event-quote .reference').text()).toContain('已核实结论。')
+    expect(wrapper.get('.messages').text()).not.toMatch(/PRIVATE_|webReader/)
+  })
+
   test('renders historical references with the original author and text, including unavailable history', async () => {
     extraEvents.push(
       { ...events[0], id: 'reply', event_seq: 3, content: 'Reply body', reference: { event_id: 'e1', event_seq: 1 } },
@@ -195,10 +476,44 @@ describe('team session detail', () => {
     expect(wrapper.get('.session-id-box button').attributes('title')).toBe('已复制')
     writeText.mockRestore()
   })
+  test('omits the owner only for the creator viewing a group of their own agents', async () => {
+    extraEvents.push({ ...events[1], id: 'other-reply', event_seq: 3, author_offer_id: 'offer-2' })
+    const { wrapper } = await render()
+    const browser = wrapper.findComponent({ name: 'TeamSessionBrowser' })
+    const update = async (creator: number, bindings: object[]) => {
+      browser.vm.$emit('updated', { ...teamSession, creator_user_id: creator, agent_bindings: bindings })
+      await flushPromises()
+    }
+    const [mine, other] = teamSession.agent_bindings
+    const author = () => wrapper.get('#team-event-e2 .event-meta > span').text()
+    await update(7, [mine, { ...other, state: 'revoked' }])
+    expect(author()).toBe('Codex · Build Mac')
+    expect(wrapper.get('.agent-chip').text()).toBe('Codex · Build Mac')
+    const input = wrapper.get<HTMLTextAreaElement>('textarea')
+    await input.setValue('@Build')
+    await wrapper.get('[data-kind=agent]').trigger('click')
+    expect(input.element.value).toBe('@Codex · Build Mac ')
+    const otherAuthor = () => wrapper.get('#team-event-other-reply .event-meta > span').text()
+    expect(otherAuthor()).toBe('Claude Code · 成员 8 · mini.local')
+    await update(8, [other])
+    expect(otherAuthor()).toBe('Claude Code · 成员 8 · mini.local')
+    await update(7, [mine, { ...other, availability: 'offline' }])
+    expect(author()).toBe('Codex · Me · Build Mac')
+    await update(7, [])
+    expect(author()).toBe('Codex · Me · Build Mac')
+  })
+
   test('sends a targeted reply through the shared-session event path', async () => {
     const { wrapper } = await render()
-    await wrapper.get('[data-testid="team-session-composer"]').setValue('@d1')
+    const composer = wrapper.get<HTMLTextAreaElement>('[data-testid="team-session-composer"]')
+    await composer.setValue('@')
+    expect(wrapper.get('#team-event-e2 .event-meta > span').text()).toBe('Codex · Me · Build Mac')
+    expect(wrapper.findAll('[data-kind=agent]').map(row => row.text())).toEqual([
+      expect.stringContaining('Codex · Me · Build Mac'), expect.stringContaining('mini.local'),
+    ])
+    await composer.setValue('@Build')
     await wrapper.get('[role="option"]').trigger('click')
+    expect(composer.element.value).toBe('@Codex · Me · Build Mac ')
     await wrapper.get('.event-actions button[aria-label="消息操作"]').trigger('click')
     const quote=Array.from(document.querySelectorAll<HTMLButtonElement>('.post-options button')).find(button=>button.textContent?.trim()==='引用')
     expect(quote).toBeDefined()
