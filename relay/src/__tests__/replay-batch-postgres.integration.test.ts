@@ -5,6 +5,7 @@ import { createTeamEventProjector, fenceDaemonWithoutTeamOffers } from '../team/
 import { TeamDispatchService } from '../team/dispatch-service.js'
 import { RELAY_EVENT_CAPTURE_FUNCTION, RELAY_SOURCE_CAPTURE_SQL } from '../shared-source/capture-contract.js'
 import { RELAY_SOURCE_HEADER_SQL } from '../shared-source/header-contract.js'
+import { liveBatchQueueSeconds } from '../worker-observability.js'
 import { workerBatchSize, workerLiveHandoffs } from '../metrics.js'
 import { INBOX_MAX_ATTEMPTS } from '../ingress/types.js'
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -176,8 +177,12 @@ suite('contiguous worker batching', () => {
         await f.worker.runOnce()
         queryCount = commits = fetchedRows = 0
         countQueries = true
+        const observeWait = vi.spyOn(liveBatchQueueSeconds, 'observe')
         const started = performance.now()
-        await f.worker.runOnce()
+        try {
+          await f.worker.runOnce()
+          expect(observeWait).toHaveBeenCalledTimes(batch === 'on' ? 8 : 0)
+        } finally { observeWait.mockRestore() }
         countQueries = false
         const cost = { sql: queryCount, commits, fetchedRows, ms: Math.round(performance.now() - started) }
         const rows = (await pool.query(`SELECT i.seq::int,i.status,i.attempts,r.seq::int receipt,

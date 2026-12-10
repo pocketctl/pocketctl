@@ -1,6 +1,6 @@
 import type pg from 'pg'
 import { isCanonicalLiveContinuation, isBatchableLiveText } from './ingress/live-continuation.js'
-import { observeWorkerStage } from './worker-observability.js'
+import { liveBatchQueueSeconds, observeWorkerStage } from './worker-observability.js'
 import {
   InboxRepository,
   LostClaimError,
@@ -283,8 +283,12 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
               if (batchTail.length) {
                 const prefix = [row, ...batchTail]
                 const complete = deps.outboxWriter.completeLiveBatch.bind(deps.outboxWriter)
+                const batchStartedAt = Date.now()
                 await observeWorkerStage('live_batch', () =>
                   deps.materializer.materializeLiveTextBatch!(prefix, deps.workerId, assertClaim, complete))
+                for (const member of prefix) {
+                  liveBatchQueueSeconds.observe(Math.max(0, batchStartedAt - member.receivedAt.getTime()) / 1000)
+                }
                 workerBatchSize.observe(prefix.length)
                 activeClaims.delete(row.inboxId)
                 continue

@@ -22,7 +22,10 @@ const live = `c.state IN ('accepted','dispatched') AND c.finished_at IS NULL`
 const scopeKey = `jsonb_build_array(c.native_session_id,b.binding_id,b.revision,o.offer_id,o.revision,m.revision,p.revision)::text`
 const lockScope = 'FOR SHARE OF c,s,t,b,o,m,p,u'
 const grantJoin = `JOIN team_call_approval_policies g ON g.call_id=c.call_id AND g.owner_user_id=u.id AND g.scope_key=${scopeKey}`
-const valid = `${live} AND g.mode<>'off' AND (g.expires_at IS NULL OR g.expires_at>clock_timestamp())`
+const enabled = `g.mode<>'off' AND (g.expires_at IS NULL OR g.expires_at>clock_timestamp())`
+const hasQuotaOrReservation = `(g.remaining IS NULL OR g.remaining>0 OR EXISTS(SELECT 1 FROM team_call_approval_attempts a
+ WHERE a.call_id=g.call_id AND a.policy_revision=g.revision AND a.state='reserved'))`
+const valid = `${live} AND ${enabled}`
 const candidate = `JOIN collaboration_events e ON e.team_session_id=c.team_session_id AND e.call_id=c.call_id
  AND e.author_offer_id=c.offer_id AND e.kind='status' AND e.content='waiting_owner'
  JOIN attention_items i ON i.source_event_id=e.native_source_event_id AND i.session_id=c.native_session_id
@@ -93,12 +96,18 @@ export class TeamCallApprovalPolicies {
  // Reserving the quota and stable request keys before contacting the daemon
  // makes worker restarts safe, including a crash between admission and receipt.
  private async reserve() {
+  // Avoid planning the full authorization join on idle polls. A positive probe
+  // only admits the ordinary transaction, which rechecks the grant under lock.
+  const pendingPolicy = await this.pool.query(`SELECT 1 FROM team_call_approval_policies g
+    WHERE ${enabled} AND ${hasQuotaOrReservation}
+      AND EXISTS(SELECT 1 FROM collaboration_calls c WHERE c.call_id=g.call_id AND ${live})
+    LIMIT 1`)
+  if (!pendingPolicy.rowCount) return []
   const db=await this.pool.connect()
   try {
    await db.query('BEGIN')
    const grant=(await db.query(`SELECT c.call_id,g.revision,g.remaining ${scope} ${grantJoin}
-    WHERE ${valid} AND (g.remaining IS NULL OR g.remaining>0 OR EXISTS(SELECT 1 FROM team_call_approval_attempts a
-       WHERE a.call_id=c.call_id AND a.policy_revision=g.revision AND a.state='reserved'))
+    WHERE ${valid} AND ${hasQuotaOrReservation}
     ORDER BY g.last_scan NULLS FIRST,c.call_id LIMIT 1 FOR UPDATE OF g SKIP LOCKED`)).rows[0]
    if (!grant) {await db.query('COMMIT');return []}
    const inserted=await db.query(`INSERT INTO team_call_approval_attempts(item_id,call_id,policy_revision,item_revision)

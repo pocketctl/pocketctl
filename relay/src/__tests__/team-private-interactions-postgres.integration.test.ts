@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto'
-import type pg from 'pg'
+import pg from 'pg'
 import {beforeAll,afterAll,describe,test,expect,vi} from 'vitest'
 import Fastify from 'fastify'
 import type WebSocket from 'ws'
@@ -145,7 +145,16 @@ async function claudeApprovalGroup(pool:pg.Pool) {
    }
    const first=await add('WebSearch'), second=await add('Read')
    expect((await set('all',0,'member')).statusCode).toBe(404)
-   await service.policies.runOnce()
+   const expectIdlePoll = async () => {
+    const queries = vi.spyOn(pg.Client.prototype, 'query')
+    try {
+     await service.policies.runOnce()
+     expect(queries.mock.calls.map(args => String(args[0]))).toEqual([
+      expect.stringContaining('FROM team_call_approval_policies g'),
+     ])
+    } finally { queries.mockRestore() }
+   }
+   await expectIdlePoll()
    expect(forwarded).toHaveLength(0)
    expect((await set('search',0)).statusCode).toBe(200)
    await Promise.all([service.policies.runOnce(),service.policies.runOnce()])
@@ -166,11 +175,11 @@ async function claudeApprovalGroup(pool:pg.Pool) {
    expect((await service.list(group.id,member)).shared_approvals.some(a=>a.automatic && a.state==='allowed')).toBe(true)
    expect((await set('off',2)).statusCode).toBe(200)
    await add('WebSearch')
-   await service.policies.runOnce()
+   await expectIdlePoll()
    expect(forwarded).toHaveLength(3)
    expect((await set('search',3)).statusCode).toBe(200)
    await pool.query("UPDATE team_call_approval_policies SET expires_at=now()-interval '1 second' WHERE call_id=$1",[call])
-   await service.policies.runOnce()
+   await expectIdlePoll()
    expect(forwarded).toHaveLength(3)
    expect((await set('search',4)).statusCode).toBe(200)
    await pool.query('UPDATE team_call_approval_policies SET remaining=1 WHERE call_id=$1',[call])
@@ -179,10 +188,19 @@ async function claudeApprovalGroup(pool:pg.Pool) {
    await service.policies.runOnce()
    expect(forwarded).toHaveLength(4)
    expect((await service.list(group.id,owner)).approval_calls?.[0]).toMatchObject({mode:'off',remaining:0})
+   // A worker can restart after dispatch but before marking the reservation sent.
+   // Exhausted quota must admit the reserved attempt and reuse its durable receipt.
+   const restored = await pool.query(`UPDATE team_call_approval_attempts SET state='reserved'
+     WHERE call_id=$1 AND policy_revision=5 AND state='sent' RETURNING item_id`, [call])
+   expect(restored.rowCount).toBe(1)
+   await service.policies.runOnce()
+   const recovered = await pool.query('SELECT state FROM team_call_approval_attempts WHERE item_id=$1', [restored.rows[0].item_id])
+   expect(recovered.rows[0].state).toBe('sent')
+   expect(forwarded).toHaveLength(4)
    expect((await set('all',5)).statusCode).toBe(200)
    await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=now() WHERE call_id=$1",[call])
    expect((await set('all',6)).statusCode).toBe(404)
-   await service.policies.runOnce()
+   await expectIdlePoll()
    expect(forwarded).toHaveLength(4)
   } finally {await app.close();vi.unstubAllEnvs()}
  },30_000)
