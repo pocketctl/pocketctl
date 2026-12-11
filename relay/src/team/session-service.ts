@@ -43,7 +43,7 @@ export interface TeamSessionView {
   unread_count?: number
   preview?: string | null
   participants: Array<{ id: string; user_id: number; state: string; revision: number }>
-  agent_bindings: Array<{ id: string; offer_id: string; owner_user_id: number; daemon_id: string; provider: TeamProvider; state: string; revision: number; native_session_id: string | null; availability: string; read_only_question?: boolean; code_workspaces?:CodeGrant[]; config?: SessionAgentConfig }>
+  agent_bindings: Array<{ active_call?: { id: string; accepted_at: string | null; waiting_owner: boolean }; id: string; offer_id: string; owner_user_id: number; daemon_id: string; provider: TeamProvider; state: string; revision: number; native_session_id: string | null; availability: string; read_only_question?: boolean; code_workspaces?:CodeGrant[]; config?: SessionAgentConfig }>
   created_at: string
   updated_at: string
 }
@@ -234,7 +234,7 @@ export class TeamSessionService {
   }
 
   async getSession(sessionId: string, actorUserId: number): Promise<TeamSessionView> {
-    return this.view(this.pool, await this.sessionFor(this.pool, sessionId, actorUserId), actorUserId)
+    return this.view(this.pool, await this.sessionFor(this.pool, sessionId, actorUserId), actorUserId, true)
   }
 
   async sessionDefaults(teamId: string, actorUserId: number) {
@@ -717,7 +717,7 @@ export class TeamSessionService {
     })) }
   }
 
-  private async view(db: Pick<pg.Pool, 'query'>, row: any, actorUserId: number): Promise<TeamSessionView> {
+  private async view(db: Pick<pg.Pool, 'query'>, row: any, actorUserId: number, includeActiveCalls = false): Promise<TeamSessionView> {
     const [participants, bindings, actorRole] = await Promise.all([
       db.query(`SELECT participant.participant_id, participant.user_id, participant.state, participant.revision
         FROM collaboration_session_participants participant
@@ -728,11 +728,14 @@ export class TeamSessionService {
       db.query(
         `SELECT binding.*, offer.daemon_id, offer.provider, owner.team_enabled AS owner_team_enabled, daemon.hostname, daemon.status, daemon.agents,
                 daemon.collaboration_capabilities, team_binding.team_id AS occupied_team_id
+                ${includeActiveCalls ? ", active.call_id, active.accepted_at, active.outcome = 'waiting_owner' AS waiting_owner" : ''}
          FROM collaboration_session_agent_bindings binding
          JOIN team_agent_offers offer ON offer.offer_id = binding.offer_id
          JOIN users owner ON owner.id = offer.owner_user_id
          JOIN daemons daemon ON daemon.daemon_id = offer.daemon_id
          LEFT JOIN collaboration_team_daemon_bindings team_binding ON team_binding.daemon_id = offer.daemon_id
+         ${includeActiveCalls ? `LEFT JOIN collaboration_calls active ON active.binding_id = binding.binding_id
+           AND active.team_session_id = binding.team_session_id AND active.state = 'accepted'` : ''}
          WHERE binding.team_session_id = $1 AND binding.state = 'active' ORDER BY binding.created_at`,
         [row.team_session_id],
       ),
@@ -760,6 +763,8 @@ export class TeamSessionService {
       group_plans:this.plansEnabledForTeam(row.team_id),
       participants: participants.rows.map(participant => ({ id: participant.participant_id, user_id: Number(participant.user_id), state: participant.state, revision: Number(participant.revision) })),
       agent_bindings: bindings.rows.map(binding => ({
+        ...(binding.call_id ? { active_call: { id: binding.call_id,
+          accepted_at: binding.accepted_at ? iso(binding.accepted_at) : null, waiting_owner: binding.waiting_owner === true } } : {}),
         config: bindingConfigView(binding),
         code_workspaces: codeGrants(binding.agents,binding.provider,row.team_id,binding.offer_id),
         ...(readOnlyQuestionsEnabled(row.team_id) ? {read_only_question: supportsReadOnlyQuestion(binding)} : {}),

@@ -838,6 +838,7 @@
 </template>
 
 <script setup lang="ts">
+import { fmtDuration } from '../utils/executionDuration'
 import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import { personalReadCache } from '../services/personalReadCache'
 import { forgetReceipts, moveReceipts, pendingReceiptIds, rememberReceipt } from '../services/sessionReceiptJournal'
@@ -2904,15 +2905,6 @@ const completedTurnEndedAt = computed(() => lastTurnEndedAt.value || (
 function fmtTokens(n: number): string {
   return formatTokenCount(n)
 }
-// Format a duration (seconds) as Xs / Xm Ys / Xh Ym Zs for the turn timer.
-function fmtDuration(sec: number): string {
-  if (sec < 60) return `${sec}s`
-  const h = Math.floor(sec / 3600)
-  const m = Math.floor((sec % 3600) / 60)
-  const s = sec % 60
-  return h > 0 ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`
-}
-
 function formatDateTime(ts: string): string {
   const date = new Date(ts)
   if (Number.isNaN(date.getTime())) return '—'

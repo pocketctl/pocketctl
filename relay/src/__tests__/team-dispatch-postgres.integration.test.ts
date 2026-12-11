@@ -331,6 +331,9 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
       type: 'interactive_prompt', session_id: 'native-team-session', seq: 13, input: { prompt: 'private folder /secret' },
     })
     expect(waiting?.event.content).toBe('waiting_owner')
+    const acceptedAt = (await pool.query('SELECT accepted_at FROM collaboration_calls WHERE call_id=$1', [first!.callId])).rows[0].accepted_at
+    const binding = (await sessions.getSession(shared.id, ownerUserId)).agent_bindings.find(binding => binding.offer_id === offer.id)
+    expect(binding?.active_call).toEqual({ id: first!.callId, accepted_at: acceptedAt.toISOString(), waiting_owner: true })
     const summaries = await sessions.listCalls(shared.id, ownerUserId)
     expect(summaries.find(call => call.id === first!.callId)).toMatchObject({ state: 'accepted', outcome: 'waiting_owner' })
     expect(JSON.stringify(summaries)).not.toContain('native-team-session')
@@ -339,6 +342,7 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     const terminal = await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'turn_status', session_id: 'native-team-session', seq: 12, turn_status: 'completed',
     })
+    expect((await sessions.getSession(shared.id, ownerUserId)).agent_bindings.some(binding => binding.active_call)).toBe(false)
     const promptId = summaries.find(call => call.id === first!.callId)!.event_id
     expect(terminal?.event).toMatchObject({ kind: 'status', content: 'completed', prompt_event_id: promptId })
     const history = await sessions.listEvents(shared.id, ownerUserId, 0, 100)

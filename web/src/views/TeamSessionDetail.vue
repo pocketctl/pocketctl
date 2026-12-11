@@ -5,7 +5,7 @@
       <PersonalSessionBrowser v-else @update:scope="changeScope" />
     </aside>
 
-    <main class="conversation session-reading-pane">
+    <main class="conversation session-reading-pane" :style="{'--composer-reserve': composerHeight + 'px'}">
       <div v-if="browseScope.type === 'personal' || outsideBrowse" class="session-filter-notice" role="status"><span> {{ t('workspace.outside_filter_hint') }} </span><button @click="revealCurrent"> {{ t('workspace.reveal_in_list') }} </button></div>
       <header class="conversation-header">
         <RouterLink class="mobile-back" :aria-label="t('workspace.return_session_list')" :to="listLink">‹</RouterLink>
@@ -42,7 +42,7 @@
       </div>
       <div v-if="returnNotice" class="return-notice"> {{ t('workspace.returned_shared_session') }} </div>
       <div v-if="error" class="error-banner" role="status">{{ error }}</div>
-      <section ref="messagesElement" :style="{'--composer-reserve':composerHeight + 'px'}" class="messages" @scroll="saveReadingPosition"
+      <section ref="messagesElement" class="messages" @scroll="saveReadingPosition"
         @wheel.passive="noteReadingGesture" @touchmove.passive="noteReadingGesture" @pointerdown.self="noteReadingGesture"
         @keydown="noteReadingGesture">
         <div v-if="loading && !events.length" class="empty"> {{ t('workspace.loading_collaboration') }} </div>
@@ -90,7 +90,12 @@
           <TeamApprovalList :cards="approvalsByEvent.get(null) ?? []" :native-route="nativeSessionRoute" :stale="interactions.stale.value"
             :connected="interactions.connected.value" :busy="interactions.busy.value" @act="interactions.act" />
         <p v-if="interactions.stale.value && !interactions.items.value.length && !interactions.sharedApprovals.value.length" role="status">{{ t('workspace.approval_refresh_pending') }}</p>
-        <button v-if="interactions.more.value" type="button" @click="interactions.loadMore">{{ t('workspace.approval_more') }}</button>
+        <div v-if="interactions.more.value" class="approval-history-footer">
+          <button type="button" :disabled="interactions.loadingMore.value" :aria-busy="interactions.loadingMore.value" @click="interactions.loadMore">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>
+            {{ t(interactions.loadingMore.value ? 'workspace.approval_loading' : 'workspace.approval_more') }}
+          </button>
+        </div>
         <p v-if="interactions.feedback.value" role="status">{{ interactions.feedback.value }}</p>
         <p v-if="interactions.error.value" role="alert">{{ interactions.error.value }}</p>
       </section>
@@ -98,6 +103,7 @@
 
       <footer ref="composerElement" class="composer-shell">
         <div class="composer-container">
+        <TeamRunningAgents v-if="runningAgents.length" :agents="runningAgents" />
         <div class="textarea-resize-handle" role="separator" :aria-label="t('workspace.resize_composer')" aria-orientation="horizontal" @pointerdown="beginResize"></div>
         <div v-if="referenceEvent" class="reply-preview"><span>{{ authorLabel(referenceEvent) }} · {{ referenceEvent.content.slice(0,160) }}</span><button type="button" @click="referenceEvent = null">×</button></div>
         <div class="composer-row">
@@ -159,6 +165,7 @@
 import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import ActionList from '../components/ActionList.vue'
 import TeamTaskAssignPanel from '../components/team/TeamTaskAssignPanel.vue'
+import TeamRunningAgents from '../components/team/TeamRunningAgents.vue'
 import TeamCallApprovalCard from '../components/team/TeamCallApprovalCard.vue'
 import TeamApprovalList from '../components/team/TeamApprovalList.vue'
 import { settled, type ApprovalCard } from '../utils/teamApprovalGroups'
@@ -307,6 +314,16 @@ const pendingWaits = computed(() => new Set(approvalCards.value.flatMap(card => 
   return id && !settled(card) && !unified(card) ? [id] : []
 })))
 const timeline = computed(() => teamTimeline(events.value, calls?.value, pendingWaits.value))
+const runningAgents = computed(() => (session.value?.agent_bindings ?? []).flatMap(binding => {
+  const call = binding.active_call
+  if (!call || timeline.value.terminal.has(call.id)) return []
+  const event = timeline.value.latest.get(call.id)
+  const activity = event?.kind === 'status' && teamActivityLabels.get(event.content)
+  const waiting = event?.kind === 'status' && event.content === 'waiting_owner'
+  const label = activity || (event?.kind === 'agent_message' ? 'session.reply_streaming'
+    : waiting || call.waiting_owner ? 'workspace.waiting_agent_owner' : 'session.tool_group_running')
+  return [{ id: call.id, name: agentLabel(binding.offer_id), status: t(label), start: Date.parse(call.accepted_at ?? '') }]
+}))
 const displayEvents = computed(() => timeline.value.rows)
 const callsByEvent = computed(() => {
   const byEvent = new Map<string, TeamCallSummary[]>()
@@ -561,6 +578,38 @@ onBeforeUnmount(()=>{historyGeneration++;saveReadingPosition()})
 </script>
 
 <style scoped>
+.approval-history-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.approval-history-footer::before, .approval-history-footer::after {
+  content: '';
+  flex: 0 1 32px;
+  border-top: 1px solid var(--border);
+}
+.approval-history-footer button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--fg-secondary);
+  font: 500 13px/1.4 var(--font-body);
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .approval-history-footer button:hover:enabled { background: var(--surface-hover); color: var(--fg); }
+}
+.approval-history-footer button:focus-visible { outline: 2px solid var(--accent); }
+.approval-history-footer button:disabled { cursor: progress; }
+.approval-history-footer svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+
 .call-status { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--fg-secondary); font-size: 11px; }
 .call-status.uncertain,.call-status.blocked { color: var(--warning); }
 .call-status.failed { color: var(--error); }
@@ -588,7 +637,7 @@ onBeforeUnmount(()=>{historyGeneration++;saveReadingPosition()})
 .people-strip { flex-wrap:wrap; overflow:visible; white-space:normal; }
 .people-strip button { white-space:nowrap; }
 @media(max-width:768px) { .people-strip { gap:6px; }.people-strip .strip-divider { display:none; }.materials-button { margin-left:auto; } }
-.new-team-messages{position:absolute;bottom:220px;left:50%;z-index:30;padding:8px 16px;border:1px solid var(--border);border-radius:20px;background:var(--surface);color:var(--accent)}
+.new-team-messages{position:absolute;bottom:calc(var(--composer-reserve, 190px) + 30px);left:50%;z-index:30;padding:8px 16px;border:1px solid var(--border);border-radius:20px;background:var(--surface);color:var(--accent)}
 /* Match the confirmed shared chat: white timeline, own messages on the right. */
 
 .conversation,.conversation-header,.messages { background:var(--surface); }

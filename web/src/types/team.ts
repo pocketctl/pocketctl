@@ -139,6 +139,7 @@ export interface TeamSessionParticipant {
 export interface TeamCodeScope { deploy_environments?: ('staging'|'production')[]; repository:string; base_sha:string; grant_revision:string; paths:string[]; tools:string[] }
 export interface TeamCodeStep extends TeamCodeScope {kind:'develop'|'merge'|'verify'|'staging'|'production'}
 export interface TeamSessionAgentBinding {
+  active_call?: { id: string; accepted_at: string | null; waiting_owner: boolean }
   code_workspaces?:TeamCodeScope[]
   id: string
   offer_id: TeamAgentOfferID

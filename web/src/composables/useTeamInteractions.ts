@@ -20,6 +20,8 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
   const grouped = ref(false)
   const policies = ref<TeamApprovalPolicy[]>([])
   const more = ref(false)
+  const loadingMore = ref(false)
+  let loadedLimit = 100
   let limit = 100
   const feedback = ref('')
   const stale = ref(false)
@@ -40,6 +42,8 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
   }
 
   function clear() {
+    loadedLimit = 100
+    loadingMore.value = false
     ++scopeGeneration
     ++readGeneration
     clearTimeout(timer)
@@ -65,6 +69,7 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
     try {
       const result = await listTeamInteractions(session.value, identity(), limit)
       if (read !== readGeneration) return
+      loadedLimit = limit
       grouped.value = !!result.approval_groups_v1
       policies.value = result.approval_calls ?? []
       more.value = !!result.more_approvals && limit < 5000
@@ -81,6 +86,7 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
       stale.value = true
     } finally {
       if (read === readGeneration) {
+        loadingMore.value = false
         if (awaitingReceiptRead) {
           awaitingReceiptRead = false
           busy.value = ''
@@ -173,6 +179,11 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
       if (scope === scopeGeneration) feedback.value=t('workspace.approval_batch_result',{submitted,skipped,failed})
     })
   }
-  async function loadMore() { limit=Math.min(5000,limit+100); await refresh() }
-  return { items, sharedApprovals, stale, error, busy, connected, act, grouped, policies, setPolicy, batch, feedback, more, loadMore }
+  async function loadMore() {
+    if (!more.value || loadingMore.value || !canLoad.value) return
+    loadingMore.value = true
+    limit = Math.min(5000, loadedLimit + 100)
+    await refresh()
+  }
+  return { items, sharedApprovals, stale, error, busy, connected, act, grouped, policies, setPolicy, batch, feedback, more, loadingMore, loadMore }
 }

@@ -78,5 +78,5 @@ export function teamTimeline(events: readonly TeamEvent[], calls: readonly TeamC
     const anchor = answerAnchor.get(event.call_id)
     if (anchor) anchorById.set(event.id, anchor)
   }
-  return { rows: rows.filter(row => row.kind !== 'agent_message' || row.content.trim()), anchorById, latestReplyByPrompt }
+  return { latest, terminal, rows: rows.filter(row => row.kind !== 'agent_message' || row.content.trim()), anchorById, latestReplyByPrompt }
 }
