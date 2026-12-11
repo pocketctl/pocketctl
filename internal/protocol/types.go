@@ -348,6 +348,7 @@ type DaemonEvent struct {
 	Title                  string                     `json:"title,omitempty"`
 	TitleSource            string                     `json:"title_source,omitempty"`
 	TitleUpdatedAt         string                     `json:"title_updated_at,omitempty"`
+	NativeTitleRecheck     bool                       `json:"-"` // local maintenance hint, resolved before sequencing
 	Cwd                    string                     `json:"cwd,omitempty"`
 	Source                 string                     `json:"source,omitempty"`
 	Resync                 bool                       `json:"resync,omitempty"` // reconnect replay, not a newly discovered session

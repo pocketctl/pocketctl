@@ -28,7 +28,7 @@ import { SessionDocumentRepository } from './session-documents/repository.js'
 import { assertSessionDocumentSchema } from './session-documents/schema.js'
 import { sessionDocumentBytes, sessionDocumentRecords } from './metrics.js'
 import { TeamDispatchService } from './team/dispatch-service.js'
-import { createTeamEventProjector, fenceDaemonWithoutTeamOffers } from './team/event-projector.js'
+import { createTeamEventProjector, fenceLiveTextTeamProjection } from './team/event-projector.js'
 import { TeamMemorySourceProjector } from './team/memory-source-projector.js'
 import { resolveTeamCollaborationConfig, teamDeliveryMemoryEnabled, teamExternalExecutorEnabled } from './team/config.js'
 import { createTeamRunWorker } from './team/run-worker.js'
@@ -303,7 +303,7 @@ export async function main(): Promise<void> {
       pool,
       hooks: createStandaloneMaterializationHooks(),
       teamEventProjector: teamProjector,
-      fenceDaemonWithoutTeamOffers: teamProjector ? fenceDaemonWithoutTeamOffers : undefined,
+      fenceLiveTextTeamProjection: teamProjector ? fenceLiveTextTeamProjection : undefined,
       writeTokenUsageFacts: tokenFeatures.writeFacts,
     }),
     ...(sessionDocumentConfig.captureMode === 'on' ? {

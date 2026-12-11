@@ -89,6 +89,7 @@ export async function resetDurableIngressTestDatabase(
       extension_provider_credentials,
       extension_checkpoints,
       team_delivery_memory_consumers, team_delivery_memory_withdrawals,
+      team_call_native_history,
       extension_feed,
       extension_source_outbox,
       extension_installations,

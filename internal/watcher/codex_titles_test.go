@@ -14,7 +14,8 @@ func TestCodexTitleIndexTracksNamesAndAtomicReplacement(t *testing.T) {
 		t.Fatal("missing index has a title")
 	}
 	path := filepath.Join(dir, "session_index.jsonl")
-	data := `{"id":"session","thread_name":"新标题","updated_at":"2026-09-06T09:40:00Z"}
+	data := `{"id":"session","thread_name":"同一时间的先前标题","updated_at":"2026-09-06T09:40:00Z"}
+{"id":"session","thread_name":"新标题","updated_at":"2026-09-06T09:40:00Z"}
 {"id":"session","thread_name":"旧标题","updated_at":"2026-09-06T09:30:00Z"}
 {"id":"invalid","thread_name":"bad","updated_at":"invalid"}
 {"id":"partial"`

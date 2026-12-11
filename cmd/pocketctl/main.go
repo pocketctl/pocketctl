@@ -1811,6 +1811,7 @@ func cmdDaemonStart(args []string) {
 		sendStarted := time.Now()
 		for _, evt := range reconnectEvents {
 			client.SendMsg(evt)
+			sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
 		}
 		snapshotSend := time.Since(sendStarted)
 		_ = agentcontrol.RecordClaudeReplay(len(reconnectEvents) - len(sessions))
@@ -1876,7 +1877,14 @@ func cmdDaemonStart(args []string) {
 		}
 	}
 	client.OnEvent = func(evt protocol.DaemonEvent) []protocol.DaemonEvent {
-		sm.ObserveNativeTitle(evt)
+		switch evt.Type {
+		case "session_title_update":
+			if !sm.PrepareNativeTitle(&evt, time.Now()) {
+				return nil
+			}
+		case "session_created", "session_discovered":
+			sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
+		}
 		openSpecTasks.Observe(evt)
 		enrichRepositoryFacts(context.Background(), &evt)
 		// Turn lifecycle chokepoint: registry sync + single (turn, state)
@@ -3533,7 +3541,6 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 					titlePending := false
 					hydrating := true
 					var lastNativeTitle watcher.CodexTitle
-					var lastNativeTitleSent time.Time
 					for {
 						periodic := false
 						select {
@@ -3597,15 +3604,14 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						if publishedAgent == adapter.AgentCodexDesktop {
 							if title, ok := codexTitles.Lookup(sessionSnapshot.SessionID); ok {
 								hasNativeTitle = true
-								// Retry ephemeral delivery after registration races/reconnects,
-								// even when the idle rollout receives no new content.
-								if title != lastNativeTitle || time.Since(lastNativeTitleSent) >= 30*time.Second {
+								// Forward renames on the next poll. Maintenance owns retries.
+								if title != lastNativeTitle {
 									outputCh <- protocol.DaemonEvent{
 										Type: "session_title_update", SessionID: sessionSnapshot.SessionID,
 										Title: title.Name, TitleSource: "codex-desktop",
 										TitleUpdatedAt: title.UpdatedAt.UTC().Format(time.RFC3339Nano),
 									}
-									lastNativeTitle, lastNativeTitleSent = title, time.Now()
+									lastNativeTitle = title
 								}
 							}
 						}
@@ -4238,6 +4244,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 				enrichRepositoryFacts(ctx, &evt)
 				client.SendMsg(evt)
+				sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
 				if prompt, deferred := sm.TakeDeferredInitialPrompt(sessionID); deferred {
 					// The command loop must remain free to receive and dispatch the
 					// registration ACK that this goroutine is waiting for.

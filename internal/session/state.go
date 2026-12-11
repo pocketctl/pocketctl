@@ -441,6 +441,11 @@ func (sm *SessionManager) remapSessionID(oldID, newID string) (cwd, agent string
 	}
 	delete(sm.sessions, oldID)
 	ps.SessionID = newID
+	if ps.NativeTitle != nil {
+		ps.NativeTitle.SessionID = newID
+		ps.nativeTitleQueued = false
+		ps.nativeTitleNextAttempt, ps.nativeTitleBackoff = time.Time{}, 0
+	}
 	sm.sessions[newID] = ps
 
 	if ps.Cwd != "" {

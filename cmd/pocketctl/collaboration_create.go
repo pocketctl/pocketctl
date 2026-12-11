@@ -76,6 +76,7 @@ func runCollaborationSessionCreate(ctx context.Context, client *ws.Client, sm *s
 		Cwd: cwd, Collaboration: cmd.Collaboration}
 	setSessionControlMetadata(&event, sm, nativeSessionID)
 	client.SendMsg(event)
+	sm.RecheckNativeTitleAfterAnnouncement(&event, time.Now())
 	if receipt := sm.TeamConfigReceipt(ctx, cmd.Collaboration, nativeSessionID); receipt != nil {
 		client.SendMsg(*receipt)
 	}
