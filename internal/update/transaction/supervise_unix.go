@@ -233,6 +233,22 @@ func (r *record) stepWith(base string, now time.Time, ops serviceOps) error {
 			} else if sum != r.NewSHA {
 				return r.finish(base, "needs_attention", "installed_image_changed")
 			}
+			candidatePath := filepath.Join(r.dir(base), "candidate")
+			if sum == r.NewSHA {
+				candidatePath = r.Executable
+			}
+			release, guardErr := update.GuardCodexUpdate(r.Home, candidatePath, r.NewSHA)
+			if guardErr != nil {
+				detail := "codex_handoff_check_failed"
+				if errors.Is(guardErr, update.ErrCodexHandoffIncompatible) {
+					detail = "codex_handoff_incompatible"
+				}
+				if sum == r.NewSHA {
+					return r.rollback(base, detail, now)
+				}
+				return r.finish(base, "failed", detail)
+			}
+			defer release()
 			if err := ops.swap(base, false); err != nil {
 				return r.rollback(base, "candidate_install_failed", now)
 			}

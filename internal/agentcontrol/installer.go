@@ -32,18 +32,20 @@ type EnableOptions struct {
 }
 
 type Status struct {
-	CodexGenerations []CodexGenerationStatus
-	Agent            string
-	Detected         bool
-	Version          string
-	State            string
-	EffectiveMode    string
-	CapabilityReason string
-	RealBinary       string
-	ShimPath         string
-	PathActive       bool
-	RuntimeReachable bool
-	Error            string
+	CodexStorage      *CodexStorageStatus
+	CodexLaunchReport *CodexLaunchReport
+	CodexGenerations  []CodexGenerationStatus
+	Agent             string
+	Detected          bool
+	Version           string
+	State             string
+	EffectiveMode     string
+	CapabilityReason  string
+	RealBinary        string
+	ShimPath          string
+	PathActive        bool
+	RuntimeReachable  bool
+	Error             string
 }
 
 type Manager interface {
@@ -361,10 +363,16 @@ func (i Installer) StatusAgent(ctx context.Context, agent string) Status {
 		}
 		return NewAgentClient("", agent).Status(ctx, StatusPayload{})
 	}
-	statusCtx, cancel := context.WithTimeout(ctx, DefaultLauncherTimeout)
+	statusBudget := DefaultLauncherTimeout
+	if agent == AgentCodex {
+		statusBudget = 5 * time.Second // Includes the per-release storage inventory and PID identity checks.
+		status.CodexLaunchReport, _ = LoadCodexLaunchReport()
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, statusBudget)
 	defer cancel()
 	if runtime, runtimeErr := runtimeStatus(statusCtx); runtimeErr == nil {
 		status.CodexGenerations = runtime.CodexGenerations
+		status.CodexStorage = runtime.CodexStorage
 		status.RuntimeReachable = runtime.Mode == string(LaunchManaged)
 		if agent == AgentCodex && !status.RuntimeReachable && status.Error == "" {
 			status.Error = runtime.Reason

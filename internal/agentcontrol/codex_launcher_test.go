@@ -91,13 +91,13 @@ func TestCodexLauncherAppendsOfficialRemoteAndUsesCodexAcquire(t *testing.T) {
 		Execute:   func(spec ExecSpec) error { executed = spec; return nil },
 		Environ:   func() []string { return []string{"HOME=/tmp/home"} },
 	}
-	if err := launcher.Run(context.Background(), []string{"resume", "thread-1"}, repo); err != nil {
+	if err := launcher.Run(context.Background(), []string{"resume", "019f0001-0000-7000-8000-000000000001"}, repo); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Intent != IntentResume || payload.SessionID != "thread-1" || payload.CWD != repo {
+	if payload.Intent != IntentResume || payload.SessionID != "019f0001-0000-7000-8000-000000000001" || payload.CWD != repo {
 		t.Fatalf("payload=%+v", payload)
 	}
-	want := []string{"resume", "thread-1", "--remote", "unix:///tmp/pocketctl-codex.sock"}
+	want := []string{"resume", "019f0001-0000-7000-8000-000000000001", "--remote", "unix:///tmp/pocketctl-codex.sock"}
 	if executed.Path != daemonBinary || !reflect.DeepEqual(executed.Args, want) {
 		t.Fatalf("exec=%+v want args=%v", executed, want)
 	}
@@ -238,7 +238,7 @@ func TestCodexLauncherRejectsOwnedShimFromDaemonNativeResponse(t *testing.T) {
 		},
 	}
 
-	if err := launcher.Run(context.Background(), []string{"resume", "thread-1"}, t.TempDir()); err != nil {
+	if err := launcher.Run(context.Background(), []string{"hello"}, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	if !resolved || executed.Path != realBinary {
@@ -331,5 +331,18 @@ func TestCodexLauncherLostUpgradeResponseKeepsCallingHomeManaged(t *testing.T) {
 	env[1] = "CODEX_HOME=" + filepath.Join(root, "other")
 	if err := l.Run(context.Background(), nil, root); err != nil || !executed {
 		t.Fatalf("ordinary fallback in other home: %v, executed %t", err, executed)
+	}
+}
+
+func TestCodexDrainingHandoffsOnlyAcceptsCanonicalGenerationNumbers(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "home.state.draining")
+	for _, suffix := range []string{".16", ".00016", ".bak", ".0", ".16.tmp", ".-1"} {
+		if err := os.WriteFile(base+suffix, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths, err := CodexDrainingHandoffs(base)
+	if err != nil || len(paths) != 2 || paths[0] != base || paths[1] != base+".16" {
+		t.Fatalf("handoffs: %q %v", paths, err)
 	}
 }

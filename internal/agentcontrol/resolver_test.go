@@ -305,3 +305,52 @@ func TestResolveCodexFollowsStandaloneCurrentForStoredReleasePath(t *testing.T) 
 		t.Fatalf("got path=%q version=%q, want current target %q version 0.159.2", got, version, newRelease)
 	}
 }
+
+func TestCopiedCodexReleaseRetriesColdProbeOnlyOnTimeout(t *testing.T) {
+	path := testExecutable(t, "codex-copy")
+	calls := 0
+	r := NewBinaryResolver()
+	r.Timeout = 20 * time.Millisecond
+	r.RunVersion = func(ctx context.Context, candidate string) (string, error) {
+		calls++
+		if calls == 1 {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return "codex-cli 0.174.0", nil
+	}
+	if _, err := r.verifyCodexRelease(context.Background(), path, "0.174.0"); err != nil || calls != 2 {
+		t.Fatalf("cold verification: calls=%d err=%v", calls, err)
+	}
+	if _, err := r.verifyCodexRelease(context.Background(), path, "0.177.0"); err == nil || calls != 3 {
+		t.Fatalf("mismatch: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestVerifyCodexReleasePreservesPrereleaseIdentity(t *testing.T) {
+	path := testExecutable(t, "codex-alpha")
+	r := NewBinaryResolver()
+	r.RunVersion = func(context.Context, string) (string, error) { return "codex-cli 0.177.0-alpha.1+build.3", nil }
+	for _, other := range []string{"0.177.0", "0.177.0-alpha.2", "0.177.0-alpha.1+build.4"} {
+		if _, err := r.verifyCodexRelease(context.Background(), path, other); err == nil {
+			t.Fatalf("accepted %s", other)
+		}
+	}
+	if _, err := r.verifyCodexRelease(context.Background(), path, "0.177.0-alpha.1+build.3"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSlowConfiguredCodexCannotSelectDifferentInstallation(t *testing.T) {
+	path := testExecutable(t, "selected-codex")
+	r := NewBinaryResolver()
+	r.Timeout = 10 * time.Millisecond
+	r.RunVersion = func(ctx context.Context, path string) (string, error) { <-ctx.Done(); return "", ctx.Err() }
+	r.ResolveAgent = func(string, ...string) (string, bool, bool) {
+		t.Fatal("discovering another Codex after a cold timeout")
+		return "", false, false
+	}
+	if _, _, err := r.ResolveCodex(AgentConfig{RealBinary: path}); !errors.Is(err, ErrCodexVersionTimeout) {
+		t.Fatalf("version check: %v", err)
+	}
+}

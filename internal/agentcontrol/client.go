@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/pocketctl/pocketctl/internal/config"
 )
+
+var errAgentControlConnect = errors.New("connect agent control")
 
 type Client struct {
 	SocketPath string
@@ -78,7 +81,7 @@ func (c Client) call(ctx context.Context, req Request, result any) error {
 	conn, err := dial(dialCtx, c.SocketPath)
 	dialCancel()
 	if err != nil {
-		return fmt.Errorf("connect agent control: %w", err)
+		return fmt.Errorf("%w: %w", errAgentControlConnect, err)
 	}
 	defer conn.Close()
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -123,4 +126,10 @@ func (c Client) call(ctx context.Context, req Request, result any) error {
 		return fmt.Errorf("decode agent control result: %w", err)
 	}
 	return nil
+}
+
+func (c Client) RepairCodexRelease(ctx context.Context, payload CodexRepairPayload) (CodexRepairResult, error) {
+	var result CodexRepairResult
+	err := c.callPayload(ctx, MethodCodexReleaseRepair, payload, &result)
+	return result, err
 }

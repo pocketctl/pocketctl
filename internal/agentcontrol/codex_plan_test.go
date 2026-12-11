@@ -15,6 +15,7 @@ func TestPlanCodexManagedOfficialTUIShapes(t *testing.T) {
 	}{
 		{"empty", nil, IntentNew, ""},
 		{"prompt", []string{"explain this repository"}, IntentNew, ""},
+		{"alias resume id", []string{"--dangerously-bypass-approvals-and-sandbox", "resume", "019f-thread"}, IntentResume, "019f-thread"},
 		{"resume id", []string{"resume", "019f-thread"}, IntentResume, "019f-thread"},
 	}
 	for _, tt := range tests {
@@ -88,7 +89,8 @@ func TestPlanCodexNativeEscapeAndExistingRemoteAreNotRewritten(t *testing.T) {
 		{[]string{"resume", "id", "--native"}, []string{"resume", "id"}},
 		{[]string{"resume", "id", "--remote", "unix:///other.sock"}, []string{"resume", "id", "--remote", "unix:///other.sock"}},
 		{[]string{"--help"}, []string{"--help"}},
-		{[]string{"resume", "--last"}, []string{"resume", "--last"}},
+		{[]string{"resume", "--help"}, []string{"resume", "--help"}},
+		{[]string{"--cloud", "resume", "--last"}, []string{"--cloud", "resume", "--last"}},
 	}
 	for _, tt := range tests {
 		plan := PlanCodex(tt.args, "/repo")

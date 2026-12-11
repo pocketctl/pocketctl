@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -22,11 +24,12 @@ const (
 	MethodAdoptStatus = "session_adopt_status"
 	MethodAdoptCancel = "session_adopt_cancel"
 
-	MethodRuntimeAcquire   = "agent.runtime.acquire"
-	MethodRuntimeLeaseBind = "agent.runtime.lease_bind"
-	MethodTUIRequest       = "agent.codex.tui_request"
-	MethodRuntimeStatus    = "agent.runtime.status"
-	MethodRuntimeRelease   = "agent.runtime.release"
+	MethodRuntimeAcquire     = "agent.runtime.acquire"
+	MethodRuntimeLeaseBind   = "agent.runtime.lease_bind"
+	MethodTUIRequest         = "agent.codex.tui_request"
+	MethodCodexReleaseRepair = "agent.codex.release_repair"
+	MethodRuntimeStatus      = "agent.runtime.status"
+	MethodRuntimeRelease     = "agent.runtime.release"
 )
 
 const (
@@ -74,28 +77,33 @@ type Response struct {
 }
 
 type AcquirePayload struct {
-	GenerationHint uint64 `json:"generation_hint,omitempty"`
-	CWD            string `json:"cwd"`
-	Intent         string `json:"intent"`
-	SessionID      string `json:"session_id,omitempty"`
-	Fork           bool   `json:"fork,omitempty"`
-	OperationID    string `json:"operation_id"`
-	CodexHomeID    string `json:"codex_home_id,omitempty"`
-	TUIBridge      bool   `json:"tui_bridge,omitempty"`
+	ResumeFullAccess bool   `json:"resume_full_access,omitempty"`
+	PackageSource    bool   `json:"package_source,omitempty"`
+	GenerationHint   uint64 `json:"generation_hint,omitempty"`
+	CWD              string `json:"cwd"`
+	Intent           string `json:"intent"`
+	SessionID        string `json:"session_id,omitempty"`
+	Fork             bool   `json:"fork,omitempty"`
+	OperationID      string `json:"operation_id"`
+	CodexHomeID      string `json:"codex_home_id,omitempty"`
+	TUIBridge        bool   `json:"tui_bridge,omitempty"`
 }
 
 type AcquireResult struct {
-	TUIBridge         bool   `json:"tui_bridge,omitempty"`
-	Mode              string `json:"mode"`
-	RemoteURI         string `json:"remote_uri,omitempty"`
-	BaseURL           string `json:"base_url,omitempty"`
-	Password          string `json:"password,omitempty"`
-	Username          string `json:"username,omitempty"`
-	RealBinary        string `json:"real_binary"`
-	ResolvedSessionID string `json:"resolved_session_id,omitempty"`
-	LeaseID           string `json:"lease_id,omitempty"`
-	Generation        uint64 `json:"generation,omitempty"`
-	Reason            string `json:"reason,omitempty"`
+	ResumeFullAccessConfirmed bool   `json:"resume_full_access_confirmed,omitempty"`
+	CodexNPMRoot              string `json:"codex_npm_root,omitempty"`
+	SelectedVersion           string `json:"selected_version,omitempty"`
+	TUIBridge                 bool   `json:"tui_bridge,omitempty"`
+	Mode                      string `json:"mode"`
+	RemoteURI                 string `json:"remote_uri,omitempty"`
+	BaseURL                   string `json:"base_url,omitempty"`
+	Password                  string `json:"password,omitempty"`
+	Username                  string `json:"username,omitempty"`
+	RealBinary                string `json:"real_binary"`
+	ResolvedSessionID         string `json:"resolved_session_id,omitempty"`
+	LeaseID                   string `json:"lease_id,omitempty"`
+	Generation                uint64 `json:"generation,omitempty"`
+	Reason                    string `json:"reason,omitempty"`
 }
 
 type LeaseBindPayload struct {
@@ -133,15 +141,32 @@ type RuntimeStatusRequest struct {
 	Payload   StatusPayload
 }
 
+type CodexRepairPayload struct {
+	Version  string `json:"version"`
+	HomeID   string `json:"home_id"`
+	Registry bool   `json:"registry,omitempty"`
+}
+type CodexRepairResult struct {
+	Generations []uint64 `json:"generations"`
+}
+type CodexStorageStatus struct {
+	CacheBytes     *uint64 `json:"cache_bytes,omitempty"`
+	AvailableBytes *uint64 `json:"available_bytes,omitempty"`
+}
 type CodexGenerationStatus struct {
-	HomeID     string `json:"home_id"`
-	Generation uint64 `json:"generation"`
-	Version    string `json:"version"`
-	Draining   bool   `json:"draining"`
-	Leases     int    `json:"leases"`
+	ResidentBytes       *uint64  `json:"resident_bytes,omitempty"`
+	RetirementBlockers  []string `json:"retirement_blockers,omitempty"`
+	LastRetirementCheck string   `json:"last_retirement_check,omitempty"`
+	ClientRelease       string   `json:"client_release,omitempty"`
+	HomeID              string   `json:"home_id"`
+	Generation          uint64   `json:"generation"`
+	Version             string   `json:"version"`
+	Draining            bool     `json:"draining"`
+	Leases              int      `json:"leases"`
 }
 
 type RuntimeStatusResult struct {
+	CodexStorage     *CodexStorageStatus     `json:"codex_storage,omitempty"`
 	CodexGenerations []CodexGenerationStatus `json:"codex_generations,omitempty"`
 	Mode             string                  `json:"mode"`
 	BaseURL          string                  `json:"base_url,omitempty"`
@@ -164,7 +189,7 @@ func ValidateRequest(req Request) error {
 		return invalid("request id is required and must be at most %d bytes", maxIDLength)
 	}
 	switch req.Method {
-	case MethodAdopt, MethodAdoptStatus, MethodAdoptCancel, MethodTUIRequest:
+	case MethodAdopt, MethodAdoptStatus, MethodAdoptCancel, MethodTUIRequest, MethodCodexReleaseRepair:
 		if req.Agent != AgentCodex {
 			return invalid("session adoption requires Codex CLI")
 		}
@@ -179,6 +204,12 @@ func ValidateRequest(req Request) error {
 }
 
 func ValidateAcquire(payload AcquirePayload) error {
+	if payload.ResumeFullAccess {
+		id, err := uuid.Parse(payload.SessionID)
+		if payload.Intent != IntentResume || payload.CodexHomeID == "" || err != nil || id.String() != payload.SessionID {
+			return invalid("full-access Codex resume requires its home ID and a canonical session UUID")
+		}
+	}
 	if strings.TrimSpace(payload.CWD) == "" || len(payload.CWD) > MaxCWDLength {
 		return invalid("cwd is required and must be at most %d bytes", MaxCWDLength)
 	}

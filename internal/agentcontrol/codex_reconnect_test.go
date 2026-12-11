@@ -173,11 +173,11 @@ func TestCodexCopiedReconnectUsesCurrentRuntimeAndLease(t *testing.T) {
 			bound, released, executed := false, false, false
 			args := []string{"--remote", old, command}
 			if command == "resume" {
-				args = append(args, "new-thread")
+				args = append(args, "019f0001-0000-7000-8000-000000000002")
 			}
 			l := CodexLauncher{Environ: func() []string { return env }, ResolveBinary: func() (string, error) { return binary, nil },
 				Acquire: func(_ context.Context, p AcquirePayload) (AcquireResult, error) {
-					if command == "resume" && (p.SessionID != "new-thread" || p.Intent != IntentResume) {
+					if command == "resume" && (p.SessionID != "019f0001-0000-7000-8000-000000000002" || p.Intent != IntentResume) {
 						t.Fatalf("lost resume target: %+v", p)
 					}
 					id, _ := CodexHomeIDFromEnvironment(env)

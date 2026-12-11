@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,4 +73,20 @@ func filepathDir(path string) string {
 		}
 	}
 	return "."
+}
+
+func TestOversizedCodexHandoffPreservesLastReadableGeneration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runtime.state")
+	state := &CodexAppServerState{Generation: 5}
+	if err := WriteCodexAppServerStateAt(path, state); err != nil {
+		t.Fatal(err)
+	}
+	state.ReleasedThreads = []string{strings.Repeat("a", maxCodexHandoffBytes)}
+	if err := WriteCodexAppServerStateAt(path, state); err == nil {
+		t.Fatal("oversized handoff published")
+	}
+	recovered, err := ReadCodexAppServerStateAt(path)
+	if err != nil || recovered.Generation != 5 || len(recovered.ReleasedThreads) != 0 {
+		t.Fatalf("lost last readable state: %+v %v", recovered, err)
+	}
 }

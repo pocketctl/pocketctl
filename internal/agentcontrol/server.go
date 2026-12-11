@@ -138,7 +138,7 @@ func (s *Server) handle(conn net.Conn) {
 		s.writeResponse(conn, resp)
 		return
 	}
-	if req.Agent == AgentCodex && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && (req.Method == MethodRuntimeAcquire || req.Method == MethodRuntimeRelease) {
+	if req.Agent == AgentCodex && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && (req.Method == MethodRuntimeAcquire || req.Method == MethodRuntimeRelease || req.Method == MethodCodexReleaseRepair) {
 		peer, err := codexapp.PeerPID(conn)
 		if err != nil || peer != req.ClientPID {
 			resp.Error = protocolError(ErrInvalidRequest, "unverified Codex launcher process")
@@ -206,6 +206,18 @@ func (s *Server) dispatch(ctx context.Context, req Request) (any, error) {
 			return nil, invalid("invalid release payload")
 		}
 		return struct{}{}, provider.Release(ctx, ReleaseRequest{Agent: req.Agent, ClientPID: req.ClientPID, Payload: payload})
+	case MethodCodexReleaseRepair:
+		var payload CodexRepairPayload
+		if err := json.Unmarshal(req.Payload, &payload); err != nil || payload.Version == "" || len(payload.Version) > 128 {
+			return nil, invalid("invalid Codex repair request")
+		}
+		repair, ok := provider.(interface {
+			RepairCodexRelease(context.Context, CodexRepairPayload) (CodexRepairResult, error)
+		})
+		if !ok {
+			return nil, invalid("Codex release repair is unavailable")
+		}
+		return repair.RepairCodexRelease(ctx, payload)
 	case MethodRuntimeStatus:
 		return provider.Status(ctx, RuntimeStatusRequest{Agent: req.Agent, ClientPID: req.ClientPID})
 	default:
@@ -222,7 +234,11 @@ func (s *Server) acquireDeduplicated(ctx context.Context, provider RuntimeProvid
 		return AcquireResult{}, context.Canceled
 	}
 	if entry == nil {
-		operationCtx, cancel := context.WithTimeout(s.ctx, DefaultAcquireTimeout)
+		timeout := DefaultAcquireTimeout
+		if req.Agent == AgentCodex {
+			timeout = codexAcquireTimeout
+		}
+		operationCtx, cancel := context.WithTimeout(s.ctx, timeout)
 		entry = &acquireCacheEntry{ready: make(chan struct{}), at: time.Now(), cancel: cancel}
 		s.cache[key] = entry
 		for cacheKey, cached := range s.cache {

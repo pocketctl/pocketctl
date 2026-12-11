@@ -165,6 +165,9 @@ func (p *CodexRuntimeProvider) recoverProjects(ctx context.Context) error {
 	return errors.Join(recoveryErrors...)
 }
 func (p *CodexRuntimeProvider) shutdownAll() error {
+	p.lifecycleMu.Lock()
+	p.stopped = true
+	p.lifecycleMu.Unlock()
 	p.projectsMu.Lock()
 	coords := make([]*codexCoordinator, 0, len(p.projects))
 	for _, c := range p.projects {

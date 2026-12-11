@@ -1519,6 +1519,7 @@ func cmdDaemonStart(args []string) {
 	// official TUI still held a lease, adopt it immediately and resume the
 	// persisted managed threads. With no handoff this is a no-op and Codex stays
 	// lazy until the next acquire/session start.
+	sm.CodexRuntimeProvider().SetLaunchMetricVersion(version)
 	codexRecoveryDone := make(chan struct{})
 	daemon.Go("codex-runtime-recover", logger, func() {
 		defer close(codexRecoveryDone)
@@ -5225,6 +5226,20 @@ func cmdDaemonUpdate(args []string) {
 	}
 	fmt.Println(i18n.T("update.download_ok"))
 
+	// Hold compatibility admission through replacement and service restart.
+	userHome, err := config.HomeDir()
+	if err != nil {
+		os.Remove(tmpPath)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	unlockHandoffs, err := update.GuardLocalCodexUpdate(userHome, tmpPath, binInfo.SHA)
+	if err != nil {
+		os.Remove(tmpPath)
+		fmt.Fprintln(os.Stderr, i18n.T("update.replace_fail", err))
+		os.Exit(1)
+	}
+	defer unlockHandoffs()
 	// 4. Replace binary
 	fmt.Println()
 	fmt.Println(i18n.T("update.replacing"))

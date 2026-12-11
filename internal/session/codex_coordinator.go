@@ -82,44 +82,49 @@ type codexCoordinator struct {
 	runtimeCapabilities agentcontrol.CodexCapabilities
 	adoptionBinary      adoptionBinaryIdentity
 
-	mu                 sync.Mutex
-	runtime            *codexAppServerRuntime
-	binary             string
-	version            string
-	schemaHash         string
-	hiddenContextProof codexRuntimeSnapshot // ephemeral; never trusted from persisted handoff
-	generation         uint64
-	start              codexRuntimeStarter
-	adopt              func(context.Context, *daemon.CodexAppServerState) (*codexAppServerRuntime, error)
-	probe              codexRuntimeProbe
-	pumpCancel         context.CancelFunc
-	projectionMu       sync.Mutex
-	turnMu             sync.RWMutex
-	pendingStarts      int // guarded by mu; thread creation and turn submission in flight
-	activeTurn         map[string]string
-	turnRevision       map[string]uint64
-	subscribeMu        sync.Mutex
-	subscribed         map[string]struct{}
-	subscribing        map[string]struct{}
-	managedThreads     map[string]struct{}
-	detachedThreads    map[string]bool
-	idleThreads        map[string]time.Time
-	adopting           sync.Map
-	adoptedThreads     sync.Map
-	threadOperations   sync.Map
-	threadStateVersion uint64
-	threadStateSaved   uint64
-	interactions       *codexInteractions
-	reconnecting       bool
-	reconnectCancel    context.CancelFunc
-	reconnectDone      chan struct{}
-	terminalPeer       atomic.Pointer[codexCoordinator]
-	terminalProvider   *CodexRuntimeProvider
-	scopedGeneration   bool
-	draining           bool
-	shuttingDown       bool
-	pumpWG             sync.WaitGroup
-	subscriptionWG     sync.WaitGroup
+	mu                  sync.Mutex
+	runtime             *codexAppServerRuntime
+	binary              string
+	version             string
+	schemaHash          string
+	hiddenContextProof  codexRuntimeSnapshot // ephemeral; never trusted from persisted handoff
+	generation          uint64
+	start               codexRuntimeStarter
+	adopt               func(context.Context, *daemon.CodexAppServerState) (*codexAppServerRuntime, error)
+	probe               codexRuntimeProbe
+	pumpCancel          context.CancelFunc
+	projectionMu        sync.Mutex
+	turnMu              sync.RWMutex
+	pendingStarts       int // guarded by mu; thread creation and turn submission in flight
+	activeTurn          map[string]string
+	turnRevision        map[string]uint64
+	subscribeMu         sync.Mutex
+	subscribed          map[string]struct{}
+	subscribing         map[string]struct{}
+	managedThreads      map[string]struct{}
+	detachedThreads     map[string]bool
+	releasedThreads     map[string]bool                       // persistent fence after a per-thread generation handoff
+	pendingTransfers    map[string]daemon.CodexThreadTransfer // released thread -> intended successor until acknowledged
+	transferFences      sync.Map
+	idleThreads         map[string]time.Time
+	adopting            sync.Map
+	adoptedThreads      sync.Map
+	threadOperations    sync.Map
+	threadStateVersion  uint64
+	threadStateSaved    uint64
+	interactions        *codexInteractions
+	reconnecting        bool
+	reconnectCancel     context.CancelFunc
+	reconnectDone       chan struct{}
+	generationFloor     uint64 // highest terminal generation already allocated in this Home
+	terminalRegistry    atomic.Pointer[CodexRuntimeProvider]
+	terminalProvider    *CodexRuntimeProvider
+	scopedGeneration    bool
+	lastRetirementCheck string // most recent reaper result; protected by mu
+	draining            bool
+	shuttingDown        bool
+	pumpWG              sync.WaitGroup
+	subscriptionWG      sync.WaitGroup
 
 	admissionMu         sync.Mutex
 	admissionGeneration uint64
@@ -183,7 +188,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 			return codexRuntimeSnapshot{}, err
 		}
 		activeLease := !private && c.sm != nil && hasActiveCodexLease(c.sm.leases.Snapshot(), c.generation)
-		compatible := codexRuntimeCompatible(c.binary, c.version, c.schemaHash, binary, version, capabilities.SchemaHash)
+		compatible := releaseProcessMatches(ctx, c.runtime.ProcessExecutable) && codexRuntimeCompatible(c.binary, c.version, c.schemaHash, binary, version, capabilities.SchemaHash)
 		if probeErr == nil && compatible && (!privateProject || private) {
 			c.setHiddenContextProofLocked(binary, version, capabilities)
 			return c.snapshotLocked(), nil
@@ -238,6 +243,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 			return codexRuntimeSnapshot{}, errors.New("Codex app-server handoff belongs to a different Codex home")
 		}
 		c.generation = state.Generation
+		c.generationFloor = max(c.generationFloor, state.GenerationFloor)
 		restoredThreads = append(restoredThreads, state.Threads...)
 		restoredDetached = append(restoredDetached, state.DetachedThreads...)
 		alive := platform.NewProcessController().IsAlive(state.PID)
@@ -245,7 +251,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 			alive = codexProcessBirthMatches(state.PID, state.ProcessStartIdentity)
 		}
 		ownerAvailable := state.OwnerPID <= 0 || state.OwnerPID == os.Getpid() || !platform.NewProcessController().IsAlive(state.OwnerPID)
-		compatible := codexRuntimeCompatible(state.Binary, state.Version, state.SchemaHash, binary, version, capabilities.SchemaHash)
+		compatible := releaseProcessMatches(ctx, state.ProcessExecutable) && codexRuntimeCompatible(state.Binary, state.Version, state.SchemaHash, binary, version, capabilities.SchemaHash)
 		if alive {
 			if !ownerAvailable {
 				return codexRuntimeSnapshot{}, fmt.Errorf("Codex app-server handoff is still owned by live daemon pid %d", state.OwnerPID)
@@ -317,6 +323,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 							return codexRuntimeSnapshot{}, err
 						}
 					}
+					c.restoreReleasedThreads(state.ReleasedThreads, state.PendingTransfers)
 					c.restoreManagedThreads(state.Threads)
 					c.restoreDetachedThreads(state.DetachedThreads)
 					c.restoreDialogueInputsLocked(state)
@@ -345,9 +352,9 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 	if err := ctx.Err(); err != nil {
 		return codexRuntimeSnapshot{}, err
 	}
-	generation := c.generation + 1
+	generation := max(c.generation, c.generationFloor) + 1
 	if c.scopedGeneration {
-		generation = nextScopedCodexGeneration(c.generation)
+		generation = nextScopedCodexGeneration(max(c.generation, c.generationFloor))
 	}
 	start := c.start
 	if privateProject {
@@ -380,6 +387,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 	c.generation = generation
 	c.dialogueInputs = nil // a replacement process owns none of its predecessor's ACKs
 	c.setHiddenContextProofLocked(binary, version, capabilities)
+	c.restoreReleasedThreads(nil, nil)
 	c.restoreManagedThreads(restoredThreads)
 	c.restoreDetachedThreads(restoredDetached)
 	c.startEventPumpLocked()
@@ -526,7 +534,7 @@ func (c *codexCoordinator) persistOwnerLocked(ownerPID int) error {
 			delete(leases, id)
 		}
 	}
-	threads, detached, revision := c.threadStateSnapshot()
+	threads, detached, released, pending, revision := c.threadStateSnapshot()
 	// Account-scoped adoptions must recover through their scoped operation, where
 	// source, config and writer proof are verified again. The ordinary terminal
 	// handoff has no PocketCtl account identity.
@@ -534,16 +542,18 @@ func (c *codexCoordinator) persistOwnerLocked(ownerPID int) error {
 	threads = slices.DeleteFunc(threads, omitAdopted)
 	detached = slices.DeleteFunc(detached, omitAdopted)
 	err := daemon.WriteCodexAppServerStateAt(c.runtimeStatePath(), &daemon.CodexAppServerState{
-		Cwd: c.projectCwd, CodexHomeID: c.codexHomeID, CodexHome: c.codexHome,
+		GenerationFloor: c.generationFloor, Cwd: c.projectCwd, CodexHomeID: c.codexHomeID, CodexHome: c.codexHome,
 		PID: c.runtime.PID, OwnerPID: ownerPID, Endpoint: c.runtime.Endpoint,
 		ProcessStartIdentity: c.runtime.ProcessStartIdentity,
 		ProcessExecutable:    c.runtime.ProcessExecutable,
 		RemoteURI:            c.runtime.RemoteURI, PrivateStdio: c.runtime.PrivateStdio, Binary: c.binary, Version: c.version,
 		SchemaHash: c.schemaHash, Generation: c.generation, Leases: leases,
-		Dispatch:        c.dialogueHandoffLocked(threads),
-		Threads:         threads,
-		DetachedThreads: detached,
-		UpdatedAt:       time.Now().UTC(),
+		Dispatch:         c.dialogueHandoffLocked(threads),
+		Threads:          threads,
+		DetachedThreads:  detached,
+		ReleasedThreads:  released,
+		PendingTransfers: pending,
+		UpdatedAt:        time.Now().UTC(),
 	})
 	if err == nil {
 		c.subscribeMu.Lock()
@@ -595,9 +605,15 @@ func (c *codexCoordinator) shutdown() error {
 	if c.sm != nil && !c.runtime.PrivateStdio {
 		if handoffWork || hasActiveCodexLease(c.sm.leases.Snapshot(), c.generation) {
 			err := c.persistOwnerLocked(0)
+			client := c.runtime.Client
 			c.runtime = nil
 			c.mu.Unlock()
 			c.waitForBackgroundWork(reconnectDone)
+			// Release this daemon's native subscriptions while the app-server
+			// and the independently connected terminal clients stay alive.
+			if client != nil {
+				err = errors.Join(err, client.Close())
+			}
 			return err
 		}
 	}
@@ -1289,6 +1305,9 @@ func (c *codexCoordinator) maybeSubscribeTerminalThread(parent context.Context, 
 func (c *codexCoordinator) beginSubscription(threadID string) bool {
 	c.subscribeMu.Lock()
 	defer c.subscribeMu.Unlock()
+	if _, fenced := c.transferFences.Load(threadID); fenced || c.releasedThreads[threadID] {
+		return false
+	}
 	if _, ok := c.subscribed[threadID]; ok {
 		return false
 	}

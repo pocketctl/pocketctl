@@ -135,10 +135,10 @@ pocketctl daemon service install
 
 通过 PocketCtl launcher 启动 `codex` 或 `codex "prompt"` 时，daemon 会从当前安装读取版本和协议能力。`codex --version` 可查询终端已安装的版本，`pocketctl agent codex status` 可查看各个 Codex Home 正在服务的版本、generation 和终端租约数。
 
-- 旧运行时空闲时，新终端启动到新版。旧终端、回合或交互仍在使用时，同一 Home 可同时运行两代 app-server。后续新终端使用新版，原终端和远端输入仍连接各自的线程。
-- `codex resume <thread-id>` 和 PocketCtl 端点的重连命令按线程或端点选择对应代。npm 原地更新前，PocketCtl 会在私有目录保存当前代的 TUI 及配套资源，供旧终端重连。旧代退役时释放对应副本。
-- 两代均在使用期间再次换版，新建会话会优先复用当前默认代，并在终端说明暂用版本。升级失败或缺少匹配的客户端时，launcher 会给出原因，可重试或显式选择 `--native`。
-- Codex 0.172.0 的 npm 安装在 TUI 内选择 **Update now** 后会运行 npm，完成时提示重新启动。再次运行原来的 PocketCtl 托管命令（例如已配置的 `codexd`）即可进入新版。此前已经由原生进程创建的线程，仍可按会话详情中的接管流程处理。
+- 每次新建终端都使用当前安装的 Codex。连续升级时，每个仍有终端或工作的旧版本保留自己的 app-server。daemon 重启后按进程身份和端点接回它们。
+- 原终端的端点重连继续使用原代。关闭终端后，`codex resume <thread-id>`、`codex resume` 选择器和 `codex resume --last` 都用当前安装的版本打开所选历史。原线程仍有终端、回合或待处理交互时，启动提示会说明占用原因。同代的其他会话可以保持打开。
+- PocketCtl 按发行包内容保存 TUI 和配套资源，各代引用可共享同一份文件。已运行的旧代缺少客户端时，可以在原 `CODEX_HOME` 下运行 `pocketctl agent codex repair 0.174.0` 修复该版本。显式加 `--registry` 可从配置的 npm 源下载并校验。新建最新版终端可以独立进行。
+- 对 npm 安装，在 TUI 中选择 **Update now** 后等 npm 完成，再运行原来的托管命令（例如已配置的 `codexd`）。新终端从更新后的安装入口选择版本。
 
 ## 支持的交互
 
@@ -191,6 +191,8 @@ Codex app-server 的 native event 是 lifecycle 的唯一输入；Pocketctl 只�
 
 如果 Codex 在启用后被降级到不支持托管的版本，配置可保持“已启用”。在托管版本切换期间，launcher 会说明失败原因。恢复兼容版本后可以再次从托管命令启动。升级 PocketCtl 时请同时更新提供 launcher 和运行 daemon 的 PocketCtl 二进制。
 
+通过 `pocketctl daemon update`（含 `--no-restart`）或远端更新事务更换 daemon 时，如果活终端依赖编号交接文件、共享发行包引用、跨代线程写入权记录，更新器会检查官方候选二进制声明的读取能力。不兼容时保留当前安装，待对应代正常退役后可以重试。远端事务仍需通过已有的主机空闲检查。
+
 ## 安全与可观测性
 
 - Unix app-server socket 位于当前用户私有 `0700` 目录，socket/handoff/config 文件为当前用户私有权限；endpoint 不经 Relay 暴露。
@@ -199,6 +201,14 @@ Codex app-server 的 native event 是 lifecycle 的唯一输入；Pocketctl 只�
 - JSON-RPC request ID 保留 number/string 类型并绑定 generation、thread 和 request；旧 generation 或已解决请求会被拒绝。
 - 日志不记录 prompt、answer、secret、token、认证头或私有路径。
 - `~/.pocketctl/codex-telemetry.json` 只保存固定枚举 fallback 次数、重连次数和最后 generation，不保存错误原文或内容。
+
+### 查看连续升级的本机影响
+
+运行 `pocketctl agent codex status` 可以查看最近 30 天内本机托管新建的申请次数、第三个版本重叠的次数、重叠时取得目标版的次数、取得其他版本的次数、旧客户端不可用和托管申请失败次数。设备口径限于当前本机 PocketCtl 配置目录，在活跃、有重叠、受影响三个集合内各计一次。任何正常新建申请都计入活跃。申请时同一 Home 至少有两个不同版本被活终端、回合、交互或订阅等工作占用，目标版本又不同于这些版本时，计为重叠。重叠中取得其他版本或因旧客户端不可用失败，计为受影响。结果覆盖到 daemon 分配租约。TUI 随后的交互成功需要独立验证。
+
+本机数据库 `~/.pocketctl/codex-launch-observations.sqlite` 保存操作摘要用于去重，并按请求记录阶段、意图、可识别的版本、占用代数、结果及时间。新记录写入时清除 30 天前的记录，查询始终只计算最近 30 天。状态输出按 daemon 版本列出覆盖到的申请次数，`?` 表示版本未知。协调器正在执行其他操作或某代交接记录无法恢复时，占用无法完整核对，列入重叠未知。未连到 daemon 的申请和已尝试 IPC 但缺少 daemon 版本选择证据的申请单列。无记录的旧版、版本不明以及无法访问观察文件的设备无法补算。状态命令的缓存用量是私有发行包目录中去重后的常规文件逻辑大小，内存是经过进程出生身份核验的 app-server RSS。
+
+当前 Codex 观察记录仅在本机读取。Relay 的 OpenCode 心跳统计有独立的数据定义。全量设备覆盖、按账户去重的用户数、B/A 及全量受影响率均未知。
 
 排查命令：
 

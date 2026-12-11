@@ -376,6 +376,9 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 	installed := filepath.Join(root, "codex")
 	switchVersion := func(path string) {
 		t.Helper()
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
 		tmp := installed + ".new"
 		if err := os.Symlink(path, tmp); err != nil {
 			t.Fatal(err)
@@ -389,7 +392,7 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 	if err := agentcontrol.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	sm := NewSessionManager(make(chan protocol.DaemonEvent, 2048))
 	p := sm.CodexRuntimeProvider()
@@ -482,8 +485,22 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 		t.Logf("remote submit %s reached thread %s", marker, id)
 	}
 	a := acquire("a")
+	sameBinary := func(left, right string) bool {
+		a, err := os.Stat(left)
+		if err != nil {
+			return false
+		}
+		b, err := os.Stat(right)
+		return err == nil && os.SameFile(a, b)
+	}
+	if !sameBinary(a.RealBinary, oldBin) {
+		t.Fatalf("first launch selected %q, expected %q", a.RealBinary, oldBin)
+	}
 	ca, ida := terminal(a)
 	waitTurn(ca, ida)
+	sibling := acquire("old-sibling")
+	cs, ids := terminal(sibling)
+	waitTurn(cs, ids)
 	switchVersion(newBin)
 	b := acquire("b")
 	cb, idb := terminal(b)
@@ -492,34 +509,75 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 	if c.Generation != b.Generation || a.Generation == b.Generation || a.RemoteURI == b.RemoteURI {
 		t.Fatalf("wrong routing A=%+v B=%+v C=%+v", a, b, c)
 	}
-	resume, err := p.Acquire(ctx, agentcontrol.AcquireRequest{
+	resumeRequest := agentcontrol.AcquireRequest{
 		Agent: agentcontrol.AgentCodex, ClientPID: os.Getpid(),
-		Payload: agentcontrol.AcquirePayload{
-			Intent: agentcontrol.IntentResume, SessionID: ida, OperationID: "resume-old",
-			CWD: root, TUIBridge: true,
-		},
-	})
-	if err != nil || resume.Generation != a.Generation || resume.RemoteURI != a.RemoteURI || !resume.TUIBridge {
-		t.Fatalf("resume old thread: %+v %v", resume, err)
+		Payload: agentcontrol.AcquirePayload{Intent: agentcontrol.IntentResume, SessionID: ida, OperationID: "resume-old", CWD: root, TUIBridge: true},
 	}
-	lease, ok := sm.leases.VerifiedTUILauncherLease(resume.LeaseID, os.Getpid(), a.Generation)
-	if !ok || lease.TUIBinary == "" || lease.TUIBinary != resume.RealBinary {
-		t.Fatal("old-generation bridge lease lost the selected Codex executable")
+	if got, err := p.Acquire(ctx, resumeRequest); err == nil || got.LeaseID != "" {
+		t.Fatalf("active thread resumed in a second terminal: %+v %v", got, err)
 	}
-	if err := p.Release(ctx, agentcontrol.ReleaseRequest{ClientPID: os.Getpid(), Payload: agentcontrol.ReleasePayload{LeaseID: resume.LeaseID}}); err != nil {
+	// Reattaching an existing client connection is independent of the
+	// user's explicit request to resume a historical thread on the latest CLI.
+	reconnect := resumeRequest
+	reconnect.Payload.Intent = agentcontrol.IntentContinue
+	reconnect.Payload.SessionID = ""
+	reconnect.Payload.GenerationHint = a.Generation
+	reconnect.Payload.OperationID = "reattach-old"
+	attached, err := p.Acquire(ctx, reconnect)
+	if err != nil || attached.Generation != a.Generation || attached.RemoteURI != a.RemoteURI {
+		t.Fatalf("reattach: %+v %v", attached, err)
+	}
+	lease, ok := sm.leases.VerifiedTUILauncherLease(attached.LeaseID, os.Getpid(), a.Generation)
+	if !ok || lease.TUIBinary == "" || lease.TUIBinary != attached.RealBinary {
+		t.Fatal("reattached lease lost client identity")
+	}
+	if err := p.Release(ctx, agentcontrol.ReleaseRequest{ClientPID: os.Getpid(), Payload: agentcontrol.ReleasePayload{LeaseID: attached.LeaseID}}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Another installation change while both slots are leased must reuse a
-	// matching TUI with the current server and report the selected version.
 	switchVersion(oldBin)
-	third := acquire("changed-again")
-	if third.Generation != b.Generation || third.RealBinary != b.RealBinary || third.Reason == "" {
-		t.Fatalf("both generations busy: %+v", third)
+	rollback := acquire("rollback")
+	if rollback.Generation != a.Generation || rollback.RemoteURI != a.RemoteURI {
+		t.Fatalf("rollback created duplicate runtime: %+v", rollback)
+	}
+	if err := p.Release(ctx, agentcontrol.ReleaseRequest{Payload: agentcontrol.ReleasePayload{LeaseID: rollback.LeaseID}}); err != nil {
+		t.Fatal(err)
 	}
 	switchVersion(newBin)
+	if restored := acquire("restore-new"); restored.Generation != b.Generation {
+		t.Fatalf("expected running newer generation: %+v", restored)
+	}
+	// An optional third real release extends the two-version fixture. All
+	// leases remain live across restart, including the current generation.
+	installedGenerations := []agentcontrol.AcquireResult{a, b}
+	currentGen := b.Generation
+	for _, name := range []string{"THIRD", "FOURTH"} {
+		path := os.Getenv("POCKETCTL_TEST_CODEX_" + name)
+		if path == "" {
+			continue
+		}
+		switchVersion(path)
+		added := acquire("upgrade-" + name)
+		if slices.ContainsFunc(installedGenerations, func(g agentcontrol.AcquireResult) bool { return g.Generation == added.Generation }) || !sameBinary(added.RealBinary, path) {
+			t.Fatalf("release %s was not selected: %+v", name, added)
+		}
+		installedGenerations = append(installedGenerations, added)
+		currentGen = added.Generation
+	}
 	send(ca, ida, "old-before-restart")
 	send(cb, idb, "new-before-restart")
+	identities := make(map[uint64]codexRuntimeSnapshot)
+	for _, g := range installedGenerations {
+		coord := p.coordinatorForGeneration(g.Generation)
+		if coord == nil {
+			t.Fatalf("missing runtime %d before restart", g.Generation)
+		}
+		snap, live := coord.status()
+		if !live {
+			t.Fatalf("inactive runtime %d", g.Generation)
+		}
+		identities[g.Generation] = snap
+	}
 	if err := sm.ShutdownCodex(); err != nil {
 		t.Fatal(err)
 	}
@@ -528,25 +586,104 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 	if err := p.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, g := range []agentcontrol.AcquireResult{a, b} {
+	for _, g := range installedGenerations {
 		coord := p.coordinatorForGeneration(g.Generation)
 		if coord == nil {
 			t.Fatalf("lost generation %d", g.Generation)
 		}
 		snap, ok := coord.status()
-		if !ok || snap.RemoteURI != g.RemoteURI {
-			t.Fatal("endpoint changed at restart")
+		before := identities[g.Generation]
+		if !ok || snap.RemoteURI != g.RemoteURI || snap.PID != before.PID || snap.Version != before.Version || snap.Binary != before.Binary {
+			t.Fatalf("generation %d changed at restart: before=%+v after=%+v", g.Generation, before, snap)
 		}
 	}
 	send(ca, ida, "old-after-restart")
 	send(cb, idb, "new-after-restart")
 	old := p.coordinatorForGeneration(a.Generation)
-	current := p.coordinatorForGeneration(b.Generation)
+	current := p.coordinatorForGeneration(currentGen)
 	_ = ca.Close()
 	if err := p.Release(ctx, agentcontrol.ReleaseRequest{Payload: agentcontrol.ReleasePayload{LeaseID: a.LeaseID}}); err != nil {
 		t.Fatal(err)
 	}
-	for p.drainingForHome(current.codexHomeID) != nil {
+	// The old executable reference may have disappeared in a historical
+	// npm upgrade. The running sibling and the new TUI need only their own
+	// process and the target release, respectively.
+	if err := os.RemoveAll(pinnedTerminalDir(old.codexHomeID, a.Generation)); err != nil {
+		t.Fatal(err)
+	}
+	type resumeReply struct {
+		result agentcontrol.AcquireResult
+		err    error
+	}
+	replies := make(chan resumeReply, 2)
+	for _, operation := range []string{"resume-while-sibling-open", "concurrent-resume"} {
+		req := resumeRequest
+		req.Payload.OperationID = operation
+		go func() { result, err := p.Acquire(ctx, req); replies <- resumeReply{result, err} }()
+	}
+	var moved agentcontrol.AcquireResult
+	for range 2 {
+		reply := <-replies
+		if reply.err != nil {
+			if !strings.Contains(reply.err.Error(), "already has a terminal") || reply.result.LeaseID != "" {
+				t.Fatalf("concurrent resume: %+v", reply)
+			}
+			continue
+		}
+		if moved.LeaseID != "" {
+			t.Fatal("concurrent resume acquired a second lease")
+		}
+		moved = reply.result
+	}
+	if moved.LeaseID == "" || moved.Generation != currentGen || moved.ResolvedSessionID != ida {
+		t.Fatalf("resume while original generation has an unrelated live terminal: %+v", moved)
+	}
+	leases = append(leases, moved.LeaseID)
+	if !old.threadReleased(ida) || old.ownsTerminalThread(ida) || !current.ownsTerminalThread(ida) {
+		t.Fatal("moved thread does not have one verified writer")
+	}
+	send(cs, ids, "sibling-stayed-on-old")
+	target, err := codexapp.DialUnix(ctx, strings.TrimPrefix(moved.RemoteURI, "unix://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	if err := target.Initialize(ctx, map[string]any{"clientInfo": map[string]string{"name": "codex-tui", "version": "1"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var original struct {
+		Thread struct {
+			ID    string
+			Turns json.RawMessage
+		}
+	}
+	if err := target.Call(ctx, "thread/resume", map[string]string{"threadId": ida}, &original); err != nil || original.Thread.ID != ida || !strings.Contains(string(original.Thread.Turns), "old-before-restart") {
+		t.Fatalf("transferred history lost on latest runtime: id=%s err=%v", original.Thread.ID, err)
+	}
+	send(target, ida, "latest-after-transfer")
+	if err := sm.ShutdownCodex(); err != nil {
+		t.Fatal(err)
+	}
+	sm = NewSessionManager(make(chan protocol.DaemonEvent, 2048))
+	p = sm.CodexRuntimeProvider()
+	if err := p.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, current = p.coordinatorForGeneration(a.Generation), p.coordinatorForGeneration(currentGen)
+	if old == nil || current == nil || !old.threadReleased(ida) || old.ownsTerminalThread(ida) || !current.ownsTerminalThread(ida) {
+		t.Fatal("transfer ownership lost on daemon restart")
+	}
+	send(cs, ids, "old-sibling-after-transfer-restart")
+	send(target, ida, "new-owner-after-transfer-restart")
+	_ = target.Close()
+	if err := p.Release(ctx, agentcontrol.ReleaseRequest{ClientPID: os.Getpid(), Payload: agentcontrol.ReleasePayload{LeaseID: moved.LeaseID}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = cs.Close()
+	if err := p.Release(ctx, agentcontrol.ReleaseRequest{Payload: agentcontrol.ReleasePayload{LeaseID: sibling.LeaseID}}); err != nil {
+		t.Fatal(err)
+	}
+	for p.coordinatorForGeneration(a.Generation) != nil {
 		now := time.Now()
 		old.reapIdleThreads(ctx, now)
 		old.reapIdleThreads(ctx, now.Add(codexThreadIdleGrace+time.Second))
@@ -570,5 +707,11 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 	for current.currentTurn(ida) != "" && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
+	resumeRequest.Payload.OperationID = "resume-released"
+	resumed, err := p.Acquire(ctx, resumeRequest)
+	if err != nil || resumed.Generation != currentGen || resumed.ResolvedSessionID != ida {
+		t.Fatalf("resume released thread on current generation: %+v, %v", resumed, err)
+	}
+	leases = append(leases, resumed.LeaseID)
 	_ = cb.Close()
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
 	"github.com/pocketctl/pocketctl/internal/approval"
@@ -132,6 +133,22 @@ func runAgentCommand(args []string, stdout, stderr io.Writer, manager any) error
 	}
 	ctx := context.Background()
 	switch args[1] {
+	case "repair":
+		if agent != agentcontrol.AgentCodex || len(args) < 3 || len(args) > 4 || len(args) == 4 && args[3] != "--registry" {
+			return fmt.Errorf("usage: pocketctl agent codex repair <exact-version> [--registry]")
+		}
+		home, err := agentcontrol.CodexHomeIDFromEnvironment(os.Environ())
+		if err != nil {
+			return err
+		}
+		requestCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		result, err := agentcontrol.NewAgentClient("", agentcontrol.AgentCodex).RepairCodexRelease(requestCtx, agentcontrol.CodexRepairPayload{Version: args[2], HomeID: home, Registry: len(args) == 4})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, i18n.T("agent.codex_repair_complete", args[2], result.Generations))
+		return nil
 	case "submit":
 		if agent != agentcontrol.AgentCodex {
 			return fmt.Errorf("%s", i18n.T("agent.unknown_action", agent, args[1]))
@@ -233,12 +250,38 @@ func printAgentStatus(output io.Writer, status agentcontrol.Status) {
 	fmt.Fprintln(output, i18n.T("agent.status_launcher", displayValue(status.ShimPath)))
 	fmt.Fprintln(output, i18n.T("agent.status_path", yesNo(status.PathActive)))
 	fmt.Fprintln(output, i18n.T("agent.status_runtime", yesNo(status.RuntimeReachable)))
+	if store := status.CodexStorage; store != nil {
+		fmt.Fprintln(output, i18n.T("agent.codex_cache_status", codexByteCount(store.CacheBytes), codexByteCount(store.AvailableBytes)))
+	}
+	if report := status.CodexLaunchReport; report != nil {
+		fmt.Fprintln(output, i18n.T("agent.codex_launch_window", report.Requests, report.NoConnection, report.Unconfirmed, report.Exposed, report.UnknownExposure))
+		fmt.Fprintln(output, i18n.T("agent.codex_launch_outcomes", report.TargetSelected, report.OtherSelected, report.OldClientFailed, report.ExposedFailed))
+		if report.DaemonVersionCounts != "" {
+			fmt.Fprintln(output, i18n.T("agent.codex_launch_versions", report.DaemonVersionCounts))
+		}
+		fmt.Fprintln(output, i18n.T("agent.codex_launch_device", yesNo(report.Requests > 0), codexObservedMember(report.Exposed > 0, report.UnknownExposure), codexObservedMember(report.OtherSelected > 0 || report.OldClientFailed > 0, report.UnknownExposure)))
+	}
 	for _, g := range status.CodexGenerations {
 		key := "agent.status_codex_current"
 		if g.Draining {
 			key = "agent.status_codex_draining"
 		}
 		fmt.Fprintln(output, i18n.T(key, g.HomeID, g.Generation, g.Version, g.Leases))
+		fmt.Fprintln(output, i18n.T("agent.codex_rss", codexByteCount(g.ResidentBytes)))
+		if len(g.RetirementBlockers) > 0 {
+			fmt.Fprintln(output, i18n.T("agent.codex_retirement_blockers", strings.Join(g.RetirementBlockers, ", ")))
+		}
+		if g.LastRetirementCheck != "" {
+			fmt.Fprintln(output, i18n.T("agent.codex_retirement_last", g.LastRetirementCheck))
+		}
+		if g.ClientRelease != "" {
+			label := g.ClientRelease
+			switch label {
+			case "cached", "legacy", "installed", "missing", "installation-unverified":
+				label = i18n.T("agent.codex_client." + label)
+			}
+			fmt.Fprintln(output, i18n.T("agent.codex_client_release", label))
+		}
 	}
 	if status.Error != "" {
 		fmt.Fprintln(output, i18n.T("agent.status_error", status.Error))
@@ -246,6 +289,20 @@ func printAgentStatus(output io.Writer, status agentcontrol.Status) {
 	if status.CapabilityReason != "" {
 		fmt.Fprintln(output, i18n.T("agent.status_capability", status.CapabilityReason))
 	}
+}
+
+func codexObservedMember(observed bool, unknown int) string {
+	if !observed && unknown > 0 {
+		return i18n.T("agent.codex_unknown")
+	}
+	return yesNo(observed)
+}
+
+func codexByteCount(v *uint64) string {
+	if v == nil {
+		return i18n.T("agent.codex_unknown")
+	}
+	return fmt.Sprintf("%.1f MiB", float64(*v)/(1<<20))
 }
 
 func yesNo(value bool) string {

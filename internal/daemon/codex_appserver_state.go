@@ -37,26 +37,38 @@ type CodexDispatchInput struct {
 	Gap           string    `json:"gap,omitempty"`
 }
 
+const maxCodexHandoffBytes = 128 << 10
+
+type CodexThreadTransfer struct {
+	Generation uint64 `json:"generation"`
+	Path       string `json:"path"`
+	Cwd        string `json:"cwd"`
+}
+
 type CodexAppServerState struct {
-	Dispatch             *CodexDispatchHandoff         `json:"dispatch,omitempty"`
-	Cwd                  string                        `json:"cwd,omitempty"`
-	CodexHomeID          string                        `json:"codex_home_id,omitempty"`
-	CodexHome            string                        `json:"codex_home,omitempty"`
-	PID                  int                           `json:"pid"`
-	ProcessStartIdentity string                        `json:"process_start_identity,omitempty"`
-	ProcessExecutable    string                        `json:"process_executable,omitempty"`
-	OwnerPID             int                           `json:"owner_pid"`
-	Endpoint             string                        `json:"endpoint"`
-	RemoteURI            string                        `json:"remote_uri"`
-	PrivateStdio         bool                          `json:"private_stdio,omitempty"`
-	Binary               string                        `json:"binary"`
-	Version              string                        `json:"version"`
-	SchemaHash           string                        `json:"schema_hash,omitempty"`
-	Generation           uint64                        `json:"generation"`
-	Leases               map[string]agentcontrol.Lease `json:"leases,omitempty"`
-	Threads              []string                      `json:"threads,omitempty"`
-	DetachedThreads      []string                      `json:"detached_threads,omitempty"`
-	UpdatedAt            time.Time                     `json:"updated_at"`
+	RequiredReader       string                         `json:"required_reader,omitempty"`
+	GenerationFloor      uint64                         `json:"generation_floor,omitempty"`
+	Dispatch             *CodexDispatchHandoff          `json:"dispatch,omitempty"`
+	Cwd                  string                         `json:"cwd,omitempty"`
+	CodexHomeID          string                         `json:"codex_home_id,omitempty"`
+	CodexHome            string                         `json:"codex_home,omitempty"`
+	PID                  int                            `json:"pid"`
+	ProcessStartIdentity string                         `json:"process_start_identity,omitempty"`
+	ProcessExecutable    string                         `json:"process_executable,omitempty"`
+	OwnerPID             int                            `json:"owner_pid"`
+	Endpoint             string                         `json:"endpoint"`
+	RemoteURI            string                         `json:"remote_uri"`
+	PrivateStdio         bool                           `json:"private_stdio,omitempty"`
+	Binary               string                         `json:"binary"`
+	Version              string                         `json:"version"`
+	SchemaHash           string                         `json:"schema_hash,omitempty"`
+	Generation           uint64                         `json:"generation"`
+	Leases               map[string]agentcontrol.Lease  `json:"leases,omitempty"`
+	Threads              []string                       `json:"threads,omitempty"`
+	PendingTransfers     map[string]CodexThreadTransfer `json:"pending_transfers,omitempty"`
+	ReleasedThreads      []string                       `json:"released_threads,omitempty"`
+	DetachedThreads      []string                       `json:"detached_threads,omitempty"`
+	UpdatedAt            time.Time                      `json:"updated_at"`
 }
 
 func CodexAppServerStatePath() string {
@@ -79,8 +91,13 @@ func WriteCodexAppServerStateAt(path string, state *CodexAppServerState) error {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
+	if len(state.PendingTransfers) > 0 || len(state.ReleasedThreads) > 0 || state.GenerationFloor > state.Generation {
+		copy := *state
+		copy.RequiredReader = CodexTerminalReader()
+		state = &copy
+	}
 	raw, err := json.Marshal(state)
-	if state.Dispatch != nil && len(raw) > 128<<10 {
+	if state.Dispatch != nil && len(raw) > maxCodexHandoffBytes {
 		// Leave room for the mandatory process/lease registry in older readers.
 		// An omitted optional ACK recovers as an unbound observation.
 		base := *state
@@ -89,6 +106,9 @@ func WriteCodexAppServerStateAt(path string, state *CodexAppServerState) error {
 	}
 	if err != nil {
 		return err
+	}
+	if len(raw) > maxCodexHandoffBytes {
+		return fmt.Errorf("Codex handoff exceeds %d bytes; preserved previous state", maxCodexHandoffBytes)
 	}
 	tmp, err := os.CreateTemp(dir, ".codex-app-server.state-*")
 	if err != nil {
@@ -138,9 +158,12 @@ func ReadCodexAppServerStateAt(path string) (*CodexAppServerState, error) {
 	if err != nil || !os.SameFile(lstat, fstat) || !fstat.Mode().IsRegular() || !stateFileHasPrivatePermissions(fstat) || !stateFileOwnedByCurrentUser(fstat) {
 		return nil, fmt.Errorf("codex app-server state changed while opening")
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, 128<<10))
+	raw, err := io.ReadAll(io.LimitReader(file, maxCodexHandoffBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxCodexHandoffBytes {
+		return nil, fmt.Errorf("Codex handoff exceeds %d bytes", maxCodexHandoffBytes)
 	}
 	after, err := os.Lstat(path)
 	if err != nil || !os.SameFile(fstat, after) {
@@ -149,6 +172,9 @@ func ReadCodexAppServerStateAt(path string) (*CodexAppServerState, error) {
 	var state CodexAppServerState
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return nil, err
+	}
+	if state.RequiredReader != "" && state.RequiredReader != CodexTerminalReader() {
+		return nil, fmt.Errorf("unsupported Codex terminal handoff reader")
 	}
 	return &state, nil
 }
