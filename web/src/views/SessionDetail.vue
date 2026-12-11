@@ -94,6 +94,7 @@
               <button @click="editProjectName(s)"> {{ t('workspace.rename') }} </button>
               <button @click="shiftProject(s.id, -1)"> {{ t('workspace.move_up') }} </button>
               <button @click="shiftProject(s.id, 1)"> {{ t('workspace.move_down') }} </button>
+              <button v-if="s.can_delete" class="danger" @click="deletingProject = s; projectMenuId = null">{{ t('workspace.delete_project') }}</button>
             </div>
           </div>
           <div v-else-if="s.kind === 'ungrouped'" class="project-heading ungrouped-heading" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small>{{ s.count }}</small></div>
@@ -798,6 +799,7 @@
         </div>
       </section>
     </ActionList>
+    <DeleteProjectAction v-if="deletingProject" :project="deletingProject" @close="deletingProject = null" @refresh="refreshProjects" />
     <RenameProjectAction v-if="editingProject" :project="editingProject" @close="editingProject = null" @saved="refreshProjects" />
     <FileChangeBottomSheet
       v-if="mobileFileChange"
@@ -847,6 +849,7 @@ import type { ComputedRef } from 'vue'
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, nextTick, watch, provide } from 'vue'
 import CreateProjectControl from '../components/CreateProjectControl.vue'
 import ActionList from '../components/ActionList.vue'
+import DeleteProjectAction from '../components/DeleteProjectAction.vue'
 import RenameProjectAction from '../components/RenameProjectAction.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { normalizeEffort, shouldShowEffort } from '../utils/effort'
@@ -2122,6 +2125,7 @@ const sidebarPresenceDetail = computed(() => showingCachedNavigation.value
   ? t('session.cache_status_unknown') + ' · ' + sidebarPresenceLabel.value
   : sidebarPresenceLabel.value)
 const projectMenuId = ref<string | null>(null)
+const deletingProject = ref<SessionProject | null>(null)
 const editingProject = ref<SessionProject | null>(null)
 const newSessionProjectId = ref<string | null>(null)
 const dragSessionId = ref<string | null>(null)
@@ -6260,6 +6264,7 @@ onMounted(() => {
 .project-menu-button { border: 0; background: transparent; color: var(--fg-tertiary); cursor: pointer; padding: 4px; }
 .project-menu { position: absolute; right: 4px; top: 32px; z-index: 40; min-width: 155px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow-lg); }
 .project-menu button { display: block; width: 100%; padding: 7px 9px; border: 0; border-radius: 5px; background: none; color: var(--fg); text-align: left; cursor: pointer; }
+.project-menu button.danger { color: var(--error); }
 .project-menu button:hover { background: var(--surface-hover); }
 .ungrouped-heading { margin-top: 14px; border-top: 1px solid var(--border); border-radius: 0; }
 .archived-entry,.archive-back { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; margin-top: 8px; padding: 0 10px; background: transparent; border: 0; border-radius: 8px; color: var(--fg-secondary); text-align: left; cursor: pointer; }

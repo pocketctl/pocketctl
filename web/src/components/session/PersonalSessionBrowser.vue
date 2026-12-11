@@ -177,6 +177,7 @@
             ><button @click="renameGroup(group.id)"> {{ t('workspace.rename') }} </button
             ><button @click="shiftGroup(group.id, -1)"> {{ t('workspace.move_up') }} </button
             ><button @click="shiftGroup(group.id, 1)"> {{ t('workspace.move_down') }} </button>
+            <button v-if="group.project?.can_delete" class="danger" @click="deletingProject = group.project; projectMenu = ''">{{ t('workspace.delete_project') }}</button>
           </div>
         </div>
         <template v-if="archived || !collapsed[group.id]">
@@ -263,6 +264,7 @@
       > {{ t('team.task_filter.archived') }} <span>{{ archivedCount }}</span>
       </button>
     </nav>
+    <DeleteProjectAction v-if="deletingProject" :project="deletingProject" @close="deletingProject = null" @refresh="load" />
     <RenameProjectAction v-if="editingProject" :project="editingProject" @close="editingProject = null" @saved="load" />
     <NewSessionDialog
       v-if="newOpen"
@@ -282,6 +284,7 @@ import SessionScopeSwitcher from "./SessionScopeSwitcher.vue";
 import SessionActions from "../SessionActions.vue";
 import SessionPinBadge from "../SessionPinBadge.vue";
 import CreateProjectControl from "../CreateProjectControl.vue";
+import DeleteProjectAction from "../DeleteProjectAction.vue";
 import RenameProjectAction from "../RenameProjectAction.vue";
 import NewSessionDialog from "../NewSessionDialog.vue";
 import { useSessionRename } from "../../composables/useSessionRename";
@@ -298,6 +301,7 @@ import {
   type SessionProject,
 } from "../../services/sessionOrganization";
 const root = ref<HTMLElement | null>(null);
+const deletingProject = ref<SessionProject | null>(null);
 const editingProject = ref<SessionProject | null>(null);
 const hostFilterTrigger = ref<HTMLButtonElement | null>(null);
 const hostFilterSearch = ref<HTMLInputElement | null>(null);
@@ -455,6 +459,7 @@ const groups = computed(() =>
   archived.value
     ? [
         {
+          project: undefined,
           id: "archived",
           name: t('team.task_filter.archived'),
           count: archivedCount.value,
@@ -463,12 +468,14 @@ const groups = computed(() =>
       ]
     : [
         ...projects.value.map((item) => ({
+          project: item,
           id: item.id,
           name: item.name,
           count: item.count,
           rows: filtered.value.filter((row) => row.project_id === item.id),
         })),
         {
+          project: undefined,
           id: "ungrouped",
           name: t('workspace.ungrouped'),
           count: ungroupedCount.value,
@@ -728,6 +735,7 @@ svg {
   border-radius: 8px;
   box-shadow: var(--shadow-lg);
 }
+.project-menu button.danger { color: var(--error); }
 .project-menu button {
   width: 100%;
   display: flex;

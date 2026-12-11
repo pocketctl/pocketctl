@@ -6,6 +6,7 @@ export interface SessionProject {
   id: string
   name: string
   count: number
+  can_delete?: boolean
   sort_position: string | number
   order_mode: 'activity' | 'manual'
   revision: string | number
@@ -47,6 +48,7 @@ export async function organizationRequest<T>(path: string, init: RequestInit = {
 export const listProjects = (daemonId?: string) => organizationRequest<ProjectSnapshot>(`/api/session-projects${daemonId ? `?daemon_id=${encodeURIComponent(daemonId)}` : ''}`)
 export const createProject = (name: string) => organizationRequest<SessionProject>('/api/session-projects', { method: 'POST', body: JSON.stringify({ name }) })
 export const renameProject = (id: string, name: string, expectedRevision: number) => organizationRequest<SessionProject>(`/api/session-projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name, expected_revision: expectedRevision }) })
+export const deleteProject = (id: string, expectedRevision: number) => organizationRequest<{ id: string }>(`/api/session-projects/${encodeURIComponent(id)}`, { method: 'DELETE', body: JSON.stringify({ expected_revision: expectedRevision }) })
 export const reorderProjects = (projectIds: string[], expectedRevision: number) => organizationRequest<{ revision: number }>('/api/session-projects/order', { method: 'PUT', body: JSON.stringify({ project_ids: projectIds, expected_revision: expectedRevision }) })
 export const listOrganizedSessions = (options: { bucket?: string; view?: 'active' | 'archived'; daemonId?: string; q?: string; limit?: number; cursor?: string }) => {
   const query = new URLSearchParams()

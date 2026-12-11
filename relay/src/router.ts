@@ -3238,6 +3238,10 @@ export class Router {
           limit: enforcement === 'enforce' ? entitlements.maxConcurrentSessions : null,
         });
         if (!decision.allowed) {
+          if (decision.reason === 'invalid_project') {
+            this.send(clientWs, { type: 'session_create_failed', request_id: requestId, reason: decision.reason, retryable: false });
+            return;
+          }
           if (decision.reason === 'quota_request_already_finalized' && await existingResult(daemonId)) return;
           if (decision.reason === 'quota_reservation_binding_conflict'
             || decision.reason === 'quota_request_already_finalized') {

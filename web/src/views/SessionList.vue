@@ -119,6 +119,7 @@
         </button>
         <button v-if="isMobile" type="button" class="organization-action" :aria-label="t('mobile.sessions_manage_project', { name: s.name })" @click="mobileProjectMenu = s"><WorkspaceIcon name="more" /></button>
         <button v-else type="button" class="organization-action" :aria-label="t('session.new_session')" @click="pendingDaemonId = s.daemonId || hostId; pendingProjectId = s.id; showNewSession = true"><WorkspaceIcon name="plus" /><span>{{ t('workspace.plus_new_session') }}</span></button>
+        <button v-if="!isMobile && s.can_delete" type="button" class="organization-action delete-project" @click="deletingProject = s">{{ t('workspace.delete_project') }}</button>
       </div>
       <div v-else-if="s.kind === 'ungrouped'" class="organization-header ungrouped" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small>{{ s.count }}</small></div>
       <button v-else-if="s.kind === 'archiveBack'" class="organization-back" @click="archivedView = false"> {{ t('workspace.back_to_sessions') }} </button>
@@ -236,7 +237,9 @@
       <button type="button" class="action-item" @click="renamingProject = mobileProjectMenu; mobileProjectMenu = null"><WorkspaceIcon name="pencil" />{{ t('workspace.rename_project') }}</button>
       <button type="button" class="action-item" :disabled="projectMenuIndex <= 0" @click="shiftMobileProject(-1)"><WorkspaceIcon name="down" class="point-up" />{{ t('workspace.move_up') }}</button>
       <button type="button" class="action-item" :disabled="projectMenuIndex >= mobileHostProjects.length - 1" @click="shiftMobileProject(1)"><WorkspaceIcon name="down" />{{ t('workspace.move_down') }}</button>
+      <button v-if="mobileProjectMenu.can_delete" type="button" class="action-item danger" @click="deletingProject = mobileProjectMenu; mobileProjectMenu = null"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6"/></svg>{{ t('workspace.delete_project') }}</button>
     </ActionList>
+    <DeleteProjectAction v-if="deletingProject" :project="deletingProject" @close="deletingProject = null" @refresh="refreshOrganization" />
     <RenameProjectAction v-if="renamingProject" :project="renamingProject" @close="renamingProject = null" @saved="refreshOrganization" />
     <ActionList v-if="mobileMenuSession" mobile-sheet :title="mobileMenuSession.title || mobileMenuSession.session_id.slice(0, 8)" @close="closeMobileMenu">
       <button v-if="!archivedView" type="button" class="action-item" @click="menuTogglePin"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8V4h6v6.8l3 3.2v2H6v-2l3-3.2z"/></svg><span>{{ t(mobileMenuSession.pinned ? 'session.actions.unpin' : 'session.actions.pin') }}</span></button>
@@ -281,6 +284,7 @@ import SessionActions from '../components/SessionActions.vue'
 import AgentBadge from '../components/AgentBadge.vue'
 import MobileSessionCard from '../components/MobileSessionCard.vue'
 import WorkspaceIcon from '../components/WorkspaceIcon.vue'
+import DeleteProjectAction from '../components/DeleteProjectAction.vue'
 import RenameProjectAction from '../components/RenameProjectAction.vue'
 import { rememberComposerSelection, sessionComposerAccess } from '../utils/sessionComposerPolicy'
 import { agentDisplayName } from '../utils/agentDisplay'
@@ -409,6 +413,7 @@ const mobileAgent = ref('all')
 const mobileActiveOnly = ref(false)
 const hostPickerOpen = ref(false)
 const mobileProjectMenu = ref<any>(null)
+const deletingProject = ref<SessionProject | null>(null)
 const renamingProject = ref<SessionProject | null>(null)
 const listRoot = ref<HTMLElement>()
 const hostLimits = ref<Record<string, number>>({})
@@ -1100,6 +1105,7 @@ function handleLogout() {
 .organization-archive-entry,.organization-back { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 43px; padding: 0 12px; border: 0; border-radius: 9px; background: transparent; color: var(--fg-secondary); cursor: pointer; text-align: left; }
 .organization-archive-entry span { margin-left: auto; }
 .organization-archive-entry:hover,.organization-back:hover { background: var(--surface-hover); }
+.organization-action.delete-project { color: var(--error); }
 .project-load-more { width: calc(100% - 13px); margin-left: 13px; color: var(--accent); font-size: 12px; }
 .session-new-badge { display: inline-flex; padding: 2px 5px; border-radius: 4px; color: var(--accent); background: var(--accent-muted); font-size: 9px; font-weight: 700; }
 .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
