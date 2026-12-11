@@ -103,7 +103,21 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
 import { applyReceipt, latestJob, uuid as updateUUID } from './daemon-update/jobs.js';
 
 interface DaemonConnection { supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
-interface ClientConnection { ws: WebSocket; subscribedSessions: Set<string>; subscribedTeamSessions: Set<string>; userId: number | null; locale: string }
+interface SessionListStatus {
+  type: 'session_status'
+  session_id: string
+  daemon_id: string
+  status: string
+  last_activity_at?: string
+  turn_started_at?: string
+}
+
+interface SessionListWatch {
+  ids: Set<string>
+  pending?: Map<string, SessionListStatus>
+}
+
+interface ClientConnection { listWatch?: SessionListWatch; ws: WebSocket; subscribedSessions: Set<string>; subscribedTeamSessions: Set<string>; userId: number | null; locale: string }
 interface OpenCodeRuntimeTelemetry { fallbackReasons: Record<string, number>; healthOK: number; healthFailed: number }
 interface DaemonMetrics { cpuPct: number; memPct: number; diskPct: number; updatedAt: number; openCodeRuntime?: OpenCodeRuntimeTelemetry }
 
@@ -836,8 +850,24 @@ export class Router {
       }
       return false;
     }
+    const raw = delivery.payload;
+    // Browsing the personal list subscribes only to status metadata for the
+    // authenticated rows it contains. It never subscribes to session content.
+    const listStatus: SessionListStatus | undefined = delivery.type === 'session_status'
+      && delivery.sessionId && typeof raw.status === 'string' && raw.resync !== true
+      ? { type: 'session_status', session_id: delivery.sessionId, daemon_id: delivery.daemonId ?? '',
+          status: raw.status,
+          ...(typeof raw.last_activity_at === 'string' ? { last_activity_at: raw.last_activity_at } : {}),
+          ...(typeof raw.turn_started_at === 'string' ? { turn_started_at: raw.turn_started_at } : {}) }
+      : undefined;
     for (const [clientWs, client] of this.clients) {
       if (clientWs.readyState !== 1) continue;
+      const watch = client.listWatch;
+      if (watch && listStatus && delivery.userId !== null && client.userId === delivery.userId) {
+        watch.pending?.set(listStatus.session_id, listStatus);
+        if (delivery.audience === 'session' && !client.subscribedSessions.has(listStatus.session_id)
+          && watch.ids.has(listStatus.session_id)) this.send(clientWs, listStatus);
+      }
       const selected = delivery.audience === 'user'
         ? this.sameUser(client.userId, delivery.userId)
         : client.subscribedSessions.has(delivery.sessionId ?? '');
@@ -3919,8 +3949,30 @@ export class Router {
         });
         return;
       }
-      const sessions = await db.listSessionsByUser(this.pool, userId);
-      this.send(clientWs, { type: 'session_list', sessions });
+      const client = this.clients.get(clientWs);
+      const watch = msg.watch_status === true && client?.userId === userId
+        ? (client.listWatch ??= { ids: new Set<string>() }) : undefined;
+      const pending = new Map<string, SessionListStatus>();
+      if (watch) watch.pending = pending;
+      try {
+        const sessions = await db.listSessionsByUser(this.pool, userId);
+        if (watch) {
+          if (watch.pending !== pending || this.clients.get(clientWs) !== client) return;
+          watch.ids = new Set(sessions.map(row => row.session_id));
+          // A status transition delivered while the snapshot was loading must
+          // not be overwritten by that snapshot when the client receives it.
+          for (const row of sessions) {
+            const update = pending.get(row.session_id);
+            if (!update) continue;
+            row.status = update.status;
+            if (update.last_activity_at) row.last_activity_at = update.last_activity_at;
+            if (update.turn_started_at) row.turn_started_at = update.turn_started_at;
+          }
+        }
+        this.send(clientWs, { type: 'session_list', sessions });
+      } finally {
+        if (watch?.pending === pending) watch.pending = undefined;
+      }
     } catch (err) { console.error('list_sessions error:', err); this.send(clientWs, { type: 'error', error: 'failed to list sessions' }); }
   }
 

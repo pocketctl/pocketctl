@@ -126,141 +126,138 @@
       :aria-label="t('workspace.search_loaded_sessions')"
       :placeholder="t('workspace.search_loaded_sessions')"
     />
-    <nav class="list" :aria-label="t('workspace.personal_session_list')">
+    <nav class="list" :aria-label="t('workspace.personal_session_list')" v-on="interaction">
       <button
         v-if="archived"
         class="archive"
-        @click="
-          archived = false;
-          load();
-        "
+        @click="archived = false"
       > {{ t('workspace.back_to_sessions') }} </button>
-      <div v-else class="project-label">
-        <span> {{ t('workspace.projects') }} </span><CreateProjectControl @created="load" />
-      </div>
-      <section
-        v-for="group in groups"
-        :key="group.id"
-        @dragover.prevent
-        @drop.prevent="dropGroup(group.id)"
-      >
+      <template v-for="item in entries" :key="item.kind + '/' + (item.kind === 'session' ? item.session_id : item.id)">
+        <div v-if="item.kind === 'inProgress'" class="project-label progress-heading">
+          {{ t('session.in_progress_group') }} · {{ item.count }}
+        </div>
+        <div v-else-if="item.kind === 'projectsLabel'" class="project-label">
+          <span> {{ t('workspace.projects') }} </span><CreateProjectControl @created="load" />
+        </div>
         <div
-          v-if="!archived"
+          v-else-if="item.kind === 'project'"
           class="project-heading"
-          :draggable="group.id !== 'ungrouped'"
-          @dragstart="dragProject = group.id"
+          :draggable="item.id !== 'ungrouped'"
+          @dragstart="dragProject = item.id"
+          @dragover.prevent
+          @drop.prevent="dropGroup(item.id)"
         >
           <button
-            :aria-expanded="!collapsed[group.id]"
-            @click="collapsed[group.id] = !collapsed[group.id]"
+            :aria-expanded="!collapsed[item.id]"
+            @click="collapsed[item.id] = !collapsed[item.id]"
           >
             <svg viewBox="0 0 24 24">
               <path
-                :d="collapsed[group.id] ? 'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z' : 'M3 10V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2M4 10h17l-3 10H2z'"
+                :d="collapsed[item.id] ? 'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z' : 'M3 10V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2M4 10h17l-3 10H2z'"
               /></svg
-            >{{ group.name }} <small>{{ group.count }}</small></button
+            >{{ item.name }} <small>{{ item.count }}</small></button
           ><button
-            v-if="group.id !== 'ungrouped'"
+            v-if="item.id !== 'ungrouped'"
             :aria-label="t('workspace.project_actions')"
-            @click="projectMenu = projectMenu === group.id ? '' : group.id"
+            @click="projectMenu = projectMenu === item.id ? '' : item.id"
           >
             ···
           </button>
-          <div v-if="projectMenu === group.id" class="project-menu">
+          <div v-if="projectMenu === item.id" class="project-menu">
             <button
               @click="
-                newProject = group.id;
+                newProject = item.id;
                 newOpen = true;
                 projectMenu = '';
               "
-            > {{ t('workspace.create_in_project') }} </button
-            ><button @click="renameGroup(group.id)"> {{ t('workspace.rename') }} </button
-            ><button @click="shiftGroup(group.id, -1)"> {{ t('workspace.move_up') }} </button
-            ><button @click="shiftGroup(group.id, 1)"> {{ t('workspace.move_down') }} </button>
-            <button v-if="group.project?.can_delete" class="danger" @click="deletingProject = group.project; projectMenu = ''">{{ t('workspace.delete_project') }}</button>
+            > {{ t('workspace.create_in_project') }} </button>
+            <button @click="renameGroup(item.id)"> {{ t('workspace.rename') }} </button>
+            <button @click="shiftGroup(item.id, -1)"> {{ t('workspace.move_up') }} </button>
+            <button @click="shiftGroup(item.id, 1)"> {{ t('workspace.move_down') }} </button>
+            <button v-if="item.can_delete" class="danger" @click="confirmProjectDeletion(item.id)">{{ t('workspace.delete_project') }}</button>
           </div>
         </div>
-        <template v-if="archived || !collapsed[group.id]">
-          <div
-            v-for="item in group.rows"
-            :key="item.session_id"
-            class="session-row"
-            draggable="true"
-            @dragstart="dragSession = item.session_id"
-            @dragend="dragSession = ''"
-            @dragover.prevent
-            @drop.stop.prevent="dropSession(group.id, item.session_id)"
-          >
-            <button
-              v-if="item.children?.length"
-              class="fold"
-              :aria-expanded="expanded[item.session_id]"
-              @click="expanded[item.session_id] = !expanded[item.session_id]"
-            >
-              {{ expanded[item.session_id] ? "▾" : "▸" }}</button
-            ><i
-              :class="[
-                'dot',
-                { online: ['running', 'busy', 'retry'].includes(item.status) },
-              ]"
-            ></i>
-            <RouterLink :to="{ path: `/session/${item.session_id}`, query: host ? { host } : {} }"
-              ><strong
-                ><SessionPinBadge v-if="item.pinned" /><input
-                  v-if="renamingId === item.session_id"
-                  v-model="renameInput"
-                  class="ss-rename-input"
-                  @click.stop.prevent
-                  @keydown.enter="commitRename(item)"
-                  @keydown.esc="cancelRename"
-                  @blur="commitRename(item)"
-                /><template v-else>{{
-                  item.title || item.session_id.slice(0, 8)
-                }}</template
-                ><b v-if="item.new_badge_pending">NEW</b></strong
-              ><small
-                >{{ agentLabel(item.agent_type) }} ·
-                {{
-                  formatTime(item.last_activity_at || item.created_at)
-                }}</small
-              ></RouterLink
-            >
-            <SessionActions
-              :session="item"
-              :projects="projects"
-              :archived-view="archived"
-              @startRename="startRename"
-              @deleted="load"
-              @moved="load"
-              @archived="load"
-              @pinned="load"
-            />
-            <div v-if="expanded[item.session_id]" class="children">
-              <RouterLink
-                v-for="child in item.children"
-                :key="child.agentId"
-                :to="{ path: `/session/${item.session_id}`, query: { subagent: child.agentId, ...(host ? { host } : {}) } }"
-                >↳ {{ child.title || child.agentId.slice(0, 8) }}</RouterLink
-              >
-            </div>
-          </div>
+        <div
+          v-else-if="item.kind === 'session'"
+          class="session-row"
+          :data-session-row="item.session_id"
+          :data-in-progress="item.__inProgress ? '' : undefined"
+          :draggable="!item.__inProgress"
+          @dragstart="dragSession = item.__inProgress ? '' : item.session_id"
+          @dragend="dragSession = ''"
+          @dragover.prevent
+          @drop.stop.prevent="!item.__inProgress && dropSession(item.bucket, item.session_id)"
+        >
           <button
-            v-if="cursors[group.id]"
-            class="archive"
-            @click="loadBucket(group.id, cursors[group.id]!)"
-          > {{ t('attention.load_more') }} </button>
-        </template>
-      </section>
+            v-if="item.children?.length"
+            class="fold"
+            :aria-expanded="expanded[item.session_id]"
+            @click="expanded[item.session_id] = !expanded[item.session_id]"
+          >
+            {{ expanded[item.session_id] ? "▾" : "▸" }}</button
+          ><i
+            :class="[
+              'dot',
+              { online: ['running', 'busy', 'retry'].includes(item.status) },
+            ]"
+          ></i>
+          <RouterLink :to="{ path: `/session/${item.session_id}`, query: host ? { host } : {} }" @click.capture="guardLink($event, item.session_id)"
+            ><strong
+              ><SessionPinBadge v-if="item.pinned" /><input
+                v-if="renamingId === item.session_id"
+                v-model="renameInput"
+                class="ss-rename-input"
+                @click.stop.prevent
+                @keydown.enter="finishRename(item.session_id)"
+                @keydown.esc="cancelRename"
+                @blur="finishRename(item.session_id)"
+              /><template v-else>{{
+                item.title || item.session_id.slice(0, 8)
+              }}</template
+              ><b v-if="item.new_badge_pending">NEW</b></strong
+            ><small
+              >{{ agentLabel(sessionAgent(item)) }} ·
+              <template v-if="item.__inProgress">{{ t('session.status.' + displayStatus(item)) }} · <span v-if="!host">{{ hostName(item.daemon_id) }} · </span></template>
+              {{
+                formatTime(item.last_activity_at || item.created_at)
+              }}</small
+            ></RouterLink
+          >
+          <SessionActions
+            :session="item"
+            :projects="projects"
+            :archived-view="archived"
+            :can-act="canAct"
+            @menu-state="holdMenu"
+            @startRename="startRename"
+            @deleted="removeSession"
+            @moved="updateProject"
+            @archived="updateArchive"
+            @pinned="updatePin"
+          />
+          <div v-if="expanded[item.session_id]" class="children">
+            <RouterLink
+              v-for="child in item.children"
+              :key="child.agentId"
+              @click.capture="guardLink($event, item.session_id, child.agentId)"
+              :to="{ path: `/session/${item.session_id}`, query: { subagent: child.agentId, ...(host ? { host } : {}) } }"
+              >↳ {{ child.title || child.agentId.slice(0, 8) }}</RouterLink
+            >
+          </div>
+        </div>
+        <button
+          v-else-if="item.kind === 'loadMore'"
+          class="archive"
+          @click="loadBucket(item.id, cursors[item.id]!)"
+        > {{ t('attention.load_more') }} </button>
+      </template>
       <p v-if="error" role="alert">{{ error }}</p>
       <p v-else-if="loading" class="empty"> {{ t('common.loading') }} </p>
-      <p v-else-if="!filtered.length" class="empty"> {{ t('workspace.no_filtered_sessions') }} </p>
+      <p v-else-if="!entries.some(item => item.kind === 'session') && !filtered.length" class="empty"> {{ t('workspace.no_filtered_sessions') }} </p>
       <button
         v-if="!archived"
         class="archive"
-        @click="
-          archived = true;
-          load();
-        "
+        @click="archived = true"
       > {{ t('team.task_filter.archived') }} <span>{{ archivedCount }}</span>
       </button>
     </nav>
@@ -277,6 +274,9 @@
 </template>
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch, toRefs } from "vue";
+import { isInProgressStatus, useStableSessionEntries } from "../../composables/useStableSessionEntries";
+import { useAuth } from "../../composables/useAuth";
+import { getRelayOrigin } from "../../composables/useEnv";
 import { useSessionBrowserFilters } from "../../composables/useSessionBrowserFilters";
 import { useLocale } from "../../composables/useLocale";
 import { agentDisplayName } from "../../utils/agentDisplay";
@@ -306,6 +306,8 @@ const editingProject = ref<SessionProject | null>(null);
 const hostFilterTrigger = ref<HTMLButtonElement | null>(null);
 const hostFilterSearch = ref<HTMLInputElement | null>(null);
 const { t } = useLocale();
+const { user } = useAuth();
+const accessScope = computed(() => JSON.stringify([getRelayOrigin() || location.origin, user?.value?.id ?? null]));
 function closeMenus(event: MouseEvent) {
   if (!(event.target as HTMLElement).closest(".filter-wrap,.project-heading")) {
     menu.value = "";
@@ -315,11 +317,13 @@ function closeMenus(event: MouseEvent) {
 const emit = defineEmits<{ "update:scope": [scope: SessionScope] }>();
 const { renamingId, renameInput, startRename, commitRename, cancelRename } =
     useSessionRename(),
-  { connect, send, onEvent } = useWebSocket();
+  { connect, send, onEvent, connected } = useWebSocket();
 const teams = ref<TeamSummary[]>([]),
   projects = ref<SessionProject[]>([]),
   daemons = ref<any[]>([]),
   sessionSnapshot = ref<any[] | null>(null),
+  snapshotFresh = ref(false),
+  denied = ref(new Set<string>()),
   buckets = ref<Record<string, any[]>>({}),
   cursors = ref<Record<string, string | null>>({}),
   revisions = ref<Record<string, number>>({}),
@@ -381,10 +385,17 @@ function formatTime(value: string) {
         minute: "2-digit",
       });
 }
-const allRows = computed(() => Object.values(buckets.value).flat());
+function isPersonalRoot(row: any) {
+  return row.session_id && !row.session_id.startsWith('pending-') && !row.is_subagent && !row.isSubagent
+    && !row.team_id && !row.team_session_id && !row.share_id && !row.shared && !denied.value.has(row.session_id);
+}
+const allRows = computed(() => Object.values(buckets.value).flat().filter(isPersonalRoot));
+const loadedById = computed(() => new Map(allRows.value.map(row => [row.session_id, row])));
 // The organized list is paginated and host-scoped. Use the personal Relay
 // snapshot for host options and counts so switching hosts never loses options.
-const browserSessions = computed(() => sessionSnapshot.value ?? allRows.value);
+const browserSessions = computed(() => (sessionSnapshot.value ?? allRows.value).filter(isPersonalRoot));
+const currentById = computed(() => new Map(browserSessions.value.map(row => [row.session_id, row])));
+const membership = computed(() => browserSessions.value.map(row => ({ ...loadedById.value.get(row.session_id), ...row })));
 const scopedSessions = computed(() => browserSessions.value.filter(
   item => (!host.value || item.daemon_id === host.value) &&
     (archived.value ? !!item.archived_at : !item.archived_at),
@@ -403,16 +414,17 @@ const agentOptions = computed(
       ...new Set(scopedSessions.value.map(sessionAgent)),
     ] as string[],
 );
-const filtered = computed(() =>
-  allRows.value.filter(
-    (item) =>
-      (archived.value ? !!item.archived_at : !item.archived_at) &&
-      (!agent.value || sessionAgent(item) === agent.value) &&
-      `${item.title} ${item.cwd} ${item.session_id}`
-        .toLowerCase()
-        .includes(query.value.trim().toLowerCase()),
-  ),
-);
+function matches(row: any) {
+  return (!host.value || row.daemon_id === host.value) && (!agent.value || sessionAgent(row) === agent.value) &&
+    `${row.title || ''} ${row.cwd || ''} ${row.session_id}`.toLowerCase().includes(query.value.trim().toLowerCase());
+}
+const filtered = computed(() => allRows.value.flatMap(row => {
+  const current = currentById.value.get(row.session_id);
+  if (archived.value) return row.archived_at && matches(row) ? [row] : [];
+  if (!current || current.archived_at || row.archived_at) return [];
+  const merged = { ...row, ...current, children: current.children ?? row.children };
+  return matches(merged) ? [merged] : [];
+}));
 const personalHosts = computed(() => {
   const hosts = new Map<string, any>();
   for (const daemon of daemons.value) {
@@ -455,34 +467,76 @@ const hostOptions = computed(() =>
 const scopedHosts = computed(() =>
   personalHosts.value.filter((item) => !host.value || item.daemon_id === host.value),
 );
-const groups = computed(() =>
-  archived.value
-    ? [
-        {
-          project: undefined,
-          id: "archived",
-          name: t('team.task_filter.archived'),
-          count: archivedCount.value,
-          rows: filtered.value,
-        },
-      ]
-    : [
-        ...projects.value.map((item) => ({
-          project: item,
-          id: item.id,
-          name: item.name,
-          count: item.count,
-          rows: filtered.value.filter((row) => row.project_id === item.id),
-        })),
-        {
-          project: undefined,
-          id: "ungrouped",
-          name: t('workspace.ungrouped'),
-          count: ungroupedCount.value,
-          rows: filtered.value.filter((item) => !item.project_id),
-        },
-      ],
-);
+const ordinaryEntries = computed(() => {
+  const result: any[] = [];
+  function addRows(bucket: string, rows: any[]) {
+    for (const row of rows) result.push({ ...row, bucket, kind: 'session' });
+    if (cursors.value[bucket]) result.push({ kind: 'loadMore', id: bucket });
+  }
+  if (archived.value) {
+    addRows('archived', filtered.value);
+    return result;
+  }
+  result.push({ kind: 'projectsLabel', id: 'projects' });
+  const groups = [...projects.value, { id: 'ungrouped', name: t('workspace.ungrouped'), count: ungroupedCount.value }];
+  for (const group of groups) {
+    result.push({ kind: 'project', ...group });
+    if (!collapsed.value[group.id]) addRows(group.id, filtered.value.filter(row => (row.project_id || 'ungrouped') === group.id));
+  }
+  return result;
+});
+const { entries, interaction, holdMenu, releaseInteraction } = useStableSessionEntries({
+  scope: () => accessScope.value,
+  viewKey: () => JSON.stringify([host.value, agent.value, query.value.trim().toLowerCase(), archived.value]),
+  enabled: () => !archived.value && user?.value?.id != null,
+  fresh: () => snapshotFresh.value && connected?.value !== false,
+  entries: () => user?.value?.id == null ? [] : ordinaryEntries.value,
+  sessions: () => membership.value,
+  matches,
+});
+function displayStatus(row: any) {
+  const offline = connected?.value === false || row.daemon_online === false;
+  return offline && isInProgressStatus(row.status) ? 'disconnected' : row.status;
+}
+function canAct(id: string) {
+  if (user?.value?.id == null || denied.value.has(id)) return false;
+  const row = archived.value ? loadedById.value.get(id) : currentById.value.get(id);
+  return !!row && !!row.archived_at === archived.value && matches(row);
+}
+function guardLink(event: MouseEvent, id: string, childId?: string) {
+  const row = entries.value.find(entry => entry.kind === 'session' && entry.session_id === id);
+  if (!canAct(id) || !row || (childId && !row.children?.some((child: any) => child.agentId === childId))) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
+  if (!(event.target instanceof HTMLInputElement)) releaseInteraction();
+}
+function finishRename(id: string) {
+  if (renamingId.value !== id || !canAct(id)) return cancelRename();
+  void commitRename((archived.value ? loadedById : currentById).value.get(id));
+}
+function removeSession(id: string) {
+  denied.value.add(id);
+  if (renamingId.value === id) cancelRename();
+}
+function updateProject(id: string, project: string | null) {
+  const row = currentById.value.get(id);
+  if (row) row.project_id = project;
+  void load();
+}
+function updatePin(id: string, pinned: boolean) {
+  const row = currentById.value.get(id);
+  if (row) row.pinned = pinned;
+  void load();
+}
+function updateArchive(id: string, archive: boolean) {
+  for (const row of [currentById.value.get(id), loadedById.value.get(id)]) {
+    if (row) row.archived_at = archive ? (row.archived_at || new Date().toISOString()) : null;
+  }
+  if (renamingId.value === id) cancelRename();
+  void load();
+}
 async function loadBucket(bucket: string, cursor?: string) {
   const current = generation;
   const page = await listOrganizedSessions({
@@ -511,7 +565,6 @@ async function load() {
   const current = ++generation;
   loading.value = true;
   error.value = "";
-  buckets.value = {};
   try {
     const snapshot = await listProjects(host.value || undefined);
     if (current !== generation) return;
@@ -540,6 +593,11 @@ async function mutation(run: () => Promise<unknown>) {
     error.value = failure instanceof Error ? failure.message : t('workspace.operation_failed');
   }
 }
+function confirmProjectDeletion(id: string) {
+  projectMenu.value = '';
+  const project = projects.value.find(item => item.id === id);
+  if (project?.can_delete) deletingProject.value = project;
+}
 function renameGroup(id: string) {
   editingProject.value = projects.value.find(item => item.id === id) || null;
   projectMenu.value = "";
@@ -557,6 +615,7 @@ async function dropGroup(id: string) {
   if (dragSession.value) {
     const session = dragSession.value;
     dragSession.value = "";
+    if (!canAct(session)) return;
     await mutation(() => moveSession(session, id === "ungrouped" ? null : id));
   } else if (
     dragProject.value &&
@@ -577,7 +636,7 @@ async function dropGroup(id: string) {
 async function dropSession(bucket: string, before: string) {
   const id = dragSession.value;
   dragSession.value = "";
-  if (!id || id === before) return;
+  if (!id || id === before || !canAct(id) || !canAct(before)) return;
   const item = allRows.value.find((row) => row.session_id === id);
   if ((item?.project_id || "ungrouped") !== bucket) {
     await mutation(() =>
@@ -589,7 +648,23 @@ async function dropSession(bucket: string, before: string) {
     reorderSession(bucket, id, before, revisions.value[bucket] ?? 0),
   );
 }
-watch(host, () => void load());
+watch([host, archived], () => {
+  buckets.value = {}; cursors.value = {};
+  void load();
+}, { flush: 'sync' });
+watch(accessScope, () => {
+  generation++;
+  snapshotFresh.value = false;
+  sessionSnapshot.value = null;
+  denied.value.clear();
+  buckets.value = {}; cursors.value = {}; projects.value = []; daemons.value = [];
+  archivedCount.value = ungroupedCount.value = 0;
+  cancelRename();
+  if (user?.value?.id != null) {
+    send({type: 'list_sessions'}); send({type: 'list_daemons'});
+    void load();
+  }
+}, { flush: 'sync' });
 watch(agentOptions, options => {
   if (sessionSnapshot.value && agent.value && !options.includes(agent.value)) agent.value = "";
 });
@@ -605,7 +680,30 @@ onMounted(() => {
       }));
     }),
     onEvent("session_list", (message: any) => {
-      sessionSnapshot.value = message.sessions || [];
+      if (message.daemon_id || !Array.isArray(message.sessions) || user?.value?.id == null) return;
+      sessionSnapshot.value = message.sessions.filter(isPersonalRoot);
+      snapshotFresh.value = true;
+      if (renamingId.value && !canAct(renamingId.value)) cancelRename();
+    }),
+    onEvent("session_status", (message: any) => {
+      if (!message.session_id || !message.status || message.resync || message.payload?.resync) return;
+      for (const row of [currentById.value.get(message.session_id), loadedById.value.get(message.session_id)]) {
+        if (!row) continue;
+        row.status = message.status;
+        if (message.last_activity_at) row.last_activity_at = message.last_activity_at;
+      }
+    }),
+    onEvent("session_title_update", (message: any) => {
+      const row = currentById.value.get(message.session_id);
+      if (row && message.title) row.title = message.title;
+    }),
+    onEvent("session_pinned", (message: any) => {
+      updatePin(message.session_id, message.pinned);
+    }),
+    onEvent("session_deleted", (message: any) => removeSession(message.session_id)),
+    onEvent("error", (message: any) => {
+      const readError = !message.operation || ['get_session_meta', 'replay'].includes(message.operation);
+      if (readError && message.session_id && /forbidden|not.found|access.denied|unauthori[sz]ed/i.test(message.code || message.error || '')) removeSession(message.session_id);
     }),
     onEvent("daemon_status", (message: any) => {
       const daemon = daemons.value.find(item => item.daemon_id === message.daemon_id);
@@ -622,8 +720,13 @@ onMounted(() => {
     "session_discovered",
   ])
     cleanups.push(
-      onEvent(name, () => {
-        void load();
+      onEvent(name, (message: any) => {
+        if (name === 'connection_restored') snapshotFresh.value = false;
+        if (name === 'session_organization_changed' && message.session_id && typeof message.archived === 'boolean') {
+          updateArchive(message.session_id, message.archived);
+        } else if (name === 'session_organization_changed' && message.project_id !== undefined) {
+          updateProject(message.session_id, message.project_id);
+        } else void load();
         send({ type: "list_daemons" });
         send({ type: "list_sessions" });
       }),

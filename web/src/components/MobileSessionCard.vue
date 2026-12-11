@@ -43,7 +43,8 @@
           <SessionPinBadge v-if="session.pinned && !archived" /><span v-if="session.new_badge_pending" class="mobile-new-badge">NEW</span>
         </div>
 
-        <div v-if="hasContext" class="mobile-card-context">
+        <div v-if="hasContext || session.__inProgress" class="mobile-card-context">
+          <template v-if="session.__inProgress"><span class="mobile-progress-status">{{ t('session.status.' + effectiveStatus) }}</span><span v-if="hasContext" class="context-separator" aria-hidden="true"></span></template>
           <template v-if="agentLabel"><span>{{ agentLabel }}</span></template>
           <span v-if="agentLabel && session.model" class="context-separator" aria-hidden="true"></span>
           <span v-if="session.model" class="mobile-model" :title="session.model">{{ session.model }}</span>
@@ -55,6 +56,7 @@
           <span v-if="(agentLabel || session.model || session.subagent_count > 0) && isExited" class="context-separator" aria-hidden="true"></span>
           <span v-if="isExited" class="mobile-exited-label">{{ t('session.status.exited') }}</span>
         </div>
+        <div v-if="location" class="mobile-progress-location" :title="location">{{ location }}</div>
       </div>
 
       <div class="mobile-card-trailing">
@@ -106,6 +108,7 @@ const props = defineProps<{
   expanded: boolean
   archived?: boolean
   reorderable?: boolean
+  location?: string
 }>()
 
 const emit = defineEmits<{
@@ -113,6 +116,7 @@ const emit = defineEmits<{
   'toggle-subagents': []
   'show-children': []
   'long-press': [session: any]
+  'tray-change': [open: boolean]
   pin: []
   delete: []
   drop: [target: HTMLElement]
@@ -171,6 +175,7 @@ function clearLongPress() {
 }
 
 function setTray(open: boolean) {
+  if (trayOpen.value !== open) emit('tray-change', open)
   trayOpen.value = open
   offset.value = open ? -trayWidth.value : 0
   if (open) document.dispatchEvent(new CustomEvent('pocketctl:session-tray', { detail: props.session.session_id }))
@@ -252,7 +257,7 @@ function openSession() {
   emit('open')
 }
 onMounted(() => { document.addEventListener('pointerdown',outside); document.addEventListener('pocketctl:session-tray',otherTray) })
-onBeforeUnmount(() => { cancelPointer(); document.removeEventListener('pointerdown',outside); document.removeEventListener('pocketctl:session-tray',otherTray) })
+onBeforeUnmount(() => { if (trayOpen.value) emit('tray-change', false); cancelPointer(); document.removeEventListener('pointerdown',outside); document.removeEventListener('pocketctl:session-tray',otherTray) })
 </script>
 
 <style scoped>
@@ -302,6 +307,8 @@ onBeforeUnmount(() => { cancelPointer(); document.removeEventListener('pointerdo
 .mobile-status-dot.running .pulse-ring { color: #22c55e; }
 .mobile-status-dot.busy .pulse-ring, .mobile-status-dot.retry .pulse-ring { color: #d29922; }
 .status-icon { font-size: 7px; font-weight: 800; line-height: 1; }
+.mobile-progress-status { flex-shrink: 0; }
+.mobile-progress-location { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--fg-tertiary); }
 .mobile-card-content { min-width: 0; flex: 1; padding-top: 1px; }
 .mobile-card-title-row { display: flex; min-width: 0; align-items: center; gap: 6px; }
 .mobile-card-title { min-width: 0; overflow: hidden; color: var(--fg, #e6edf3); font-size: 14px; font-weight: 600; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }

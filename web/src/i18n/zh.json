@@ -702,6 +702,7 @@
   "login.qr_scanned": "已扫描，请在 App 内确认",
   "login.qr_confirmed": "已确认，正在登录…",
   "session.list_title": "我的主机",
+  "session.in_progress_group": "进行中",
   "session.count_summary": "{{total}} 个会话 · {{running}} 个运行中",
   "session.agent_filter_all": "全部 Agent",
   "session.agent_filter_label": "按 Agent 类型筛选会话",

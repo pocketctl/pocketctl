@@ -702,6 +702,7 @@
   "login.qr_scanned": "Scanned — confirm in app",
   "login.qr_confirmed": "Confirmed, signing in…",
   "session.list_title": "My Hosts",
+  "session.in_progress_group": "In progress",
   "session.count_summary": "{{total}} sessions · {{running}} running",
   "session.agent_filter_all": "All agents",
   "session.agent_filter_label": "Filter sessions by agent type",

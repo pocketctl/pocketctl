@@ -75,14 +75,17 @@
         <button v-if="!hasNoSessions" type="button" class="session-search-toggle" :aria-label="t('workspace.search_sessions')" :aria-expanded="sessionSearchOpen" @click="sessionSearchOpen = !sessionSearchOpen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/></svg></button>
       </div>
       <div v-if="sessionSearchOpen" class="session-browser-search"><input v-model="sessionSearch" type="search" :aria-label="t('workspace.search_session_titles')" :placeholder="t('workspace.search_sessions_placeholder')" /></div>
-      <div class="session-list">
+      <div class="session-list" v-on="interaction">
         <button v-if="archivedView" type="button" class="archive-back" @click="leaveArchived">‹ <span> {{ t('mobile.back_to_sessions') }} </span></button>
-        <div v-else class="project-section-label">
-          <span> {{ t('workspace.projects') }} </span>
-          <CreateProjectControl @created="refreshProjects" />
-        </div>
-        <template v-for="s in sidebarEntries" :key="s.kind === 'session' ? s.session_id : `${s.kind}-${s.id}`">
-          <div v-if="s.kind === 'project'" class="project-heading" :draggable="!s.__cached" @dragstart="dragProjectId = s.id" @dragover.prevent @drop.prevent="dropOnProject(s.id)">
+        <template v-for="s in sidebarEntries" :key="sidebarEntryKey(s)">
+          <div v-if="s.kind === 'inProgress'" class="project-section-label progress-section-label" :data-list-entry="sidebarEntryKey(s)">
+            {{ t('session.in_progress_group') }} · {{ s.count }}
+          </div>
+          <div v-else-if="s.kind === 'projectsLabel'" class="project-section-label" :data-list-entry="sidebarEntryKey(s)">
+            <span>{{ t('workspace.projects') }}</span>
+            <CreateProjectControl @created="refreshProjects" />
+          </div>
+          <div v-else-if="s.kind === 'project'" class="project-heading" :data-list-entry="sidebarEntryKey(s)" :draggable="!s.__cached" @dragstart="dragProjectId = s.id" @dragover.prevent @drop.prevent="dropOnProject(s.id)">
             <button type="button" class="project-toggle" :aria-expanded="!collapsedProjects[s.id]" @click="toggleProject(s.id)">
               <svg v-if="collapsedProjects[s.id]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
               <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M3 10V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2M4 10h17l-3 10H2z"/></svg>
@@ -91,36 +94,39 @@
             <button type="button" v-if="!s.__cached" class="project-menu-button" :title="t('workspace.project_actions')" @click="projectMenuId = projectMenuId === s.id ? null : s.id">···</button>
             <div v-if="projectMenuId === s.id" class="project-menu">
               <button @click="newSessionProjectId = s.id; emitNewSession(); projectMenuId = null"> {{ t('workspace.create_in_project') }} </button>
-              <button @click="editProjectName(s)"> {{ t('workspace.rename') }} </button>
+              <button @click="editProjectName(s.id)"> {{ t('workspace.rename') }} </button>
               <button @click="shiftProject(s.id, -1)"> {{ t('workspace.move_up') }} </button>
               <button @click="shiftProject(s.id, 1)"> {{ t('workspace.move_down') }} </button>
-              <button v-if="s.can_delete" class="danger" @click="deletingProject = s; projectMenuId = null">{{ t('workspace.delete_project') }}</button>
+              <button v-if="s.can_delete" class="danger" @click="confirmProjectDeletion(s.id)">{{ t('workspace.delete_project') }}</button>
             </div>
           </div>
-          <div v-else-if="s.kind === 'ungrouped'" class="project-heading ungrouped-heading" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small>{{ s.count }}</small></div>
-          <button v-else-if="s.kind === 'loadMore'" type="button" :class="['archive-back', { 'project-load-more': s.id !== 'ungrouped' }]" :data-project-load-more="s.id" @click="loadMoreSidebar(s.id)"> {{ t('attention.load_more') }} </button>
-          <div v-else :class="['session-list-item', { active: s.session_id === sessionId, 'pending-delete': (s as any).__pendingDelete, 'has-children': s.children && s.children.length, 'in-project': !!s.project_id }]"
-            :draggable="!s.__cached" @dragstart="dragSessionId = s.session_id" @dragend="dragSessionId = null" @dragover.prevent @drop.prevent="dropOnSession(s)"
-            @click="!(s as any).__pendingDelete && $router.push(archivedView ? {path:`/session/${s.session_id}`, query:{...route.query, view:'archived'}} : `/session/${s.session_id}`)">
-            <span v-if="s.children && s.children.length" class="sl-fold" @click.stop="toggleFold(s.session_id)">{{ folded[s.session_id] ? '▾' : '▸' }}</span>
-            <span :class="['status-dot', s.statusEffective || s.status]" style="width:7px;height:7px;"></span>
+          <div v-else-if="s.kind === 'ungrouped'" class="project-heading ungrouped-heading" :data-list-entry="sidebarEntryKey(s)" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small>{{ s.count }}</small></div>
+          <button v-else-if="s.kind === 'loadMore'" type="button" :class="['archive-back', { 'project-load-more': s.id !== 'ungrouped' }]" :data-list-entry="sidebarEntryKey(s)" :data-project-load-more="s.id" @click="loadMoreSidebar(s.id)"> {{ t('attention.load_more') }} </button>
+          <div v-else :class="['session-list-item', { active: s.session_id === sessionId, 'pending-delete': s.__pendingDelete, 'has-children': s.children?.length, 'in-project': s.project_id && !s.__inProgress }]"
+            :data-session-row="s.session_id" :data-list-entry="sidebarEntryKey(s)" role="link" tabindex="0"
+            :draggable="!s.__cached && !s.__inProgress" @dragstart="dragSessionId = s.__inProgress ? null : s.session_id" @dragend="dragSessionId = null" @dragover.prevent @drop.prevent="dropOnSession(s)"
+            @click="openSidebarSession(s)" @keydown.enter.self.stop.prevent="openSidebarSession(s)">
+            <span v-if="s.children && s.children.length" class="sl-fold" role="button" tabindex="0" :aria-expanded="!!folded[s.session_id]" @click.stop="toggleFold(s.session_id)" @keydown.enter.stop.prevent="toggleFold(s.session_id)" @keydown.space.stop.prevent="toggleFold(s.session_id)">{{ folded[s.session_id] ? '▾' : '▸' }}</span>
+            <span :class="['status-dot', sidebarRowStatus(s)]" style="width:7px;height:7px;"></span>
             <div class="sl-info">
               <div :class="['sl-title', { mono: !s.title || s.title.startsWith('Terminal Session') }]">
                 <SessionPinBadge v-if="!archivedView && s.pinned" />
                 <input v-if="renamingId === s.session_id" class="ss-rename-input" v-model="renameInput" maxlength="60"
-                  @click.stop @keydown.enter="commitRename(s)" @keydown.escape="cancelRename" @blur="commitRename(s)" />
+                  @click.stop @keydown.enter.stop="finishSidebarRename(s)" @keydown.escape.stop="cancelRename" @blur="finishSidebarRename(s)" />
                 <template v-else>{{ s.title || s.session_id.slice(0, 8) }}</template><span v-if="s.new_badge_pending" class="session-new-badge">NEW</span>
               </div>
-              <div class="sl-meta"><AgentBadge :agent="s.agent_type" size="sm" />{{ formatRelativeTime(s.last_activity_at || s.created_at) }}<span v-if="!selectedHostId && uniqueHosts.length > 1" :title="sessionHostName(s)"> · {{ sessionHostName(s) }}</span><span v-if="s.subagent_count > 0"> · {{ t('session.sub_agents', { n: s.subagent_count }) }}</span></div>
+              <div class="sl-meta"><AgentBadge :agent="s.agent_type" size="sm" /><span v-if="s.__inProgress" class="sl-status">{{ sessionStatusLabel(sidebarRowStatus(s)) }}</span>{{ formatRelativeTime(s.last_activity_at || s.created_at) }}<span v-if="!selectedHostId && uniqueHosts.length > 1" :title="sessionHostName(s)"> · {{ sessionHostName(s) }}</span><span v-if="s.subagent_count > 0"> · {{ t('session.sub_agents', { n: s.subagent_count }) }}</span></div>
             </div>
-            <SessionActions v-if="!s.__cached" :session="s" :projects="projects" :archived-view="archivedView" @startRename="startRename" @deleted="onDeleted" @pinned="onPinned" @moved="onMoved" @archived="onArchived" />
+            <SessionActions v-if="!s.__cached" :session="s" :projects="projects" :archived-view="archivedView"
+              :can-act="canUseSidebarActions" @menu-state="holdMenu"
+              @startRename="startRename" @deleted="onDeleted" @pinned="onPinned" @moved="onMoved" @archived="onArchived" />
           </div>
-          <div v-if="s.kind === 'session' && s.children && s.children.length && folded[s.session_id]" class="sl-children">
+          <div v-if="s.kind === 'session' && s.children && s.children.length && folded[s.session_id]" class="sl-children" :data-session-row="s.session_id">
             <div v-for="c in s.children" :key="c.agentId" class="sl-child" role="button" tabindex="0"
               :class="{ active: s.session_id === sessionId && c.agentId === focusedSubAgentId }"
               :title="c.title || c.agentId.slice(0, 8)"
-              @click.stop="router.push(`/session/${s.session_id}?subagent=${c.agentId}`)"
-              @keydown.enter="router.push(`/session/${s.session_id}?subagent=${c.agentId}`)">
+              @click.stop="openSidebarSession(s, c.agentId)"
+              @keydown.enter.stop.prevent="openSidebarSession(s, c.agentId)">
               <span class="sl-child-indent">↳</span>
               <span class="sl-child-title">{{ c.title || c.agentId.slice(0, 8) }}</span>
             </div>
@@ -835,6 +841,7 @@
 import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import { personalReadCache } from '../services/personalReadCache'
 import { forgetReceipts, moveReceipts, pendingReceiptIds, rememberReceipt } from '../services/sessionReceiptJournal'
+import { isInProgressStatus, useStableSessionEntries } from '../composables/useStableSessionEntries'
 import { getSessionMessageReceipts, type SessionReceiptStatus } from '../services/sessionOrganization'
 import { HistoryPageCapture, extendWarmPages, type HistoryPage, type WarmHistory } from '../utils/warmHistory'
 import { navigationSessions, historyPreview, restoreCodexPreviewRows, cacheReadDenied } from '../services/sessionCacheProjection'
@@ -1198,10 +1205,12 @@ function applyLiveControlFields(msg: any): boolean {
   }
   return true
 }
+const sidebarSnapshotFresh = ref(false)
 const freshSessionIds = ref(new Set<string>())
 const freshHostIds = ref(new Set<string>())
 let controlGeneration = 0
 function invalidateConnectionFacts() {
+  sidebarSnapshotFresh.value = false
   bindingGeneration++
   pendingControl.value.clear()
   controlGeneration++
@@ -2069,7 +2078,7 @@ function sessionHostName(session: any): string {
   return d?.daemon_alias || d?.hostname || session.daemon_alias || session.hostname || session.daemon_id?.slice(0, 8) || t('session.unknown_host')
 }
 const hostScopedSessions = computed(() => {
-  const active = listedSessions.value.filter((s: any) => !s.archived_at)
+  const active = listedSessions.value.filter(isPersonalSidebarRow)
   if (!selectedHostId.value) return active
   return active.filter((s: any) => s.daemon_id === selectedHostId.value)
 })
@@ -2196,34 +2205,110 @@ function sortBucket(sessions: any[], mode: string) {
       || Math.max(new Date(b.last_activity_at || 0).getTime(),new Date(b.membership_changed_at || 0).getTime(),new Date(b.created_at || 0).getTime())
         - Math.max(new Date(a.last_activity_at || 0).getTime(),new Date(a.membership_changed_at || 0).getTime(),new Date(a.created_at || 0).getTime())))
 }
-const sidebarEntries = computed<any[]>(() => {
+const sidebarRowsById = computed(() => {
+  const members = new Map<string, any>(allSessions.value.filter(isPersonalSidebarRow).map(row => [row.session_id, row]))
+  // Organization refreshes can deliver a newly discovered child before the next global snapshot.
+  for (const bucket of Object.values(sidebarBuckets.value)) {
+    for (const row of bucket) {
+      const member = members.get(row.session_id)
+      if (member && row.children?.length) {
+        members.set(row.session_id, { ...member, children: row.children, subagent_count: row.children.length })
+      }
+    }
+  }
+  return members
+})
+function isPersonalSidebarRow(row: any) {
+  return !!row.session_id && !row.archived_at && !row.is_subagent && !row.team_id && !row.share_id
+    && !row.shared && !deniedSessions.value.has(row.session_id)
+}
+function matchesSidebarFilters(row: any) {
+  return (!selectedHostId.value || row.daemon_id === selectedHostId.value)
+    && (selectedAgentType.value === 'all' || normalizedAgentType(row) === selectedAgentType.value)
+    && matchesSessionSearch(row)
+}
+function sidebarEntryKey(entry: any) {
+  return entry.kind === 'session' ? `session-${entry.session_id}` : `${entry.kind}-${entry.id}`
+}
+function sidebarRowStatus(row: any) {
+  const value = row.statusEffective || row.status
+  const offline = !connected.value || row.daemon_online === false
+  return row.__inProgress && offline && isInProgressStatus(value) ? 'disconnected' : value
+}
+const ordinarySidebarEntries = computed<any[]>(() => {
   if (!archivedView.value && organizationPreview.value) {
     const snapshot = organizationPreview.value
-    const rows = (id: string) => (snapshot.buckets?.[id] || []).filter((s: any) => matchesSessionSearch(s) && (selectedAgentType.value === 'all' || normalizedAgentType(s) === selectedAgentType.value)).map((s: any) => ({ ...s, kind: 'session', __cached: true }))
-    return [...snapshot.projects.flatMap((p: any) => [{ ...p, kind: 'project', __cached: true }, ...(collapsedProjects.value[p.id] ? [] : rows(p.id))]), { kind: 'ungrouped', id: 'ungrouped', count: snapshot.ungrouped_count }, ...rows('ungrouped')]
+    const rows = (id: string) => (snapshot.buckets?.[id] || [])
+      .filter((s: any) => isPersonalSidebarRow(s) && matchesSidebarFilters(s)
+        && (!navigationFresh.value || sidebarRowsById.value.has(s.session_id)))
+      .map((s: any) => ({ ...s, kind: 'session', __cached: true }))
+    return [{ kind: 'projectsLabel', id: 'projects' }, ...snapshot.projects.flatMap((p: any) => [{ ...p, kind: 'project', __cached: true }, ...(collapsedProjects.value[p.id] ? [] : rows(p.id))]), { kind: 'ungrouped', id: 'ungrouped', count: snapshot.ungrouped_count }, ...rows('ungrouped')]
   }
-  if (archivedView.value) return [...archivedSessions.value.filter(s => !!s.archived_at && matchesSessionSearch(s)).map(s => ({ ...s, kind: 'session' })),...(archivedCursor.value ? [{kind:'loadMore',id:'archived'}] : [])]
-  const out: any[] = []
-  const live = new Map(allSessions.value.map((s:any) => [s.session_id,s]))
-  const enriched = (rows: any[]) => rows.filter(s => !s.archived_at && matchesSessionSearch(s)).map(s => ({
-    ...s, status: live.get(s.session_id)?.status || s.status, kind: 'session',
-  }))
+  if (archivedView.value) return [...archivedSessions.value.filter(s => !!s.archived_at && !deniedSessions.value.has(s.session_id) && matchesSessionSearch(s)).map(s => ({ ...s, kind: 'session' })),...(archivedCursor.value ? [{kind:'loadMore',id:'archived'}] : [])]
+  const out: any[] = [{ kind: 'projectsLabel', id: 'projects' }]
+  const enriched = (rows: any[]) => rows.flatMap(s => {
+    const live = sidebarRowsById.value.get(s.session_id)
+    if (!live && (navigationFresh.value || !isPersonalSidebarRow(s))) return []
+    const row = { ...s, ...live, kind: 'session' }
+    return matchesSidebarFilters(row) ? [row] : []
+  })
   for (const project of projects.value) {
     const members = organizationLoaded.value ? (sidebarBuckets.value[project.id] || []) : sortBucket(visibleSessions.value.filter((s:any) => s.project_id === project.id),project.order_mode).slice(0,5)
-    const filtered = selectedAgentType.value === 'all' ? members : members.filter((s:any) => normalizedAgentType(s) === selectedAgentType.value)
     out.push({ ...project, kind: 'project' })
-    if (!collapsedProjects.value[project.id]) out.push(...enriched(filtered))
+    if (!collapsedProjects.value[project.id]) out.push(...enriched(members))
     if (!collapsedProjects.value[project.id] && sidebarCursors.value[project.id]) out.push({kind:'loadMore',id:project.id})
   }
   const ungrouped = organizationLoaded.value ? (sidebarBuckets.value.ungrouped || []) : visibleSessions.value.filter((s:any) => !s.project_id)
-  const filteredUngrouped = selectedAgentType.value === 'all' ? ungrouped : ungrouped.filter((s:any) => normalizedAgentType(s) === selectedAgentType.value)
   out.push({ kind: 'ungrouped', id: 'ungrouped', name: t('workspace.ungrouped'), count: organizationLoaded.value ? ungroupedCount.value : ungrouped.length })
-  out.push(...enriched(filteredUngrouped))
+  out.push(...enriched(ungrouped))
   if (sidebarCursors.value.ungrouped) out.push({kind:'loadMore',id:'ungrouped'})
   return out
 })
-function editProjectName(project: SessionProject) {
+const { entries: sidebarEntries, interaction, holdMenu, releaseInteraction } = useStableSessionEntries({
+  scope: () => JSON.stringify([getRelayOrigin() || location.origin, user?.value?.id ?? null]),
+  viewKey: () => JSON.stringify([
+    selectedHostId.value, selectedAgentType.value, sessionSearch.value.trim().toLocaleLowerCase(),
+    archivedView.value, browseScope.value.type, cachePrivacyBlocked.value,
+  ]),
+  enabled: () => browseScope.value.type === 'personal' && !cachePrivacyBlocked.value && !archivedView.value
+    && (!showingCachedNavigation.value || navigationFresh.value),
+  sessions: () => Array.from(sidebarRowsById.value.values()),
+  entries: () => ordinarySidebarEntries.value,
+  matches: matchesSidebarFilters,
+  fresh: () => connected.value && sidebarSnapshotFresh.value,
+})
+function currentSidebarRow(id: string) {
+  if (cachePrivacyBlocked.value || browseScope.value.type !== 'personal' || deniedSessions.value.has(id)) return
+  if (!archivedView.value && navigationFresh.value && !sidebarRowsById.value.has(id)) return
+  return sidebarEntries.value.find(row => row.kind === 'session' && row.session_id === id && !row.__pendingDelete)
+}
+function canUseSidebarActions(id: string) {
+  const row = currentSidebarRow(id)
+  return !!row && !row.__cached
+}
+function openSidebarSession(row: any, agentId?: string) {
+  const current = currentSidebarRow(row.session_id)
+  if (!current || (agentId && !current.children?.some((child: any) => child.agentId === agentId))) return
+  const path = `/session/${encodeURIComponent(current.session_id)}`
+  if (agentId) void router.push({ path, query: { subagent: agentId } })
+  else if (archivedView.value) void router.push({ path, query: { ...route.query, view: 'archived' } })
+  else void router.push(path)
+  releaseInteraction()
+}
+function finishSidebarRename(row: any) {
+  if (!currentSidebarRow(row.session_id)) cancelRename()
+  else void commitRename(row)
+  releaseInteraction()
+}
+function confirmProjectDeletion(id: string) {
   projectMenuId.value = null
+  const project = projects.value.find(item => item.id === id)
+  if (project?.can_delete) deletingProject.value = project
+}
+function editProjectName(id: string) {
+  projectMenuId.value = null
+  const project = projects.value.find(item => item.id === id)
+  if (!project) return
   editingProject.value = project
 }
 async function shiftProject(id: string, direction: number) {
@@ -2245,13 +2330,13 @@ async function dropOnProject(id: string | null) {
   }
   const sessionId = dragSessionId.value
   dragSessionId.value = null
-  if (!sessionId) return
+  if (!sessionId || !currentSidebarRow(sessionId)) return
   try { await moveSession(sessionId,id); onMoved(sessionId,id) }
   catch (error) { window.alert(error instanceof Error ? error.message : t('workspace.move_failed')) }
 }
 async function dropOnSession(target: any) {
   const movingId = dragSessionId.value; dragSessionId.value = null
-  if (!movingId || movingId === target.session_id) return
+  if (!movingId || target.__inProgress || movingId === target.session_id || !currentSidebarRow(target.session_id) || !currentSidebarRow(movingId)) return
   const moving = allSessions.value.find((s:any) => s.session_id === movingId)
   if (!moving) return
   if (moving.project_id !== target.project_id) {
@@ -2344,9 +2429,12 @@ const statusClass = computed(() => {
 
 const statusLabel = computed(() => {
   if (!runtimeSnapshotReady.value || !statusReady.value) return t('session.loading_history')
-  const STATUS_KEYS: Record<string, string> = { running: 'session.status.running', busy: 'session.status.busy', retry: 'session.status.retry', waiting_approval: 'session.status.waiting_approval', waiting_question: 'session.status.waiting_question', idle: 'session.status.idle', completed: 'session.status.completed', error: 'session.status.error', killed: 'session.status.killed', disconnected: 'session.status.disconnected', exited: 'session.status.exited' }
-  return t(STATUS_KEYS[status.value] || 'session.status.idle')
+  return sessionStatusLabel(status.value)
 })
+function sessionStatusLabel(value: string) {
+  const STATUS_KEYS: Record<string, string> = { running: 'session.status.running', busy: 'session.status.busy', retry: 'session.status.retry', waiting_approval: 'session.status.waiting_approval', waiting_question: 'session.status.waiting_question', waiting: 'session.status.waiting', idle: 'session.status.idle', completed: 'session.status.completed', error: 'session.status.error', killed: 'session.status.killed', disconnected: 'session.status.disconnected', exited: 'session.status.exited' }
+  return t(STATUS_KEYS[value] || 'session.status.idle')
+}
 
 // Conversation connectivity must not follow the list filter.
 const currentHostId = computed(() => currentSession.value?.daemon_id || '')
@@ -2661,12 +2749,9 @@ const EXECUTING_SESSION_STATUSES = new Set(['running', 'busy', 'retry', 'waiting
 function isExecutingStatus(value: unknown): boolean {
   return typeof value === 'string' && EXECUTING_SESSION_STATUSES.has(value)
 }
-function isTurnActiveStatus(value: unknown): boolean {
-  return isExecutingStatus(value) || value === 'waiting_approval' || value === 'waiting_question'
-}
-const isTurnActive = computed(() => runtimeSnapshotReady.value && statusReady.value && isTurnActiveStatus(status.value))
+const isTurnActive = computed(() => runtimeSnapshotReady.value && statusReady.value && isInProgressStatus(status.value))
 const composerTurnActive = computed(() => runtimeSnapshotReady.value ? isTurnActive.value
-  : isTurnActiveStatus(sessionRuntimeStatus(currentSession.value)))
+  : isInProgressStatus(sessionRuntimeStatus(currentSession.value)))
 const isExecuting = computed(() => runtimeSnapshotReady.value && statusReady.value && isExecutingStatus(status.value))
 const pickerEffortLabel = (effort: string) => codexEffortLabel(effort, t)
 const modelPickerScope = computed(() => JSON.stringify([user.value?.id, currentHostId.value, sessionId.value]))
@@ -2731,7 +2816,7 @@ function applySessionRuntime(meta: any) {
   if (!nextStatus) return
   status.value = nextStatus
   statusReady.value = true
-  resumeStartAt = isTurnActiveStatus(nextStatus) ? parseTurnStart(meta.turn_started_at) : null
+  resumeStartAt = isInProgressStatus(nextStatus) ? parseTurnStart(meta.turn_started_at) : null
 }
 
 function startTurnTimer(startAt?: number) {
@@ -5002,7 +5087,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     // During a session switch, capture the turn start time from the last
     // executing status (busy/running/waiting) so the timer can resume the
     // accumulated elapsed instead of restarting from zero.
-    if (sessionSwitching && isTurnActiveStatus(s)) {
+    if (sessionSwitching && isInProgressStatus(s)) {
       const ts = evt.turn_started_at || evt.payload?.turn_started_at
       if (ts) resumeStartAt = new Date(ts).getTime()
     }
@@ -5329,6 +5414,9 @@ onMounted(() => {
 		send({ type: 'list_sessions' })
 	}))
 	cleanups.push(onEvent('session_discovered', (msg: any) => {
+    if (!msg.resync && isPersonalSidebarRow(msg) && !sidebarRowsById.value.has(msg.session_id)) {
+      send({ type: 'list_sessions' })
+    }
     applyLiveControlFields(msg)
     void refreshProjects()
   }))
@@ -5367,6 +5455,9 @@ onMounted(() => {
 	}))
 
 	cleanups.push(onEvent('session_list', (msg: any) => {
+    // One socket also serves host-specific pages. Only the global list is a complete personal snapshot.
+    if (msg.daemon_id || !Array.isArray(msg.sessions) || cachePrivacyBlocked.value) return
+    sidebarSnapshotFresh.value = true
     navigationFresh.value = true; cachedSessions.value = []
     allSessions.value = (msg.sessions || []).filter((row: any) => !deniedSessions.value.has(row.session_id)).map(mergePendingControl)
     freshSessionIds.value = new Set(allSessions.value.map(row => row.session_id))
@@ -5730,8 +5821,8 @@ onMounted(() => {
         const turnStartedAt = Object.prototype.hasOwnProperty.call(msg, 'turn_started_at')
           ? msg.turn_started_at
           : meta?.turn_started_at
-        resumeStartAt = isTurnActiveStatus(nextStatus) ? parseTurnStart(turnStartedAt) : null
-        if (statusReady.value && isTurnActiveStatus(nextStatus) && resumeStartAt !== null && !isDisconnected.value) {
+        resumeStartAt = isInProgressStatus(nextStatus) ? parseTurnStart(turnStartedAt) : null
+        if (statusReady.value && isInProgressStatus(nextStatus) && resumeStartAt !== null && !isDisconnected.value) {
           startTurnTimer(resumeStartAt)
         }
         resumeStartAt = null
@@ -5919,7 +6010,7 @@ onMounted(() => {
     if (msg.session_id === sessionId.value) {
       scheduleHistoryPreview()
       const wasTurnActive = isTurnActive.value
-      if (!wasTurnActive && isTurnActiveStatus(msg.status)) {
+      if (!wasTurnActive && isInProgressStatus(msg.status)) {
         resumeStartAt = parseTurnStart(msg.turn_started_at || msg.payload?.turn_started_at) ?? Date.now()
       }
       status.value = msg.status
@@ -6273,6 +6364,8 @@ onMounted(() => {
 .session-list-item:hover { border-color: var(--border); background: var(--surface-hover); }
 .session-list-item.pending-delete { opacity: 0.35; pointer-events: none; }
 .session-list-item.active { border-color: color-mix(in srgb, var(--accent) 28%, transparent); background: var(--sidebar-active); box-shadow: inset 2px 0 0 var(--accent); }
+.session-list-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.session-list-item .sl-status { flex-shrink: 0; }
 .session-list-item .sl-info { flex: 1; min-width: 0; }
 .session-list-item .sl-title { overflow: hidden; color: var(--fg); font-size: 13px; font-weight: 600; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
 .session-list-item .session-pin-badge { margin-right: 5px; }
