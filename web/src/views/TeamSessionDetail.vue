@@ -42,7 +42,9 @@
       </div>
       <div v-if="returnNotice" class="return-notice"> {{ t('workspace.returned_shared_session') }} </div>
       <div v-if="error" class="error-banner" role="status">{{ error }}</div>
-      <section ref="messagesElement" :style="{'--composer-reserve':composerHeight + 'px'}" class="messages" @scroll="saveReadingPosition">
+      <section ref="messagesElement" :style="{'--composer-reserve':composerHeight + 'px'}" class="messages" @scroll="saveReadingPosition"
+        @wheel.passive="noteReadingGesture" @touchmove.passive="noteReadingGesture" @pointerdown.self="noteReadingGesture"
+        @keydown="noteReadingGesture">
         <div v-if="loading && !events.length" class="empty"> {{ t('workspace.loading_collaboration') }} </div>
         <div v-else-if="!events.length && !interactions.items.value.length && !interactions.sharedApprovals.value.length" class="empty"><strong> {{ t('workspace.start_team_discussion') }} </strong><span> {{ t('workspace.team_discussion_hint') }} </span></div>
         <article v-for="event in displayEvents" :id="`team-event-${event.id}`" :key="event.id" :class="['event', event.kind, { 'own-message': event.kind === 'member_message' && event.author_user_id === currentUserID }]">
@@ -477,10 +479,17 @@ function alignReadingPosition(stream: HTMLElement) {
   streamWidth = stream.clientWidth
 }
 
+let readingDuringBackfill = false
+function noteReadingGesture(event: Event): void {
+  if (!loading.value || !events.value.length) return
+  if (event instanceof KeyboardEvent && !['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(event.key)) return
+  readingDuringBackfill = true
+}
+
 function saveReadingPosition() {
   const stream = messagesElement.value
   if (!stream || (streamObserver && streamWidth !== stream.clientWidth)) return
-  setScopedReadingPosition(scope.value, sessionID.value, stream.scrollTop)
+  if (!loading.value) setScopedReadingPosition(scope.value, sessionID.value, stream.scrollTop)
   atBottom.value = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 40
   readingAnchor = atBottom.value ? undefined : visibleAnchor(stream)
   if (atBottom.value) {
@@ -509,7 +518,13 @@ onMounted(() => {
 })
 onBeforeUnmount(() => streamObserver?.disconnect())
 watch([() => events.value.at(-1)?.id, () => displayEvents.value.length], async ([, count], [, previousCount]) => {
-  if (loading.value) return
+  if (loading.value) {
+    // As the prefix fills in above the recent tail, keep the visible row (or live edge) in place.
+    const room = sessionID.value
+    await nextTick()
+    if (room === sessionID.value && loading.value && messagesElement.value) alignReadingPosition(messagesElement.value)
+    return
+  }
   if (atBottom.value) {
     await nextTick()
     scrollToBottom()
@@ -521,11 +536,21 @@ watch([() => events.value.at(-1)?.id, () => displayEvents.value.length], async (
 function restoreReadingPosition(): void {
   if (restoredSessionID === sessionID.value || !messagesElement.value || !session.value || loading.value) return
   restoredSessionID = sessionID.value
+  if (readingDuringBackfill) {
+    const room = sessionID.value
+    nextTick(() => {
+      if (room === sessionID.value && messagesElement.value) {
+        alignReadingPosition(messagesElement.value)
+        saveReadingPosition()
+      }
+    })
+    return
+  }
   const position = returnNotice.value || route.meta?.fromPersonalSession ? null : getScopedReadingPosition(scope.value, sessionID.value)
   nextTick(() => { if (messagesElement.value) messagesElement.value.scrollTop = position ?? messagesElement.value.scrollHeight })
 }
 watch([teamID, daemonID, provider], () => { void loadList() })
-watch([teamID, sessionID], () => { sessionFullscreen.value=false; readingAnchor=undefined; groupSource.value=null;messageActions.value=null;historyGeneration++;newMessageCount.value=0;atBottom.value=true;assignTaskOpen.value=false; taskSource.value=null; historyContext.value=null; restoredSessionID = ''; referenceEvent.value = null; browseScope.value={type:'team',teamId:teamID.value} })
+watch([teamID, sessionID], () => { sessionFullscreen.value=false; readingAnchor=undefined;readingDuringBackfill=false; groupSource.value=null;messageActions.value=null;historyGeneration++;newMessageCount.value=0;atBottom.value=true;assignTaskOpen.value=false; taskSource.value=null; historyContext.value=null; restoredSessionID = ''; referenceEvent.value = null; browseScope.value={type:'team',teamId:teamID.value} })
 watch([loading, () => events.value.length], restoreReadingPosition)
 onMounted(() => {
   daemonID.value = typeof route.query.daemon === 'string' ? route.query.daemon : ''

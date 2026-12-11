@@ -17,8 +17,18 @@ describe('statistics bounded Shanghai dates', () => {
   })
   it('matches current-day elapsed cutoff to the previous period', () => {
     const range = parseStatisticsRange({ from: '2026-11-01', to: '2026-11-07' }, now)
-    expect(range.end).toBe(now.toISOString())
-    expect(range.previousEnd).toBe('2026-10-31T04:30:00.000Z')
+    expect(range.end).toBe('2026-11-07T04:00:00.000Z')
+    expect(range.previousEnd).toBe('2026-10-31T04:00:00.000Z')
+  })
+  it('keeps the displayed cutoff on CSV exports across hour and calendar boundaries', () => {
+    const dates = { from: '2026-11-07', to: '2026-11-07' }
+    const shown = parseStatisticsRange(dates, now)
+    const tomorrow = new Date('2026-11-08T03:15:00Z')
+    expect(parseStatisticsRange({ ...dates, through: shown.end }, tomorrow, true)).toEqual(shown)
+    for (const through of ['2026-11-07T04:15:00.000Z', '2026-11-06T15:00:00.000Z', '2026-11-07T05:00:00.000Z', 'invalid']) {
+      expect(() => parseStatisticsRange({ ...dates, through }, now, true)).toThrow()
+    }
+    expect(() => parseStatisticsRange({ ...dates, through: shown.end }, now)).toThrow()
   })
   it.each([
     { from: '2026-02-30', to: '2026-03-01' },

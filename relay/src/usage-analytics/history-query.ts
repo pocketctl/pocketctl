@@ -10,9 +10,18 @@ export const scopeWindowsSQL = `scope_windows AS MATERIALIZED (
  WHERE w."from" < $3::timestamptz AND w."toExclusive" > $2::timestamptz
 )`
 
+// Only point changes to token/call/skill projections can change a partial UTC
+// day's payload. Legacy residuals are adopted only on a fully covered day.
+export function partialDayMark(owner: string, daemon: string, start: string, end: string) {
+ return `(SELECT COALESCE(SUM(c.revision),0) FROM public.usage_scope_changes c
+  WHERE c.hourly_marker AND NOT c.legacy_day AND c.owner_user_id=${owner} AND c.daemon_id=${daemon}
+    AND c.from_at>=${start} AND c.from_at<${end})`
+}
+
 export function historyWindowQuery(tokens=false) { return scopeWindowsSQL + `,
  history_days AS MATERIALIZED (
-  SELECT DISTINCT h.owner_user_id, h.daemon_id, h.day
+  SELECT DISTINCT h.owner_user_id,h.daemon_id,h.day,false AS hourly,
+    h.day::timestamp AT TIME ZONE 'UTC' AS start_at,(h.day+1)::timestamp AT TIME ZONE 'UTC' AS end_at
   FROM scope_windows w
   JOIN usage_history_days h ON h.owner_user_id=w.owner AND h.daemon_id=w.daemon
    AND h.day >= (w.start_at AT TIME ZONE 'UTC')::date
@@ -20,6 +29,13 @@ export function historyWindowQuery(tokens=false) { return scopeWindowsSQL + `,
   WHERE h.built_revision=h.revision
    ${tokens?"AND (h.token_composition_revision=h.revision OR h.tokens='[]'::jsonb)":''}
    AND (h.day::timestamp AT TIME ZONE 'UTC') >= w.start_at
+  UNION ALL
+  SELECT DISTINCT h.owner_user_id,h.daemon_id,h.day,true,
+    h.day::timestamp AT TIME ZONE 'UTC',h.hourly_through
+  FROM scope_windows w JOIN usage_history_days h ON h.owner_user_id=w.owner AND h.daemon_id=w.daemon
+    AND h.day=(w.end_at AT TIME ZONE 'UTC')::date
+    AND (h.day::timestamp AT TIME ZONE 'UTC')>=w.start_at AND h.hourly_through=w.end_at
+  WHERE h.hourly_payload IS NOT NULL AND h.hourly_mark=${partialDayMark('w.owner','w.daemon',"(h.day::timestamp AT TIME ZONE 'UTC')",'w.end_at')}
  ),
  live_windows AS MATERIALIZED (
   SELECT w.owner,w.daemon,gaps.start_at,gaps.end_at
@@ -30,10 +46,8 @@ export function historyWindowQuery(tokens=false) { return scopeWindowsSQL + `,
     SELECT w.start_at AS lower_edge,w.start_at AS upper_edge
     UNION ALL SELECT w.end_at,w.end_at
     UNION ALL
-    SELECT h.day::timestamp AT TIME ZONE 'UTC',(h.day+1)::timestamp AT TIME ZONE 'UTC'
-    FROM history_days h WHERE h.owner_user_id=w.owner AND h.daemon_id=w.daemon
-      AND h.day::timestamp AT TIME ZONE 'UTC' >= w.start_at
-      AND (h.day+1)::timestamp AT TIME ZONE 'UTC' <= w.end_at
+    SELECT h.start_at,h.end_at FROM history_days h
+    WHERE h.owner_user_id=w.owner AND h.daemon_id=w.daemon AND h.start_at>=w.start_at AND h.end_at<=w.end_at
    ) edges
   ) gaps WHERE gaps.start_at<gaps.end_at
  )` }
@@ -117,7 +131,7 @@ export function callSourceSQL(kind: 'calls' | 'skills', history: boolean): strin
   UNION ALL
   SELECT h.owner_user_id,h.daemon_id,h.day,f.*
   FROM history_days h JOIN usage_history_days d USING(owner_user_id,daemon_id,day)
-  CROSS JOIN LATERAL jsonb_to_recordset(d.${kind}) AS f(${skills?skillSourceShape:callSourceShape})` : '')
+  CROSS JOIN LATERAL jsonb_to_recordset(CASE WHEN h.hourly THEN d.hourly_payload->'${kind}' ELSE d.${kind} END) AS f(${skills?skillSourceShape:callSourceShape})` : '')
 }
 
 // Resolve the *current* authority only for identities that occur in the read.

@@ -216,6 +216,14 @@ describe('db - complete backward replay pages', () => {
     return { pool, limits }
   }
 
+  test('a negotiated small first page reads at most 24 ordinary heads for twelve items', async () => {
+    const rows = Array.from({ length: 120 }, (_, i) => ({ id: 120 - i, payload: { type: 'user_text' } }))
+    const { pool, limits } = backwardFixture(rows)
+    const page = await getCompleteBackwardReplayPage(pool, 's', undefined, 12, undefined, true)
+    expect(limits).toEqual([24])
+    expect(page).toMatchObject({oldestId:109,logicalCount:12,hasMore:true})
+  })
+
   test('expands only continuation scans of long streams and preserves the next page cursor', async () => {
     const chunks = streamRows(1989, 0)
     const older = Array.from({ length: 25 }, (_, i) => ({ id: 922 - i, payload: { type: 'user_text' } }))

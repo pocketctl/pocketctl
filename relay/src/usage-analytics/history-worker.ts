@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import { partialDayMark } from './history-query.js'
 import { buildHistoryDay } from './history-build.js'
 
 const intervalMs = 5_000
@@ -9,6 +10,11 @@ const utcToday = "(statement_timestamp() AT TIME ZONE 'UTC')::date"
 const dirty = "(built_revision IS DISTINCT FROM revision OR (tokens<>'[]'::jsonb AND token_composition_revision IS DISTINCT FROM revision))"
 const key = 'owner_user_id=$1 AND daemon_id=$2 AND day=$3::date'
 
+const hourEnd = "(date_trunc('hour',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
+const dayStart = "(day::timestamp AT TIME ZONE 'UTC')"
+const mark = partialDayMark('h.owner_user_id','h.daemon_id',dayStart,hourEnd)
+const hourlyDue = `h.day=${utcToday} AND ${hourEnd}>${dayStart} AND
+  (h.hourly_through IS DISTINCT FROM ${hourEnd} OR h.hourly_mark IS DISTINCT FROM ${mark})`
 export interface HistoryDayKey {
   owner_user_id: number
   daemon_id: string
@@ -20,7 +26,7 @@ function errorCode(error: unknown): string | undefined {
 }
 
 /** Return false if the key is already built, skipped by another worker, or raced a source write. */
-export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey): Promise<boolean> {
+export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourly = false): Promise<boolean> {
   const client = await pool.connect()
   const values = [day.owner_user_id, day.daemon_id, day.day]
   let revision: string | undefined
@@ -38,21 +44,27 @@ export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey): Prom
       await client.query('ROLLBACK')
       return false
     }
-    const state = await client.query<{ revision: string }>(`
-      SELECT revision::text FROM public.usage_history_days
-      WHERE ${key} AND ${dirty} AND retry_at<=statement_timestamp()
-        AND day BETWEEN ${utcToday}-364 AND ${utcToday}-1
+    const due = hourly ? hourlyDue : `${dirty} AND day BETWEEN ${utcToday}-364 AND ${utcToday}-1`
+    const state = await client.query<{ revision: string; through: Date | null; mark: string | null }>(`
+      SELECT revision::text,${hourly ? hourEnd : 'NULL::timestamptz'} AS through,
+        ${hourly ? mark : 'NULL::numeric'} AS mark
+      FROM public.usage_history_days h WHERE ${key} AND ${due} AND retry_at<=statement_timestamp()
     `, values)
-    revision = state.rows[0]?.revision
-    if (!revision) {
+    const row = state.rows[0]
+    revision = row?.revision
+    if (!row) {
       await client.query('ROLLBACK')
       return false
     }
-    const data = await buildHistoryDay(client, day.owner_user_id, day.daemon_id, day.day)
-    const update = await client.query(`
+    const data = await buildHistoryDay(client, day.owner_user_id, day.daemon_id, day.day, row.through ?? undefined)
+    const update = row.through ? await client.query(`
+      UPDATE public.usage_history_days SET hourly_through=$5,hourly_mark=$6,
+        hourly_payload=jsonb_build_object('tokens',$7::jsonb,'calls',$8::jsonb,'skills',$9::jsonb),retry_at='-infinity'
+      WHERE ${key} AND revision=$4::bigint
+    `, [...values, revision, row.through, row.mark, data.tokens, data.calls, data.skills]) : await client.query(`
       UPDATE public.usage_history_days
       SET built_revision=revision, token_composition_revision=revision, tokens=$5::jsonb, residual=$6::jsonb, calls=$7::jsonb, skills=$8::jsonb,
-        retry_at='-infinity'
+        hourly_through=NULL,hourly_mark=NULL,hourly_payload=NULL,retry_at='-infinity'
       WHERE ${key} AND revision=$4::bigint AND ${dirty}
     `, [...values, revision, data.tokens, data.residual, data.calls, data.skills])
     await client.query('COMMIT')
@@ -66,7 +78,7 @@ export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey): Prom
         await client.query("SET LOCAL statement_timeout='1s'; SET LOCAL lock_timeout='500ms'")
         await client.query(`
           UPDATE public.usage_history_days SET retry_at=statement_timestamp()+make_interval(secs=>$5)
-          WHERE ${key} AND revision=$4::bigint AND ${dirty}
+          WHERE ${key} AND revision=$4::bigint
         `, [...values, revision, retrySeconds])
         await client.query('COMMIT')
       }
@@ -98,22 +110,37 @@ export function createHistoryWorker(pool: pg.Pool) {
   let timer: ReturnType<typeof setTimeout> | undefined
   let active: Promise<void> | undefined
   let nextPrune = 0
+  let nextHourlyRefresh = 0
 
   const reportError = (error: unknown): void => {
     console.error('[usage-history] refresh failed', { code: errorCode(error) })
   }
 
   const run = async (): Promise<void> => {
-    const candidates = await pool.query<HistoryDayKey>(`
+    const candidates: Array<HistoryDayKey & { hourly: boolean }> = []
+    const startedAt = Date.now()
+    if (startedAt >= nextHourlyRefresh) {
+      const due = await pool.query<HistoryDayKey>(`
+        SELECT owner_user_id, daemon_id, to_char(day, 'YYYY-MM-DD') AS day
+        FROM public.usage_history_days h WHERE ${hourlyDue} AND retry_at<=statement_timestamp()
+        ORDER BY owner_user_id,daemon_id LIMIT $1
+      `, [batchSize])
+      candidates.push(...due.rows.map(day => ({ ...day, hourly: true })))
+      // Drain a backlog in bounded batches. Once caught up, a late correction
+      // reads live until the next hourly refresh, without polling every owner.
+      nextHourlyRefresh = due.rows.length === batchSize ? 0 : (Math.floor(startedAt / 3_600_000) + 1) * 3_600_000
+    }
+    const daily = await pool.query<HistoryDayKey>(`
       SELECT owner_user_id, daemon_id, to_char(day, 'YYYY-MM-DD') AS day FROM public.usage_history_days
       WHERE ${dirty} AND retry_at <= statement_timestamp()
         AND day BETWEEN ${utcToday}-364 AND ${utcToday}-1
       ORDER BY day DESC, owner_user_id, daemon_id LIMIT $1
     `, [batchSize])
-    for (const day of candidates.rows) {
+    candidates.push(...daily.rows.map(day => ({ ...day, hourly: false })))
+    for (const day of candidates) {
       if (!running) return
       try {
-        await refreshHistoryDay(pool, day)
+        await refreshHistoryDay(pool, day, day.hourly)
       } catch (error) {
         reportError(error)
       }
@@ -122,6 +149,7 @@ export function createHistoryWorker(pool: pg.Pool) {
       nextPrune = Date.now() + 60_000
       await pruneHistoryDays(pool)
     }
+
   }
 
   const schedule = (delay: number): void => {

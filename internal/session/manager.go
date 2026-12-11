@@ -2,8 +2,6 @@ package session
 
 import (
 	"context"
-	"github.com/pocketctl/pocketctl/internal/memorycontext"
-	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -12,7 +10,9 @@ import (
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
 	"github.com/pocketctl/pocketctl/internal/approval"
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/filelock"
+	"github.com/pocketctl/pocketctl/internal/memorycontext"
 	"github.com/pocketctl/pocketctl/internal/platform"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 	"github.com/pocketctl/pocketctl/internal/ptyscan"
@@ -228,7 +228,7 @@ type createSessionDependencies struct {
 }
 
 func NewSessionManager(outputCh chan protocol.DaemonEvent) *SessionManager {
-	return NewSessionManagerWithTrustedActionPolicy(outputCh, os.Getenv("POCKETCTL_TRUSTED_ACTION_POLICY_V1"))
+	return NewSessionManagerWithTrustedActionPolicy(outputCh, config.DaemonSwitch("POCKETCTL_TRUSTED_ACTION_POLICY_V1"))
 }
 
 // NewSessionManagerWithTrustedActionPolicy constructs a manager with an
@@ -249,7 +249,7 @@ func NewSessionManagerWithTrustedActionPolicy(outputCh chan protocol.DaemonEvent
 		resumeProcesses:        make(map[string]*ownedResume),
 		turns:                  turn.NewRegistry(nil, nil),
 		turnMetrics:            NewTurnMetrics(),
-		turnMode:               parseTurnEnrichmentMode(os.Getenv("POCKETCTL_TURN_ENRICHMENT")),
+		turnMode:               parseTurnEnrichmentMode(config.DaemonSwitch("POCKETCTL_TURN_ENRICHMENT")),
 		legacyClaudeApprovals:  make(map[claudeApprovalKey]*PendingClaudeApproval),
 		claudeApprovalV2:       claudeApprovalV2Enabled(),
 		claudeApprovals:        make(map[string]*claudeApprovalSession),

@@ -17,6 +17,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
 	"github.com/pocketctl/pocketctl/internal/codexapp"
+	"github.com/pocketctl/pocketctl/internal/config"
 	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/platform"
 	"github.com/pocketctl/pocketctl/internal/protocol"
@@ -141,7 +142,7 @@ func newCodexCoordinator(sm *SessionManager) *codexCoordinator {
 	return &codexCoordinator{
 		sm: sm, start: startCodexAppServer, adopt: adoptCodexAppServer, probe: probeCodexAppServer,
 		activeTurn: make(map[string]string), turnRevision: make(map[string]uint64), subscribed: make(map[string]struct{}), subscribing: make(map[string]struct{}), managedThreads: make(map[string]struct{}),
-		admissionDisabled: os.Getenv("POCKETCTL_CODEX_ADMISSION") == "off",
+		admissionDisabled: config.DaemonSwitch("POCKETCTL_CODEX_ADMISSION") == "off",
 	}
 }
 

@@ -31,9 +31,17 @@ function iso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString()
 }
 
+// This token contains no message text. Include the joined prompt anchor since it can
+// change independently of the discussion row.
+const historyToken = "md5(jsonb_build_array(e.event_id,e.event_seq,e.xmin::text,c.event_id)::text)"
+const discussionJoin = `FROM collaboration_events e
+  LEFT JOIN collaboration_calls c ON e.kind='status' AND e.content='completed'
+    AND c.call_id=e.call_id AND c.team_session_id=e.team_session_id`
+
 export function teamEventView(row: any): TeamEvent {
   return {
     id: row.event_id,
+    ...(row.history_token ? { history_token: row.history_token } : {}),
     request_id: row.request_id ?? null,
     team_session_id: row.team_session_id,
     event_seq: Number(row.event_seq),
@@ -137,11 +145,20 @@ export class TeamEventRepository {
     return { event: teamEventView(inserted.rows[0]), call_ids: callIds }
   }
 
-  async listEvents(db: Pick<pg.Pool, 'query'>, teamSessionId: string, afterSeq: number, limit: number, highWater?: number): Promise<{ events: TeamEvent[]; next_cursor: number | null }> {
+  async historyWindowVersion(db: Pick<pg.Pool, 'query'>, session: string, after: number, through: number): Promise<string | null> {
+    const { rows } = await db.query(
+      `SELECT ${historyToken} AS token ${discussionJoin}
+       WHERE e.team_session_id=$1 AND e.event_seq>$2 AND e.event_seq<=$3 ORDER BY e.event_seq LIMIT 2001`,
+      [session, after, through],
+    )
+    if (rows.length > 2000) return null
+    return createHash('sha256').update(rows.map(row => row.token).join('')).digest('hex')
+  }
+
+  async listEvents(db: Pick<pg.Pool, 'query'>, teamSessionId: string, afterSeq: number, limit: number, highWater?: number, webHistory = false): Promise<{ events: TeamEvent[]; next_cursor: number | null }> {
     const result = await db.query(
-      `SELECT e.*, c.event_id AS prompt_event_id FROM collaboration_events e
-       LEFT JOIN collaboration_calls c ON e.kind='status' AND e.content='completed'
-         AND c.call_id=e.call_id AND c.team_session_id=e.team_session_id
+      `SELECT e.*, c.event_id AS prompt_event_id ${webHistory ? ', ' + historyToken + ' AS history_token' : ''}
+       ${discussionJoin}
        WHERE e.team_session_id = $1 AND e.event_seq > $2 AND ($4::bigint IS NULL OR e.event_seq <= $4)
        ORDER BY e.event_seq ASC LIMIT $3`,
       [teamSessionId, afterSeq, limit + 1, highWater ?? null],

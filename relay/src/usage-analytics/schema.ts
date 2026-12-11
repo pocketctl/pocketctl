@@ -1,3 +1,4 @@
+import { hourlyUsageChangeSQL } from './hourly-changes.js'
 import type pg from 'pg'
 import {codexFactShapeSQL} from './codex-components.js'
 const graphColumns = 'owner_user_id,daemon_id,runtime,source_session,invocation_id'
@@ -282,11 +283,7 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
  CREATE SEQUENCE IF NOT EXISTS usage_change_revision;
  CREATE TABLE IF NOT EXISTS usage_scope_changes(owner_user_id INT REFERENCES users(id) ON DELETE CASCADE,daemon_id TEXT NOT NULL,from_at TIMESTAMPTZ NOT NULL,to_exclusive TIMESTAMPTZ NOT NULL,revision BIGINT NOT NULL DEFAULT nextval('usage_change_revision'));
  CREATE INDEX IF NOT EXISTS usage_scope_changes_scope ON usage_scope_changes(owner_user_id,daemon_id,revision DESC);
- CREATE OR REPLACE FUNCTION usage_record_change() RETURNS TRIGGER LANGUAGE plpgsql AS $change$ DECLARE value JSONB;point TIMESTAMPTZ;finish TIMESTAMPTZ; BEGIN
- IF TG_OP='UPDATE' AND NEW IS NOT DISTINCT FROM OLD THEN RETURN NULL;END IF;
- IF NOT EXISTS(SELECT 1 FROM users WHERE id=COALESCE((to_jsonb(NEW)->>'owner_user_id')::int,(to_jsonb(OLD)->>'owner_user_id')::int)) THEN RETURN NULL;END IF;
- IF TG_OP<>'INSERT' THEN value:=to_jsonb(OLD);point:=COALESCE((value->>'occurred_at')::timestamptz,(value->>'from_at')::timestamptz);finish:=COALESCE((value->>'to_exclusive')::timestamptz,point+INTERVAL '1 microsecond');INSERT INTO usage_scope_changes(owner_user_id,daemon_id,from_at,to_exclusive) VALUES((value->>'owner_user_id')::int,value->>'daemon_id',point,finish);END IF;
- IF TG_OP<>'DELETE' THEN value:=to_jsonb(NEW);point:=COALESCE((value->>'occurred_at')::timestamptz,(value->>'from_at')::timestamptz);finish:=COALESCE((value->>'to_exclusive')::timestamptz,point+INTERVAL '1 microsecond');INSERT INTO usage_scope_changes(owner_user_id,daemon_id,from_at,to_exclusive) VALUES((value->>'owner_user_id')::int,value->>'daemon_id',point,finish);END IF;RETURN NULL;END $change$;
+ ${hourlyUsageChangeSQL}
  DROP TRIGGER IF EXISTS usage_scope_change ON usage_token_projection;CREATE TRIGGER usage_scope_change AFTER INSERT OR UPDATE OR DELETE ON usage_token_projection FOR EACH ROW EXECUTE FUNCTION usage_record_change();
  DROP TRIGGER IF EXISTS usage_scope_change ON usage_call_facts;CREATE TRIGGER usage_scope_change AFTER INSERT OR UPDATE OR DELETE ON usage_call_facts FOR EACH ROW EXECUTE FUNCTION usage_record_change();
  DROP TRIGGER IF EXISTS usage_scope_change ON usage_skill_facts;CREATE TRIGGER usage_scope_change AFTER INSERT OR UPDATE OR DELETE ON usage_skill_facts FOR EACH ROW EXECUTE FUNCTION usage_record_change();
@@ -342,7 +339,11 @@ export async function readUsageAnalyticsSchemaCapabilities(db:Pick<pg.Pool,'quer
       AND attnum>0 AND NOT attisdropped) AS history_watermark,
    EXISTS (SELECT 1 FROM pg_attribute
     WHERE attrelid=to_regclass('public.usage_history_days') AND attname='token_composition_revision'
-      AND attnum>0 AND NOT attisdropped) AS history_components
+      AND attnum>0 AND NOT attisdropped) AS history_components,
+   EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.usage_history_days')
+     AND attname='hourly_payload' AND attnum>0 AND NOT attisdropped)
+    AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.usage_scope_changes')
+     AND attname='hourly_marker' AND attnum>0 AND NOT attisdropped) AS hourly_history
  `)
  if(!r.rows[0]?.ready)throw Error('usage_schema_migrator_required')
  const v=await db.query('SELECT version,write_enabled FROM usage_analytics_state')
@@ -353,7 +354,7 @@ export async function readUsageAnalyticsSchemaCapabilities(db:Pick<pg.Pool,'quer
   const capability=await db.query("SELECT COALESCE(has_sequence_privilege(current_user,to_regclass('public.usage_change_revision'),'USAGE'),FALSE) AS ready")
   if(!capability.rows[0]?.ready)throw Error('usage_change_sequence_usage_required')
  }
- return {historyWatermark:r.rows[0].history_watermark===true,historyComponents:r.rows[0].history_components===true}
+ return {historyWatermark:r.rows[0].history_watermark===true,historyComponents:r.rows[0].history_components===true,hourlyHistory:r.rows[0].hourly_history===true}
 }
 
 export async function assertUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>):Promise<void>{

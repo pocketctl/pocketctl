@@ -30,10 +30,12 @@ suite('fresh list and dashboard share one snapshot after an earlier usage change
   const key = 'snapshot-recovery-' + owner
   await pool.query(`INSERT INTO usage_token_projection(owner_user_id,daemon_id,source_session,logical_usage_id,
     source_fact_key,agent_type,model,occurred_at,received_at,time_basis,input,output,cache_read,cache_create,total,quality)
-    VALUES($1,$2,$3,$4,$4,'fixture','recovered-model',now()-interval '1 minute',now(),'source',7,0,0,0,7,'normalized')`,
-    [owner, query.daemon, 's' + owner, key])
+    VALUES($1,$2,$3,$4,$4,'fixture','recovered-model',$5::timestamptz,now(),'source',7,0,0,0,7,'normalized')`,
+    [owner, query.daemon, 's' + owner, key, before.meta.as_of])
   try {
     const stale = { ...query, snapshot_token: before.meta.snapshot_token }
+    await expect(personalUsageQuery(pool, owner, stale, 'sessions')).resolves.toBeDefined()
+    await pool.query("UPDATE usage_token_projection SET occurred_at=$3::timestamptz-interval '1 minute' WHERE owner_user_id=$1 AND logical_usage_id=$2", [owner, key, before.meta.as_of])
     await expect(personalUsageQuery(pool, owner, stale, 'sessions')).rejects.toThrow('snapshot_changed')
     const fresh = { ...query, include_dashboard: '1' }
     for (const endpoint of ['sessions', 'calls'] as const) {
@@ -77,7 +79,7 @@ suite('bounded dry-run backfill is nonmutating and resumable, then product sessi
  const before=Number((await pool.query('SELECT count(*)::int AS n FROM usage_source_metadata WHERE owner_user_id=$1',[owner])).rows[0].n)
  const dry=await backfillUsage(pool,owner,{limit:2,dryRun:true,asOf:received});expect(dry.candidates).toBeLessThanOrEqual(2);expect(Number((await pool.query('SELECT count(*)::int AS n FROM usage_source_metadata WHERE owner_user_id=$1',[owner])).rows[0].n)).toBe(before)
  const client=await pool.connect();try{await client.query('BEGIN');await backfillUsage(client as unknown as pg.Pool,owner,{limit:2,dryRun:false,asOf:received});await client.query('COMMIT')}finally{client.release()}
- const beforeDelete:any=await personalUsageQuery(pool,owner,{range:'all'},'dashboard');await deleteSession(pool,'s'+owner,{usageFactsAuthoritative:true,writeUsageFacts:true});const afterDelete:any=await personalUsageQuery(pool,owner,{range:'all'},'dashboard');expect(afterDelete.analysis.total).toBe(beforeDelete.analysis.total);await expect(personalUsageQuery(pool,owner,{range:'all',snapshot_token:beforeDelete.meta.snapshot_token},'sessions')).rejects.toThrow('snapshot_changed')
+ const beforeDelete:any=await personalUsageQuery(pool,owner,{range:'all'},'dashboard');await deleteSession(pool,'s'+owner,{usageFactsAuthoritative:true,writeUsageFacts:true});const afterDelete:any=await personalUsageQuery(pool,owner,{range:'all'},'dashboard');expect(afterDelete.analysis.total).toBe(beforeDelete.analysis.total);await expect(personalUsageQuery(pool,owner,{range:'all',snapshot_token:beforeDelete.meta.snapshot_token},'sessions')).rejects.toThrow('snapshot_authorization_changed')
  const sessions:any=await personalUsageQuery(pool,owner,{range:'all'},'sessions');expect(sessions.sessions).toHaveLength(0)
  expect(await deleteUserAccount(pool,owner)).toBe(true)
  for(const table of ['usage_source_metadata','usage_token_projection','usage_call_facts','usage_skill_facts','usage_collection_coverage','usage_owner_revisions','usage_backfill_checkpoints'])expect(Number((await pool.query('SELECT count(*)::int AS n FROM '+table+' WHERE owner_user_id=$1',[owner])).rows[0].n)).toBe(0)

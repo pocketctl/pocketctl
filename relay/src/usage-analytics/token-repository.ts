@@ -90,7 +90,7 @@ export const historyAdoptedTokenSQL=`WITH ${historyWindowQuery(true)},${historyR
   SELECT h.owner_user_id,h.daemon_id,${tokenSourceColumns},h.day,p.input,p.output,p.cache_read,
     p.cache_create,p.total,p.verified
   FROM history_days h JOIN usage_history_days d USING(owner_user_id,daemon_id,day)
-  CROSS JOIN LATERAL jsonb_to_recordset(d.tokens) AS p(${tokenSourceShape})
+  CROSS JOIN LATERAL jsonb_to_recordset(CASE WHEN h.hourly THEN d.hourly_payload->'tokens' ELSE d.tokens END) AS p(${tokenSourceShape})
  ),
  ${candidateAuthoritySQL('projected',true)},
  residual_days AS (
@@ -98,7 +98,7 @@ export const historyAdoptedTokenSQL=`WITH ${historyWindowQuery(true)},${historyR
   UNION ALL
   SELECT h.owner_user_id,h.daemon_id,h.day,r.total
   FROM history_days h JOIN usage_history_days d USING(owner_user_id,daemon_id,day)
-  CROSS JOIN LATERAL jsonb_to_recordset(d.residual) AS r(total numeric)
+  CROSS JOIN LATERAL jsonb_to_recordset(CASE WHEN h.hourly THEN '[]'::jsonb ELSE d.residual END) AS r(total numeric)
  ),
  adopted AS (
   SELECT p.owner_user_id,p.daemon_id,v.current_session AS source_session,p.agent_type,p.model,

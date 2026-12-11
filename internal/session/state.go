@@ -48,11 +48,17 @@ func (sm *SessionManager) GenerateTitle(sessionID, userMessage, assistantMessage
 }
 
 func (sm *SessionManager) SetSessionExited(sessionID string, exitReason string) {
-	// Active turns terminalize before the session exit status is published.
+	// A restored turn journal can precede the session table.
 	sm.terminalizeTurnOnExit(sessionID, exitReason)
+	sm.setSessionExited(sessionID, exitReason, nil)
+}
+
+// A process observation may already be stale when its result is delivered.
+// Validate ownership and the observed binding under the same lock as the transition.
+func (sm *SessionManager) setSessionExited(sessionID, exitReason string, matches func(*ProcessState) bool) {
 	sm.mu.Lock()
 	ps, ok := sm.sessions[sessionID]
-	if !ok {
+	if !ok || (matches != nil && !matches(ps)) {
 		sm.mu.Unlock()
 		return
 	}
@@ -62,6 +68,9 @@ func (sm *SessionManager) SetSessionExited(sessionID string, exitReason string) 
 	ps.LastActivityAt = now
 	cwd := ps.Cwd
 	sm.mu.Unlock()
+	if matches != nil {
+		sm.terminalizeTurnOnExit(sessionID, exitReason)
+	}
 	sm.HandleClaudeChannelSessionEnd(sessionID, "session_ended")
 
 	// Scheme A/C: release cwd registry slot and file locks.
@@ -70,12 +79,17 @@ func (sm *SessionManager) SetSessionExited(sessionID string, exitReason string) 
 		sm.fileLocks.ReleaseAll(sessionID)
 	}
 
-	sm.outputCh <- protocol.DaemonEvent{
+	event := protocol.DaemonEvent{
 		Type:           "session_status",
 		SessionID:      sessionID,
 		Status:         protocol.StatusExited,
 		ExitReason:     exitReason,
 		LastActivityAt: now.UTC().Format(time.RFC3339),
+	}
+	if matches != nil {
+		sm.publishWatcherSnapshot(context.Background(), event, false)
+	} else {
+		sm.outputCh <- event
 	}
 	if sm.OnStateChanged != nil {
 		sm.OnStateChanged()
@@ -148,18 +162,35 @@ func (sm *SessionManager) SetSessionStatus(sessionID, status string) {
 // PublishJSONLHydrationStatus sends the final status snapshot after historical
 // content only if live session state still agrees with it.
 func (sm *SessionManager) PublishJSONLHydrationStatus(ctx context.Context, event protocol.DaemonEvent) {
+	sm.publishWatcherSnapshot(ctx, event, false)
+}
+
+// PublishTerminalDiscovery takes the current status at enqueue time. A CLI can
+// exit while its tailer is still resolving the rollout and title.
+func (sm *SessionManager) PublishTerminalDiscovery(ctx context.Context, event protocol.DaemonEvent) {
+	sm.publishWatcherSnapshot(ctx, event, true)
+}
+
+func (sm *SessionManager) publishWatcherSnapshot(ctx context.Context, event protocol.DaemonEvent, discovery bool) {
 	for ctx.Err() == nil {
 		sm.mu.RLock()
 		ps := sm.sessions[event.SessionID]
-		if ps == nil || ps.Status != event.Status ||
-			(ps.Source != "terminal" && ps.Source != "observer") ||
+		if ps == nil || (ps.Source != "terminal" && ps.Source != "observer") ||
 			(ps.Agent == adapter.AgentCodex && ps.ControlMode == protocol.ControlManaged) {
 			sm.mu.RUnlock()
 			return
 		}
-
-		// Keep the comparison and enqueue atomic with respect to live status
-		// changes. Release the lock before waiting for a congested event queue.
+		if discovery {
+			if ps.Source != event.Source || ps.Agent != event.Agent {
+				sm.mu.RUnlock()
+				return
+			}
+			event.Status, event.ExitReason = ps.Status, ps.ExitReason
+		} else if ps.Status != event.Status {
+			sm.mu.RUnlock()
+			return
+		}
+		// Serialize the comparison and enqueue with process death and rebind.
 		select {
 		case sm.outputCh <- event:
 			sm.mu.RUnlock()
@@ -313,15 +344,20 @@ func (sm *SessionManager) ActiveRootSessionIDs() []string {
 	defer sm.mu.RUnlock()
 	ids := make([]string, 0, len(sm.sessions))
 	for id, ps := range sm.sessions {
-		switch ps.Status {
-		case protocol.StatusExited, protocol.StatusCompleted, protocol.StatusError, protocol.StatusKilled, protocol.StatusDisconnected:
-			continue
-		default:
+		if !terminalForUpdate(ps.Status) {
 			ids = append(ids, id)
 		}
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+func terminalForUpdate(status string) bool {
+	switch status {
+	case protocol.StatusExited, protocol.StatusCompleted, protocol.StatusError, protocol.StatusKilled, protocol.StatusDisconnected:
+		return true
+	}
+	return false
 }
 
 // UpdateLastActivity updates the LastActivityAt timestamp for a session.

@@ -46,6 +46,7 @@ import type {
 import { resolveSessionActivityAt } from './session-activity-policy.js'
 import { isObserverAgentType } from '../session-observer-policy.js'
 import { isSideEffectFreeReplay, REPLAY_BATCH_MAX_BYTES } from './replay-batch-policy.js'
+import { startLiveBatchPhases } from '../worker-observability.js'
 import { followsLiveContinuation, isBatchableLiveText } from '../ingress/live-continuation.js'
 import type { BatchCompletion } from './realtime-outbox.js'
 import { LostClaimError, type ClaimFence, type InboxRow } from '../ingress/inbox-repository.js'
@@ -1325,6 +1326,7 @@ export class EventMaterializer {
       throw new Error('invalid live text prefix')
     }
     await db.withSessionMaterializationFence(this.options.pool, head.sessionId!, async client => {
+      const finishPhase = startLiveBatchPhases()
       const deadline = performance.now() + 750
       const checkBudget = () => {
         if (performance.now() >= deadline) throw new Error('live text batch time budget exhausted')
@@ -1352,8 +1354,10 @@ export class EventMaterializer {
       const inputs: MaterializationInput[] = rows.map(row => ({ inboxId: row.inboxId, userId, daemonId: row.daemonId,
         daemonGeneration: row.daemonGeneration, sessionId, eventType: row.eventType, payload: row.payload,
         receivedAt: row.receivedAt, context: row.materializationContext }))
+      finishPhase('admission')
       const ids = await db.persistFreshLiveText(client, sessionId, inputs.map(input => ({ ...input, userId })))
       const scoped = new EventMaterializer({ ...this.options, pool: scopedPool, extensionJournalSink: this.extensionJournalSink })
+      finishPhase('persist')
       await recordLiveTextActivity(client, userId, sessionId, inputs, ids)
       for (const [i, input] of inputs.entries()) {
         checkBudget()
@@ -1368,11 +1372,13 @@ export class EventMaterializer {
           WHERE id=$1 AND effect_status='pending' AND effect_step=0`, [ids[i]])
         if (ledger.rowCount !== 1) throw new Error('live text effect ledger changed')
       }
+      finishPhase('effects')
       await assertClaim()
       await complete(client, rows.map((row, i) => ({
         inboxId: row.inboxId, attempts: row.attempts, eventId: ids[i],
         deliveries: [this.delivery(inputs[i], ids[i], this.deliveryAudience(inputs[i]), this.deliveryPayload(inputs[i]))],
       })), workerId)
+      finishPhase('complete')
       checkBudget()
     }, [], 100)
   }

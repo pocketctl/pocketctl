@@ -312,6 +312,48 @@ func TestCodexInvocationNativeControlsApplyLatestPermissions(t *testing.T) {
 		t.Fatalf("stale native permissions: %v", params)
 	}
 }
+func TestCodexModelPickerReadsSessionCatalogWithoutApplyingSelection(t *testing.T) {
+	sm, _, rpc, _ := invocationFixture(t)
+	rpc.results["model/list"] = json.RawMessage(`{"data":[
+		{"model":"long","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"max"},{"reasoningEffort":"ultra"}]},
+		{"model":"short","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"max"}]}
+	]}`)
+	result, err := sm.InvokeCodexCommand(context.Background(), "s", "/model", "command:model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := result["models"].([]protocol.ModelOption)
+	if len(models) != 2 || models[0].Alias != "long" || models[0].DefaultReasoningEffort != "low" ||
+		!slices.Equal(models[0].SupportedReasoningEfforts, []string{"low", "max", "ultra"}) ||
+		models[1].DefaultReasoningEffort != "medium" || !slices.Equal(models[1].SupportedReasoningEfforts, []string{"medium", "max"}) {
+		t.Fatalf("invalid per-model catalog: %+v", models)
+	}
+	if result["kind"] != "choose" || len(result["options"].([]map[string]any)) != 7 {
+		t.Fatalf("missing slash choices: %v", result)
+	}
+	for _, call := range rpc.calls {
+		switch call.method {
+		case "thread/settings/update", "thread/resume", "turn/start":
+			t.Fatalf("opening the picker changed the thread: %s", call.method)
+		}
+	}
+}
+
+func TestRuntimeCodexModelCatalogRejectsRepeatedCursor(t *testing.T) {
+	rpc := newFakeCodexRuntimeClient()
+	rpc.results["model/list"] = json.RawMessage(`{"data":[{"model":"first"}],"nextCursor":"page-two"}`)
+	models, err := listRuntimeCodexModels(context.Background(), rpc)
+	if err == nil || len(models) != 0 || len(rpc.calls) != 2 {
+		t.Fatalf("repeated cursor returned a partial catalog or continued: models=%v, calls=%d, err=%v", models, len(rpc.calls), err)
+	}
+	var nextPage struct {
+		Cursor string `json:"cursor"`
+	}
+	if err := json.Unmarshal(rpc.calls[1].params, &nextPage); err != nil || nextPage.Cursor != "page-two" {
+		t.Fatalf("wrong second page request: %s", rpc.calls[1].params)
+	}
+}
+
 func TestCodexInvocationModelDefaultReplacesPreviousEffort(t *testing.T) {
 	sm, _, rpc, _ := invocationFixture(t)
 	sm.sessions["s"].Effort = "high"

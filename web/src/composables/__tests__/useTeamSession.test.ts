@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
@@ -44,6 +45,79 @@ function run(id: string, sessionID: string, revision: number, state: 'running' |
 }
 
 describe('useTeamSession run recovery', () => {
+  test('reads discussion while Context is stalled and resumes a previously authorized room at the shared cursor', async () => {
+    const room=ref('css_1')
+    let finishContext!: (value:any)=>void
+    api.getTeamContext.mockImplementationOnce(()=>new Promise(resolve=>{finishContext=resolve}))
+    api.listTeamRuns.mockResolvedValue([])
+    api.getTeamSession.mockImplementation(async(id:string)=>({...session(id), latest_event_seq:3,
+      current_user_role:'owner',participants:[{id:'member-'+id,user_id:7,state:'active',revision:1}]}))
+    const event=(id:string,seq:number)=>({id:id+'-'+seq,team_session_id:id,event_seq:seq,kind:'member_message',content:'entry '+seq,history_token:String(seq).padStart(32,'0')})
+    api.listTeamEvents.mockImplementation(async(id:string,after:number)=>({events:after===0?[event(id,1),event(id,2),event(id,3)]:[],
+      next_cursor:null,shared_high_water:3,completed_through:3,reset_required:false,retained_after_seq:0}))
+    let state!:ReturnType<typeof useTeamSession>
+    const wrapper=mount(defineComponent({setup(){state=useTeamSession(ref('ctm_1'),room);return()=>h('div')}}))
+    await flushPromises()
+    expect(state.events.value.map(e=>e.event_seq)).toEqual([1,2,3])
+    finishContext(null)
+    await flushPromises()
+    room.value='css_2';await flushPromises()
+    let confirm!: (value:any)=>void
+    api.listTeamEvents.mockImplementationOnce(()=>new Promise(resolve=>{confirm=resolve}))
+    room.value='css_1';await flushPromises()
+    expect(api.listTeamEvents).toHaveBeenLastCalledWith('css_1',3,100,0)
+    expect(state.events.value).toEqual([])
+    confirm({window_version:createHash('sha256').update([2,3].map(n=>String(n).padStart(32,'0')).join('')).digest('hex'),events:[event('css_1',4)],next_cursor:null,shared_high_water:4,completed_through:4,retained_after_seq:1,reset_required:false})
+    await flushPromises()
+    await vi.waitFor(() => expect(state.events.value.map(e=>e.event_seq)).toEqual([2,3,4]))
+    ws.handlers.get('team_collaboration_access_revoked')?.({team_session_id:'css_1'})
+    expect(state.events.value).toEqual([])
+    wrapper.unmount()
+  })
+
+  test('publishes the newest group discussion while the prefix is pending and discards it on navigation', async () => {
+    const room = ref('css_1')
+    api.getTeamSession.mockImplementation(async (id: string) => ({...session(id), latest_event_seq: id === 'css_1' ? 240 : 1}))
+    api.listTeamRuns.mockResolvedValue([])
+    const row = (id: string, seq: number) => ({id:id + '-' + seq, team_session_id:id, event_seq:seq, content:'body '+seq, kind:'member_message'})
+    const page = (id: string, seq: number) => ({events:[row(id, seq)],next_cursor:null,shared_high_water:seq,completed_through:seq,retained_after_seq:0,reset_required:false})
+    let finish!: (value:unknown) => void
+    api.listTeamEvents.mockImplementation((id: string, after: number) => {
+      if (id === 'css_1' && after === 0) return new Promise(resolve => { finish = resolve })
+      return Promise.resolve(page(id,id === 'css_1' ? 240 : 1))
+    })
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({ setup() { state=useTeamSession(ref('ctm_1'),room); return ()=>h('div') } }))
+    try {
+      await flushPromises()
+      expect(api.listTeamEvents).toHaveBeenCalledWith('css_1',200,40)
+      expect(state.events.value.map(e=>e.event_seq)).toEqual([240])
+      expect(state.contiguousEventSeq.value).toBe(0)
+      room.value = 'css_2'
+      await flushPromises()
+      finish(page('css_1',239))
+      await flushPromises()
+      expect(state.events.value.map(e=>e.id)).toEqual(['css_2-1'])
+      expect(state.contiguousEventSeq.value).toBe(1)
+    } finally { wrapper.unmount() }
+  })
+
+  test('restores live group delivery after an initial history failure and reconnect', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    api.listTeamEvents.mockRejectedValueOnce(new TeamApiError(503, {error:{message:'temporary history failure'}}))
+    api.listTeamEvents.mockResolvedValue({events:[],next_cursor:null})
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({setup(){state=useTeamSession(ref('ctm_1'),ref('css_1'));return()=>h('div')}}))
+    try {
+      await flushPromises()
+      expect(state.error.value).toContain('temporary history failure')
+      ws.handlers.get('connection_restored')?.({})
+      await flushPromises()
+      ws.handlers.get('team_collaboration_event')?.({team_session_id:'css_1',event:{id:'returned-live',event_seq:1,kind:'member_message',content:'arrived'}})
+      expect(state.events.value.map(event=>event.id)).toEqual(['returned-live'])
+    } finally { wrapper.unmount() }
+  })
+
   test('still loads authorized history when local storage is unavailable, without falsely acknowledging a send', async () => {
     api.listTeamRuns.mockResolvedValue([])
     api.listTeamEvents.mockResolvedValue({ events: [{ id: 'history', event_seq: 1, kind: 'member_message', content: 'stored on server' }], next_cursor: null })

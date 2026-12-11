@@ -15,7 +15,7 @@ interface Dependencies {
 }
 function csvCell(value: unknown): string { return `"${String(value ?? '').replaceAll('"', '""')}"` }
 export function statisticsCsv(value: StatisticsResponse): string {
-  const rows: unknown[][] = [['definitionVersion', value.definitionVersion], ['timezone', value.timezone], ['generatedAt', value.generatedAt], ['dataThrough', value.dataThrough],
+  const rows: unknown[][] = [['definitionVersion', value.definitionVersion], ['timezone', value.timezone], ['generatedAt', value.generatedAt], ['reportThrough', value.reportThrough], ['dataThrough', value.dataThrough],
     ...Object.entries(value.dataThroughByMetric).map(([key, time]) => ['dataThroughByMetric', key, time]),
     ['range', value.range.from, value.range.to], ['previousRange', value.previousRange.from, value.previousRange.to],
     ['comparisonAvailable', value.comparisonAvailable], ['actualUse', 'unconfirmed'],
@@ -62,7 +62,7 @@ export function registerPlatformStatisticsRoutes(app: FastifyInstance, dependenc
     if (!allowed) return reply.code(403).send({ error: 'Statistics owner access required', code: 'forbidden' })
     const now = dependencies.now?.() ?? new Date()
     let range
-    try { range = parseStatisticsRange(request.query as Record<string, unknown>, now) }
+    try { range = parseStatisticsRange(request.query as Record<string, unknown>, now, exportCsv) }
     catch { return reply.code(400).send({ error: 'Invalid statistics date range', code: 'invalid_range' }) }
     const started = performance.now()
     const stages: StatisticsTimings = {}

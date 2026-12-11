@@ -863,3 +863,23 @@ func TestResolveJSONLPathPrefersPrimaryHomeOverNewerCopy(t *testing.T) {
 		t.Fatalf("ResolveJSONLPath() = %q, want primary-home path %q", got, primaryPath)
 	}
 }
+
+func TestCodexTerminalTurnAbortedKeepsCLIIdle(t *testing.T) {
+	parser := NewCodexJSONLParser()
+	parser.SetSessionID("session")
+	parse := func(line string) []protocol.DaemonEvent {
+		events, err := parser.Parse(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return events
+	}
+	parse(`{"type":"event_msg","payload":{"type":"task_started","turn_id":"active"}}`)
+	if got := parse(`{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"earlier"}}`); len(got) != 0 {
+		t.Fatalf("stale abort: %+v", got)
+	}
+	got := parse(`{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"active"}}`)
+	if len(got) != 2 || got[0].TurnStatus != protocol.TurnStateInterrupted || got[1].Status != protocol.StatusIdle {
+		t.Fatalf("abort: %+v", got)
+	}
+}

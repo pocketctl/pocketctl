@@ -228,10 +228,14 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
 
   app.get('/api/team/sessions/:sessionId/events', async (request, reply) => {
     const identity = await actor(request.headers.authorization, reply, deps); if ('error' in identity) return identity.error
-    const query = request.query as { after_seq?: string; limit?: string } | null
+    const query = request.query as { after_seq?: string; limit?: string; web_history?: string; verify_from?: string } | null
     const afterSeq = Math.max(0, Number.parseInt(query?.after_seq ?? '0', 10) || 0)
     const limit = Math.min(100, Math.max(1, Number.parseInt(query?.limit ?? '50', 10) || 50))
-    try { return await deps.service.listEvents(param(request.params, 'sessionId'), identity.userId, afterSeq, limit) }
+    const verifyFrom = query?.verify_from !== undefined ? Number(query.verify_from) : undefined
+    if (verifyFrom !== undefined && (!Number.isSafeInteger(verifyFrom) || verifyFrom < 0 || verifyFrom > afterSeq)) return fail(reply,400,'invalid_request','invalid history window')
+    try { return query?.web_history === '1'
+      ? await deps.service.listEvents(param(request.params, 'sessionId'), identity.userId, afterSeq, limit, true, verifyFrom)
+      : await deps.service.listEvents(param(request.params, 'sessionId'), identity.userId, afterSeq, limit) }
     catch (error) { return mapError(error, reply) }
   })
 

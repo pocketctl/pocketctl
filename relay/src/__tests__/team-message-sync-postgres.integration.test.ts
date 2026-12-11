@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type pg from 'pg'
 import {beforeAll,afterAll,describe,test,expect} from 'vitest'
 import {TeamReadStateService} from '../team/read-state-service.js'
@@ -18,6 +19,25 @@ import {teamV2DatabaseEnabled,teamV2Pool,humanTeamFixture} from './fixtures/team
   const reset=await f.service.listEvents(f.session.id,f.users[1],1,20)
   expect(reset).toMatchObject({reset_required:true,retained_after_seq:3,completed_through:5})
   expect(reset.events.map(e=>e.event_seq)).toEqual([4,5])
+ })
+ test('validates the retained public window, including edits, deletions and participant removal', async () => {
+  const f = await humanTeamFixture(pool), viewer = f.users[1]
+  for (const message of ['one','two','three']) await f.send(message)
+  const read = (after: number, verify?: number) => f.service.listEvents(f.session.id, viewer, after, 100, true, verify)
+  const initial = await read(0)
+  const digest = (rows: typeof initial.events) => createHash('sha256').update(rows.map(row => row.history_token).join('')).digest('hex')
+  expect(initial.events.every(row => /^[0-9a-f]{32}$/.test(row.history_token!))).toBe(true)
+  await f.send('new')
+  expect(await read(3,0)).toMatchObject({window_version:digest(initial.events),events:[{content:'new'}]})
+  await pool.query('UPDATE collaboration_sessions SET retained_after_seq=1 WHERE team_session_id=$1',[f.session.id])
+  expect((await read(3,0)).window_version).toBe(digest(initial.events.slice(1)))
+  await pool.query("UPDATE collaboration_events SET content='corrected' WHERE event_id=$1",[initial.events[1].id])
+  const modified = (await read(3,0)).window_version
+  expect(modified).not.toBe(digest(initial.events.slice(1)))
+  await pool.query('DELETE FROM collaboration_events WHERE event_id=$1',[initial.events[1].id])
+  expect((await read(3,0)).window_version).not.toBe(modified)
+  await f.service.removeParticipant({sessionId:f.session.id,actorUserId:f.users[0],userId:viewer,expectedRevision:1,requestId:'remove'})
+  await expect(read(3,0)).rejects.toMatchObject({code:'team_not_found'})
  })
  test('summarizes an entire public agent stream without changing unread counts or event bytes',async()=>{
   const f=await humanTeamFixture(pool),reads=new TeamReadStateService(pool)

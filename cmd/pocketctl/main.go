@@ -58,7 +58,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.33"
+var version = "0.5.34"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -449,7 +449,7 @@ func effectiveTrustedActionPolicy(explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	inherited := strings.ToLower(strings.TrimSpace(os.Getenv("POCKETCTL_TRUSTED_ACTION_POLICY_V1")))
+	inherited := strings.ToLower(strings.TrimSpace(config.DaemonSwitch("POCKETCTL_TRUSTED_ACTION_POLICY_V1")))
 	switch inherited {
 	case "observe", "on":
 		return inherited
@@ -1032,6 +1032,9 @@ func cmdDaemonStart(args []string) {
 	codexHomes := multiFlag{}
 	fs.Var(&codexHomes, "codex-home", "Additional Codex home directory to watch (repeatable; merged with POCKETCTL_CODEX_HOMES env, PATH-style list)")
 	fs.Parse(args)
+	if err := config.LoadDaemonSwitches(); err != nil {
+		fmt.Fprintln(os.Stderr, "[daemon]", err)
+	}
 	mergeCodexHomeArgs(codexHomes)
 	if extra := strings.TrimSpace(os.Getenv("POCKETCTL_CODEX_HOMES")); extra != "" {
 		fmt.Printf("[daemon] additional codex homes: %s\n", extra)
@@ -1331,6 +1334,18 @@ func cmdDaemonStart(args []string) {
 		AllowDangerousRemotePermissions: *allowDangerousRemotePermissions,
 		TrustedActionPolicy:             effectiveTrustedActionPolicyValue,
 	}
+	priorTerminalStates := make(map[string]string)
+	if previous, err := daemon.ReadState(); err == nil && previous.DaemonID == id && previous.RelayURL == url && accountID != "" && previous.AccountID == accountID {
+		for _, old := range previous.Sessions {
+			if old.Agent == adapter.AgentCodex && old.Source == "terminal" && (old.ControlMode == protocol.ControlLegacyReadOnly || old.ControlMode == "") {
+				switch old.Status {
+				case protocol.StatusExited, protocol.StatusCompleted, protocol.StatusError, protocol.StatusKilled, protocol.StatusDisconnected:
+				default:
+					priorTerminalStates[old.SessionID] = old.Status
+				}
+			}
+		}
+	}
 	if err := daemon.PublishDaemonStart(&initialState, policy, restartReadyFile != "", observedIntentPtr); err != nil {
 		logger.Error("publish daemon startup", "error", err)
 		os.Exit(1)
@@ -1387,7 +1402,7 @@ func cmdDaemonStart(args []string) {
 	// the local operator only; relay clients cannot extend them.
 	sm.SetCwdPolicy(cwdPolicy)
 	sm.SetRemotePermissionPolicy(adapter.RemotePermissionPolicy{AllowDangerous: *allowDangerousRemotePermissions})
-	documentCaptureEnabled, documentCaptureConfigErr := sessiondocument.CaptureEnabled(os.Getenv("POCKETCTL_SESSION_DOCUMENT_CAPTURE"))
+	documentCaptureEnabled, documentCaptureConfigErr := sessiondocument.CaptureEnabled(config.DaemonSwitch("POCKETCTL_SESSION_DOCUMENT_CAPTURE"))
 	var documentCaptureQueue *sessiondocument.CaptureQueue
 	var documentRecordPump *sessiondocument.RecordPump
 
@@ -1697,7 +1712,7 @@ func cmdDaemonStart(args []string) {
 	// crash doesn't lose them (replayed on next start). Default on; disable with
 	// POCKETCTL_SPOOL=0. A setup failure is non-fatal — fall back to in-memory.
 	spoolReady := false
-	if os.Getenv("POCKETCTL_SPOOL") != "0" {
+	if config.DaemonSwitch("POCKETCTL_SPOOL") != "0" {
 		if cfgDir, err := daemonReplayDir(url, accountID); err != nil {
 			logger.Warn("outbound spool disabled", "error", err)
 		} else {
@@ -1765,8 +1780,22 @@ func cmdDaemonStart(args []string) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	var snapshotMu sync.Mutex
+	persistSessions := func() error {
+		snapshotMu.Lock()
+		defer snapshotMu.Unlock()
+		return statePersistence.updateSessionsWithDiagnostics(daemonSessionStates(sm.ListSessions()), client.DurableIngressDiagnostics())
+	}
+	updateBusy := func() bool {
+		busy := sm.ReconcileNativeCodexTerminals(watcher.ListNativeCodexTerminals, true, logger)
+		if err := persistSessions(); err != nil {
+			logger.Warn("daemon update blocked", "reason", "session_snapshot_write_failed", "error", err)
+			return true
+		}
+		return busy || sm.BusyForDaemonUpdate()
+	}
 	if client.UpdateInstance != "" {
-		daemon.Go("daemon-update-admission", logger, func() { runRemoteUpdateAdmission(ctx, sm.BusyForDaemonUpdate) })
+		daemon.Go("daemon-update-admission", logger, func() { runRemoteUpdateAdmission(ctx, updateBusy) })
 	}
 	defer cancel()
 
@@ -2039,6 +2068,8 @@ func cmdDaemonStart(args []string) {
 	// Start codex terminal-session watcher (CODEX_HOME-aware rollout discovery).
 	// Non-fatal: a host without codex just yields no events.
 	cw := watcher.NewCodexSessionWatcherWithReplayCursor(codexReplayCursor)
+	cw.PriorTerminalStates = priorTerminalStates
+	cw.HasExitedTerminal = sm.HasExitedCodexTerminal
 	if err := cw.Start(ctx); err != nil {
 		logger.Warn("codex session watcher not started", "error", err)
 	}
@@ -2126,7 +2157,7 @@ func cmdDaemonStart(args []string) {
 			daemon.Go("session-mcp-server", logger, func() { sessionMcpServer.Serve(ctx, ln) })
 		}
 
-		handleCommands(ctx, client, sm, logger, &stateDirty, memoryMcpBroker, memoryContextGrants, documentRecordPump)
+		handleCommands(ctx, client, sm, logger, &stateDirty, memoryMcpBroker, memoryContextGrants, documentRecordPump, updateBusy)
 	})
 
 	// Periodic state update. Always refresh the session snapshot as well as
@@ -2142,8 +2173,8 @@ func cmdDaemonStart(args []string) {
 				return
 			case <-ticker.C:
 				stateDirty.Swap(false)
-				stateSessions := daemonSessionStates(sm.ListSessions())
-				if err := statePersistence.updateSessionsWithDiagnostics(stateSessions, client.DurableIngressDiagnostics()); err != nil {
+				sm.ReconcileNativeCodexTerminals(watcher.ListNativeCodexTerminals, false, logger)
+				if err := persistSessions(); err != nil {
 					logger.Error("write daemon session state", "error", err)
 				}
 			}
@@ -3462,7 +3493,11 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 					if !jsonlActivityAt.IsZero() {
 						discoveryEvent.LastActivityAt = jsonlActivityAt.UTC().Format(time.RFC3339Nano)
 					}
-					outputCh <- discoveryEvent
+					if publishedAgent == adapter.AgentCodex && discoveryEvent.Source == "terminal" && discoveryEvent.ControlMode == protocol.ControlLegacyReadOnly {
+						sm.PublishTerminalDiscovery(ctx, discoveryEvent)
+					} else {
+						outputCh <- discoveryEvent
+					}
 					// codex/opencode terminal 会话:session_discovered 带的 model 受
 					// upsertSession 的 COALESCE 约束(空值不覆盖、已有非空值不覆盖),
 					// 历史 rollout 解析出的 model 可能写不进已有空记录。补发一个
@@ -3634,7 +3669,7 @@ func handleProcessEvents(ctx context.Context, pm *watcher.ProcessMonitor, sm *se
 			if !change.Alive {
 				logger.Info("process died", "pid", change.Pid, "session", change.SessionID)
 				stateDirty.Store(true)
-				sm.SetSessionExited(change.SessionID, protocol.ExitReasonProcessCrash)
+				sm.EndMonitoredProcess(change.SessionID, change.Pid)
 			}
 		}
 	}
@@ -4000,7 +4035,7 @@ func deliverDeferredInitialPrompt(
 	})
 }
 
-func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionManager, logger *slog.Logger, stateDirty *atomic.Bool, memoryMcpBroker *memorymcp.WsBroker, memoryContextGrants *memorycontext.GrantClient, documentRecordPump *sessiondocument.RecordPump) {
+func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionManager, logger *slog.Logger, stateDirty *atomic.Bool, memoryMcpBroker *memorymcp.WsBroker, memoryContextGrants *memorycontext.GrantClient, documentRecordPump *sessiondocument.RecordPump, updateBusy func() bool) {
 	refreshProjects := make(chan struct{}, 1)
 	refreshCtx, stopRefresh := context.WithCancel(ctx)
 	defer stopRefresh()
@@ -4233,7 +4268,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 						if cmd.Type == "daemon_update_confirm" {
 							phase, detail = confirmRemoteDaemonUpdate(cmd.RequestID, cmd.UpdateTarget)
 						} else {
-							phase, detail = handleRemoteDaemonUpdate(cmd.RequestID, cmd.UpdateSource, cmd.UpdateTarget, sm.BusyForDaemonUpdate())
+							phase, detail = handleRemoteDaemonUpdate(cmd.RequestID, cmd.UpdateSource, cmd.UpdateTarget, updateBusy())
 						}
 						cmd.ReplyUpdate(map[string]string{"type": "daemon_update_status", "update_challenge": cmd.UpdateChallenge, "request_id": cmd.RequestID, "target_version": cmd.UpdateTarget, "phase": phase, "detail": detail})
 					})

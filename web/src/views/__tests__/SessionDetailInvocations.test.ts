@@ -45,7 +45,7 @@ afterEach(() => {
 })
 
 function mountSession() {
-  const wrapper = shallowMount(SessionDetail)
+  const wrapper = shallowMount(SessionDetail, { global: { stubs: { CodexModelPicker: false } } })
   mounted.push(wrapper)
   websocketMock.handlers.get('replay_end')?.({ type: 'replay_end', session_id: 'thr_1', req_id: 1 })
   return wrapper
@@ -79,7 +79,7 @@ function session(overrides: Record<string, unknown>) {
 
 
 function latest(type:string) {return websocketMock.send.mock.calls.map(([payload])=>payload).filter(p=>p.type===type).at(-1)}
-async function ready(skillMentions = false) {
+async function ready(skillMentions = false, modelCommand = false) {
  const wrapper=mountSession()
  setTerminalSession({source:'daemon',status:'idle',control_mode:'managed',capabilities:['message_acceptance_receipt']})
  await nextTick()
@@ -89,6 +89,7 @@ async function ready(skillMentions = false) {
  {id:'skill:a',name:'review-code',kind:'skill',source:'project',display_path:'.claude/skills/review/SKILL.md',description:'Review changes'},
  {id:'skill:b',name:'review-code',kind:'skill',source:'project',display_path:'.codex/skills/review/SKILL.md',description:'Review changes'},
  {id:'command:compact',name:'compact',kind:'command',source:'codex'},
+ ...(modelCommand ? [{id:'command:model',name:'model',kind:'command',source:'codex'}] : []),
  ...(skillMentions ? [
    {id:'skill:release',name:'release-notes',kind:'skill',source:'user',description:'Summarize a release'},
    {id:'skill:private',name:'private-skill',kind:'skill',source:'project',unavailable:'Disabled here'},
@@ -542,5 +543,141 @@ describe('Codex catalog connection recovery', () => {
       await nextTick()
       expect(wrapper.get('.invocation-hint button').attributes('disabled')).toBeUndefined()
     } finally { vi.useRealTimers() }
+  })
+})
+
+describe('Codex composer model settings', () => {
+  const emit = (type: string, message: Record<string, unknown>) =>
+    websocketMock.handlers.get(type)?.({ type, session_id: 'thr_1', ...message })
+  const requests = () => websocketMock.send.mock.calls.map(([payload]) => payload).filter(p => p.type === 'invoke_command')
+  const models = [
+    { alias: 'full', supported_reasoning_efforts: ['low', 'high', 'ultra'], default_reasoning_effort: 'low' },
+    { alias: 'light', supported_reasoning_efforts: ['low', 'high'], default_reasoning_effort: 'high' },
+  ]
+  const reply = (invocation: Record<string, unknown>) =>
+    emit('invocation_result', { request_id: latest('invoke_command').request_id, invocation })
+  async function openPicker() {
+    const wrapper = await ready(false, true)
+    emit('session_meta', { model: 'full', effort: 'ultra' })
+    await wrapper.get('.chat-textarea').setValue('Unsent prompt')
+    await wrapper.get('.model-trigger').trigger('click')
+    expect(requests()).toHaveLength(1)
+    expect(requests()[0]).toMatchObject({content: '/model', invocation_id: 'command:model'})
+    reply({ kind: 'choose', models })
+    await nextTick()
+    return wrapper
+  }
+
+  test('stages the supported default, retries the same choice and confirms a single timeline transition', async () => {
+    const w = await openPicker()
+    await w.get('.model-setting').trigger('click')
+    await w.findAll('.option')[1].trigger('click')
+    expect(w.get('input[type=range]').attributes('aria-valuetext')).toBe('session.effort.high')
+    await w.get('input[type=range]').setValue('0')
+    expect(requests()).toHaveLength(1)
+    expect(w.get('.model-trigger').text()).toBe('fullUltra')
+    await w.get('.confirm').trigger('click')
+    const save = latest('invoke_command')
+    expect(save.content).toBe('/model light low')
+    expect(w.get('.confirm').element).toHaveProperty('disabled', true)
+    await w.get('.confirm').trigger('click')
+    expect(requests()).toHaveLength(2)
+    emit('invocation_result', { request_id: 'another-client', invocation: { kind: 'text', model: 'light', effort: 'low' } })
+    emit('invocation_result', { request_id: save.request_id, error: 'Try again' })
+    await nextTick()
+    expect(w.get('[role=alert]').text()).toBe('Try again')
+    expect(w.get('.model-trigger').text()).toBe('fullUltra')
+    await w.get('.confirm').trigger('click')
+    expect(latest('invoke_command').content).toBe(save.content)
+    reply({ kind: 'text', model: 'light', effort: 'low' })
+    await nextTick()
+    expect(w.find('.model-panel').exists()).toBe(false)
+    expect(w.get('.model-trigger').text()).toBe('lightsession.effort.low')
+    expect(w.findAll('.model-switch-notice')).toHaveLength(0)
+    const event = { model: 'light', previous_model: 'full', effort: 'low', previous_effort: 'ultra', event_id: 'switch1' }
+    emit('session_model_changed', event)
+    emit('session_model_changed', event)
+    emit('replay_batch', { events: [{ type: 'session_model_changed', session_id: 'thr_1', ...event }] })
+    emit('replay_end', { has_more: false })
+    await nextTick()
+    expect(w.findAll('.model-switch-notice')).toHaveLength(1)
+    expect(w.get('.model-switch-notice').text()).toContain('full · Ultra → light · session.effort.low')
+    expect(w.get('.chat-textarea').element).toHaveProperty('value', 'Unsent prompt')
+    expect(latest('user_message')).toBeUndefined()
+  })
+
+  test('unchanged, back, Escape, outside and cancel dismiss without mutation', async () => {
+    const w = await openPicker()
+    await w.get('.confirm').trigger('click')
+    expect(w.find('.model-panel').exists()).toBe(false)
+    for (const exit of ['escape', 'outside', 'cancel']) {
+      await w.get('.model-trigger').trigger('click')
+      reply({ kind: 'choose', models })
+      await nextTick()
+      await w.get('.model-setting').trigger('click')
+      await w.get('.model-panel').trigger('keydown', { key: 'Escape' })
+      expect(w.find('.model-setting').exists()).toBe(true)
+      await w.get('input[type=range]').setValue('0')
+      if (exit === 'escape') await w.get('.model-panel').trigger('keydown', { key: 'Escape' })
+      else if (exit === 'outside') { document.body.dispatchEvent(new MouseEvent('click', { bubbles: true })); await nextTick() }
+      else await w.get('.picker-actions button').trigger('click')
+      expect(w.find('.model-panel').exists()).toBe(false)
+      expect(w.get('.model-trigger').text()).toBe('fullUltra')
+    }
+    expect(requests().every(req => req.content === '/model')).toBe(true)
+  })
+
+  test('older daemon choices require an explicit effort if none is retained or reported as default', async () => {
+    const w = await openPicker()
+    await w.get('.confirm').trigger('click')
+    await w.get('.model-trigger').trigger('click')
+    reply({ kind: 'choose', options: [{ arguments: 'light' }, { arguments: 'light high' }, { arguments: 'light low' }] })
+    await nextTick()
+    await w.get('.model-setting').trigger('click')
+    await w.get('.option').trigger('click')
+    expect(w.get('.confirm').element).toHaveProperty('disabled', true)
+    await w.get('.ticks button').trigger('click')
+    await w.get('.confirm').trigger('click')
+    expect(latest('invoke_command').content).toBe('/model light high')
+  })
+
+  test('only an eligible personal session can operate the picker', async () => {
+    const w = await ready(false, true)
+    emit('session_status', { status: 'running' })
+    await nextTick()
+    expect(w.get('.model-trigger').element).toHaveProperty('disabled', true)
+    emit('session_status', { status: 'completed' })
+    emit('daemon_status', { daemon_id: 'd1', online: false })
+    await nextTick()
+    expect(w.get('.model-trigger').element).toHaveProperty('disabled', true)
+    for (const scope of [{source:'terminal'}, {team_id:1}, {is_subagent:true}, {control_mode:'legacy_read_only'}, {agent_type:'claude-code'}]) {
+      setTerminalSession({source:'daemon',control_mode:'managed',capabilities:['message_acceptance_receipt'], ...scope})
+      await nextTick()
+      expect(w.find('.model-trigger').exists()).toBe(false)
+    }
+    expect(requests()).toHaveLength(0)
+  })
+
+  test('a late successful receipt leaves newer host settings visible', async () => {
+    const w = await openPicker()
+    await w.get('input[type=range]').setValue('0')
+    await w.get('.confirm').trigger('click')
+    emit('session_meta', { model: 'light', effort: 'high' })
+    await nextTick()
+    reply({ kind: 'text', model: 'full', effort: 'low' })
+    await nextTick()
+    expect(w.find('.model-panel').exists()).toBe(false)
+    expect(w.get('.model-trigger').text()).toBe('lightsession.effort.high')
+  })
+
+  test('receiving an effort-only transition labels the notice and duplicate delivery leaves one row', async () => {
+    const w = await ready(false, true)
+    const event = { previous_model: 'full', model: 'full', previous_effort: 'low', effort: 'ultra', event_id: 'effort1' }
+    emit('session_model_changed', event)
+    emit('session_model_changed', event)
+    await nextTick()
+    expect(w.get('.model-switch-notice').text()).toContain('session.model_picker.effort_changed')
+    expect(w.get('.model-switch-notice').text()).toContain('full · session.effort.low → Ultra')
+    expect(w.findAll('.model-switch-notice')).toHaveLength(1)
   })
 })

@@ -11,6 +11,7 @@ interface Gap { metric: string; starts_at: Date | string; ends_at: Date | string
 interface Counts { newUsers: number; activeUsers: number; sessions: number }
 interface Coverage { metric: string; starts_at: Date | string }
 function metric(value: number, coverageStart: string | null, start: string, end: string, gaps: Gap[], key: MetricKey, dataThrough: string, extraReason?: string): Metric {
+  if (start === end) return unavailable('awaiting_completed_hour')
   if (!coverageStart) return unavailable('source_coverage_unknown')
   const from = Date.parse(start), to = Date.parse(end), first = Date.parse(coverageStart)
   if (first >= to) return { value: null, status: 'unavailable', coverageStart, reason: 'before_forward_coverage' }
@@ -87,7 +88,8 @@ export async function readPlatformStatistics(pool: Pool, config: StatisticsConfi
   const warnings: string[] = []
   let excludedInstallations = config.excludedInstallationIds
   // Fetch exclusions before invoking upstream; never silently truncate scope.
-  const memory = memoryReader ? await measureRead(timings, 'memory', async () => {
+  const emptyRange = range.start === range.end
+  const memory = memoryReader && !emptyRange ? await measureRead(timings, 'memory', async () => {
     const excluded = await pool.query<{ installation_id: string }>('SELECT installation_id FROM extension_installations WHERE owner_user_id=ANY($1::int[]) LIMIT 1001', [config.excludedUserIds])
     excludedInstallations = [...new Set([...excludedInstallations, ...excluded.rows.map(row => row.installation_id)])]
     if (excludedInstallations.length > 1000) throw new Error('exclusion_limit')
@@ -95,7 +97,8 @@ export async function readPlatformStatistics(pool: Pool, config: StatisticsConfi
     if (!validSnapshot(snapshot)) throw new Error('invalid_memory_snapshot')
     return snapshot
   }).catch(() => null) : null
-  if (!memory) warnings.push('memory_source_unavailable')
+  if (emptyRange) warnings.push('awaiting_completed_hour')
+  else if (!memory) warnings.push('memory_source_unavailable')
 
   const client = await pool.connect()
   try {
@@ -200,7 +203,7 @@ export async function readPlatformStatistics(pool: Pool, config: StatisticsConfi
     const countsByRange = await measureRead(timings, 'facts', () => relayCounts(client, factDays, memoryHumans, config.excludedUserIds))
     async function period(start: string, end: string, source: MemoryPeriod | undefined): Promise<Metrics> {
       const counts = countsByRange.get(`${start}/${end}`) ?? { newUsers: 0, activeUsers: 0, sessions: 0 }
-      const result = Object.fromEntries(KEYS.map(key => [key, unavailable('memory_source_unavailable')])) as Metrics
+      const result = Object.fromEntries(KEYS.map(key => [key, unavailable(start === end ? 'awaiting_completed_hour' : 'memory_source_unavailable')])) as Metrics
       for (const key of ['newUsers', 'sessions'] as const) result[key] = metric(counts[key], coverage.get(key) ?? null, start, end, gaps, key, key === 'sessions' ? through(start, end, 'session_cutoff', observedAt) : now.toISOString())
       result.activeUsers = metric(counts.activeUsers, memory ? latest(coverage.get('activeUsers') ?? null, memory.coverageStart) : coverage.get('activeUsers') ?? null,
         start, end, allGaps, 'activeUsers', through(start, end, 'human_cutoff', memoryAt), source ? usageReason(source.actors.filter(actor => actor.humanActivity)) : 'memory_human_source_unavailable')
@@ -230,10 +233,10 @@ export async function readPlatformStatistics(pool: Pool, config: StatisticsConfi
     const dailyRows = await daily(range.from, range.end, memory?.periods.current)
     const previousDaily = await daily(range.previousFrom, range.previousEnd, memory?.periods.previous)
     const memorySources = Object.fromEntries(['automatic','manual','unclassified'].map(key => [key,
-      memory ? metric(memory.periods.current[key as 'automatic'], memory.coverageStart, range.start, range.end, allGaps, 'memory', memory.dataThrough) : unavailable('memory_source_unavailable')])) as StatisticsResponse['memorySources']
+      memory ? metric(memory.periods.current[key as 'automatic'], memory.coverageStart, range.start, range.end, allGaps, 'memory', memory.dataThrough) : unavailable(emptyRange ? 'awaiting_completed_hour' : 'memory_source_unavailable')])) as StatisticsResponse['memorySources']
     await client.query('COMMIT')
     return {
-      definitionVersion: 'platform-statistics-v2', generatedAt: now.toISOString(), dataThroughByMetric, timezone: 'Asia/Shanghai', dataThrough,
+      definitionVersion: 'platform-statistics-v2', reportThrough: range.end, generatedAt: now.toISOString(), dataThroughByMetric, timezone: 'Asia/Shanghai', dataThrough,
       range: { from: range.from, to: range.to }, previousRange: { from: range.previousFrom, to: range.previousTo },
       comparisonAvailable: KEYS.some(key => metrics[key].status === 'complete' && previous[key].status === 'complete'),
       metrics, previous, daily: dailyRows, previousDaily, memorySources,

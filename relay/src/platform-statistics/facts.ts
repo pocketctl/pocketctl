@@ -31,10 +31,39 @@ async function canonicalSession(client: Query, userId: number, sessionId: string
   return existing.rows.length === 0 ? sessionId : null
 }
 
-async function insertActivity(client: Query, source: string, userId: number, sessionId: string, occurredAt: Date, human: boolean): Promise<void> {
-  await client.query(`INSERT INTO platform_statistics_facts(kind,source_id,user_id,session_id,occurred_at)
-    SELECT kind,$1,$2,$3,$4 FROM unnest($5::text[]) kind ON CONFLICT DO NOTHING`,
-  [source, userId, sessionId, occurredAt, human ? ['human', 'session'] : ['session']])
+// Membership is materialized in the source transaction. Reading a completed
+// hour needs only these distinct keys. Keep the earliest actual receipt for
+// late arrivals and compatibility with older sub-hour report readers.
+async function recordSessionHours(client: Query, userId: number, sessionId: string, times: Date[], humanSource?: string): Promise<void> {
+  const hours = new Map<number, Date>()
+  for (const time of times) {
+    const hour = Math.floor(time.getTime() / 3_600_000)
+    const first = hours.get(hour)
+    if (!first || time < first) hours.set(hour, time)
+  }
+  const sessionKey = createHash('sha256').update(sessionId).digest('hex')
+  const facts = [...hours].sort(([a], [b]) => a - b).map(([hour, first]) => ({
+    source_id: `hour:${userId}:${hour}:${sessionKey}`, occurred_at: first,
+  }))
+  // Human decisions and accepted requests carry a stable identity across
+  // hours. Publish their session membership only on the first observation.
+  const admission = humanSource ? `, accepted AS (
+    INSERT INTO platform_statistics_facts(kind,source_id,user_id,session_id,occurred_at)
+    SELECT 'human',$4,$2,$3,occurred_at FROM observations
+    ON CONFLICT DO NOTHING RETURNING 1
+  )` : ''
+  const params: (string | number)[] = [JSON.stringify(facts), userId, sessionId]
+  if (humanSource) params.push(humanSource)
+  await client.query(`WITH observations AS (
+      SELECT * FROM jsonb_to_recordset($1::jsonb) AS f(source_id text,occurred_at timestamptz)
+    )${admission}
+    INSERT INTO platform_statistics_facts AS stored(kind,source_id,user_id,session_id,occurred_at)
+    SELECT 'session',f.source_id,$2,$3,f.occurred_at FROM observations f ${humanSource ? 'CROSS JOIN accepted' : ''}
+    WHERE NOT EXISTS (SELECT 1 FROM platform_statistics_facts prior
+      WHERE prior.kind='session' AND prior.source_id=f.source_id AND prior.occurred_at<=f.occurred_at)
+    ORDER BY f.source_id
+    ON CONFLICT (kind,source_id) DO UPDATE SET occurred_at=EXCLUDED.occurred_at
+      WHERE stored.occurred_at>EXCLUDED.occurred_at`, params)
 }
 
 // An authenticated daemon can attest either a TUI submission or the exact
@@ -63,22 +92,18 @@ function isAgentOutput(input: MaterializationInput): boolean {
 
 /** Only called for fresh live text from one authenticated, fenced session. */
 export async function recordLiveTextActivity(client: Query, userId: number, sessionId: string,
-  inputs: MaterializationInput[], ids: number[]): Promise<void> {
+  inputs: MaterializationInput[], _ids: number[]): Promise<void> {
   const config = platformStatisticsConfig()
   if (!config.enabled) return
   if (!config.valid) throw new Error('Invalid platform statistics exclusion configuration')
-  const facts = inputs.flatMap((input, i) => input.receivedAt && isAgentOutput(input)
-    ? [{ source_id: `event:${ids[i]}`, occurred_at: input.receivedAt }] : [])
-  if (!facts.length) return
+  const times = inputs.flatMap(input => input.receivedAt && input.payload.resync !== true && isAgentOutput(input) ? [input.receivedAt] : [])
+  if (!times.length) return
   const canonical = await canonicalSession(client, userId, sessionId)
-  if (!canonical) return
-  await client.query(`INSERT INTO platform_statistics_facts(kind,source_id,user_id,session_id,occurred_at)
-    SELECT 'session',source_id,$2,$3,occurred_at FROM jsonb_to_recordset($1::jsonb)
-      AS f(source_id text,occurred_at timestamptz) ON CONFLICT DO NOTHING`, [JSON.stringify(facts), userId, canonical])
+  if (canonical) await recordSessionHours(client, userId, canonical, times)
 }
 
 /** Called in the same fence transaction as canonical event persistence. */
-export async function recordMaterializedActivity(client: Query, input: MaterializationInput, eventId: number): Promise<void> {
+export async function recordMaterializedActivity(client: Query, input: MaterializationInput, _eventId: number): Promise<void> {
   const config = platformStatisticsConfig()
   if (!config.enabled) return
   if (!config.valid) throw new Error('Invalid platform statistics exclusion configuration')
@@ -97,11 +122,13 @@ export async function recordMaterializedActivity(client: Query, input: Materiali
         AND agent_type IN ('codex','codex-desktop')`, [input.userId, input.sessionId])).rows[0]?.session_id
     : await canonicalSession(client, input.userId, input.sessionId, created)
   if (!canonical) return
+  if (agentOutput) {
+    await recordSessionHours(client, input.userId, canonical, [input.receivedAt])
+    return
+  }
   const requestId = acceptedReceipt ? input.context!.admission!.requestId : local ?? input.context?.requestId
-  const source = (created || resumed || acceptedReceipt || local)
-    ? `request:${createHash('sha256').update(JSON.stringify([input.userId, canonical, requestId])).digest('hex')}`
-    : `event:${eventId}`
-  await insertActivity(client, source, input.userId, canonical, input.receivedAt, !agentOutput)
+  const source = `request:${createHash('sha256').update(JSON.stringify([input.userId, canonical, requestId])).digest('hex')}`
+  await recordSessionHours(client, input.userId, canonical, [input.receivedAt], source)
 }
 
 /** Accepted authenticated human decision, transport/outbox admission only. */
@@ -114,5 +141,5 @@ export async function recordHumanDecision(client: Query, input: { userId: number
   const canonical = await canonicalSession(client, input.userId, input.sessionId)
   if (!canonical) return
   const source = `decision:${createHash('sha256').update(JSON.stringify([input.userId,input.sessionId,input.requestId,input.type])).digest('hex')}`
-  await insertActivity(client, source, input.userId, canonical, now, true)
+  await recordSessionHours(client, input.userId, canonical, [now], source)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/platform"
@@ -52,8 +53,7 @@ func NativeCodexTerminalPID(processes []platform.ProcessSnapshot, cwd string) in
 	}
 	matched := 0
 	for _, process := range processes {
-		name := strings.TrimSuffix(strings.ToLower(filepath.Base(process.Executable)), ".exe")
-		if name != "codex" || canonicalProcessCWD(process.CWD) != want || !isNativeCodexTerminalInvocation(process.Args) {
+		if !isCodexExecutable(process.Executable) || canonicalProcessCWD(process.CWD) != want || !isNativeCodexTerminalInvocation(process.Args) {
 			continue
 		}
 		if matched != 0 && matched != process.PID {
@@ -64,6 +64,19 @@ func NativeCodexTerminalPID(processes []platform.ProcessSnapshot, cwd string) in
 	return matched
 }
 
+// Release archives and Homebrew can keep the target triple in the binary
+// name even when the shell entry point is a symlink named codex.
+func isCodexExecutable(path string) bool {
+	switch strings.TrimSuffix(strings.ToLower(filepath.Base(path)), ".exe") {
+	case "codex", "codex-aarch64-apple-darwin", "codex-x86_64-apple-darwin",
+		"codex-aarch64-unknown-linux-musl", "codex-x86_64-unknown-linux-musl",
+		"codex-aarch64-unknown-linux-gnu", "codex-x86_64-unknown-linux-gnu",
+		"codex-aarch64-pc-windows-msvc", "codex-x86_64-pc-windows-msvc":
+		return true
+	}
+	return false
+}
+
 func isNativeCodexTerminalInvocation(args []string) bool {
 	for _, arg := range args {
 		if arg == "--remote" || strings.HasPrefix(arg, "--remote=") {
@@ -71,11 +84,14 @@ func isNativeCodexTerminalInvocation(args []string) bool {
 		}
 	}
 	commandIndex := 0
-	if len(args) > 0 && strings.TrimSuffix(strings.ToLower(filepath.Base(args[0])), ".exe") == "codex" {
+	if len(args) > 0 && isCodexExecutable(args[0]) {
 		commandIndex = 1
 	}
-	if commandIndex < len(args) && args[commandIndex] == "app-server" {
-		return false
+	if commandIndex < len(args) {
+		switch args[commandIndex] {
+		case "app-server", "exec-server", "mcp-server", "sandbox", "completion", "debug":
+			return false
+		}
 	}
 	return true
 }
@@ -132,9 +148,10 @@ func canonicalProcessCWD(cwd string) string {
 
 // ProcessMonitor periodically checks PID liveness and reports changes.
 type ProcessMonitor struct {
+	mu            sync.Mutex
 	checkInterval time.Duration
-	pids          map[int]string // pid → sessionID
-	states        map[int]bool   // pid → last known alive state
+	pids          map[int]map[string]bool // pid → sessions observed on that process
+	states        map[int]bool            // pid → last known alive state
 	changesCh     chan ProcessStateChange
 }
 
@@ -142,7 +159,7 @@ type ProcessMonitor struct {
 func NewProcessMonitor() *ProcessMonitor {
 	return &ProcessMonitor{
 		checkInterval: 2 * time.Second,
-		pids:          make(map[int]string),
+		pids:          make(map[int]map[string]bool),
 		states:        make(map[int]bool),
 		changesCh:     make(chan ProcessStateChange, 32),
 	}
@@ -155,12 +172,19 @@ func (pm *ProcessMonitor) Changes() <-chan ProcessStateChange {
 
 // Register adds a PID to monitor.
 func (pm *ProcessMonitor) Register(pid int, sessionID string) {
-	pm.pids[pid] = sessionID
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if pm.pids[pid] == nil || !pm.states[pid] {
+		pm.pids[pid] = make(map[string]bool)
+	}
+	pm.pids[pid][sessionID] = true
 	pm.states[pid] = true // Assume alive when registered
 }
 
 // Unregister stops monitoring a PID.
 func (pm *ProcessMonitor) Unregister(pid int) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
 	delete(pm.pids, pid)
 	delete(pm.states, pid)
 }
@@ -181,18 +205,26 @@ func (pm *ProcessMonitor) Run(ctx context.Context) {
 }
 
 func (pm *ProcessMonitor) checkAll() {
-	for pid, sessionID := range pm.pids {
+	var changes []ProcessStateChange
+	pm.mu.Lock()
+	for pid, sessions := range pm.pids {
 		alive := IsProcessAlive(pid)
 		wasAlive := pm.states[pid]
 
 		if wasAlive && !alive {
 			// Process just died
 			pm.states[pid] = false
-			pm.changesCh <- ProcessStateChange{
-				Pid:       pid,
-				Alive:     false,
-				SessionID: sessionID,
+			for sessionID := range sessions {
+				changes = append(changes, ProcessStateChange{
+					Pid:       pid,
+					Alive:     false,
+					SessionID: sessionID,
+				})
 			}
 		}
+	}
+	pm.mu.Unlock()
+	for _, change := range changes {
+		pm.changesCh <- change
 	}
 }

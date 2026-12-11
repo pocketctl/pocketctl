@@ -104,6 +104,44 @@ suite('canonical replay compatibility', () => {
       router.unregisterClient(client)
     }
   })
+  test('Web replay preserves legacy frames and physical cursors, then validates a live history window', async () => {
+    const id = 'replay-session'
+    const write = async (payload: any) => {
+      const { rows } = await pool.query(`INSERT INTO events(session_id,user_id,logical_source_session_id,event_type,payload)
+        VALUES($1,$2,$1,$3,$4) RETURNING id`, [id,owner,payload.type,{...payload,session_id:id}])
+      return Number(rows[0].id)
+    }
+    const first = await write({type:'agent_text',stream_id:'output',chunk_seq:0,byte_offset:0,text:'你',streaming:true,event_id:'first'})
+    const last = await write({type:'agent_text',stream_id:'output',chunk_seq:1,byte_offset:3,text:'好',streaming:true,final:true,total_bytes:6,event_id:'last'})
+    const messages: any[] = []
+    const client = {readyState:1,send:(raw:string)=>messages.push(JSON.parse(raw))} as unknown as WebSocket
+    const router = new Router(pool)
+    router.registerClient(client,owner)
+    let request = 0
+    const read = async (params: object) => {
+      const req = ++request
+      await router.handleClientMessage(client,{type:'replay',session_id:id,req_id:req,limit:12,direction:'backward',task_snapshot:true,...params})
+      await vi.waitFor(()=>expect(messages.some(m=>m.req_id===req && m.type==='replay_end')).toBe(true))
+      return messages.filter(m=>m.req_id===req)
+    }
+    try {
+      const old = await read({})
+      expect(old.find(m=>m.type==='replay_batch').events).toHaveLength(2)
+      const web = await read({web_history:true})
+      expect(web.find(m=>m.type==='replay_batch')).toMatchObject({last_seq:String(first),events:[{text:'你好',event_id:'last',replay_reading_event_id:'first'}]})
+      const end = web.find(m=>m.type==='replay_end')
+      expect(end).toMatchObject({count:2,last_seq:String(first),newest_seq:last,history_window:{first,last,count:2}})
+      const newID = await write({type:'user_text',text:'follow-up',event_id:'next'})
+      const resume = {web_history:true,direction:'forward',last_seq:last,resume_from:[end.history_window]}
+      const delta = await read(resume)
+      expect(delta.map(m=>m.type).slice(0,3)).toEqual(['replay_resume_accepted','replay_batch','replay_end'])
+      expect(delta[1].events.map((event:any)=>event.text)).toEqual(['follow-up'])
+      expect(delta[2].newest_seq).toBe(newID)
+      await pool.query("UPDATE events SET payload=jsonb_set(payload,'{text}',to_jsonb($2::text)) WHERE id=$1",[first,'修'])
+      const reset = await read(resume)
+      expect(reset).toEqual([expect.objectContaining({type:'replay_end',history_reset_required:true})])
+    } finally { router.unregisterClient(client) }
+  })
   test.each(['seq','resync','legacy-proof','legacy-unknown-producer'])('accepts %s while retaining canonical headers and body',async kind=>{
     const original={...body(),...(kind==='legacy-unknown-producer'?{memory_source:{...proof(),producer:'unknown'}}:{})}, m=materializer()
     const first=await m.materialize(input(original))

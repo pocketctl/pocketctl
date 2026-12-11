@@ -665,12 +665,14 @@ export class TeamSessionService {
     return result.response
   }
 
-  async listEvents(sessionId: string, actorUserId: number, afterSeq: number, limit: number) {
+  async listEvents(sessionId: string, actorUserId: number, afterSeq: number, limit: number, webHistory = false, verifyFrom?: number) {
     const session = await this.sessionFor(this.pool, sessionId, actorUserId)
     const highWater = Number(session.latest_event_seq), floor = Number(session.retained_after_seq ?? 0)
     const reset = afterSeq < floor || afterSeq > highWater
-    const page = await this.events.listEvents(this.pool, sessionId, reset ? floor : afterSeq, limit, highWater)
-    return {...page, shared_high_water:highWater,completed_through:page.next_cursor ?? highWater,reset_required:reset,retained_after_seq:floor}
+    const page = await this.events.listEvents(this.pool, sessionId, reset ? floor : afterSeq, limit, highWater, webHistory)
+    const version = webHistory && !reset && verifyFrom !== undefined && verifyFrom >= 0 && verifyFrom <= afterSeq
+      ? await this.events.historyWindowVersion(this.pool, sessionId, Math.max(verifyFrom, floor), afterSeq) : undefined
+    return {...page, ...(version ? { window_version: version } : {}), shared_high_water:highWater,completed_through:page.next_cursor ?? highWater,reset_required:reset,retained_after_seq:floor}
   }
 
   async messageByRequest(sessionId:string,actorUserId:number,requestId:string) {

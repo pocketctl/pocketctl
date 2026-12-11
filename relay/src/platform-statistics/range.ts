@@ -1,3 +1,5 @@
+import { completedHour } from '../reporting-hour.js'
+
 const DAY = 86_400_000
 const OFFSET = 8 * 3_600_000
 export function shanghaiDate(time: Date | number): string {
@@ -9,8 +11,8 @@ export interface StatisticsRange {
   from: string; to: string; previousFrom: string; previousTo: string
   start: string; end: string; previousStart: string; previousEnd: string; days: number
 }
-export function parseStatisticsRange(query: Record<string, unknown>, now = new Date()): StatisticsRange {
-  if (Object.keys(query).some(key => !['from', 'to'].includes(key))) throw new Error('Unsupported statistics query')
+export function parseStatisticsRange(query: Record<string, unknown>, now = new Date(), allowExportCutoff = false): StatisticsRange {
+  if (Object.keys(query).some(key => !['from', 'to'].includes(key) && !(allowExportCutoff && key === 'through'))) throw new Error('Unsupported statistics query')
   const today = shanghaiDate(now)
   const from = query.from ?? addDays(today, -7)
   const to = query.to ?? addDays(today, -1)
@@ -22,7 +24,15 @@ export function parseStatisticsRange(query: Record<string, unknown>, now = new D
   const days = (dateStart(last) - dateStart(first)) / DAY + 1
   if (days < 1 || days > 90 || last > today) throw new Error('Range must contain 1 to 90 nonfuture dates')
   const previousFrom = addDays(first, -days), previousTo = addDays(last, -days)
-  const end = Math.min(dateStart(addDays(last, 1)), now.getTime())
+  let end = Math.min(dateStart(addDays(last, 1)), completedHour(now).getTime())
+  if (query.through !== undefined) {
+    const through = typeof query.through === 'string' ? Date.parse(query.through) : NaN
+    if (!query.from || !Number.isFinite(through) || new Date(through).toISOString() !== query.through
+      || through % 3_600_000 !== 0 || through < dateStart(last) || through > end) {
+      throw new Error('Invalid export cutoff')
+    }
+    end = through
+  }
   return {
     from: first, to: last, previousFrom, previousTo, days,
     start: new Date(dateStart(first)).toISOString(), end: new Date(end).toISOString(),

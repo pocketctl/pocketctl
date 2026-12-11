@@ -220,7 +220,7 @@ func NewClaudeJSONLTailerFromStart(filePath, sessionID string) (*JSONLTailer, er
 }
 
 func ClaudeJSONLV2Enabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("POCKETCTL_CLAUDE_JSONL_V2"))) {
+	switch strings.ToLower(strings.TrimSpace(config.DaemonSwitch("POCKETCTL_CLAUDE_JSONL_V2"))) {
 	case "1", "true", "yes", "on":
 		return true
 	default:

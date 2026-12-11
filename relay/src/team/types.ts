@@ -151,6 +151,7 @@ export interface TeamEventReference {
 }
 
 export interface TeamEvent {
+  history_token?: string
   prompt_event_id?: string
   id: TeamEventID
   team_session_id: TeamSessionID

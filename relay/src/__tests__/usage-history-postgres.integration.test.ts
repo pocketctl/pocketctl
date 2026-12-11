@@ -271,3 +271,43 @@ suite('a legacy source commit invalidates snapshots issued after a concurrent ro
   sourceWrite.release()
  }
 })
+
+
+suite('uses the published UTC prefix once and rebuilds it after a late correction',async()=>{
+ const key={owner_user_id:owner,daemon_id:host,day:today}
+ const {rows:[{cutoff}]}=await pool.query("SELECT date_trunc('hour',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS cutoff")
+ if(cutoff.getTime()===midnight){
+  expect(await refreshHistoryDay(pool,key,true)).toBe(false)
+  return
+ }
+ const earlier=new Date(cutoff.getTime()-60_000).toISOString()
+ await project('hour-prefix',host,parent,null,earlier,'17','17','early-hour')
+ const scope=await readScope(host,cutoff)
+ const selected=async()=>{
+  const {historyWindowQuery}=await import('../usage-analytics/history-query.js')
+  return (await pool.query('WITH '+historyWindowQuery(true)+' SELECT count(*)::int AS n FROM history_days WHERE hourly',
+   [JSON.stringify(scope.windows),rangeWindow('all',cutoff).from,cutoff])).rows[0].n
+ }
+ const compare=async()=>{
+  const report=await getPersonalDashboard(pool,scope,'all',cutoff,true)
+  expect(report).toEqual(await getPersonalDashboard(pool,scope,'all',cutoff,false))
+  expect(await getPersonalSessions(pool,scope,'all',cutoff,{},undefined,true))
+   .toEqual(await getPersonalSessions(pool,scope,'all',cutoff,{},undefined,false))
+  expect(await getPersonalCalls(pool,scope,'all',cutoff,{},undefined,true))
+   .toEqual(await getPersonalCalls(pool,scope,'all',cutoff,{},undefined,false))
+  return BigInt(report.analysis.total!)
+ }
+ expect(await refreshHistoryDay(pool,key,true)).toBe(true)
+ expect(await selected()).toBe(1)
+ const before=await compare()
+ await project('open-hour',host,parent,null,cutoff.toISOString(),'999','999','open-hour')
+ expect(await selected()).toBe(1)
+ expect(await refreshHistoryDay(pool,key,true)).toBe(false)
+ expect(await compare()).toBe(before)
+ await pool.query("UPDATE usage_token_projection SET total=23,input=23 WHERE owner_user_id=$1 AND logical_usage_id='hour-prefix'",[owner])
+ expect(await selected()).toBe(0)
+ expect(await compare()).toBe(before+6n)
+ expect(await refreshHistoryDay(pool,key,true)).toBe(true)
+ expect(await selected()).toBe(1)
+ expect(await compare()).toBe(before+6n)
+})

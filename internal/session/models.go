@@ -1,7 +1,9 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -253,4 +255,52 @@ func resolveModelAlias(alias string) string {
 		}
 	}
 	return alias
+}
+
+// listRuntimeCodexModels reads the catalog of the app-server that owns the thread.
+func listRuntimeCodexModels(ctx context.Context, client codexRuntimeClient) ([]protocol.ModelOption, error) {
+	models := []protocol.ModelOption{}
+	params := map[string]any{"limit": 100}
+	seen := map[string]bool{}
+	for {
+		var result struct {
+			NextCursor string `json:"nextCursor"`
+			Data       []struct {
+				ID            string `json:"id"`
+				Model         string `json:"model"`
+				IsDefault     bool   `json:"isDefault"`
+				DefaultEffort string `json:"defaultReasoningEffort"`
+				Efforts       []struct {
+					Value string `json:"reasoningEffort"`
+				} `json:"supportedReasoningEfforts"`
+			} `json:"data"`
+		}
+		if err := client.Call(ctx, "model/list", params, &result); err != nil {
+			return nil, err
+		}
+		for _, m := range result.Data {
+			id := m.Model
+			if id == "" {
+				id = m.ID
+			}
+			if id == "" {
+				continue
+			}
+			option := protocol.ModelOption{Alias: id, Name: id, IsDefault: m.IsDefault, DefaultReasoningEffort: m.DefaultEffort}
+			for _, e := range m.Efforts {
+				if e.Value != "" {
+					option.SupportedReasoningEfforts = append(option.SupportedReasoningEfforts, e.Value)
+				}
+			}
+			models = append(models, option)
+		}
+		if result.NextCursor == "" {
+			return models, nil
+		}
+		if seen[result.NextCursor] {
+			return nil, errors.New("Codex model catalog cursor repeated")
+		}
+		seen[result.NextCursor] = true
+		params["cursor"] = result.NextCursor
+	}
 }

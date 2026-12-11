@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -17,7 +16,7 @@ import (
 )
 
 func startTeamDelivery(ctx context.Context, relayURL, daemonID string, client *ws.Client, sm *session.SessionManager, logger *slog.Logger) error {
-	steps, err := teamStepsOptIn(os.Getenv("POCKETCTL_TEAM_STEPS_V1"))
+	steps, err := teamStepsOptIn(config.DaemonSwitch("POCKETCTL_TEAM_STEPS_V1"))
 	if err != nil {
 		return err
 	}

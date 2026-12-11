@@ -29,8 +29,11 @@ test('failed same-account refresh retains dated stale result, then403 clears all
  expect(wrapper.find('[data-metric]').exists()).toBe(false);expect(wrapper.text()).toContain('stats.denied')
 })
 test('export rechecks server with exactly displayed applied range',async()=>{
+ const through='2026-11-02T05:00:00.000Z'
+ api.read.mockResolvedValue({...snapshot(),reportThrough:through,generatedAt:'2026-11-02T05:45:00.000Z'})
  api.export.mockRejectedValue(new Error('offline'));wrapper=mount(PlatformStatisticsView);await flushPromises();await wrapper.get('[data-export]').trigger('click');await flushPromises()
- expect(api.export.mock.calls[0][0]).toEqual({from:'2026-11-01',to:'2026-11-02'})
+ expect(api.export.mock.calls[0][0]).toEqual({from:'2026-11-01',to:'2026-11-02',through})
+ expect(wrapper.get('.ps-period').text()).toContain('stats.dataThrough')
 })
 
 test('latest query wins when earlier transport ignores cancellation',async()=>{

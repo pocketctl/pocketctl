@@ -124,10 +124,14 @@ export async function initHistorySchema(db: Pick<pg.Pool, 'query'>): Promise<voi
     -- Written only by builders that separate complete and incomplete token
     -- splits. An older worker can publish a day during a rolling upgrade.
     ALTER TABLE public.usage_history_days ADD COLUMN IF NOT EXISTS token_composition_revision BIGINT;
+    ALTER TABLE public.usage_history_days
+      ADD COLUMN IF NOT EXISTS hourly_through timestamptz,
+      ADD COLUMN IF NOT EXISTS hourly_mark numeric,
+      ADD COLUMN IF NOT EXISTS hourly_payload jsonb;
     CREATE INDEX IF NOT EXISTS usage_history_pending_composition
       ON public.usage_history_days(day DESC,owner_user_id,daemon_id)
       WHERE tokens<>'[]'::jsonb AND token_composition_revision IS DISTINCT FROM revision;
-    ALTER TABLE public.usage_scope_changes ADD COLUMN IF NOT EXISTS legacy_day BOOLEAN NOT NULL DEFAULT FALSE;
+
 
     -- Scratch rows are private to the writing transaction. On commit the
     -- deferred trigger consumes the entire set after source locks have been
@@ -143,17 +147,13 @@ export async function initHistorySchema(db: Pick<pg.Pool, 'query'>): Promise<voi
       PRIMARY KEY (transaction_id, owner_user_id, daemon_id, day)
     );
     REVOKE ALL ON TABLE usage_history_private.invalidations FROM PUBLIC;
-    CREATE OR REPLACE FUNCTION usage_history_private.flush_invalidations() RETURNS trigger
+    CREATE OR REPLACE FUNCTION usage_history_private.apply_pending_days() RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $flush$
     BEGIN
-      IF TG_RELID<>'usage_history_private.invalidations'::regclass OR TG_OP<>'INSERT'
-        OR NEW.transaction_id<>txid_current() THEN
-        RAISE EXCEPTION 'unexpected usage history invalidation transaction';
-      END IF;
       -- Additional deferred events see no rows for this transaction. No other
       -- trigger writes back to this table during the flush.
       WITH pending AS (
-        DELETE FROM usage_history_private.invalidations WHERE transaction_id=NEW.transaction_id
+        DELETE FROM usage_history_private.invalidations WHERE transaction_id=txid_current()
         RETURNING owner_user_id, daemon_id, day, legacy
       ), eligible AS MATERIALIZED (
         SELECT e.owner_user_id
@@ -169,11 +169,22 @@ export async function initHistorySchema(db: Pick<pg.Pool, 'query'>): Promise<voi
         ON CONFLICT (owner_user_id, daemon_id, day) DO UPDATE SET revision=h.revision+1
         RETURNING owner_user_id, daemon_id, day
       )
-      INSERT INTO public.usage_scope_changes(owner_user_id, daemon_id, from_at, to_exclusive, legacy_day)
-      SELECT p.owner_user_id, p.daemon_id, p.day::timestamp AT TIME ZONE 'UTC',
+      INSERT INTO usage_history_private.pending_hours(xid, owner_user_id, daemon_id, from_at, to_exclusive, legacy_day)
+      SELECT txid_current(), p.owner_user_id, p.daemon_id, p.day::timestamp AT TIME ZONE 'UTC',
         (p.day+1)::timestamp AT TIME ZONE 'UTC', TRUE
       FROM pending p JOIN dirty USING (owner_user_id, daemon_id, day)
-      WHERE p.legacy AND p.day<${utcToday};
+      WHERE p.legacy AND p.day<${utcToday} ON CONFLICT DO NOTHING;
+    END
+    $flush$;
+    REVOKE ALL ON FUNCTION usage_history_private.apply_pending_days() FROM PUBLIC;
+    CREATE OR REPLACE FUNCTION usage_history_private.flush_invalidations() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $flush$
+    BEGIN
+      IF TG_RELID<>'usage_history_private.invalidations'::regclass OR TG_OP<>'INSERT'
+        OR NEW.transaction_id<>txid_current() THEN
+        RAISE EXCEPTION 'unexpected usage history invalidation transaction';
+      END IF;
+      PERFORM usage_history_private.apply_pending_days();
       RETURN NULL;
     END
     $flush$;
@@ -197,7 +208,7 @@ export async function assertHistorySchema(db: Pick<pg.Pool, 'query'>, options: {
   const privileges = options.write ? ['SELECT', 'UPDATE', 'DELETE'] : ['SELECT']
   const result = await db.query<{ ready: boolean }>(`
     SELECT ${options.write?`EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.usage_history_days')
-        AND attname='token_composition_revision' AND NOT attisdropped) AND`:''}
+        AND attname='hourly_payload' AND NOT attisdropped) AND`:''}
       COALESCE(bool_and(has_table_privilege(current_user,
       to_regclass('public.usage_history_days'), privilege)), FALSE)
       AND COALESCE(has_table_privilege(current_user,

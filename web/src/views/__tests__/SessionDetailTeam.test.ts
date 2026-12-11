@@ -366,6 +366,21 @@ describe('team session detail', () => {
     expect(router.currentRoute.value.path).toBe('/session/older-native')
     expect(router.currentRoute.value.query).toEqual({team:'ctm_1',return_team_session:'css_1'})
   })
+  test('keeps the actively read group message when cold backfill finishes', async () => {
+    sessionLoading.value = true
+    const { wrapper } = await render()
+    const pane = wrapper.get('.messages')
+    const stream = pane.element as HTMLElement
+    Object.defineProperties(stream, {scrollHeight:{value:3200},clientHeight:{value:600}})
+    setScopedReadingPosition({type:'team',teamId:'ctm_1'},'css_1',55)
+    stream.scrollTop = 640
+    await pane.trigger('wheel', {deltaY:-200})
+    await pane.trigger('scroll')
+    sessionLoading.value = false
+    await flushPromises()
+    expect(stream.scrollTop).toBe(640)
+    wrapper.unmount()
+  })
   test.each([['', 240], ['?from_native=1', 3200]] as const)('restores the reading position or opens the newest message after loading %s', async (query, expected) => {
     sessionLoading.value = true
     const { wrapper } = await render(undefined, query)
