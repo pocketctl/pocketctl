@@ -133,12 +133,13 @@ func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, conf
 	if !capabilities.ThreadInjection {
 		return "", true, fmt.Errorf("Codex %s 不支持空会话持久化，请升级 Codex 后重试", version)
 	}
-	coord, err := provider.projectCoordinatorForHome(cwd, config.CodexHomeID)
+	coord, err := provider.recoveryCoordinator(ctx, cwd, config.CodexHomeID)
 	if err != nil {
 		return "", true, err
 	}
 	snapshot, err := coord.ensureStarted(ctx, binary, version, capabilities)
 	if err != nil {
+		provider.discardUnstartedRecovery(coord)
 		return "", true, err
 	}
 	client, generation, ok := coord.backendClient()

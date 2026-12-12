@@ -553,6 +553,27 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 	if params.Item.ID == "" || params.Item.Type == "" {
 		return nil
 	}
+	// thread/turns/list returns item snapshots, not lifecycle notifications.
+	// An in-flight MCP snapshot is evidence of a running call only. A
+	// completed snapshot can legitimately be the first record we see.
+	if params.Item.Type == "mcpToolCall" && params.Item.Server == "cua_repl" && params.Item.Tool == "js" {
+		if historical && params.Item.Status == "inProgress" {
+			method = "item/started"
+		}
+		key := p.key("cua-call", params.ThreadID, params.TurnID, params.Item.ID)
+		if method == "item/started" {
+			if _, finished := p.seen[key]; finished || !p.mark(key+":started") {
+				return nil
+			}
+		} else if params.Item.Status != "inProgress" {
+			// Ignore a replay of the same result with different envelope
+			// timestamps. Preserve corrections to the result itself.
+			if !p.mark(key + ":" + params.Item.Status + ":" + digest(params.Item.Result) + ":" + digest(params.Item.Error)) {
+				return nil
+			}
+			p.mark(key)
+		}
+	}
 	key := p.key(method, params.ThreadID, params.TurnID, params.Item.ID, digest(raw))
 	if !p.mark(key) {
 		return nil
@@ -560,6 +581,15 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 	events := p.synthesizeActiveTurn(params.ThreadID, params.TurnID, historical)
 	event, ok := p.convertItem(method, params.ThreadID, params.TurnID, params.Item)
 	if ok {
+		if event.Type == "tool_result" && params.Item.Type == "mcpToolCall" && params.Item.Server == "cua_repl" && params.Item.Tool == "js" {
+			var failed bool
+			event.ComputerUse, failed = computerUseObservation(params.Item)
+			_, started := p.seen[p.key("cua-call", params.ThreadID, params.TurnID, params.Item.ID)+":started"]
+			event.ComputerUseStartMissing = !started
+			if failed {
+				event.Status = "failed"
+			}
+		}
 		if event.Type == "tool_call" || event.Type == "tool_result" {
 			kind := "unknown"
 			name := event.Tool
@@ -579,7 +609,7 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 				if params.Item.Status == "completed" {
 					outcome = "success"
 				}
-				if params.Item.Status == "failed" || params.Item.Status == "error" || (params.Item.ExitCode != nil && *params.Item.ExitCode != 0) || (len(params.Item.Error) > 0 && string(params.Item.Error) != "null") {
+				if event.Status == "failed" || params.Item.Status == "error" || (params.Item.ExitCode != nil && *params.Item.ExitCode != 0) || (len(params.Item.Error) > 0 && string(params.Item.Error) != "null") {
 					outcome = "failure"
 				}
 			}

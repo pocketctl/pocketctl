@@ -332,6 +332,48 @@ function reclassifyAsDesktopObserver(
 describe('Codex Desktop observer Relay boundary', () => {
   beforeEach(() => vi.clearAllMocks())
 
+  test('computer use diagnostics stay with the requesting owner and never replay raw plugin metadata', async () => {
+    const {router,daemon,client,pool} = routerFixture({agentType:'codex', controlMode:'managed', source:'terminal', status:'idle'})
+    const second = socket()
+    router.registerClient(second,7)
+    const id = pool.state.sessionId
+    await router.handleClientMessage(client, {type:'computer_use_check',session_id:id,daemon_id:'wrong',request_id:'check'})
+    const command = daemon._sent.at(-1)
+    expect(command).toEqual({type:'computer_use_check',session_id:id,request_id:expect.any(String)})
+    expect(command.request_id).not.toBe('check')
+    const reply = {type:'computer_use_report', session_id:id, request_id:command.request_id,
+      computer_use_report:{generation:'12',plugin:'ready',origin:'terminal',home:'match',
+        codex_version:'0.177.3',plugin_version:'private',httpUrl:'private',last:'browser_host_unavailable',can_retry:true}}
+    router.handleDaemonMessage('d1',{...reply,session_id:'other'})
+    expect(client._sent).toHaveLength(0)
+    router.handleDaemonMessage('d1',reply)
+    router.handleDaemonMessage('d1',reply)
+    expect(client._sent).toHaveLength(1)
+    expect(client._sent[0]).toMatchObject({request_id:'check', computer_use_report:{plugin:'ready',generation:'12',plugin_version:'unknown',can_retry:false}})
+    expect(JSON.stringify(client._sent)).not.toContain('private')
+    expect(second._sent).toHaveLength(0)
+    expect((router as any).clients.get(client).subscribedSessions.size).toBe(0)
+  })
+  test('recovery requires the session owner, personal managed runtime and normal create quota', async () => {
+    const {router,daemon,client,pool} = routerFixture({agentType:'codex', controlMode:'managed',source:'terminal',status:'idle'})
+    const retry = {type:'computer_use_retry',session_id:pool.state.sessionId,request_id:'new',daemon_id:'wrong',
+       generation:'11',cwd:'/attacker',prompt:'never run',permission:{approval_policy:'never'}}
+    const stranger = socket()
+    router.registerClient(stranger,8)
+    await router.handleClientMessage(stranger,retry)
+    await router.handleClientMessage(client,{...retry,generation:'bad'})
+    await router.handleClientMessage(client,{...retry,type:'computer_use_recovery_create'})
+    await router.handleClientMessage(client,{...retry,type:'session_create',computer_use_retry:{source_id:'wrong'}})
+    expect(daemon._sent).toHaveLength(0)
+    expect(reserveConcurrentSession).not.toHaveBeenCalled()
+    await router.handleClientMessage(client,retry)
+    expect(reserveConcurrentSession).toHaveBeenCalledTimes(1)
+    const command=daemon._sent.find((e:any)=>e.type==='computer_use_recovery_create')
+    expect(command).toMatchObject({agent:'codex',request_id:'new',daemon_id:'d1',computer_use_retry:{source_id:pool.state.sessionId,generation:'11'},quota_grant:{operation:'create'}})
+    for(const key of ['prompt','permission','cwd','codex_home_id'])expect(command).not.toHaveProperty(key)
+  })
+
+
   test.each(['codex-desktop', 'zcode'])('rejects %s create before quota, pending state, or daemon send', async (agent) => {
     const { router, daemon, client } = routerFixture()
 
@@ -406,6 +448,32 @@ describe('Codex Desktop observer Relay boundary', () => {
       }))
     },
   )
+
+  test('routes out-of-order MCP receipts to each submitting device and keeps the resolution durable', async () => {
+    const { router, daemon, client } = routerFixture({agentType:'codex',source:'terminal',controlMode:'managed'})
+    const other = socket()
+    router.registerClient(other, 7)
+    const request = { type: 'mcp_elicitation_response', session_id: 'desktop-session', request_id: 'grant',
+      elicitation_action: 'accept_session', elicitation_content: {}, interaction_attempt_id: 'untrusted' }
+    for (const ws of [client,other]) await router.handleClientMessage(ws, request)
+    const attempts = daemon._sent.map((m:any)=>m.interaction_attempt_id)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toBeTruthy()
+    expect(attempts[1]).toBeTruthy()
+    expect(attempts[0]).not.toEqual(attempts[1])
+    expect(attempts).not.toContain('untrusted')
+    const payload = {type:'interaction_result',operation:request.type,request_id:'grant',status:'resolved_elsewhere',interaction_attempt_id:attempts[1]}
+    const base = {userId:7, daemonId:'d1', sessionId:request.session_id,requestId:'grant'}
+    const duplicate = {...base,type:payload.type,payload,audience:'interaction-origin'}
+    router.deliverMaterializedEvent(duplicate as any)
+    expect(other._sent).toContainEqual(expect.objectContaining({status:'resolved_elsewhere'}))
+    expect(client._sent).not.toContainEqual(expect.objectContaining({status:'resolved_elsewhere'}))
+    router.deliverMaterializedEvent(duplicate as any)
+    expect(client._sent).not.toContainEqual(expect.objectContaining({status:'resolved_elsewhere'}))
+    router.deliverMaterializedEvent({...base,type:'mcp_elicitation_resolved',audience:'session',
+      payload:{type:'mcp_elicitation_resolved',request_id:'grant',action:'accept',interaction_attempt_id:attempts[0]}} as any)
+    expect((router as any).pendingInteractionClients.size).toBe(0)
+  })
 
   test('rejects every native drive command with correlation and no quota, tracking, or socket effects', async () => {
     const { router, daemon, client } = routerFixture()

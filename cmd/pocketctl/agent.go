@@ -149,6 +149,11 @@ func runAgentCommand(args []string, stdout, stderr io.Writer, manager any) error
 		}
 		fmt.Fprintln(stdout, i18n.T("agent.codex_repair_complete", args[2], result.Generations))
 		return nil
+	case "computer-use":
+		if agent != agentcontrol.AgentCodex {
+			return fmt.Errorf("computer-use requires codex")
+		}
+		return runCodexComputerUse(ctx, args[2:], stdout)
 	case "submit":
 		if agent != agentcontrol.AgentCodex {
 			return fmt.Errorf("%s", i18n.T("agent.unknown_action", agent, args[1]))

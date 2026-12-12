@@ -4082,6 +4082,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 	resetHome, _ := os.UserHomeDir()
 	resetStore := quotareset.New(filepath.Join(resetHome, ".pocketctl", "quota-resets"))
 	adoptionSlots := make(chan struct{}, 4)
+	computerUseSlots := make(chan struct{}, 4)
 	var directoryRequests sync.Map
 	for {
 		select {
@@ -4163,7 +4164,24 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					runMessage()
 				}
 				continue
-			case "session_create":
+			case "computer_use_check":
+				// Read-only, request-scoped diagnostics. Never stall approvals on plugin startup.
+				reply := protocol.DaemonEvent{Type: "computer_use_report", RequestID: cmd.RequestID, SessionID: cmd.SessionID}
+				select {
+				case computerUseSlots <- struct{}{}:
+					daemon.Go("computer-use-check", logger, func() {
+						defer func() { <-computerUseSlots }()
+						reply.ComputerUseReport = sm.ComputerUseReport(ctx, reply.SessionID)
+						if reply.ComputerUseReport == nil {
+							reply.Reason = "unavailable"
+						}
+						client.SendMsg(reply)
+					})
+				default:
+					reply.Reason = "busy"
+					client.SendMsg(reply)
+				}
+			case "session_create", "computer_use_recovery_create":
 				duplicate, grantErr := quotaGrants.ClaimPersonalCreate(cmd.RequestID, cmd.QuotaGrant, time.Now())
 				if duplicate {
 					// The first command owns the receipt. A second rejection could
@@ -4200,16 +4218,28 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				if config.Prompt != "" && (config.Agent == adapter.AgentClaude || config.Agent == adapter.AgentCodex || config.Agent == adapter.AgentOpencode || config.Agent == adapter.AgentZcodeManaged || config.Agent == adapter.AgentDSH) {
 					config.DeferInitialPrompt = true
 				}
-				sessionID, err := sm.CreateSession(ctx, config)
+				var sessionID string
+				var err error
+				if cmd.Type == "computer_use_recovery_create" {
+					config = protocol.SessionConfig{Agent: adapter.AgentCodex}
+					sessionID, err = sm.CreateComputerUseRecovery(ctx, cmd.ComputerUseRetry)
+				} else {
+					sessionID, err = sm.CreateSession(ctx, config)
+				}
 				if err != nil {
 					logger.Error("create session failed", "error", err)
-					reason := classifyCreateError(err.Error())
+					message := err.Error()
+					reason := classifyCreateError(message)
+					if cmd.Type == "computer_use_recovery_create" {
+						message = "Computer Use recovery unavailable"
+						reason = "computer_use_recheck_required"
+					}
 					if session.IsNativeSessionCreateUncertain(err) {
 						reason = "native_session_create_uncertain"
 					}
 					client.SendMsg(protocol.DaemonEvent{
 						Type: "session_create_failed", RequestID: cmd.RequestID,
-						ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: reason, Error: err.Error(),
+						ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: reason, Error: message,
 					})
 					continue
 				}
@@ -4726,8 +4756,12 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 
 			case "mcp_elicitation_response":
-				if err := sm.ResolveMcpElicitation(cmd.SessionID, cmd.RequestID, cmd.ElicitationAction, cmd.ElicitationContent); err != nil {
+				if err := sm.ResolveMcpElicitationAttempt(cmd.SessionID, cmd.RequestID, cmd.ElicitationAction, cmd.ElicitationContent, cmd.InteractionAttemptID); err != nil {
 					event := interactionCommandResultEvent("mcp_elicitation_response", cmd.SessionID, cmd.RequestID, err)
+					event.InteractionAttemptID = cmd.InteractionAttemptID
+					if cmd.InteractionAttemptID != "" {
+						event.EventID = "mcp-reply:" + cmd.InteractionAttemptID
+					}
 					if event.Type == "error" {
 						logger.Error("resolve MCP elicitation failed", "session", cmd.SessionID, "req", cmd.RequestID, "error", err)
 					} else {

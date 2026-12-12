@@ -817,6 +817,10 @@ func (sm *SessionManager) RejectQuestion(sessionID, requestID string) error {
 // ResolveMcpElicitation answers a Codex app-server MCP elicitation through the
 // same first-writer-wins interaction broker used by approvals and questions.
 func (sm *SessionManager) ResolveMcpElicitation(sessionID, requestID, action string, content json.RawMessage) error {
+	return sm.ResolveMcpElicitationAttempt(sessionID, requestID, action, content, "")
+}
+
+func (sm *SessionManager) ResolveMcpElicitationAttempt(sessionID, requestID, action string, content json.RawMessage, attemptID string) error {
 	ctx, release, err := sm.acquireObserverDrive(context.Background(), sessionID)
 	if err != nil {
 		return err
@@ -826,7 +830,7 @@ func (sm *SessionManager) ResolveMcpElicitation(sessionID, requestID, action str
 	if broker == nil || !broker.KnowsMcpElicitation(sessionID, requestID) {
 		return fmt.Errorf("Codex MCP elicitation is not pending")
 	}
-	return broker.ResolveMcpElicitation(ctx, sessionID, requestID, action, content)
+	return broker.resolveMcpElicitation(ctx, sessionID, requestID, action, content, attemptID)
 }
 
 func (sm *SessionManager) reconcileOpencodeInteractionStatus(sessionID string, b *serverBackend) {

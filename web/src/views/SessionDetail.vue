@@ -232,6 +232,8 @@
             :disabled="!connected || latestRequest !== null || (latestCursor === undefined && isLoading)" @click="refreshLatestMessages">
             <span>{{ t('session.actions.refresh_latest') }}</span><span aria-hidden="true">↻</span>
           </button>
+          <ComputerUseStatus v-if="computerUseSession" :key="sessionId" :host="daemonName" :messages="messages"
+            :writable="computerUseWritable" :busy="computerUseBusy" :diagnostics="cuDiagnostics" @draft="prepareComputerUseDraft" />
           <button v-if="currentSessionAgent==='codex' && currentSession?.control_mode==='managed' && !focusedSubAgentId" type="button" class="toolbar-overflow-item" data-toolbar-action="codex-quota" role="menuitem" @click="openCodexQuota"><span>{{ codexQuota?.title || t('codex_quota.title') }}<small class="tool-visibility-hint">{{ codexQuota?.summary }}</small></span></button>
           <button v-if="currentSessionAgent==='zcode' && !focusedSubAgentId" type="button" class="toolbar-overflow-item" data-toolbar-action="zcode-quota" role="menuitem" @click="openZcodeQuota"><span>{{ zcodeQuota?.title || t('zcode_quota.title') }}<small class="tool-visibility-hint">{{ zcodeQuota?.summary }}</small></span></button>
           <button v-if="isMobile" type="button" class="toolbar-overflow-item toolbar-overflow-action" role="menuitemcheckbox"
@@ -513,10 +515,11 @@
 
           <McpElicitationCard
             v-else-if="msg.type === 'mcp_elicitation_request'"
+            :host="daemonName"
             :data-request-id="msg.request_id"
             :data-status="msg.status"
             :message="msg"
-            :disabled="interactionCardsDisabled"
+            :disabled="interactionCardsDisabled || (msg.mcpServer === 'cua_repl' && !computerUseWritable)"
             :disabled-reason="interactionDisabledReason(msg)"
             @respond="onMcpElicitationRespond"
             @resync="resyncInteractionState"
@@ -917,6 +920,9 @@ import QuestionCard from '../components/messages/QuestionCard.vue'
 import ApprovalCard from '../components/messages/ApprovalCard.vue'
 import { trustedApprovalActions } from '../utils/trustedApprovalActions'
 import OpenCodeQuestionCard from '../components/messages/OpenCodeQuestionCard.vue'
+import { useComputerUseDiagnostics } from '../composables/useComputerUseDiagnostics'
+import ComputerUseStatus from '../components/messages/ComputerUseStatus.vue'
+import { computerUseSummary, mergeMcpResolution, toolOutcome } from '../utils/computerUse'
 import McpElicitationCard from '../components/messages/McpElicitationCard.vue'
 import OpenCodeReasoningCard from '../components/messages/OpenCodeReasoningCard.vue'
 import OpenCodePartCard from '../components/messages/OpenCodePartCard.vue'
@@ -1187,7 +1193,7 @@ function isOpenCodeStructuredType(type: string): type is OpenCodeStructuredType 
 const explicitlyRoutedLiveEventTypes = new Set<string>([
   ...knownNonTimelineControlEventTypes,
   'connection_restored', 'session_list', 'session_created', 'daemon_list',
-  'daemon_status', 'session_adoption_result', 'invocation_result', 'command_list', 'session_agent_list', 'session_agent_changed',
+  'daemon_status', 'computer_use_report', 'session_create_failed', 'session_adoption_result', 'invocation_result', 'command_list', 'session_agent_list', 'session_agent_changed',
   'session_meta', 'session_model_changed', 'replay_batch', 'replay_end',
   'user_message_ack', 'user_message_nack', 'user_message_receipt',
   'user_text', 'agent_text', 'agent_plan', 'agent_reasoning', 'agent_retry',
@@ -3720,16 +3726,19 @@ function recordInteractionResolution(
   subagentOverride?: Record<string, any[]>,
 ): void {
   const prior = interactionResolutions.get(requestId)
+  const owner = findInteractionOwner(type, requestId, rootTarget, subagentOverride)
+  const request = owner?.find(message => message.type === type && message.request_id === requestId)
+  if (type === 'mcp_elicitation_request') {
+    resolution = mergeMcpResolution(request ?? (prior?.type === type ? prior.resolution : undefined), resolution)
+  }
   const entry = {
     type, resolution,
     metadata: { ...(prior?.metadata ?? {}), ...eventWithTurnMetadata(evt) },
   }
-  const owner = findInteractionOwner(type, requestId, rootTarget, subagentOverride)
   if (!owner) {
     interactionResolutions.set(requestId, entry)
     return
   }
-  const request = owner.find(message => message.type === type && message.request_id === requestId)
   if (request) preserveTurnMetadataRecord(request, entry.metadata)
   resolveInteractionRequest(owner, type, requestId, resolution)
   interactionResolutions.delete(requestId)
@@ -3846,7 +3855,30 @@ function onQuestionReject(msg: any) {
   }
 }
 
-function onMcpElicitationRespond(msg: any, action: 'accept' | 'decline' | 'cancel', content?: Record<string, unknown>) {
+const computerUseSession = computed(() => currentSessionAgent.value === 'codex'
+  && currentSession.value?.control_mode === 'managed' && !focusedSubAgentId.value && !personalTeamBinding.value)
+const computerUseWritable = computed(() => computerUseSession.value && !interactionCardsDisabled.value
+  && canInput.value && isComposerVisible.value && interactionConnectivity.value === 'ready')
+const computerUseBusy = computed(() => !!messageInput.value || composerTurnActive.value || awaitingStart.value)
+const cuDiagnostics = useComputerUseDiagnostics({
+  session: () => sessionId.value,
+  scope: () => JSON.stringify([user.value?.id, currentHostId.value, sessionId.value, computerUseSession.value]),
+  connected: () => connected.value,
+  writable: () => computerUseWritable.value,
+  idle: () => !computerUseBusy.value && computerUseSummary(messages.value).canCheck,
+  send, open: id => { toolbarOverflowOpen.value = false; void router.push('/session/' + encodeURIComponent(id)) },
+})
+function prepareComputerUseDraft(desktop: boolean) {
+  const state = computerUseSummary(messages.value)
+  if (!computerUseWritable.value || computerUseBusy.value || cuDiagnostics.state.pending || !state.canCheck
+      || desktop !== (state.canContinue && !cuDiagnostics.state.desktopBlocked)) return
+  toolbarOverflowOpen.value = false
+  messageInput.value = t(desktop ? 'cu.draft' : 'cu.checkDraft')
+  nextTick(() => inputEl.value?.focus())
+}
+
+function onMcpElicitationRespond(msg: any, action: 'accept_session' | 'accept' | 'decline' | 'cancel', content?: Record<string, unknown>) {
+  if (msg.mcpServer === 'cua_repl' && !computerUseWritable.value) return
   if (!markInteractionSubmitting(msg, 'MCP elicitation')) return
   const sent = send({
     type: 'mcp_elicitation_response', session_id: sessionId.value, request_id: msg.request_id,
@@ -5065,6 +5097,10 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       output = update.content
       resultStatus = update.completed ? 'completed' : 'running'
     }
+    resultStatus = toolOutcome(evt, resultStatus)
+    const computerUse = evt.computer_use ?? evt.payload?.computer_use
+    // A terminal CUA result may arrive before (or without) the call event.
+    // A late start merges into this row, preserving the confirmed outcome.
     // Find last matching tool_call (matches iOS app lastIndex logic)
     let idx = -1
     for (let i = target.length - 1; i >= 0; i--) {
@@ -5075,8 +5111,13 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     }
     if (idx >= 0) {
       if (output !== undefined && output !== null) target[idx].output = output
+      if (computerUse) target[idx].computerUse = computerUse
       target[idx].status = resultStatus
       preserveTurnMetadata(target[idx], evt)
+    } else if (computerUse && (evt.tool ?? evt.payload?.tool) === 'cua_repl/js') {
+      target.push({ id: nextId('t'), type: 'tool_call', call_id: callId, tool: 'cua_repl/js',
+        computerUse, output: output ?? null, status: resultStatus, expanded: false, outputExpanded: false,
+        ...eventWithTurnMetadata(evt) })
     } else {
       // tool_call hasn't been created yet (out-of-order replay) — buffer the
       // result so it's applied when the matching tool_call arrives.
@@ -5211,6 +5252,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       elicitationMode: evt.elicitation_mode || evt.payload?.elicitation_mode,
       elicitationId: evt.elicitation_id || evt.payload?.elicitation_id,
       elicitationSchema: evt.elicitation_schema || evt.payload?.elicitation_schema,
+      elicitationSession: (evt.elicitation_session ?? evt.payload?.elicitation_session) === true,
       message: evt.message || evt.payload?.message, url: evt.url || evt.payload?.url,
       ...eventWithTurnMetadata(evt),
     })
@@ -5219,7 +5261,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
   } else if (type === 'mcp_elicitation_resolved') {
     const requestId = evt.request_id || evt.payload?.request_id
     if (!requestId) return
-    const resolution = { action: evt.action || evt.payload?.action, reason: evt.reason || evt.payload?.reason, redacted: !!(evt.redacted ?? evt.payload?.redacted) }
+    const resolution = { sessionGranted: (evt.elicitation_session ?? evt.payload?.elicitation_session) === true, action: evt.action || evt.payload?.action, reason: evt.reason || evt.payload?.reason, redacted: !!(evt.redacted ?? evt.payload?.redacted) }
     recordInteractionResolution('mcp_elicitation_request', requestId, resolution, evt, rootTarget, interactionBuckets)
   } else if (type === 'interactive_resolved') {
     const payload = evt.payload ?? evt
@@ -5601,6 +5643,9 @@ onMounted(() => {
     if (!msg.daemon_id) return
     setDaemonConnectivity(msg.daemon_id, msg.status === 'online', msg)
   }))
+  for (const type of ['computer_use_report', 'session_created', 'session_create_failed', 'error']) {
+    cleanups.push(onEvent(type, cuDiagnostics.receive))
+  }
   cleanups.push(onEvent('invocation_result',handleInvocationResult))
   cleanups.push(onEvent('session_created',(msg:any)=>{if(msg.request_id===invocationCreateRequest&&msg.session_id){invocationCreateRequest='';router.push('/session/'+msg.session_id)}}))
   cleanups.push(onEvent('session_create_failed',(msg:any)=>{if(msg.request_id===invocationCreateRequest){invocationError.value=msg.error||msg.reason;invocationCreateRequest=''}}))
@@ -6475,7 +6520,7 @@ onMounted(() => {
 .toolbar-more-btn { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: var(--radius-md); color: var(--fg-secondary); background: transparent; cursor: pointer; }
 .toolbar-more-btn:hover, .toolbar-more-btn[aria-expanded="true"] { color: var(--fg); border-color: var(--accent); background: var(--accent-muted); }
 .toolbar-more-btn svg { width: 17px; height: 17px; fill: currentColor; }
-.toolbar-overflow-menu { position: absolute; z-index: 55; top: calc(100% + 8px); right: 0; width: 248px; display: block; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); animation: menu-in .14s ease-out; }
+.toolbar-overflow-menu { max-height: 75dvh; overflow-y: auto; position: absolute; z-index: 55; top: calc(100% + 8px); right: 0; width: 248px; display: block; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); animation: menu-in .14s ease-out; }
 .toolbar-overflow-metrics { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 5px 9px; border-bottom: 1px solid var(--border); }
 .toolbar-overflow-metrics:empty { display: none; }
 .toolbar-overflow-metric { max-width: 100%; overflow: hidden; padding: 4px 7px; border-radius: var(--radius-full); color: var(--fg-secondary); background: var(--surface-active); font: 10px/1 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
@@ -6751,7 +6796,7 @@ onMounted(() => {
   .session-toolbar-identity { min-width: 0; }
 }
 @media (max-width: 768px) {
-  .session-layout { height: calc(var(--visual-viewport-bottom, 100dvh) - var(--mobile-topbar-h)); }
+  .session-layout { height: calc(var(--visual-viewport-bottom, 100dvh) - var(--mobile-topbar-h, 56px)); }
   .chat-area { --composer-float-clearance: 112px; }
   .session-layout > .session-panel,
   .session-layout .chat-toolbar { display: none; }
@@ -6777,10 +6822,10 @@ onMounted(() => {
   .mobile-session-toolbar-overflow .toolbar-more-btn svg { width: 21px; height: 21px; }
   .mobile-session-toolbar-overflow .toolbar-overflow-menu {
     position: fixed;
-    top: calc(var(--mobile-topbar-h) + 7px);
+    top: calc(var(--mobile-topbar-h, 56px) + 7px);
     right: 10px;
     width: min(300px, calc(100vw - 20px));
-    max-height: calc(var(--visual-viewport-height, 100dvh) - var(--mobile-topbar-h) - 20px);
+    max-height: calc(var(--visual-viewport-height, 100dvh) - var(--mobile-topbar-h, 56px) - 20px);
     overflow-y: auto;
     padding: 8px;
     border-color: var(--border-light);

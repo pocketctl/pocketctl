@@ -1,0 +1,314 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pocketctl/pocketctl/internal/adapter"
+	"github.com/pocketctl/pocketctl/internal/protocol"
+)
+
+// Capture only classifications of the launch environment. An adopted process
+// has no launch snapshot. The current daemon's environment cannot prove it.
+type computerUseLaunch struct{ home, codexHome string }
+
+func computerUseLaunchFromEnv(env []string) computerUseLaunch {
+	account, err := user.Current()
+	if err != nil {
+		return computerUseLaunch{}
+	}
+	return classifyComputerUseLaunch(env, account.HomeDir)
+}
+
+func classifyComputerUseLaunch(env []string, login string) computerUseLaunch {
+	var home, profile string
+	for _, entry := range env {
+		k, v, _ := strings.Cut(entry, "=")
+		switch k {
+		case "HOME":
+			home = v
+		case "CODEX_HOME":
+			profile = v
+		}
+	}
+	same := func(a, b string) string {
+		if !filepath.IsAbs(a) || !filepath.IsAbs(b) {
+			return ""
+		}
+		x, e1 := os.Stat(a)
+		y, e2 := os.Stat(b)
+		if e1 != nil || e2 != nil || !x.IsDir() || !y.IsDir() {
+			return ""
+		}
+		if os.SameFile(x, y) {
+			return "match"
+		}
+		return "different"
+	}
+	launch := computerUseLaunch{home: same(home, login)}
+	if profile == "" {
+		launch.codexHome = "inherited"
+	} else if filepath.IsAbs(login) && filepath.IsAbs(profile) {
+		switch same(profile, filepath.Join(login, ".codex")) {
+		case "match":
+			launch.codexHome = "default"
+		case "different":
+			launch.codexHome = "custom"
+		default:
+			// An additional account can exist without a default .codex directory.
+			if st, err := os.Stat(profile); err == nil && st.IsDir() && filepath.Clean(profile) != filepath.Join(login, ".codex") {
+				launch.codexHome = "custom"
+			}
+		}
+	}
+	return launch
+}
+
+var cuVersion = regexp.MustCompile("^v?[0-9]{1,8}([.][0-9]{1,10}){1,3}$")
+
+func diagnosticVersion(v string) string {
+	v = strings.TrimPrefix(v, "codex-cli ")
+	if cuVersion.MatchString(v) {
+		return v
+	}
+	return "unknown"
+}
+
+// Never infer which cached version was loaded if the installation is
+// ambiguous. The MCP server's own version is not the plugin package version.
+func cachedCUVersion(home, id string) string {
+	if home == "" || id != "unified-computer-use@openai-bundled" {
+		return "unknown"
+	}
+	root := filepath.Join(home, "plugins", "cache", "openai-bundled", "unified-computer-use")
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		return "unknown"
+	}
+	version := diagnosticVersion(entries[0].Name())
+	if version == "unknown" {
+		return version
+	}
+	f := filepath.Join(root, version, ".codex-plugin", "plugin.json")
+	st, err := os.Lstat(f)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 128*1024 {
+		return "unknown"
+	}
+	data, err := os.ReadFile(f)
+	var meta struct{ Version string }
+	if err != nil || json.Unmarshal(data, &meta) != nil || meta.Version != version {
+		return "unknown"
+	}
+	return version
+}
+
+// The live connection is the authority for plugin readiness. An inventory
+// response never proves either Chrome route and does not request GUI access.
+func inspectCUPlugin(ctx context.Context, client codexRuntimeClient, thread string) (string, string) {
+	var page struct {
+		Data []struct {
+			Name, PluginID, RuntimeStatus string
+			Tools                         map[string]json.RawMessage
+		}
+		NextCursor string
+	}
+	if err := client.Call(ctx, "mcpServerStatus/list", map[string]any{"threadId": thread, "serverName": "cua_repl"}, &page); err != nil || page.Data == nil || page.NextCursor != "" {
+		return "unknown", ""
+	}
+	status, id := "missing", ""
+	for _, server := range page.Data {
+		if server.Name != "cua_repl" {
+			continue
+		}
+		if status != "missing" {
+			return "unknown", ""
+		} // more than one environment
+		id = server.PluginID
+		switch server.RuntimeStatus {
+		case "notStarted", "starting":
+			status = "starting"
+		case "failed":
+			status = "failed"
+		case "authenticationRequired", "disabled", "cancelled":
+			status = "disabled"
+		case "connected", "":
+			status = "unknown"
+			if tool := server.Tools["js"]; len(tool) > 0 && tool[0] == '{' {
+				status = "ready"
+			}
+		default:
+			status = "unknown"
+		}
+	}
+	return status, id
+}
+
+func waitCUPlugin(ctx context.Context, client codexRuntimeClient, thread string) (string, string) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		status, id := inspectCUPlugin(ctx, client, thread)
+		if attempt >= 3 || (status != "starting" && status != "missing") {
+			return status, id
+		}
+		select {
+		case <-ctx.Done():
+			return "unknown", ""
+		case <-time.After(time.Duration(1<<attempt) * 250 * time.Millisecond):
+		}
+	}
+}
+
+type computerUseEvidence struct {
+	desktop, chrome, last string
+	at                    time.Time
+	unpaired              int
+	restricted            bool
+}
+
+type computerUseMonitor struct {
+	mu         sync.Mutex
+	generation uint64
+	threads    map[string]computerUseEvidence
+}
+
+// Only live completions can make a recovery eligible. Replayed historical
+// failures remain visible in the transcript, but never authorize a new process.
+func (m *computerUseMonitor) observe(generation uint64, events []protocol.DaemonEvent, at time.Time) {
+	for _, e := range events {
+		if e.Type != "tool_result" || e.Tool != "cua_repl/js" || e.ComputerUse == "" || e.SessionID == "" {
+			continue
+		}
+		m.mu.Lock()
+		if generation < m.generation {
+			m.mu.Unlock()
+			return
+		}
+		if m.generation != generation || m.threads == nil {
+			m.generation = generation
+			m.threads = make(map[string]computerUseEvidence)
+		}
+		if _, ok := m.threads[e.SessionID]; !ok && len(m.threads) >= 256 {
+			var oldest string
+			for k, v := range m.threads {
+				if oldest == "" || v.at.Before(m.threads[oldest].at) {
+					oldest = k
+				}
+			}
+			delete(m.threads, oldest)
+		}
+		ev := m.threads[e.SessionID]
+		ev.last, ev.at = e.ComputerUse, at
+		switch ev.last {
+		case "desktop_ok":
+			ev.desktop = "ok"
+		case "chrome_ok":
+			ev.chrome = "ok"
+		case "desktop_pipe_failed":
+			ev.desktop = "unavailable"
+		case "browser_host_unavailable":
+			ev.chrome = "unavailable"
+		case "blocked", "denied":
+			ev.restricted = true
+		}
+		if e.ComputerUseStartMissing {
+			ev.unpaired++
+		}
+		m.threads[e.SessionID] = ev
+		m.mu.Unlock()
+	}
+}
+
+func (m *computerUseMonitor) snapshot(id string, gen uint64) computerUseEvidence {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if gen != m.generation {
+		return computerUseEvidence{}
+	}
+	return m.threads[id]
+}
+
+func (sm *SessionManager) computerUseBackend(id string) (*CodexAppServerBackend, string, bool) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	ps := sm.sessions[id]
+	if ps == nil || ps.Agent != adapter.AgentCodex || ps.ControlMode != protocol.ControlManaged || (ps.Source != "terminal" && ps.Source != "daemon") {
+		return nil, "", false
+	}
+	b, ok := ps.Backend.(*CodexAppServerBackend)
+	if !ok || b == nil || b.coord == nil || b.client == nil || b.coord.teamProject {
+		return nil, "", false
+	}
+	return b, ps.Cwd, ps.Status == protocol.StatusIdle && ps.PendingRequestID == ""
+}
+
+func (b *CodexAppServerBackend) cuCurrent() bool {
+	c := b.coord
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.runtime != nil && c.runtime.Client == b.client && c.generation == b.generation && !c.shuttingDown && !c.reconnecting
+}
+
+func (sm *SessionManager) ComputerUseReport(ctx context.Context, id string) *protocol.ComputerUseReport {
+	b, cwd, _ := sm.computerUseBackend(id)
+	if b == nil || !b.cuCurrent() {
+		return nil
+	}
+	c := b.coord
+	c.mu.Lock()
+	if c.runtime == nil || c.runtime.Client != b.client || c.generation != b.generation {
+		c.mu.Unlock()
+		return nil
+	}
+	launch, version := c.runtime.launch, c.version
+	c.mu.Unlock()
+	plugin, pluginID := "unknown", ""
+	if !c.threadDetached(id) {
+		plugin, pluginID = waitCUPlugin(ctx, b.client, id)
+	}
+	if ctx.Err() != nil || !b.cuCurrent() {
+		return nil
+	}
+	current, path, idle := sm.computerUseBackend(id)
+	if current != b || path != cwd {
+		return nil
+	}
+	ev := c.computerUse.snapshot(id, b.generation)
+	known := func(s string) string {
+		if s == "" {
+			return "unknown"
+		}
+		return s
+	}
+	r := &protocol.ComputerUseReport{
+		Origin: "terminal", Generation: strconv.FormatUint(b.generation, 10), CodexVersion: diagnosticVersion(version),
+		Home: known(launch.home), CodexHome: known(launch.codexHome), Profile: "additional", Plugin: plugin,
+		PluginVersion: cachedCUVersion(c.codexHome, pluginID), Desktop: known(ev.desktop), Chrome: known(ev.chrome), Last: known(ev.last), Unpaired: ev.unpaired,
+	}
+	if c.codexHomePrimary {
+		r.Profile = "primary"
+	}
+	if c.projectCwd != "" {
+		r.Origin = "project"
+	}
+	if c.recoveryProject {
+		r.Origin = "recovery"
+	}
+	age := time.Since(ev.at)
+	evidence := plugin == "failed" || (plugin == "ready" && ev.last == "desktop_pipe_failed" && age >= 0 && age < 15*time.Minute)
+	if evidence && !ev.restricted && idle && !c.recoveryProject && launch.home != "different" && !c.threadDetached(id) && c.currentTurn(id) == "" {
+		broker := c.interactionBroker()
+		if broker == nil || broker.canRecoverComputerUse(id) {
+			r.CanRetry = sm.CodexRuntimeProvider().canRecoverComputerUse(c, cwd)
+		}
+	}
+	return r
+}

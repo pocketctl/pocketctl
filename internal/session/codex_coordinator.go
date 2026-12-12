@@ -25,6 +25,7 @@ import (
 )
 
 type codexAppServerRuntime struct {
+	launch               computerUseLaunch
 	tuiRecent            [][32]byte
 	tuiNext              int
 	tuiOpaqueWrites      int                               // opaque native messages currently crossing a verified bridge
@@ -63,6 +64,8 @@ type codexRuntimeStarter func(context.Context, string, string, uint64) (*codexAp
 type codexRuntimeProbe func(context.Context, *codexAppServerRuntime) error
 
 type codexCoordinator struct {
+	computerUse      computerUseMonitor
+	recoveryProject  bool
 	quotaRevision    atomic.Uint64
 	projectCwd       string
 	statePath        string
@@ -1149,6 +1152,7 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 			}
 		}
 	}
+	c.computerUse.observe(projector.generation, events, received)
 	c.publishProjectedAt(events, received)
 	if threadID := codexTurnStartedThreadID(message); threadID != "" && !c.usesNativeThreadSettings() {
 		c.refreshManagedThreadModelAsync(threadID)

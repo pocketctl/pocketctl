@@ -30,12 +30,16 @@ it('only projects status metadata for listed, owned sessions and reconciles a co
     await router.handleClientMessage(legacy.socket, {type:'list_sessions'})
     await router.handleClientMessage(other.socket, {type:'list_sessions',watch_status:true})
     await vi.waitFor(() => expect(owner.messages.some(m => m.type === 'session_list')).toBe(true))
+    // The WebSocket handler re-registers on each frame, including after the list arrives.
+    router.registerClient(owner.socket, 7)
     status('A',7);status('hidden',7);status('A',7,{resync:true})
     expect(owner.messages.filter(m => m.type === 'session_status')).toEqual([{type:'session_status',session_id:'A',daemon_id:'d',status:'busy'}])
     expect([...other.messages,...legacy.messages].filter(m => m.type === 'session_status')).toEqual([])
     let finish!: (value: ReturnType<typeof rows>) => void
     list.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     await router.handleClientMessage(owner.socket,{type:'list_sessions',watch_status:true})
+    // Opening a detail link also sends list_daemons and replay while list_sessions is pending.
+    router.registerClient(owner.socket, 7)
     status('A',7,{status:'completed'});finish(rows())
     await vi.waitFor(() => expect(owner.messages.at(-1)?.sessions?.[0].status).toBe('completed'))
   } finally { list.mockRestore() }

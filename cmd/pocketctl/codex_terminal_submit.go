@@ -65,17 +65,9 @@ func runCodexTerminalSubmit(args []string, stdin *os.File, stdout, stderr io.Wri
 }
 
 func submitCodexTerminalMessage(ctx context.Context, relay, token, sessionID, content, requestID string) (string, error) {
-	endpoint, err := url.Parse(relay)
-	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "ws" && endpoint.Scheme != "wss") || endpoint.User != nil {
-		return "", errors.New("invalid Relay WebSocket URL")
-	}
-	if !strings.HasSuffix(endpoint.Path, "/ws") {
-		endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/ws"
-	}
-	endpoint.RawQuery = "type=client"
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, endpoint.String(), http.Header{"Authorization": {"Bearer " + token}})
+	conn, err := openCodexRelay(ctx, relay, token)
 	if err != nil {
-		return "", fmt.Errorf("connect to Relay: %w", err)
+		return "", err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -148,4 +140,20 @@ func submitCodexTerminalMessage(ctx context.Context, relay, token, sessionID, co
 			return event.SourceTurnID, nil
 		}
 	}
+}
+
+func openCodexRelay(ctx context.Context, relay, token string) (*websocket.Conn, error) {
+	endpoint, err := url.Parse(relay)
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "ws" && endpoint.Scheme != "wss") || endpoint.User != nil {
+		return nil, errors.New("invalid Relay WebSocket URL")
+	}
+	if !strings.HasSuffix(endpoint.Path, "/ws") {
+		endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/ws"
+	}
+	endpoint.RawQuery = "type=client"
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, endpoint.String(), http.Header{"Authorization": {"Bearer " + token}})
+	if err != nil {
+		return nil, fmt.Errorf("connect to Relay: %w", err)
+	}
+	return conn, nil
 }

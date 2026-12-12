@@ -24,6 +24,7 @@ import { randomUUID } from 'crypto';
 import { withSessionHistoryScope } from './session-history/postgres-reader.js';
 import { MessageRequestLog, logMessageReceipt } from './message-request-log.js';
 import { readSessionCreateResult, readOwnedSessionRename } from './session-create-result.js';
+import { computerUseReport } from './computer-use.js';
 import { messageCommandHash, admitSessionMessage, isCollaborationManagedSession, resolveMessageSessionId, type MessageAdmissionDecision } from './session-message-admissions.js';
 import { isAppReviewDemoDaemon, isAppReviewDemoSession } from './config/app-review-demo.js';
 import * as db from './db.js';
@@ -371,12 +372,13 @@ export class Router {
   // existing operations (including cancel) remain available.
   private readonly adoptionStartsEnabled = process.env.RELAY_CODEX_SESSION_ADOPTION_START !== 'off';
   private adoptionRequests = new Map<string, { client: WebSocket; userId: number; daemonId: string; daemonWs: WebSocket; sessionId: string; operationId?: string; requestId: string; timer: ReturnType<typeof setTimeout> }>();
+  private computerUseRequests = new Map<string, { client: WebSocket; userId: number; daemonId: string; daemonWs: WebSocket; sessionId: string; requestId: string; timer: NodeJS.Timeout }>();
   private documentRequests = new Map<string, { client: WebSocket; daemonId: string; daemonWs: WebSocket; sessionId: string; requestId: string; timer: ReturnType<typeof setTimeout> }>();
   private directoryRequests = new Map<string, { client: WebSocket; daemonId: string; daemonWs: WebSocket; requestId: string; timer: ReturnType<typeof setTimeout> }>();
   private pendingSessionCreate = new Map<string, WebSocket>();
   private pendingSessionMeta = new Map<string, { agent_type: string; cwd: string }>();
   private pendingSessionOperations = new Map<string, PendingSessionOperation>();
-  private pendingInteractionClients = new Map<string, WebSocket[]>();
+  private pendingInteractionClients = new Map<string, { ws: WebSocket; attempt?: string; timer?: NodeJS.Timeout }[]>();
   private pendingOriginClient = new Map<string, WebSocket>(); // pending session_id → origin client (for session_id_changed 补发)
   private takeoverTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; newDaemonId: string; newHostname: string }>();
   // Pending offline-transition timers, keyed by daemonId. On WS close we defer
@@ -430,20 +432,29 @@ export class Router {
     return `${sessionId}\u0000${requestId}\u0000${operation}`;
   }
 
-  private trackInteractionClient(sessionId: string, requestId: string, operation: string, ws: WebSocket): void {
+  private trackInteractionClient(sessionId: string, requestId: string, operation: string, ws: WebSocket, attempt?: string): void {
     if (!requestId) return;
     const key = this.interactionClientKey(sessionId, requestId, operation);
     const pending = this.pendingInteractionClients.get(key) ?? [];
-    pending.push(ws);
+    const timer = attempt ? setTimeout(() => {
+      this.takeInteractionClient(sessionId, requestId, operation, attempt)
+    }, 90_000) : undefined
+    timer?.unref()
+    pending.push({ ws, attempt, timer });
     this.pendingInteractionClients.set(key, pending);
   }
 
-  private takeInteractionClient(sessionId: string, requestId: string, operation: string): WebSocket | undefined {
+  private takeInteractionClient(sessionId: string, requestId: string, operation: string, attempt?: string): WebSocket | undefined {
     const key = this.interactionClientKey(sessionId, requestId, operation);
     const pending = this.pendingInteractionClients.get(key);
-    const origin = pending?.shift();
-    if (!pending || pending.length === 0) this.pendingInteractionClients.delete(key);
-    return origin;
+    if (!pending?.length) return undefined
+    // Updated daemons echo the opaque attempt ID. Older daemons use FIFO.
+    const index = attempt ? pending.findIndex(item => item.attempt === attempt) : 0
+    if (index === -1) return undefined
+    const [origin] = pending.splice(index, 1)
+    if (origin.timer) clearTimeout(origin.timer)
+    if (!pending.length) this.pendingInteractionClients.delete(key)
+    return origin.ws
   }
 
   // Grace window before a disconnected daemon is declared offline.
@@ -809,7 +820,10 @@ export class Router {
       }
     }
     if (delivery.payload.reason !== 'resolved_elsewhere') {
-      if (delivery.type === 'approval_resolved') {
+      if (delivery.type === 'mcp_elicitation_resolved') {
+        this.takeInteractionClient(sessionId, delivery.requestId ?? '', 'mcp_elicitation_response',
+          typeof delivery.payload.interaction_attempt_id === 'string' ? delivery.payload.interaction_attempt_id : undefined)
+      } else if (delivery.type === 'approval_resolved') {
         this.takeInteractionClient(sessionId, delivery.requestId ?? '', 'approval_response');
       } else if (delivery.type === 'question_resolved') {
         this.takeInteractionClient(
@@ -842,7 +856,18 @@ export class Router {
       const operation = String(delivery.payload.operation ?? '');
       const origin = this.takeInteractionClient(
         delivery.sessionId ?? '', delivery.requestId ?? '', operation,
+        operation === 'mcp_elicitation_response' && typeof delivery.payload.interaction_attempt_id === 'string'
+          ? delivery.payload.interaction_attempt_id : undefined,
       );
+      if (operation === 'mcp_elicitation_response') {
+        // A private attempt result must not resolve another device's pending
+        // card. The durable resolution is replayed separately to the session.
+        const target = origin && this.clients.get(origin)
+        if (origin?.readyState === 1 && target && this.sameUser(target.userId, delivery.userId)) {
+          this.send(origin, delivery.payload)
+        }
+        return true
+      }
       if (origin?.readyState === 1) {
         this.send(origin, delivery.payload);
         return true;
@@ -1741,23 +1766,24 @@ export class Router {
   }
 
   registerClient(ws: WebSocket, userId: number | null): void {
-    // Idempotent: a client is now registered on auth success (server.ts) AND
-    // re-registered on its first message (processMessage). Preserve the
-    // existing subscribedSessions/locale so a re-entry doesn't wipe the
-    // client's active session subscriptions.
-    const existing = this.clients.get(ws);
+    // server.ts registers the socket at authentication and on every frame.
+    // The pending session-list snapshot checks the connection by identity.
+    if (this.clients.get(ws)?.userId === userId) return;
     this.clients.set(ws, {
       ws,
-      subscribedSessions: existing?.subscribedSessions ?? new Set(),
-      subscribedTeamSessions: existing?.subscribedTeamSessions ?? new Set(),
+      subscribedSessions: new Set(),
+      subscribedTeamSessions: new Set(),
       userId,
-      locale: existing?.locale ?? 'zh',
+      locale: 'zh',
     });
   }
   unregisterClient(ws: WebSocket): void {
     this.clients.delete(ws);
     for (const [id, pending] of this.adoptionRequests) {
       if (pending.client === ws) { clearTimeout(pending.timer); this.adoptionRequests.delete(id); }
+    }
+    for (const [id, pending] of this.computerUseRequests) {
+      if (pending.client === ws) { clearTimeout(pending.timer); this.computerUseRequests.delete(id); }
     }
     for (const [id, pending] of this.documentRequests) { if (pending.client === ws) { clearTimeout(pending.timer); this.documentRequests.delete(id); } }
     for (const [id,pending] of this.invocationRequests) { if(pending.client === ws) {clearTimeout(pending.timer);this.invocationRequests.delete(id);} }
@@ -2592,6 +2618,21 @@ export class Router {
       if (!durableIngressOwnsAck) this.markPersisted(daemonId, msg.seq);
       return;
     }
+    if (msg.type === 'computer_use_report') {
+      const pending = this.computerUseRequests.get(msg.request_id);
+      const daemon = this.daemons.get(daemonId);
+      if (pending && daemon && pending.daemonId === daemonId && pending.daemonWs === daemon.ws
+        && pending.sessionId === msg.session_id && pending.userId === daemon.userId
+        && this.clients.get(pending.client)?.userId === pending.userId) {
+        clearTimeout(pending.timer);
+        this.computerUseRequests.delete(msg.request_id);
+        const report = computerUseReport(msg.computer_use_report);
+        this.send(pending.client, { type: 'computer_use_report', session_id: pending.sessionId,
+          request_id: pending.requestId, ...(report ? { computer_use_report: report } : { reason: 'unavailable' }) });
+      }
+      if (!durableIngressOwnsAck) this.markPersisted(daemonId, msg.seq);
+      return;
+    }
     if (msg.type === 'session_document_resolved') {
       const pending = this.documentRequests.get(msg.request_id);
       const daemon = this.daemons.get(daemonId);
@@ -2874,6 +2915,7 @@ export class Router {
       : null;
     const needsControlFence = sessionId !== null
       && msg.type !== 'local_command_log'
+      && msg.type !== 'computer_use_check'
       && msg.type !== 'read_codex_rate_limits'
       && msg.type !== 'user_message'
       && !isObserverSessionMessageAllowed(msg.type);
@@ -2898,7 +2940,7 @@ export class Router {
         await this.handleClientMessageWithRuntimePolicy(clientWs, msg, policy, lockedClient);
       });
     } catch {
-      if (['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(msg.type)) {
+      if (['approval_response', 'question_response', 'question_reject', 'interactive_response', 'mcp_elicitation_response'].includes(msg.type)) {
         this.send(clientWs, { type: 'error', operation: msg.type, session_id: sessionId,
           request_id: msg.request_id, code: 'session_control_unavailable', error: 'Interaction result unavailable' });
         return;
@@ -2929,7 +2971,8 @@ export class Router {
       if (client.userId == null) {
         // Anonymous/API-key connections (userId=null) may not act on a specific
         // session. Real clients always carry a userId (prod requires a token).
-        this.send(clientWs, { type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id, error: 'forbidden' });
+        this.send(clientWs, { type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id,
+            ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}), error: 'forbidden' });
         return;
       }
       sessionRuntimePolicy = sessionRuntimePolicy ?? await db.getSessionRuntimePolicy(
@@ -2943,7 +2986,8 @@ export class Router {
             return;
           }
         }
-        this.send(clientWs, { type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id, error: 'session not found or not owned' });
+        this.send(clientWs, { type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id,
+            ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}), error: 'session not found or not owned' });
         return;
       }
       if (isObserverAgentType(sessionRuntimePolicy.agentType)
@@ -2976,7 +3020,7 @@ export class Router {
           code:'collaboration_session_requires_team_dispatch',error:'Team configuration must use its Binding authorization'});
         return;
       }
-      if (msg.type !== 'user_message' && msg.type !== 'session_document_resolve') client.subscribedSessions.add(msg.session_id);
+      if (!['user_message', 'session_document_resolve', 'computer_use_check', 'computer_use_retry'].includes(msg.type)) client.subscribedSessions.add(msg.session_id);
     }
     if (msg.type === 'replay') { withSessionHistoryScope({ userId: client.userId! }, () => this.handleReplay(clientWs, msg.session_id, msg.last_seq, msg.req_id, msg.direction, msg.limit, msg.task_snapshot === true, msg.web_history === true, msg.resume_from)); return; }
     if (msg.type === 'replay_task_snapshot') { withSessionHistoryScope({ userId: client.userId! }, () => this.sendTaskSnapshot(clientWs, msg.session_id, msg.req_id)); return; }
@@ -3072,6 +3116,47 @@ export class Router {
       db.setDaemonReconnecting?.(this.pool, daemonId).catch(() => {});
       this.broadcastToUser(client.userId!, { type: 'daemon_status', daemon_id: daemonId, status: 'reconnecting' });
       return;
+    }
+
+    // Recovery always enters the ordinary personal creation/quota pipeline.
+    // Never forward a client-supplied daemon command, grant, prompt or cwd.
+    if (msg.type === 'computer_use_recovery_create' || msg.computer_use_retry !== undefined) {
+      this.send(clientWs, { type: 'error', request_id: msg.request_id, error: 'invalid_request' });
+      return;
+    }
+    if (msg.type === 'computer_use_check' || msg.type === 'computer_use_retry') {
+      const retry = msg.type === 'computer_use_retry';
+      const requestId = msg.request_id, sessionId = msg.session_id;
+      const reject = (reason: string) => this.send(clientWs, { type: retry ? 'session_create_failed' : 'computer_use_report',
+        request_id: requestId, session_id: sessionId, reason });
+      const daemonId = sessionRuntimePolicy?.daemonId;
+      if (client.userId == null || !normalizeSessionId(sessionId) || !daemonId
+        || typeof requestId !== 'string' || !requestId || requestId.length > 128
+        || sessionRuntimePolicy?.agentType !== 'codex' || sessionRuntimePolicy.controlMode !== 'managed'
+        || isAppReviewDemoSession(sessionId) || await isCollaborationManagedSession(this.pool,client.userId,sessionId)) {
+        reject('unavailable'); return;
+      }
+      const daemon = this.daemons.get(daemonId);
+      if (!daemon || daemon.ws.readyState !== 1 || daemon.userId !== client.userId || this.clients.get(clientWs) !== client) {
+        reject('daemon_offline'); return;
+      }
+      if (!retry) {
+        if (this.computerUseRequests.size >= 512 || [...this.computerUseRequests.values()].some(r => r.client === clientWs && r.sessionId === sessionId)) {
+          reject('busy'); return;
+        }
+        const id = randomUUID();
+        const timer = setTimeout(() => {
+          this.computerUseRequests.delete(id);
+          if (this.clients.get(clientWs) === client) reject('timeout');
+        }, 8000);
+        timer.unref();
+        this.computerUseRequests.set(id, { client: clientWs, userId: client.userId, daemonId, daemonWs: daemon.ws, requestId, sessionId, timer });
+        this.send(daemon.ws, { type: 'computer_use_check', session_id: sessionId, request_id: id });
+        return;
+      }
+      if (typeof msg.generation !== 'string' || !/^[1-9]\d{0,19}$/.test(msg.generation)) { reject('invalid_request'); return; }
+      msg = { type: 'session_create', agent: 'codex', request_id: requestId, daemon_id: daemonId,
+        computer_use_retry: { source_id: sessionId, generation: msg.generation } };
     }
 
     if (msg.type === 'session_document_resolve') {
@@ -3360,6 +3445,7 @@ export class Router {
       const { project_id: _projectId, ...daemonMessage } = msg;
       this.send(targetDaemon.daemon.ws, {
         ...daemonMessage,
+        ...(msg.computer_use_retry ? { type: 'computer_use_recovery_create' } : {}),
         agent: createAgentType,
         request_id: requestId,
         quota_grant: {
@@ -3480,7 +3566,16 @@ export class Router {
               reservation_id: decision.reservationId, expires_at: decision.expiresAt, operation: 'resume',
             } };
           }
-          if (['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(msg.type) && typeof msg.request_id === 'string') {
+          if (msg.type === 'mcp_elicitation_response') {
+            if (typeof msg.request_id !== 'string' || !msg.request_id || daemon.ws.readyState !== 1 || daemon.ws.bufferedAmount > 4 * 1024 * 1024) {
+              this.send(clientWs, { type: 'error', operation: msg.type, session_id: msg.session_id,
+                request_id: msg.request_id, code: 'daemon_unreachable', error: 'Interaction delivery unavailable' })
+              return
+            }
+            const attempt = randomUUID()
+            outbound = { ...outbound, interaction_attempt_id: attempt }
+            this.trackInteractionClient(msg.session_id, msg.request_id, msg.type, clientWs, attempt)
+          } else if (['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(msg.type) && typeof msg.request_id === 'string') {
             this.trackInteractionClient(msg.session_id, msg.request_id, msg.type, clientWs);
           }
           if (['list_invocations', 'invoke_command', 'read_codex_rate_limits'].includes(msg.type)) {
@@ -3529,6 +3624,7 @@ export class Router {
         } else {
           this.send(clientWs, {
             type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id,
+            ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}),
             code: 'daemon_unreachable',
             error: 'daemon offline or reconnecting',
           });
@@ -3541,6 +3637,7 @@ export class Router {
       } else {
         this.send(clientWs, {
           type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id,
+            ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}),
           code: 'session_not_found',
           error: 'session not found',
         });

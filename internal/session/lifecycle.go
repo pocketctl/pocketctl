@@ -193,6 +193,9 @@ func (sm *SessionManager) CreateSession(ctx context.Context, config protocol.Ses
 				return managedID, managedErr
 			}
 		}
+		if ctx.Value(cuRecoveryKey{}) != nil {
+			return "", errCURecovery
+		}
 		if config.ForkFrom != "" {
 			return "", fmt.Errorf("Codex fork requires an available managed project runtime")
 		}

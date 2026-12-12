@@ -5,6 +5,7 @@ const control = new Set([
   'session_create_failed',
   'session_meta', 'session_model_changed', 'session_agent_changed',
   'approval_request', 'approval_resolved', 'question_request', 'question_resolved',
+  'mcp_elicitation_request', 'mcp_elicitation_resolved',
   'interactive_prompt', 'interactive_resolved', 'interaction_result', 'permission_config_changed',
   'command_receipt',
   'collaboration_dispatch_receipt', 'collaboration_context_receipt', 'collaboration_config_receipt',
@@ -18,7 +19,7 @@ const aggregate = new Set([
 ]);
 const ephemeralControl = new Set([
   'ping', 'daemon_shutdown', 'cancel_takeover',
-  'codex_rate_limits_changed', 'invocation_result', 'model_list', 'codex_home_list', 'directory_result', 'session_adoption_result', 'session_document_resolved', 'upgrade_result',
+  'computer_use_report', 'codex_rate_limits_changed', 'invocation_result', 'model_list', 'codex_home_list', 'directory_result', 'session_adoption_result', 'session_document_resolved', 'upgrade_result',
 ]);
 const ephemeralAggregate = new Set([
   'generate_title_request', 'generate_subagent_title_request', 'session_title_update',

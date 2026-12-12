@@ -20,6 +20,7 @@
           <svg v-else-if="message.status === 'unknown'" class="status-unknown" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>
           </svg>
+          <span v-else-if="message.status === 'failed' || message.status === 'error'" class="status-failed">{{ t('session.tool_group_failed') }}</span>
           <span v-else class="spinner"></span>
         </span>
         <!-- chevron icon -->
@@ -59,6 +60,7 @@
         <div v-else-if="message.status === 'unknown'" class="tool-running unknown">
           <span class="status-unknown-text">{{ t('session.tool_result_unknown') }}</span>
         </div>
+        <div v-else-if="message.status === 'failed' || message.status === 'error'" class="status-failed">{{ t('session.tool_group_failed') }}</div>
         <div v-else-if="message.status !== 'completed'" class="tool-running">
           <span class="spinner"></span>
           <span>{{ t('session.tool_running') }}</span>
@@ -118,6 +120,7 @@ function toggleOutput() { emit('toggleOutput') }
 </script>
 
 <style scoped>
+.status-failed { color: var(--error); font-size: 12px; white-space: nowrap; }
 .tool-wrap {
   width: 100%;
   min-width: 0;

@@ -236,7 +236,7 @@ func startCodexAppServerWithIdentity(ctx context.Context, binary string, generat
 		_ = stop()
 		return nil, errors.New("Codex app-server process changed before ready")
 	}
-	runtime := &codexAppServerRuntime{PID: cmd.Process.Pid, ProcessStartIdentity: processIdentity, ProcessExecutable: normalizeCwd(process.Executable), Endpoint: socketPath, RemoteURI: "unix://" + socketPath, Client: client}
+	runtime := &codexAppServerRuntime{launch: computerUseLaunchFromEnv(cmd.Env), PID: cmd.Process.Pid, ProcessStartIdentity: processIdentity, ProcessExecutable: normalizeCwd(process.Executable), Endpoint: socketPath, RemoteURI: "unix://" + socketPath, Client: client}
 	runtime.Stop = func() error {
 		_ = client.Close()
 		return stop()

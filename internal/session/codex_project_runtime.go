@@ -74,6 +74,10 @@ func (p *CodexRuntimeProvider) projectCoordinator(cwd string) (*codexCoordinator
 }
 
 func (p *CodexRuntimeProvider) projectCoordinatorForHome(cwd, homeID string) (*codexCoordinator, error) {
+	return p.projectForScope(cwd, homeID, false, false)
+}
+
+func (p *CodexRuntimeProvider) projectForScope(cwd, homeID string, recovery, exclusive bool) (*codexCoordinator, error) {
 	canonical, err := filepath.EvalSymlinks(cwd)
 	if err != nil {
 		return nil, err
@@ -87,9 +91,15 @@ func (p *CodexRuntimeProvider) projectCoordinatorForHome(cwd, homeID string) (*c
 		return nil, err
 	}
 	key := projectRuntimeKeyForHome(canonical, profile.ID, profile.Primary)
+	if recovery {
+		key += cuRecoverySuffix
+	}
 	p.projectsMu.Lock()
 	defer p.projectsMu.Unlock()
 	if c := p.projects[key]; c != nil {
+		if exclusive {
+			return nil, errCURecovery
+		}
 		return c, nil
 	}
 	if len(p.projects) >= 32 {
@@ -101,6 +111,7 @@ func (p *CodexRuntimeProvider) projectCoordinatorForHome(cwd, homeID string) (*c
 	c := p.coordinatorFactory(profile)
 	c.configureCodexHome(profile)
 	c.projectCwd = canonical
+	c.recoveryProject = recovery
 	c.scopedGeneration = true
 	c.generation = nextScopedCodexGeneration(0)
 	// Reserve this namespace for private, daemon-assigned Team workspaces, including after restart.
@@ -113,6 +124,11 @@ func (p *CodexRuntimeProvider) projectCoordinatorForHome(cwd, homeID string) (*c
 		c.teamProject = len(roots) > 0 && parent == filepath.Join(roots[0], ".pocketctl", "team")
 	}
 	c.statePath = filepath.Join(projectStateDir(), key+".state")
+	if exclusive {
+		if _, err := os.Lstat(c.statePath); c.teamProject || !os.IsNotExist(err) {
+			return nil, errCURecovery
+		}
+	}
 	p.projects[key] = c
 	return c, nil
 }
@@ -150,11 +166,13 @@ func (p *CodexRuntimeProvider) recoverProjects(ctx context.Context) error {
 			continue
 		}
 		profile, profileErr := p.profileForHomeID(state.CodexHomeID)
-		if profileErr != nil || state.Cwd == "" || filepath.Base(file) != projectRuntimeKeyForHome(state.Cwd, profile.ID, profile.Primary)+".state" {
+		key := projectRuntimeKeyForHome(state.Cwd, profile.ID, profile.Primary)
+		recovery := filepath.Base(file) == key+cuRecoverySuffix+".state"
+		if profileErr != nil || state.Cwd == "" || (!recovery && filepath.Base(file) != key+".state") {
 			recoveryErrors = append(recoveryErrors, errors.New("invalid Codex project runtime identity"))
 			continue
 		}
-		coord, err := p.projectCoordinatorForHome(state.Cwd, profile.ID)
+		coord, err := p.projectForScope(state.Cwd, profile.ID, recovery, false)
 		if err == nil {
 			_, err = coord.ensureStarted(ctx, binary, version, caps)
 		}

@@ -42,6 +42,8 @@ type codexPendingInteraction struct {
 	hasSecret         bool
 	elicitationMode   string
 	elicitationSchema json.RawMessage
+	allowSession      bool
+	computerUse       bool
 }
 
 type codexPendingQuestion struct {
@@ -77,6 +79,7 @@ type codexInteractions struct {
 	pendingByNative     map[string]*codexPendingInteraction
 	resolvedPublic      map[string]string
 	resolvedNative      map[string]struct{}
+	cuRecoveryBlocked   map[string]bool
 	interruptedTurns    map[string]string
 	deferredStatus      map[string]codexDeferredStatus
 	resolvingByThread   map[string]int
@@ -264,6 +267,7 @@ func (c *codexInteractions) handleMcpElicitation(message codexapp.Inbound) {
 		Message         string          `json:"message"`
 		ElicitationID   string          `json:"elicitationId"`
 		URL             string          `json:"url"`
+		Meta            json.RawMessage `json:"_meta"`
 		RequestedSchema json.RawMessage `json:"requestedSchema"`
 	}
 	if json.Unmarshal(message.Params, &params) != nil || params.ThreadID == "" || message.ID == nil {
@@ -276,19 +280,27 @@ func (c *codexInteractions) handleMcpElicitation(message codexapp.Inbound) {
 		c.rejectMcpElicitation(message, "unsupported_mode")
 		return
 	}
+	allowSession := false
 	if params.Mode == "form" {
-		if err := validateMcpFormSchema(params.RequestedSchema); err != nil {
+		schema, err := parseMcpFormSchema(params.RequestedSchema)
+		if err != nil {
 			c.rejectMcpElicitation(message, "unsupported_schema")
 			return
+		}
+		// Offer persistence only for the exact empty Computer Use confirmation.
+		// Unknown metadata, ordinary forms and URL challenges stay one-shot.
+		if params.ServerName == "cua_repl" && len(schema.Properties) == 0 {
+			var meta struct{ Persist []string }
+			allowSession = json.Unmarshal(params.Meta, &meta) == nil && containsString(meta.Persist, "session")
 		}
 	} else if err := validateMcpElicitationURL(params.URL); err != nil {
 		c.rejectMcpElicitation(message, "invalid_url")
 		return
 	}
 	pending := &codexPendingInteraction{
-		threadID: params.ThreadID, turnID: params.TurnID, kind: codexMcpElicitation,
+		threadID: params.ThreadID, turnID: params.TurnID, kind: codexMcpElicitation, computerUse: params.ServerName == "cua_repl",
 		method: message.Method, requestID: *message.ID, elicitationMode: params.Mode,
-		elicitationSchema: append(json.RawMessage(nil), params.RequestedSchema...),
+		elicitationSchema: append(json.RawMessage(nil), params.RequestedSchema...), allowSession: allowSession,
 	}
 	release, open := c.beginLifecycle(params.ThreadID)
 	if !open {
@@ -300,7 +312,7 @@ func (c *codexInteractions) handleMcpElicitation(message codexapp.Inbound) {
 	}
 	event := protocol.DaemonEvent{
 		Type: "mcp_elicitation_request", SessionID: params.ThreadID, RequestID: pending.publicID,
-		MCPServer: params.ServerName, ElicitationMode: params.Mode, ElicitationID: params.ElicitationID,
+		ElicitationSession: allowSession, MCPServer: params.ServerName, ElicitationMode: params.Mode, ElicitationID: params.ElicitationID,
 		Message: params.Message, URL: params.URL, ElicitationSchema: append(json.RawMessage(nil), params.RequestedSchema...),
 	}
 	c.publishPendingTransition(params.ThreadID, protocol.StatusWaitingQuestion, event)
@@ -532,6 +544,7 @@ func (c *codexInteractions) cancelPending(pending *codexPendingInteraction, publ
 		c.restoreAfterWriteFailure(pending)
 		return fmt.Errorf("cancel Codex interaction: %w", err)
 	}
+	c.blockComputerUseRecovery(pending)
 	if published {
 		c.publishEvent(event)
 		c.finishResolution(pending.threadID)
@@ -638,6 +651,10 @@ func (c *codexInteractions) KnowsMcpElicitation(threadID, publicID string) bool 
 }
 
 func (c *codexInteractions) ResolveMcpElicitation(ctx context.Context, threadID, publicID, action string, content json.RawMessage) error {
+	return c.resolveMcpElicitation(ctx, threadID, publicID, action, content, "")
+}
+
+func (c *codexInteractions) resolveMcpElicitation(ctx context.Context, threadID, publicID, action string, content json.RawMessage, attemptID string) error {
 	releaseDrive := func() {}
 	if c.sm != nil {
 		var err error
@@ -666,6 +683,10 @@ func (c *codexInteractions) ResolveMcpElicitation(ctx context.Context, threadID,
 		}
 		return fmt.Errorf("Codex MCP elicitation is not pending")
 	}
+	sessionGrant := action == "accept_session"
+	if sessionGrant && pending.allowSession {
+		action = "accept"
+	}
 	if action != "accept" && action != "decline" && action != "cancel" {
 		c.mu.Unlock()
 		return fmt.Errorf("invalid MCP elicitation action %q", action)
@@ -680,6 +701,9 @@ func (c *codexInteractions) ResolveMcpElicitation(ctx context.Context, threadID,
 		return fmt.Errorf("MCP elicitation content is only valid for accepted forms")
 	}
 	result := map[string]any{"action": action}
+	if sessionGrant {
+		result["_meta"] = map[string]string{"persist": "session"}
+	}
 	if action == "accept" && pending.elicitationMode == "form" {
 		result["content"] = json.RawMessage(content)
 	}
@@ -692,10 +716,14 @@ func (c *codexInteractions) ResolveMcpElicitation(ctx context.Context, threadID,
 	if c.closed.Load() {
 		return fmt.Errorf("Codex interaction broker is closed")
 	}
+	if action != "accept" {
+		c.blockComputerUseRecovery(pending)
+	}
 	// Form values may contain credentials or private data. Persist only the
 	// resolution action, never the submitted content.
 	c.publishEvent(protocol.DaemonEvent{
 		Type: "mcp_elicitation_resolved", SessionID: threadID, RequestID: publicID,
+		InteractionAttemptID: attemptID, ElicitationSession: sessionGrant,
 		Action: action, Redacted: action == "accept" && pending.elicitationMode == "form",
 	})
 	c.finishResolution(threadID)
@@ -875,6 +903,7 @@ func (c *codexInteractions) handleResolved(raw json.RawMessage) {
 	}
 	c.markResolvingLocked(pending)
 	c.mu.Unlock()
+	c.blockComputerUseRecovery(pending)
 	typeName := "approval_resolved"
 	if pending.kind == codexQuestion {
 		typeName = "question_resolved"
