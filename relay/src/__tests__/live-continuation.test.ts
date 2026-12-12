@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import type { InboxRow } from '../ingress/inbox-repository.js'
-import { followsLiveContinuation, isBatchableLiveText, isCanonicalLiveContinuation } from '../ingress/live-continuation.js'
+import { observedTool } from './fixtures/observed-tool.js'
+import { followsLiveBatchMember, isBatchableLiveEvent, followsLiveContinuation, isBatchableLiveText, isCanonicalLiveContinuation } from '../ingress/live-continuation.js'
 
 function chunk(seq: number): InboxRow {
   return {
@@ -64,5 +65,49 @@ describe('live continuation boundaries', () => {
     const next = chunk(2)
     Object.assign(next, patch)
     expect(followsLiveContinuation(chunk(1), next)).toBe(false)
+  })
+})
+
+describe('observed child tool batches', () => {
+  function tool(seq: number): InboxRow {
+    const payload = observedTool(seq, 's')
+    return { ...chunk(seq), eventType:payload.type, payload }
+  }
+  test('allows consecutive independent observations without making them text continuations', () => {
+    expect(isBatchableLiveEvent(tool(1))).toBe(true)
+    expect(followsLiveBatchMember(tool(1),tool(2))).toBe(true)
+    expect(followsLiveBatchMember(tool(2),tool(3))).toBe(true)
+    expect(isCanonicalLiveContinuation(tool(1))).toBe(false)
+    expect(followsLiveContinuation(tool(1),tool(2))).toBe(false)
+    expect(followsLiveBatchMember(tool(1),chunk(2))).toBe(false)
+    expect(followsLiveBatchMember(chunk(1),tool(2))).toBe(false)
+  })
+  test('rejects side effects, unrecognized fields, bad identities and oversized payloads', () => {
+    const row = tool(2)
+    for (const fields of [
+      {usage:{}}, {resync:true}, {request_id:'pending'}, {collaboration:{}}, {type:'agent_text'},
+      {actor_scope:'root'}, {flow_scope:'main'}, {agent_id:''}, {is_subagent:false},
+      {root_session_id:'other'}, {parent_session_id:'other'}, {session_id:'other'}, {seq:1},
+      {event_id:'other'}, {classifier_version:'v2'}, {turn_id:'unknown'}, {content_class:'interaction'},
+      {call_id:''}, {output:'x'.repeat(16384)}, {memory_source:null}, {future:true},
+    ]) expect(isBatchableLiveEvent({...row,payload:{...row.payload,...fields}})).toBe(false)
+    for (const change of [
+      {producer:'opencode'}, {source_role:'assistant'}, {source_path:'historical_resync'},
+      {source_gap_reason:'dispatch_mismatch'}, {session_id:'other'}, {event_id:'other'}, {turn_id:'other'},
+      {sequence:'2'}, {invocation_id:'other'}, {derived_from_event_ids:['x']}, {skill_state:'skill'},
+      {lineage_complete:true}, {extra:'untrusted'},
+    ]) {
+      const source = {...observedTool(2,'s').memory_source,...change}
+      expect(isBatchableLiveEvent({...row,payload:{...row.payload,memory_source:source}})).toBe(false)
+    }
+  })
+  test('never joins across a sequence, actor, context or owner boundary', () => {
+    const row = tool(2)
+    for (const next of [tool(3), {...row,daemonId:'other'}, {...row,daemonGeneration:2}, {...row,userId:55},
+      {...row,schemaVersion:2}, {...row,priorityClass:0}, {...row,materializationContext:{hostname:'other'}},
+      {...row,materializationContext:{reservationId:'held'}}, {...row,payload:{...row.payload,agent_id:'other'}},
+      {...row,payload:{...row.payload,source_turn_id:'other'}}]) {
+      expect(followsLiveBatchMember(tool(1),next)).toBe(false)
+    }
   })
 })

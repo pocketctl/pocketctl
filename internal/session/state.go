@@ -453,6 +453,7 @@ func (sm *SessionManager) remapSessionID(oldID, newID string) (cwd, agent string
 	ps.SessionID = newID
 	if ps.NativeTitle != nil {
 		ps.NativeTitle.SessionID = newID
+		ps.nativeTitleAttempt, ps.nativeTitleDenials = "", 0
 		ps.nativeTitleQueued = false
 		ps.nativeTitleNextAttempt, ps.nativeTitleBackoff = time.Time{}, 0
 	}

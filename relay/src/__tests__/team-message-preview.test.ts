@@ -18,3 +18,17 @@ describe('public Team message previews', () => {
   expect(teamMessagePreview(null,null)).toBeNull()
  })
 })
+
+test('Markdown tool input and output stay out of agent previews even before truncation',()=>{
+ const tool='**🛠 A.BC Built-in Tool: webReader**\n\n**Input:**\n```json\n{"url":"PRIVATE"}\n```\n*waiting*\n**Output:**\n**webReader:** [{"result":"SECRET"}]\n'
+ expect(teamMessagePreview(('intro'+tool).repeat(46)+'**总结**\n保留结论','agent_message')).toBe('**总结** 保留结论')
+ const quoted=tool.replace('SECRET','**结论** SECRET')
+ const fenced=tool+'```markdown\n**总结** SECRET\n```\n'
+ for (const output of [quoted, fenced]) {
+  expect(teamMessagePreview(output,'agent_message')).toBeNull()
+  expect(teamMessagePreview(output+'**总结**\n正常答复','agent_message')).toBe('**总结** 正常答复')
+ }
+ expect(teamMessagePreview(tool,'agent_message')).toBeNull()
+ expect(teamMessagePreview(tool,'member_message')).toContain('Built-in Tool:')
+ expect(teamMessagePreview('Discuss Built-in Tool: in the answer','agent_message')).toBe('Discuss Built-in Tool: in the answer')
+})

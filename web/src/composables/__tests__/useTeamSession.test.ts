@@ -418,6 +418,35 @@ describe('useTeamSession run recovery', () => {
     vi.clearAllMocks()
   })
 
+  test('backs off stable subscribed snapshots and wakes on an event or a lost subscription', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({setup(){state=useTeamSession(ref('ctm_1'),ref('css_1')); return () => h('div')}}))
+    try {
+      await flushPromises()
+      const subscription = ws.handlers.get('team_collaboration_subscription')!
+      subscription({team_session_id:'css_1',subscribed:true})
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(state.idlePolling.value).toBe(true)
+      api.getTeamSession.mockClear()
+      api.listTeamCalls.mockClear()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(api.getTeamSession.mock.calls.length).toBe(4)
+      expect(api.listTeamCalls.mock.calls.length).toBeLessThanOrEqual(4)
+      ws.handlers.get('team_collaboration_event')!({team_session_id:'css_1',event:{
+        id:'live',team_session_id:'css_1',event_seq:1,kind:'status',content:'waiting_owner',call_id:'call-1',
+      }})
+      await vi.advanceTimersByTimeAsync(1_500)
+      expect(state.idlePolling.value).toBe(false)
+      expect(api.listTeamCalls.mock.calls.length).toBeGreaterThanOrEqual(4)
+      subscription({team_session_id:'css_1',subscribed:false})
+      api.getTeamSession.mockClear()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(api.getTeamSession.mock.calls.length).toBeGreaterThanOrEqual(2)
+      expect(state.idlePolling.value).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   test('refreshes remote session state and Context without a discussion event', async () => {
     api.listTeamRuns.mockResolvedValue([])
     let state!: ReturnType<typeof useTeamSession>

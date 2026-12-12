@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"log/slog"
 	"math/rand/v2"
 	"sort"
@@ -47,6 +48,7 @@ func (ps *ProcessState) observeNativeTitle(event *protocol.DaemonEvent) bool {
 	ps.NativeTitle = &protocol.DaemonEvent{Type: event.Type, SessionID: event.SessionID,
 		Title: event.Title, TitleSource: event.TitleSource, TitleUpdatedAt: event.TitleUpdatedAt}
 	ps.TitleUser, ps.TitleAssistant = "", ""
+	ps.nativeTitleAttempt, ps.nativeTitleDenials = "", 0
 	ps.nativeTitleNextAttempt, ps.nativeTitleBackoff = time.Time{}, 0
 	return true
 }
@@ -88,6 +90,10 @@ func (sm *SessionManager) PrepareNativeTitle(event *protocol.DaemonEvent, now ti
 	} else if !ps.observeNativeTitle(event) || !ps.nativeTitleNextAttempt.IsZero() {
 		return false
 	}
+	// Transport persistence and application-level acceptance are independent.
+	// Correlate only a denial of this precise attempt on this session.
+	ps.nativeTitleAttempt = cryptorand.Text()
+	event.NativeTitleAttempt = ps.nativeTitleAttempt
 	if ps.nativeTitleBackoff == 0 {
 		ps.nativeTitleBackoff = nativeTitleInitialBackoff
 	} else {
@@ -97,6 +103,27 @@ func (sm *SessionManager) PrepareNativeTitle(event *protocol.DaemonEvent, now ti
 	half := ps.nativeTitleBackoff / 2
 	ps.nativeTitleNextAttempt = now.Add(half + rand.N(half))
 	return true
+}
+
+// DeferNativeTitle is an opaque negative acknowledgement. Old Relays send
+// none and keep the usual reconciliation schedule. Allow two early retries
+// for an announcement still in flight. After repeated denials, wait for a
+// revision or announcement, with one bounded fallback if it was missed.
+func (sm *SessionManager) DeferNativeTitle(id, attempt string, now time.Time) {
+	if attempt == "" {
+		return
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	ps := sm.sessions[id]
+	if ps == nil || ps.NativeTitle == nil || ps.nativeTitleAttempt != attempt {
+		return
+	}
+	ps.nativeTitleAttempt = ""
+	ps.nativeTitleDenials = min(3, ps.nativeTitleDenials+1)
+	if ps.nativeTitleDenials == 3 {
+		ps.nativeTitleNextAttempt = now.Add(12*time.Hour + rand.N(12*time.Hour))
+	}
 }
 
 // A discovery/create can establish the Relay row after the first title was
@@ -111,6 +138,7 @@ func (sm *SessionManager) RecheckNativeTitleAfterAnnouncement(event *protocol.Da
 	if ps == nil || ps.NativeTitle == nil || ps.nativeTitleNextAttempt.IsZero() {
 		return
 	}
+	ps.nativeTitleAttempt, ps.nativeTitleDenials = "", 0
 	if event.Resync {
 		now = now.Add(rand.N(3 * titleMaintenanceInterval))
 	}

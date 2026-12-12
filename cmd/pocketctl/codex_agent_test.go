@@ -94,3 +94,15 @@ func (f *fakeCodexAgentManager) StatusAgent(_ context.Context, agent string) age
 	f.statusAgent = agent
 	return f.status
 }
+
+func TestAgentCodexHelpListsComputerUse(t *testing.T) {
+	for _, args := range [][]string{{"codex"}, {"codex", "help"}, {"codex", "--help"}} {
+		var stdout, stderr bytes.Buffer
+		if err := runAgentCommand(args, &stdout, &stderr, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stdout.String(), "pocketctl agent codex computer-use <session-id> [--new-runtime]") {
+			t.Fatalf("missing computer-use syntax in %v", args)
+		}
+	}
+}

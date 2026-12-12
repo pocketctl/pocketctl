@@ -1,11 +1,17 @@
 <template>
   <div class="team-session-layout session-reading-layout" :class="{ 'session-fullscreen': sessionFullscreen }" data-testid="team-session-detail">
     <aside class="session-panel">
-      <TeamSessionBrowser v-if="browseScope.type === 'team'" ref="teamBrowser" :key="browseScope.teamId" :team-id="browseScope.teamId" :current-session-id="sessionID" :current-team-id="teamID" @update:scope="changeScope" @filtered="outsideBrowse = $event" @updated="applyBrowserUpdate" />
+      <TeamSessionBrowser v-if="browseScope.type === 'team'" ref="teamBrowser" :key="browseScope.teamId" :team-id="browseScope.teamId" :idle-polling="idlePolling" :current-session-id="sessionID" :current-team-id="teamID" @update:scope="changeScope" @filtered="outsideBrowse = $event" @updated="applyBrowserUpdate" />
       <PersonalSessionBrowser v-else @update:scope="changeScope" />
     </aside>
 
-    <main class="conversation session-reading-pane" :style="{'--composer-reserve': composerHeight + 'px'}">
+    <main v-if="accessRevoked" class="conversation session-reading-pane" data-testid="team-access-lost">
+      <div class="access-lost" role="status">
+        <span>{{ t('workspace.room_access_lost') }}</span>
+        <RouterLink :to="listLink">{{ t('workspace.return_session_list') }}</RouterLink>
+      </div>
+    </main>
+    <main v-else class="conversation session-reading-pane" :style="{'--composer-reserve': composerHeight + 'px'}">
       <div v-if="browseScope.type === 'personal' || outsideBrowse" class="session-filter-notice" role="status"><span> {{ t('workspace.outside_filter_hint') }} </span><button @click="revealCurrent"> {{ t('workspace.reveal_in_list') }} </button></div>
       <header class="conversation-header">
         <RouterLink class="mobile-back" :aria-label="t('workspace.return_session_list')" :to="listLink">‹</RouterLink>
@@ -57,7 +63,7 @@
           <button v-if="event.reference" type="button" class="reference" @click="scrollToEvent(event.reference.event_id)">{{ referenceLabel(event.reference.event_id) }}</button>
           <MessageUser v-if="event.kind === 'member_message'" :content="event.content" />
           <MessageAgent v-else-if="event.kind === 'agent_message'" :content="event.content" :agent-type="agentProvider(event.author_offer_id)" />
-          <div v-else-if="event.content !== 'waiting_owner' || (!placement.byAnchor.has(event.id) && !approvalsByEvent.get(event.id)?.every(settled))" class="system-event" :class="{'active-activity':event.active}"><strong>{{ kindLabel(event.kind) }}</strong><span><template v-if="event.kind === 'status' && event.author_offer_id">{{ authorLabel(event) }} · </template>{{ event.kind === 'status' ? (event.active === false ? t('workspace.activity_' + event.content) : statusLabel(event.content)) : teamSystemEventText(event) }}<template v-if="event.activityOutcome"> · {{ statusLabel(event.activityOutcome) }}</template></span><template v-if="event.kind === 'status'"><span v-if="event.occurrences > 1" class="status-count"> ×{{ event.occurrences }}</span> <time :datetime="event.shownAt">{{ formatTime(event.shownAt) }}</time></template></div>
+          <div v-else-if="event.content !== 'waiting_owner' || (!placement.byAnchor.has(event.id) && !approvalsByEvent.get(event.id)?.every(settled))" class="system-event" :class="{'active-activity':event.active}"><strong>{{ kindLabel(event.kind) }}</strong><span><template v-if="event.kind === 'status' && event.author_offer_id">{{ authorLabel(event) }} · </template>{{ event.noFinalText ? t('workspace.no_final_text') : event.kind === 'status' ? (event.active === false ? t('workspace.activity_' + event.content) : statusLabel(event.content)) : teamSystemEventText(event) }}<template v-if="event.activityOutcome"> · {{ statusLabel(event.activityOutcome) }}</template></span><template v-if="event.kind === 'status'"><span v-if="event.occurrences > 1" class="status-count"> ×{{ event.occurrences }}</span> <time :datetime="event.shownAt">{{ formatTime(event.shownAt) }}</time></template></div>
           <div v-for="call in callsByEvent.get(event.id) ?? []" :key="call.id" :class="['call-status', call.state]" role="status">
             <span>{{ agentProvider(call.offer_id) }} · {{ callLabel(call) }}</span>
             <small v-if="call.state === 'uncertain'"> {{ t('workspace.call_result_unknown') }} </small>
@@ -168,7 +174,7 @@ import TeamTaskAssignPanel from '../components/team/TeamTaskAssignPanel.vue'
 import TeamRunningAgents from '../components/team/TeamRunningAgents.vue'
 import TeamCallApprovalCard from '../components/team/TeamCallApprovalCard.vue'
 import TeamApprovalList from '../components/team/TeamApprovalList.vue'
-import { settled, type ApprovalCard } from '../utils/teamApprovalGroups'
+import { ownerWaitSettled, settled, type ApprovalCard } from '../utils/teamApprovalGroups'
 import {useTeamInteractions} from '../composables/useTeamInteractions'
 
 import { teamProviderLabel } from '../utils/teamProvider'
@@ -229,16 +235,16 @@ const copyLabel = computed(() => t(copied.value ? 'common.copied' : 'session.act
 function copySessionID() { return copyId(sessionID.value) }
 const {
   pendingMessages,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
-  session, events, calls, context, runContext, latestRun, task, draft, loading, sending, runBusy, error, runError,
+  session, events, calls, context, runContext, latestRun, task, draft, loading, sending, idlePolling, accessRevoked, runBusy, error, runError,
   autorunEnabled, readOnlyReason, canSend, sendMessage, createRun, controlRun, supplementRunInput,
   suggestRunPause, withdrawAgent,
 } = useTeamSession(teamID, sessionID)
 const interactions = useTeamInteractions(sessionID, computed(() =>
   teamAccess.capabilities.value?.private_interactions_v2 === true &&
   session.value?.id === sessionID.value && session.value.team_id === teamID.value &&
-  session.value.participants.some(participant => participant.user_id === user.value?.id && participant.state === 'active')))
+  session.value.participants.some(participant => participant.user_id === user.value?.id && participant.state === 'active')), idlePolling)
 const deliveryTaskID=ref('')
-const deliveryCards=useSessionDeliveries(sessionID,teamID)
+const deliveryCards=useSessionDeliveries(sessionID,teamID,idlePolling)
 function assignedDelivery(id:string){deliveryTaskID.value=id;void deliveryCards.refresh()}
 watch(sessionID,()=>{deliveryTaskID.value=''; moreOpen.value=false})
 watch(()=>deliveryCards.available.value,available=>{if(!available&&!deliveryCards.loading.value)deliveryTaskID.value=''})
@@ -334,8 +340,10 @@ const runningAgents = computed(() => (session.value?.agent_bindings ?? []).flatM
   const event = timeline.value.latest.get(call.id)
   const activity = event?.kind === 'status' && teamActivityLabels.get(event.content)
   const waiting = event?.kind === 'status' && event.content === 'waiting_owner'
+    ? !ownerWaitSettled(approvalCards.value, call.id, event.id)
+    : call.waiting_owner
   const label = activity || (event?.kind === 'agent_message' ? 'session.reply_streaming'
-    : waiting || call.waiting_owner ? 'workspace.waiting_agent_owner' : 'session.tool_group_running')
+    : waiting ? 'workspace.waiting_agent_owner' : 'session.tool_group_running')
   return [{ id: call.id, name: agentLabel(binding.offer_id), status: t(label), start: Date.parse(call.accepted_at ?? '') }]
 }))
 const displayEvents = computed(() => timeline.value.rows)
@@ -423,7 +431,8 @@ function authorLabel(event: TeamEvent): string {
 }
 function referenceLabel(id: string): string {
   const anchor = timeline.value.anchorById.get(id)
-  const original = anchor && visibleById.value.get(anchor)
+  const original = anchor ? visibleById.value.get(anchor) : undefined
+  if (original?.noFinalText) return t('workspace.no_final_text')
   return original ? `${authorLabel(original)} · ${original.content.slice(0,160)}` : t('workspace.reference_unavailable')
 }
 function agentLabel(offerID: string): string {
@@ -444,6 +453,7 @@ function targetLabel(event: TeamEvent): string {
 function changeScope(next: SessionScope): void { browseScope.value=next }
 
 async function loadList(): Promise<void> {
+  if (accessRevoked.value) return
   const current = ++listGeneration
   try {
     const [nextTeams, nextMembers, nextOffers] = await Promise.all([
@@ -451,7 +461,7 @@ async function loadList(): Promise<void> {
     ])
     if (current !== listGeneration) return
     teams.value = nextTeams; members.value = nextMembers; offers.value = nextOffers
-  } catch (failure) { if (!error.value) error.value = failure instanceof Error ? failure.message : t('workspace.session_list_load_failed') }
+  } catch (failure) { if (current === listGeneration && !error.value) error.value = failure instanceof Error ? failure.message : t('workspace.session_list_load_failed') }
 }
 async function togglePaused(): Promise<void> {
   if (!session.value || !isCreator.value || !['active', 'paused'].includes(session.value.state)) return
@@ -582,7 +592,20 @@ function restoreReadingPosition(): void {
   const position = returnNotice.value || route.meta?.fromPersonalSession ? null : getScopedReadingPosition(scope.value, sessionID.value)
   nextTick(() => { if (messagesElement.value) messagesElement.value.scrollTop = position ?? messagesElement.value.scrollHeight })
 }
-watch([teamID, daemonID, provider], () => { void loadList() })
+watch([teamID, daemonID, provider, accessRevoked], () => { void loadList() })
+watch(accessRevoked, revoked => {
+  if (!revoked) return
+  listGeneration++
+  historyGeneration++
+  teams.value = []
+  members.value = []
+  offers.value = []
+  deliveryTaskID.value = ''
+  messageActions.value = groupSource.value = taskSource.value = referenceEvent.value = null
+  historyContext.value = null
+  moreOpen.value = showTask.value = showParticipants.value = showRun.value = false
+  assignTaskOpen.value = showContext.value = sessionFullscreen.value = false
+}, { flush: 'sync' })
 watch([teamID, sessionID], () => { sessionFullscreen.value=false; readingAnchor=undefined;readingDuringBackfill=false; groupSource.value=null;messageActions.value=null;historyGeneration++;newMessageCount.value=0;atBottom.value=true;assignTaskOpen.value=false; taskSource.value=null; historyContext.value=null; restoredSessionID = ''; referenceEvent.value = null; browseScope.value={type:'team',teamId:teamID.value} })
 watch([loading, () => events.value.length], restoreReadingPosition)
 onMounted(() => {
@@ -631,6 +654,8 @@ onBeforeUnmount(()=>{historyGeneration++;saveReadingPosition()})
 .call-status.failed { color: var(--error); }
 .call-status a { color: var(--accent); }
 
+.access-lost { margin: auto; padding: 24px; text-align: center; color: var(--fg-secondary); }
+.access-lost a { display: block; margin-top: 12px; color: var(--accent); }
 .team-session-layout { height: 100dvh; min-height: 0; display: flex; position: relative; color: var(--fg); background: var(--bg); overflow: hidden; }.session-panel { width: var(--session-list-width); flex: 0 0 var(--session-list-width); display: flex; flex-direction: column; border-right: 1px solid var(--sidebar-border, var(--border)); background: var(--surface); }.session-panel-header { min-height: 66px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px 10px 16px; border-bottom: 1px solid var(--border); box-sizing: border-box; }.session-panel-header > div { min-width: 0; display: grid; gap: 4px; }.session-panel-header strong { overflow: hidden; font-size: 13px; text-overflow: ellipsis; }.session-panel-header small { color: var(--fg-tertiary); font-size: 9px; }.session-panel-header a { color: var(--accent); font-size: 20px; text-decoration: none; }.filters { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 5px 9px 8px; }.filters select { min-width: 0; padding: 7px; border: 1px solid var(--border); border-radius: 7px; color: var(--fg-secondary); background: var(--bg); font-size: 9px; }.session-list { min-height: 0; flex: 1; overflow-y: auto; padding: 4px 8px 14px; }.session-list a { min-height: 54px; display: flex; align-items: center; gap: 9px; padding: 0 9px; border-radius: 8px; color: inherit; text-decoration: none; }.session-list a:hover,.session-list a.active { background: var(--surface-hover); }.session-list a.active { box-shadow: inset 2px 0 var(--accent); }.session-list a > div { min-width: 0; display: grid; gap: 4px; }.session-list strong { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }.session-list small { color: var(--fg-tertiary); font-size: 9px; }.state-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--fg-tertiary); }.state-dot.active { background: var(--success); }.state-dot.paused { background: var(--warning); }.conversation { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; position: relative; }.conversation-header { min-height: 62px; display: flex; align-items: center; gap: 12px; padding: 0 18px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--bg) 92%, transparent); box-sizing: border-box; }.title-copy { min-width: 0; display: grid; gap: 2px; flex: 1; }.title-copy span { color: var(--fg-tertiary); font-size: 9px; }.title-copy strong { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }.header-actions { display: flex; align-items: center; gap: 6px; }.header-actions button,.session-state { padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; color: var(--fg-secondary); background: transparent; font-size: 9px; }.header-actions button { cursor: pointer; }.header-actions button.active { color: var(--accent); background: var(--accent-muted); }.session-state.active { color: var(--success); }.session-state.paused { color: var(--warning); }.mobile-back { display: none; color: var(--fg); font-size: 25px; text-decoration: none; }.return-notice,.error-banner { padding: 7px 16px; border-bottom: 1px solid var(--border); color: var(--fg-secondary); background: var(--surface); font-size: 10px; }.error-banner { color: var(--error); }.messages { min-height: 0; flex: 1; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; overflow-x: hidden; padding: 24px var(--session-content-gutter) 190px; scrollbar-gutter: stable; }.event { display: flex; flex-direction: column; gap: 6px; }.event-meta { display: flex; justify-content: space-between; color: var(--fg-tertiary); font: 9px var(--font-mono); }.reference { text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; align-self: flex-start; padding: 3px 7px; border: 0; border-radius: 6px; color: var(--accent); background: var(--accent-muted); font-size: 9px; cursor: pointer; }.event-actions { min-height: 18px; display: flex; justify-content: flex-end; gap: 9px; color: var(--fg-tertiary); font-size: 9px; opacity: .72; }.event-actions button { border: 0; color: var(--fg-tertiary); background: none; font-size: 9px; cursor: pointer; }.event-actions button:hover { color: var(--accent); }.system-event { display: grid; gap: 5px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); }.system-event strong { color: var(--fg-secondary); font-size: 10px; }.system-event span { white-space: pre-wrap; color: var(--fg-tertiary); font-size: 10px; line-height: 1.6; }.empty { min-height: 260px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--fg-tertiary); font-size: 11px; text-align: center; }.empty strong { color: var(--fg-secondary); font-size: 14px; }.composer-shell { position: absolute; right: var(--session-content-gutter); bottom: 20px; left: var(--session-content-gutter); z-index: 30; padding: 10px; border: 1px solid var(--border); border-radius: 14px; background: color-mix(in srgb, var(--surface) 94%, transparent); box-shadow: 0 10px 32px rgba(0,0,0,.16); backdrop-filter: blur(16px); }.reply-preview { display: flex; justify-content: space-between; gap: 10px; margin: -2px 0 8px; padding: 6px 8px; border-radius: 7px; color: var(--fg-secondary); background: var(--accent-muted); font-size: 9px; }.reply-preview span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.reply-preview button { border: 0; color: var(--fg-secondary); background: none; cursor: pointer; }.composer-row { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }.composer-row textarea { min-height: 38px; max-height: 150px; flex: 1; resize: vertical; padding: 9px 10px; border: 0; outline: 0; color: var(--fg); background: transparent; font: 13px/1.5 var(--font-body); }.send-button { width: 34px; height: 34px; border: 0; border-radius: 9px; color: #fff; background: var(--accent); font-size: 17px; cursor: pointer; }.send-button:disabled { opacity: .4; cursor: not-allowed; }.composer-status { margin: 5px 3px 0; color: var(--fg-tertiary); font-size: 9px; }
 @media(max-width:768px){.session-panel{display:none}.mobile-back{display:block}.conversation-header{padding:0 12px}.header-actions .session-state{display:none}.header-actions button{padding:6px}.messages{padding-block:18px 180px}.composer-shell{right:10px;bottom:10px;left:10px}}
 

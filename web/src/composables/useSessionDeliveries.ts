@@ -7,11 +7,14 @@ import { getSessionDeliveryCards } from '../services/teamDeliveryClient'
 import { deliveryCacheScope, teamDeliveryCache } from '../services/teamDeliveryCache'
 import type { SessionDeliveryCards, SessionDeliveryCard } from '../types/teamDelivery'
 
-export function useSessionDeliveries(sessionID:Readonly<Ref<string>>,teamID:Readonly<Ref<string>>){
+export function useSessionDeliveries(sessionID:Readonly<Ref<string>>,teamID:Readonly<Ref<string>>,idlePolling?:Readonly<Ref<boolean>>){
  const {user}=useAuth(),items=ref<SessionDeliveryCard[]>([]),cached=ref(false),error=ref(''),loading=ref(false),more=ref(false),available=ref(false)
  let epoch=0,pages=1,timer:ReturnType<typeof setTimeout>|undefined,disposed=false,inFlight=false
  let saved: { ticket: number; cursor: SessionDeliveryCards['next_cursor']; at: number } | undefined
  const scope=()=>deliveryCacheScope(user.value?.id||0,getRelayOrigin())
+ // A revocation clears availability and cancels the timer. Only wake a
+ // healthy empty list that was actually eligible for the longer interval.
+ const emptySnapshot = () => available.value && !error.value && !items.value.length
  async function refresh(expand=false){
   if(inFlight||disposed||!sessionID.value||!user.value?.id)return
   const e=epoch,s=sessionID.value,owner=scope(),team=teamID.value,ticket=teamDeliveryCache.ticket();inFlight=true;loading.value=true
@@ -47,7 +50,7 @@ export function useSessionDeliveries(sessionID:Readonly<Ref<string>>,teamID:Read
     if(err.status!==404||err.code==='team_not_found')void teamDeliveryCache.purge(owner,{session:s}).catch(()=>{})
     error.value=err.status===404&&err.code!=='team_not_found'?'':'无法读取此会话的交付记录'
    }else {cached.value=items.value.length>0;error.value='交付记录暂未刷新，显示上次同步内容';more.value=false}
-  }finally{if(e===epoch){inFlight=false;loading.value=false;if(!disposed){clearTimeout(timer);timer=setTimeout(()=>void refresh(),5000)}}}
+  }finally{if(e===epoch){inFlight=false;loading.value=false;if(!disposed){clearTimeout(timer);timer=setTimeout(()=>void refresh(),idlePolling?.value && emptySnapshot() ? 15_000 : 5_000)}}}
  }
  async function reset(){const e=++epoch;saved=undefined;clearTimeout(timer);inFlight=false;pages=1;items.value=[];cached.value=false;available.value=false;more.value=false;error.value='';const owner=scope(),s=sessionID.value
   try{const saved=await teamDeliveryCache.read<SessionDeliveryCards>(owner,'cards',s);if(e!==epoch||disposed)return;if(saved&&saved.data.team_id===teamID.value){items.value=saved.data.items;cached.value=true;available.value=true}}catch{}
@@ -59,6 +62,7 @@ export function useSessionDeliveries(sessionID:Readonly<Ref<string>>,teamID:Read
   cached.value=false;more.value=false;available.value=false
  }
  const changed=()=>void refresh(),offline=()=>{cached.value=items.value.length>0}
+ if(idlePolling)watch(idlePolling,idle=>{if(!idle && emptySnapshot())void refresh()})
  watch(()=>[sessionID.value,teamID.value,user.value?.id,getRelayOrigin()],()=>void reset())
  onMounted(()=>{void reset();window.addEventListener('team-delivery-changed',changed);window.addEventListener('online',changed);window.addEventListener('offline',offline);window.addEventListener('focus',changed);window.addEventListener('team-delivery-cache-revoked',revoked)})
  onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer);window.removeEventListener('team-delivery-changed',changed);window.removeEventListener('online',changed);window.removeEventListener('offline',offline);window.removeEventListener('focus',changed);window.removeEventListener('team-delivery-cache-revoked',revoked)})

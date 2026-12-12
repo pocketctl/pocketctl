@@ -7,7 +7,8 @@
     <header>
       <div>
         <h3> {{ t('nav.sessions') }} </h3>
-        <small>{{ t('session.count_summary', {total:scopedSessions.length, running:scopedSessions.filter(item => ['running','busy','retry'].includes(item.status)).length}) }}</small>
+        <small v-if="pendingSummary" role="status">{{ t(error ? 'workspace.session_list_load_failed' : 'session.loading_list') }}</small>
+        <small v-else>{{ t('session.count_summary', {total:scopedSessions.length, running:scopedSessions.filter(item => ['running','busy','retry'].includes(item.status)).length}) }}</small>
       </div>
       <button
         :aria-label="t('session.new_session')"
@@ -64,7 +65,7 @@
             <span class="host-filter-copy"><span>{{ hostName(item.daemon_id) }}</span>
               <small>{{ item.daemon_id ? `${item.status === 'online' ? t('dashboard.online') : t('dashboard.offline')} · ${item.daemon_id}` : t('session.host_filter_all_hint') }}</small>
             </span>
-            <span class="filter-count">{{ item.count }}</span>
+            <span v-if="!pendingSummary" class="filter-count">{{ item.count }}</span>
             <span class="host-filter-check" aria-hidden="true">{{ host === item.daemon_id ? '✓' : '' }}</span>
           </button>
           <p v-if="!hostOptions.length" class="host-filter-empty">{{ t('session.host_filter_no_match') }}</p>
@@ -155,7 +156,7 @@
               <path
                 :d="collapsed[item.id] ? 'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z' : 'M3 10V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2M4 10h17l-3 10H2z'"
               /></svg
-            >{{ item.name }} <small>{{ item.count }}</small></button
+            >{{ item.name }} <small v-if="!pendingSummary">{{ item.count }}</small></button
           ><button
             v-if="item.id !== 'ungrouped'"
             :aria-label="t('workspace.project_actions')"
@@ -258,7 +259,7 @@
         v-if="!archived"
         class="archive"
         @click="archived = true"
-      > {{ t('team.task_filter.archived') }} <span>{{ archivedCount }}</span>
+      > {{ t('team.task_filter.archived') }} <span v-if="!pendingSummary">{{ archivedCount }}</span>
       </button>
     </nav>
     <DeleteProjectAction v-if="deletingProject" :project="deletingProject" @close="deletingProject = null" @refresh="load" />
@@ -407,6 +408,9 @@ function sessionAgent(item: any): string {
 function agentCount(value: string) {
   return scopedSessions.value.filter(item => !value || sessionAgent(item) === value).length;
 }
+const pendingSummary = computed(() =>
+  !sessionSnapshot.value && !scopedSessions.value.length && (loading.value || !!error.value)
+);
 const agentOptions = computed(
   () =>
     [

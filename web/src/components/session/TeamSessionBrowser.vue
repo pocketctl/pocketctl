@@ -16,7 +16,7 @@
         class="new-button"
         :aria-label="t('workspace.new_shared_session')"
         :disabled="
-          !teamId || teamAccess.capabilities.value?.writes_enabled !== true
+          !selectedTeam || loading || teamAccess.capabilities.value?.writes_enabled !== true
         "
         @click="createOpen = true"
       >
@@ -269,6 +269,7 @@ import { useTeamAccess } from "../../composables/useTeamAccess";
 import SessionScopeSwitcher from "./SessionScopeSwitcher.vue";
 import TeamSessionCreateDialog from "../team/TeamSessionCreateDialog.vue";
 import {
+  TeamApiError,
   updateTeamSession,
   getTeamSession,
   listTeams,
@@ -286,6 +287,7 @@ import type {
 import type { SessionScope } from "../../composables/useScopedSessionState";
 const props = defineProps<{
   teamId: string;
+  idlePolling?: boolean;
   currentSessionId?: string;
   currentTeamId?: string;
 }>();
@@ -321,11 +323,14 @@ async function mutate(
   item: TeamSessionSummary,
   input: { title?: string; state?: "archived" },
 ) {
+  const currentGeneration = generation;
   mutationBusy.value = true;
   error.value = "";
   try {
     const current = await getTeamSession(item.id);
+    if (currentGeneration !== generation) return;
     const updated = await updateTeamSession(current, input);
+    if (currentGeneration !== generation) return;
     sessions.value = sessions.value.map((row) =>
       row.id === updated.id ? updated : row,
     );
@@ -334,6 +339,7 @@ async function mutate(
     archiveTarget.value = null;
     rowMenu.value = "";
   } catch (failure) {
+    if (currentGeneration !== generation) return;
     error.value =
       failure instanceof Error ? failure.message : "Operation failed";
   } finally {
@@ -350,6 +356,7 @@ let generation = 0;
 const { onEvent: watchTeamEvent } = useWebSocket()
 const listedIds = computed(() => new Set(sessions.value.map(item => item.id)))
 let listDetach: (() => void) | undefined
+let revokeDetach: (() => void) | undefined
 let listTimer: ReturnType<typeof setTimeout> | undefined
 let listPending = false
 let listInFlight = false
@@ -361,6 +368,31 @@ function resetListRefresh() {
   listPending = false
   listInFlight = false
   nextListRefresh = 0
+}
+
+function clearTeamSelection() {
+  teams.value = teams.value.filter(team => team.id !== props.teamId)
+  sessions.value = []
+  offers.value = []
+  candidates.value = []
+  createOpen.value = false
+  editing.value = archiveTarget.value = null
+  menu.value = rowMenu.value = renameTitle.value = hostQuery.value = ''
+}
+
+// A missing subscription can also surface first as a denied HTTP read.
+// Invalidate both timers and their in-flight responses until a fresh load.
+function stopTeamPolling() {
+  generation++
+  clearPresencePoll()
+  resetListRefresh()
+  clearTeamSelection()
+  loading.value = false
+  error.value = t('workspace.team_access_lost')
+}
+
+function accessDenied(failure: unknown) {
+  return failure instanceof TeamApiError && [401, 403, 404].includes(failure.status)
 }
 
 // One leading refresh per burst, then at most one snapshot every two seconds.
@@ -378,8 +410,9 @@ function requestListRefresh(delay = 80) {
     try {
       const next = await listTeamSessions(props.teamId)
       if (current === generation) sessions.value = next
-    } catch {
+    } catch (failure) {
       // Retain the last authorized snapshot on a transient failure.
+      if (current === generation && accessDenied(failure)) stopTeamPolling()
     } finally {
       if (current === generation) {
         listInFlight = false
@@ -395,7 +428,7 @@ function clearPresencePoll() {
 }
 // Shared hosts can belong to another member, so personal daemon events are
 // insufficient. Refresh the authorized Team snapshot like the session composer.
-function schedulePresencePoll(current: number) {
+function schedulePresencePoll(current: number, delay = props.idlePolling ? 15_000 : 5_000) {
   clearPresencePoll();
   if (current !== generation || !props.teamId) return;
   const requestedTeam = props.teamId;
@@ -406,14 +439,16 @@ function schedulePresencePoll(current: number) {
       const nextOffers = await listTeamAgentOffers(requestedTeam);
       if (current !== generation) return;
       offers.value = nextOffers.filter((offer) => offer.state === "active");
-    } catch {
-      // A transport failure is not evidence that a host went offline.
-      // Keep the last snapshot and retry; the request never overlaps itself.
+    } catch (failure) {
+      if (current === generation && accessDenied(failure)) stopTeamPolling()
     } finally {
       if (current === generation) schedulePresencePoll(current);
     }
-  }, 5_000);
+  }, delay);
 }
+watch(() => props.idlePolling, idle => {
+  if (!idle && presenceTimer && !loading.value) schedulePresencePoll(generation, 0)
+})
 const selectedTeam = computed(() =>
   teams.value.find((team) => team.id === props.teamId),
 );
@@ -507,6 +542,7 @@ async function load() {
     if (current !== generation) return;
     teams.value = nextTeams;
     if (!props.teamId) return;
+    if (!selectedTeam.value) return stopTeamPolling();
     const [nextSessions, nextOffers, nextCandidates] = await Promise.all([
       listTeamSessions(props.teamId),
       listTeamAgentOffers(props.teamId),
@@ -517,8 +553,9 @@ async function load() {
     offers.value = nextOffers.filter((offer) => offer.state === "active");
     candidates.value = nextCandidates;
   } catch (failure) {
-    if (current === generation)
-      error.value = failure instanceof Error ? failure.message : t('workspace.load_failed');
+    if (current !== generation) return;
+    if (accessDenied(failure)) return stopTeamPolling();
+    error.value = failure instanceof Error ? failure.message : t('workspace.load_failed');
   } finally {
     if (current === generation) {
       loading.value = false;
@@ -550,6 +587,15 @@ watch([filtered, loading], () => {
 });
 onMounted(() => {
   document.addEventListener("click", outsideClick)
+  revokeDetach = watchTeamEvent('team_collaboration_access_revoked', message => {
+    const id = message.team_session_id
+    if (!id || !(listedIds.value.has(id) ||
+      (props.currentTeamId === props.teamId && props.currentSessionId === id))) return
+    // Revocation can affect one room or the whole team. Re-read memberships
+    // before making any more team-scoped requests.
+    clearTeamSelection()
+    void load()
+  })
   listDetach = watchTeamEvent('team_collaboration_session_changed', message => {
     // This notification also goes to participants browsing other teams.
     // Newly joined rooms are discovered by the periodic snapshot.
@@ -560,6 +606,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   generation++
   clearPresencePoll()
+  revokeDetach?.()
   listDetach?.()
   resetListRefresh()
   document.removeEventListener("click", outsideClick);

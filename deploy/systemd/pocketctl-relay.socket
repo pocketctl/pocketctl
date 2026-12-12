@@ -1,0 +1,9 @@
+[Unit]
+Description=PocketCtl Relay deployment listener
+PartOf=pocketctl-relay.service
+
+[Socket]
+ListenStream=127.0.0.1:8080
+FileDescriptorName=pocketctl-relay-8080
+Accept=no
+Backlog=512

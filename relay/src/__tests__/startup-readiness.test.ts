@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest'
-import { finishDatabaseStartup } from '../startup-readiness.js'
+import { finishDatabaseStartup, inheritedRelayListener } from '../startup-readiness.js'
 
 describe('database startup readiness', () => {
   test('slow optional metadata repair never holds readiness or startup completion', async () => {
@@ -23,5 +23,20 @@ describe('database startup readiness', () => {
     const markReady = vi.fn(), repairMetadata = vi.fn()
     await finishDatabaseStartup({ isShuttingDown: () => true, markReady, repairMetadata, reportMetadataError: vi.fn() })
     expect(markReady).not.toHaveBeenCalled(); expect(repairMetadata).not.toHaveBeenCalled()
+  })
+})
+
+describe('Relay deployment listener', () => {
+  const env = {LISTEN_PID: String(process.pid), LISTEN_FDS:'1', LISTEN_FDNAMES:'pocketctl-relay-8080'}
+  test('a plain launch binds its own configured address', () => {
+    expect(inheritedRelayListener({}, '0.0.0.0', 8080)).toBeUndefined()
+  })
+  test('only accepts the explicitly named loopback listener for this process and configured port', () => {
+    expect(inheritedRelayListener(env, '127.0.0.1', 8080)).toEqual({fd:3, host:'127.0.0.1'})
+    for (const override of [{LISTEN_PID:'0'}, {LISTEN_FDS:'2'}, {LISTEN_FDNAMES:'other'}]) {
+      expect(() => inheritedRelayListener({...env,...override}, '127.0.0.1', 8080)).toThrow()
+    }
+    expect(() => inheritedRelayListener(env, '0.0.0.0', 8080)).toThrow()
+    expect(() => inheritedRelayListener(env, '127.0.0.1', 8081)).toThrow()
   })
 })

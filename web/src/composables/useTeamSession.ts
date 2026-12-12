@@ -116,6 +116,23 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
 
   const callableBindings = computed(() => session.value?.agent_bindings.filter(binding => binding.state === 'active' && binding.availability === 'online') ?? [])
   const latestRun = computed(() => runs.value[0] ?? null)
+  // Only an acknowledged live subscription can replace frequent HTTP reads.
+  // Keep two normal checks after any change and keep polling active work quickly.
+  const quietChecks = ref(0)
+  const canBackOff = computed(() => subscribed.value && connected.value && deliveryReady.value
+    && !accessRevoked.value && !loading.value && !sending.value && !runBusy.value
+    && !pendingMessages.value.length && !session.value?.agent_bindings.some(binding => binding.active_call)
+    && !calls.value.some(call => ['pending', 'dispatched', 'accepted'].includes(call.state))
+    && (!latestRun.value || ['completed','failed','cancelled'].includes(latestRun.value.state)))
+  const idlePolling = computed(() => canBackOff.value && quietChecks.value >= 2)
+  function resumePolling() { quietChecks.value = 0 }
+  function becameVisible() { if (document.visibilityState === 'visible') resumePolling() }
+  watch([events, session, calls, runs, canBackOff], resumePolling, {flush:'sync'})
+  watch(idlePolling, (idle, wasIdle) => {
+    if (!wasIdle || idle || disposed || !deliveryReady.value || accessRevoked.value) return
+    if (sessionPollTimer) scheduleSessionPoll(0)
+    wakeCalls()
+  })
   const autorunEnabled = computed(() => session.value?.current_user_role !== 'viewer' && capabilities.value?.autorun === true && capabilities.value.writes_enabled === true)
   const readOnlyReason = computed(() => {
     if (session.value?.current_user_role === 'viewer') return t('team.viewer_read_only')
@@ -445,7 +462,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     sessionPollTimer = undefined
   }
 
-  function scheduleSessionPoll(): void {
+  function scheduleSessionPoll(delay = idlePolling.value ? 15_000 : 5_000): void {
     clearSessionPoll()
     if (disposed || accessRevoked.value) return
     const currentGeneration = generation
@@ -453,6 +470,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     sessionPollTimer = setTimeout(async () => {
       sessionPollTimer = undefined
       try {
+        const before = session.value
         const nextSession = await getTeamSession(currentSessionID)
         if (disposed || accessRevoked.value || currentGeneration !== generation) return
         if (!authorizedRoom(nextSession)) { revokeAccess(); return }
@@ -462,7 +480,12 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
           session.value = nextSession
           if (nextSession.agent_bindings.some(binding => binding.active_call)) wakeCalls()
         }
-        if (!subscribed.value || hasHistoryGap() || nextSession.latest_event_seq > contiguousEventSeq.value) await catchUp()
+        if (!subscribed.value || hasHistoryGap() || nextSession.latest_event_seq > contiguousEventSeq.value) {
+          resumePolling()
+          await catchUp()
+        } else if (canBackOff.value && session.value === before && nextSession.revision === before?.revision) {
+          quietChecks.value = Math.min(quietChecks.value + 1, 2)
+        }
         if (disposed || accessRevoked.value || currentGeneration !== generation) return
         if ((context.value?.version ?? 0) !== session.value.current_context_version) {
           const nextContext = await getTeamContext(currentSessionID)
@@ -470,11 +493,11 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
             && nextContext?.version === session.value?.current_context_version) context.value = nextContext
         }
       } catch (failure) {
-        if (!disposed && !accessRevoked.value && currentGeneration === generation) {authorityFailure(failure);error.value = errorMessage(failure)}
+        if (!disposed && !accessRevoked.value && currentGeneration === generation) { resumePolling(); authorityFailure(failure); error.value = errorMessage(failure) }
       } finally {
         if (currentGeneration === generation) scheduleSessionPoll()
       }
-    }, 5_000)
+    }, delay)
   }
 
   const callInterval = 1_500
@@ -531,7 +554,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
       if (current()) {
         callRefreshing = false
         // Retain a bounded fallback for a missed frame or a late reconciliation.
-        scheduleCalls(callDirty ? Math.max(0, nextCallAt - Date.now()) : active ? callInterval : 8_000)
+        scheduleCalls(callDirty ? Math.max(0, nextCallAt - Date.now()) : active ? callInterval : idlePolling.value ? 20_000 : 8_000)
       }
     }
   }
@@ -859,6 +882,8 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
       onEvent('connection_restored', () => {
         if ((loading.value && !deliveryReady.value) || accessRevoked.value) return
         if (!deliveryReady.value || !session.value || !capabilities.value) { recoverOnline(); return }
+        subscribed.value = false
+        resumePolling()
         if(capabilities.value?.collaboration)subscribeTeamSession(sessionID.value)
         wakeCalls()
         const latestSequence = contiguousEventSeq.value
@@ -890,11 +915,13 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   onMounted(() => {
     disposed = false
     installSubscriptionHandlers()
+    document.addEventListener('visibilitychange', becameVisible)
     window.addEventListener('online', recoverOnline)
     void load()
   })
   onBeforeUnmount(() => {
     disposed = true
+    document.removeEventListener('visibilitychange', becameVisible)
     window.removeEventListener('online', recoverOnline)
     generation++
     clearCallPoll()
@@ -907,7 +934,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   return {
     pendingMessages,contiguousEventSeq,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
     session, events, calls, context, runContext, runs, latestRun, task, capabilities, draft, loading, sending,
-    runBusy, error, runError, connected, subscribed, callableBindings, autorunEnabled,
+    runBusy, error, runError, connected, subscribed, idlePolling, accessRevoked, callableBindings, autorunEnabled,
     readOnlyReason, canSend, load, reloadSession, refreshRuns, sendMessage, createRun,
     controlRun, supplementRunInput, suggestRunPause, withdrawAgent,
   }

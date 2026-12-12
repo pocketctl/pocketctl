@@ -170,7 +170,7 @@ export class TeamTaskService {
          VALUES ($1, $2, $3, $4, $5) RETURNING *`,
         [`ctk_${randomUUID()}`, input.teamId, input.actorUserId, input.title, input.background],
       )
-      return this.view(client as unknown as pg.Pool, result.rows[0])
+      return this.view(client, result.rows[0])
     })
   }
 
@@ -209,7 +209,7 @@ export class TeamTaskService {
          WHERE task_id = $1 RETURNING *`,
         [input.taskId, input.title ?? null, input.background ?? null, nextState, previousState],
       )
-      return this.view(client as unknown as pg.Pool, updated.rows[0])
+      return this.view(client, updated.rows[0])
     })
   }
 
@@ -220,14 +220,14 @@ export class TeamTaskService {
       if (task.team_creator_user_id !== input.actorUserId && task.creator_user_id !== input.actorUserId) {
         throw new TeamRepositoryError('creator_required', 'team or task creator authority required')
       }
-      if (task.state === 'deleted') return this.view(client as unknown as pg.Pool, task)
+      if (task.state === 'deleted') return this.view(client, task)
       const previousState = task.state === 'archived' ? task.previous_state : task.state
       const updated = await client.query(
         `UPDATE team_tasks SET state = 'deleted', previous_state = $2, revision = revision + 1,
            updated_at = NOW(), deleted_at = NOW() WHERE task_id = $1 RETURNING *`,
         [input.taskId, previousState],
       )
-      return this.view(client as unknown as pg.Pool, updated.rows[0])
+      return this.view(client, updated.rows[0])
     })
   }
 
@@ -246,7 +246,7 @@ export class TeamTaskService {
          WHERE task_id = $1 RETURNING *`,
         [input.taskId],
       )
-      return this.view(client as unknown as pg.Pool, updated.rows[0])
+      return this.view(client, updated.rows[0])
     })
   }
 
@@ -277,7 +277,7 @@ export class TeamTaskService {
         `UPDATE team_tasks SET revision = revision + 1, updated_at = NOW() WHERE task_id = $1 RETURNING *`,
         [input.taskId],
       )
-      return this.view(client as unknown as pg.Pool, updated.rows[0])
+      return this.view(client, updated.rows[0])
     })
   }
 
@@ -308,7 +308,7 @@ export class TeamTaskService {
         `UPDATE team_tasks SET revision = revision + 1, updated_at = NOW() WHERE task_id = $1 RETURNING *`,
         [input.taskId],
       )
-      return this.view(client as unknown as pg.Pool, updated.rows[0])
+      return this.view(client, updated.rows[0])
     })
   }
 
@@ -362,7 +362,7 @@ export class TeamTaskService {
         requirements_override=NULL,revision=revision+1,updated_at=NOW() WHERE task_id=$1 RETURNING *`,[input.taskId,JSON.stringify(requirements)])).rows[0]
       await client.query(`INSERT INTO team_task_requirement_events(event_id,task_id,actor_user_id,kind,requirements_revision,task_revision,details)
         VALUES($1,$2,$3,'updated',$4,$5,$6::jsonb)`,[randomUUID(),input.taskId,input.actorUserId,row.requirements_revision,row.revision,JSON.stringify({requirements})])
-      return this.view(client as unknown as pg.Pool,row)
+      return this.view(client,row)
     })
   }
 
@@ -381,15 +381,23 @@ export class TeamTaskService {
       const row=(await client.query(`UPDATE team_tasks SET requirements_override=$2::jsonb,revision=revision+1,updated_at=NOW() WHERE task_id=$1 RETURNING *`,[input.taskId,JSON.stringify(override)])).rows[0]
       await client.query(`INSERT INTO team_task_requirement_events(event_id,task_id,actor_user_id,kind,requirements_revision,task_revision,details)
         VALUES($1,$2,$3,'override',$4,$5,$6::jsonb)`,[randomUUID(),input.taskId,input.actorUserId,row.requirements_revision,row.revision,JSON.stringify({reason,missing:readiness.missing})])
-      return this.view(client as unknown as pg.Pool,row)
+      return this.view(client,row)
     })
   }
 
   private async view(db: Pick<pg.Pool, 'query'>, row: any): Promise<TeamTaskView> {
-    const [holders, sessions] = await Promise.all([
-      db.query<{ user_id: number }>(`SELECT user_id FROM team_task_holders WHERE task_id = $1 AND state = 'active' ORDER BY user_id`, [row.task_id]),
-      db.query<{ team_session_id: string }>(`SELECT team_session_id FROM collaboration_sessions WHERE task_id = $1 OR EXISTS (SELECT 1 FROM collaboration_calls c WHERE c.task_id=$1 AND c.team_session_id=collaboration_sessions.team_session_id) ORDER BY created_at`, [row.task_id]),
-    ])
+    const readHolders = () => db.query<{ user_id: number }>(
+      "SELECT user_id FROM team_task_holders WHERE task_id = $1 AND state = 'active' ORDER BY user_id", [row.task_id],
+    )
+    const readSessions = () => db.query<{ team_session_id: string }>(
+      `SELECT team_session_id FROM collaboration_sessions
+       WHERE task_id = $1 OR EXISTS (SELECT 1 FROM collaboration_calls c WHERE c.task_id=$1 AND c.team_session_id=collaboration_sessions.team_session_id)
+       ORDER BY created_at`, [row.task_id],
+    )
+    // A transaction owns a single connection. Only the pool can fan out.
+    const [holders, sessions] = db === this.pool
+      ? await Promise.all([readHolders(), readSessions()])
+      : [await readHolders(), await readSessions()] as const
     return {
       ...(row.requirements ? {requirements:{document:row.requirements,revision:Number(row.requirements_revision),readiness:taskReadiness(row.requirements),override:row.requirements_override??null}} : {}),
       ...(typeof row.has_delivery_contract === 'boolean' ? {has_delivery_contract:row.has_delivery_contract} : {}),

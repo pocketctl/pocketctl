@@ -3,6 +3,7 @@ package teamdelivery
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -85,6 +86,10 @@ type Client struct {
 	http      *http.Client
 	attemptID string
 }
+
+// Polling only compares this in memory. Do not retain a stale bearer token
+// in the worker or put its digest into diagnostics or the delivery journal.
+func (c *Client) credentialStamp() [32]byte { return sha256.Sum256([]byte(c.token())) }
 
 func (c *Client) ForAttempt(attemptID string) (PublicationAPI, error) {
 	if !protocol.ValidTeamDeliveryAttemptID(attemptID) {

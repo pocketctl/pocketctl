@@ -1,5 +1,5 @@
 import type pg from 'pg'
-import { isCanonicalLiveContinuation, isBatchableLiveText } from './ingress/live-continuation.js'
+import { isCanonicalLiveContinuation, isBatchableLiveEvent } from './ingress/live-continuation.js'
 import { liveBatchQueueSeconds, observeWorkerStage } from './worker-observability.js'
 import {
   InboxRepository,
@@ -23,7 +23,7 @@ const DEFAULT_DRAIN_PASSES = 32
 
 export interface InboxWorkerDeps {
   repository: Pick<InboxRepository, 'claimBatch' | 'complete' | 'reschedule' | 'deadLetter' | 'resetStaleClaims' | 'renewClaims'> & Partial<Pick<InboxRepository, 'readReplayPrefix' | 'readLiveFollowers' | 'claimLiveSuccessor' | 'previewLiveFollowers' | 'stillOwnsClaim'>>
-  materializer: Pick<EventMaterializer, 'materialize'> & Partial<Pick<EventMaterializer, 'materializeReplayBatch' | 'materializeLiveTextBatch' | 'supportsLiveTextBatch'>>
+  materializer: Pick<EventMaterializer, 'materialize'> & Partial<Pick<EventMaterializer, 'materializeReplayBatch' | 'materializeLiveBatch' | 'supportsLiveBatch'>>
   artifactMaterializer?: { materialize(input: MaterializationInput): Promise<MaterializationResult> }
   outboxWriter?: Pick<RealtimeOutboxWriter, 'complete'> & Partial<Pick<RealtimeOutboxWriter, 'completeReplayBatch' | 'completeLiveBatch'>>
   workerId: string
@@ -273,19 +273,19 @@ export function createInboxWorker(deps: InboxWorkerDeps) {
           let current = row
           let followers: InboxRow[] | undefined
           const limit = Math.min(batchSize, 8)
-          if (process.env.RELAY_LIVE_TEXT_BATCH !== 'off' && limit > 1 && deps.materializer.supportsLiveTextBatch
-            && deps.materializer.materializeLiveTextBatch && deps.outboxWriter?.completeLiveBatch
-            && deps.repository.previewLiveFollowers && deps.repository.stillOwnsClaim && isBatchableLiveText(row)) {
+          if (process.env.RELAY_LIVE_TEXT_BATCH !== 'off' && limit > 1 && deps.materializer.supportsLiveBatch
+            && deps.materializer.materializeLiveBatch && deps.outboxWriter?.completeLiveBatch
+            && deps.repository.previewLiveFollowers && deps.repository.stillOwnsClaim && isBatchableLiveEvent(row)) {
             try {
               followers = await deps.repository.previewLiveFollowers(row, limit - 1)
-              const boundary = followers.findIndex(member => !isBatchableLiveText(member))
+              const boundary = followers.findIndex(member => !isBatchableLiveEvent(member))
               const batchTail = boundary < 0 ? followers : followers.slice(0, boundary)
               if (batchTail.length) {
                 const prefix = [row, ...batchTail]
                 const complete = deps.outboxWriter.completeLiveBatch.bind(deps.outboxWriter)
                 const batchStartedAt = Date.now()
                 await observeWorkerStage('live_batch', () =>
-                  deps.materializer.materializeLiveTextBatch!(prefix, deps.workerId, assertClaim, complete))
+                  deps.materializer.materializeLiveBatch!(prefix, deps.workerId, assertClaim, complete))
                 for (const member of prefix) {
                   liveBatchQueueSeconds.observe(Math.max(0, batchStartedAt - member.receivedAt.getTime()) / 1000)
                 }

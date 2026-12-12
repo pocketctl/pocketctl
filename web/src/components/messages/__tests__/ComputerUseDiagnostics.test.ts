@@ -73,3 +73,33 @@ test('a dedicated host error, denial or unknown report cannot cause a runtime re
     }
   } finally { scope.stop() }
 })
+
+test('unattached runtime informs the owner without a retry or a fabricated plugin status', async () => {
+  const sent: any[] = []
+  const scope = effectScope()
+  const d = scope.run(() => useComputerUseDiagnostics({
+    session:()=> 's',scope:()=> 's',writable:()=>true,idle:()=>true,send:cmd=>{sent.push(cmd); return true},open:vi.fn(),
+  }))!
+  const wrapper = mount(ComputerUseDiagnostics,{props:{diagnostics:reactive(d),canRetry:true,busy:false}})
+  try {
+    for (const [reason,notice] of [['runtime_not_attached','detached'],['busy','busy'],['daemon_offline','offline'],['private','error']]) {
+      d.request()
+      const command=sent.at(-1)
+      d.receive({type:'computer_use_report',session_id:'s',request_id:command.request_id,reason})
+      await wrapper.vm.$nextTick()
+      expect(d.state.notice).toBe(notice)
+      expect(d.state.report).toBeNull()
+      expect(wrapper.get('[role="status"]').text()).not.toContain('cu.env.')
+      d.request(true)
+      expect(sent.at(-1)).toBe(command)
+    }
+    d.request()
+    d.receive({type:'computer_use_report',session_id:'s',request_id:sent.at(-1).request_id,
+      computer_use_report:{generation:'16',plugin:'ready',desktop:'ok',chrome:'unavailable',last:'desktop_ok'}})
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toMatch(/DOM/)
+    expect(wrapper.text()).toContain("ChatGPT")
+    expect(d.state.desktopBlocked).toBe(false)
+    expect(wrapper.find('button.new-runtime').exists()).toBe(false)
+  } finally { wrapper.unmount();scope.stop() }
+})

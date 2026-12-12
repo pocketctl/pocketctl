@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -153,22 +154,26 @@ func TestClientRejectsMalformedAndOversizedFrames(t *testing.T) {
 	})
 
 	t.Run("oversized", func(t *testing.T) {
-		clientConn, serverConn := net.Pipe()
-		client := NewClient(clientConn, clientConn, clientConn.Close)
-		defer client.Close()
-		go func() {
-			writer := bufio.NewWriter(serverConn)
-			_, _ = writer.WriteString(strings.Repeat("x", MaxFrameBytes+1) + "\n")
-			_ = writer.Flush()
-			_ = serverConn.Close()
-		}()
-		select {
-		case <-client.Done():
-		case <-time.After(2 * time.Second):
-			t.Fatal("oversized frame did not close client")
-		}
-		if client.Err() == nil {
-			t.Fatal("oversized frame must record an error")
-		}
+		// net.Pipe is entirely in-process. Measure a stalled read, not the
+		// wall time of allocating and transferring an 8 MiB test frame.
+		synctest.Test(t, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			client := NewClient(clientConn, clientConn, clientConn.Close)
+			defer client.Close()
+			go func() {
+				writer := bufio.NewWriter(serverConn)
+				_, _ = writer.WriteString(strings.Repeat("x", MaxFrameBytes+1) + "\n")
+				_ = writer.Flush()
+				_ = serverConn.Close()
+			}()
+			select {
+			case <-client.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("oversized frame did not close client")
+			}
+			if !errors.Is(client.Err(), bufio.ErrTooLong) {
+				t.Fatalf("expected oversized frame error, got %v", client.Err())
+			}
+		})
 	})
 }

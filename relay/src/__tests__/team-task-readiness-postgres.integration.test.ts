@@ -26,7 +26,10 @@ const enabled=process.env.RUN_POSTGRES_INTEGRATION==='1'&&Boolean(process.env.TE
   await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'readiness-test','online',$2,
     '[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_task_delivery_v1"]')`,[daemon,actor])
   await pool.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')`,[offer,f.teamId,actor,daemon])
-  const session=await sessions.getSession(f.session.id,actor)
+  // Assignment, the legacy execution, the confirmed execution, and the
+  // edit/execute race each need a round. Keep the race focused on task CAS.
+  const session=await sessions.updateSession({sessionId:f.session.id,actorUserId:actor,
+    expectedRevision:f.session.revision,requestId:'budget-for-cas',roundBudget:4})
   await sessions.changeBinding({sessionId:session.id,actorUserId:actor,offerId:offer,active:true,expectedRevision:session.revision,requestId:'bind'})
   const assigned=await sessions.assignTask({sessionId:session.id,actorUserId:actor,requestId:'assign',instruction:'Original spec',acceptance:'Reviewed',targetOfferIds:[offer],contextVersion:0,
     reviewPolicy:{reviewer_user_id:f.users[1],primary_offer_id:offer,required_checks:[]}})

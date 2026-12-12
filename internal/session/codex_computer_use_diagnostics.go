@@ -236,15 +236,31 @@ func (m *computerUseMonitor) snapshot(id string, gen uint64) computerUseEvidence
 	return m.threads[id]
 }
 
+// Called under the session lock. Both diagnostic entry points and recovery
+// use the same eligibility rules. Only the diagnostic exposes the reason.
+func computerUseTarget(ps *ProcessState) (*CodexAppServerBackend, string) {
+	if ps == nil {
+		return nil, "runtime_not_attached"
+	}
+	if ps.Agent != adapter.AgentCodex || ps.ControlMode != protocol.ControlManaged || (ps.Source != "terminal" && ps.Source != "daemon") {
+		return nil, "unavailable"
+	}
+	b, _ := ps.Backend.(*CodexAppServerBackend)
+	if b != nil && b.coord != nil && b.coord.teamProject {
+		return nil, "unavailable"
+	}
+	if b == nil || b.coord == nil || b.client == nil {
+		return nil, "runtime_not_attached"
+	}
+	return b, ""
+}
+
 func (sm *SessionManager) computerUseBackend(id string) (*CodexAppServerBackend, string, bool) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	ps := sm.sessions[id]
-	if ps == nil || ps.Agent != adapter.AgentCodex || ps.ControlMode != protocol.ControlManaged || (ps.Source != "terminal" && ps.Source != "daemon") {
-		return nil, "", false
-	}
-	b, ok := ps.Backend.(*CodexAppServerBackend)
-	if !ok || b == nil || b.coord == nil || b.client == nil || b.coord.teamProject {
+	b, _ := computerUseTarget(ps)
+	if b == nil {
 		return nil, "", false
 	}
 	return b, ps.Cwd, ps.Status == protocol.StatusIdle && ps.PendingRequestID == ""
@@ -255,6 +271,29 @@ func (b *CodexAppServerBackend) cuCurrent() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.runtime != nil && c.runtime.Client == b.client && c.generation == b.generation && !c.shuttingDown && !c.reconnecting
+}
+
+// CheckComputerUse is a read-only diagnostic for an owner-authorized personal
+// session. A durable session may outlive the process that originally served it.
+// Do not start a runtime or infer plugin state from the on-disk history.
+func (sm *SessionManager) CheckComputerUse(ctx context.Context, id string) (*protocol.ComputerUseReport, string) {
+	if ctx.Err() != nil || id == "" {
+		return nil, "unavailable"
+	}
+	sm.mu.RLock()
+	b, reason := computerUseTarget(sm.sessions[id])
+	sm.mu.RUnlock()
+	if b == nil {
+		return nil, reason
+	}
+	if !b.cuCurrent() || b.coord.threadDetached(id) {
+		return nil, "runtime_not_attached"
+	}
+	report := sm.ComputerUseReport(ctx, id)
+	if report == nil {
+		return nil, "unavailable"
+	}
+	return report, ""
 }
 
 func (sm *SessionManager) ComputerUseReport(ctx context.Context, id string) *protocol.ComputerUseReport {

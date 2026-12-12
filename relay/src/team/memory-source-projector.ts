@@ -78,37 +78,36 @@ export class TeamMemorySourceProjector implements TeamMemorySourceProjectorLike 
     const row = call.rows[0]
     if (!row || row.goal_author_user_id === null) return 0
 
-    const [reply, readers] = await Promise.all([
-      client.query<{
-        event_id: string
-        event_seq: string | number
-        content: string
-        author_offer_id: string
-        created_at: Date
-      }>(`
-        SELECT event_id, event_seq, content, author_offer_id, created_at
-        FROM collaboration_events
-        WHERE call_id = $1 AND kind = 'agent_message'
-        ORDER BY event_seq
-      `, [callId]),
-      client.query<{ user_id: string | number; participant_revision: string | number }>(`
-        SELECT participant.user_id, participant.revision AS participant_revision
-        FROM collaboration_session_participants participant
-        JOIN collaboration_team_memberships membership
-          ON membership.team_id = $2 AND membership.user_id = participant.user_id
-         AND membership.state = 'active'
-        JOIN extension_installations installation
-          ON installation.owner_user_id = participant.user_id
-         AND installation.provider_id = 'pocketctl-memory'
-         AND installation.owner_scope_kind = 'personal'
-         AND installation.status IN ('pending', 'active')
-         AND installation.subscriptions @> ARRAY['session.event.v1']::text[]
-         AND installation.enabled_services @> ARRAY['memory.manage']::text[]
-        WHERE participant.team_session_id = $1 AND participant.state = 'active'
-        ORDER BY participant.user_id
-      `, [row.team_session_id, row.team_id]),
-    ])
-    if (reply.rows.length === 0 || readers.rows.length === 0) return 0
+    const reply = await client.query<{
+      event_id: string
+      event_seq: string | number
+      content: string
+      author_offer_id: string
+      created_at: Date
+    }>(`
+      SELECT event_id, event_seq, content, author_offer_id, created_at
+      FROM collaboration_events
+      WHERE call_id = $1 AND kind = 'agent_message'
+      ORDER BY event_seq
+    `, [callId])
+    if (!reply.rows.length) return 0
+    const readers = await client.query<{ user_id: string | number; participant_revision: string | number }>(`
+      SELECT participant.user_id, participant.revision AS participant_revision
+      FROM collaboration_session_participants participant
+      JOIN collaboration_team_memberships membership
+        ON membership.team_id = $2 AND membership.user_id = participant.user_id
+       AND membership.state = 'active'
+      JOIN extension_installations installation
+        ON installation.owner_user_id = participant.user_id
+       AND installation.provider_id = 'pocketctl-memory'
+       AND installation.owner_scope_kind = 'personal'
+       AND installation.status IN ('pending', 'active')
+       AND installation.subscriptions @> ARRAY['session.event.v1']::text[]
+       AND installation.enabled_services @> ARRAY['memory.manage']::text[]
+      WHERE participant.team_session_id = $1 AND participant.state = 'active'
+      ORDER BY participant.user_id
+    `, [row.team_session_id, row.team_id])
+    if (!readers.rows.length) return 0
     const lastReply = reply.rows[reply.rows.length - 1]
     const records = buildTeamMemorySourceRecords({
       teamId: row.team_id,

@@ -565,6 +565,7 @@ export class Router {
       : createExtensionJournalSinkFromEnv();
     this.materializer = new EventMaterializer({
       pool: this.ingestPool,
+      historyReaderFallback: this.pool,
       effectPool: this.pool,
       writeTokenUsageFacts: this.writeTokenUsageFacts,
       teamEventProjector: this.teamDispatchBroker ? createTeamEventProjector(this.teamDispatchBroker) : undefined,
@@ -735,7 +736,8 @@ export class Router {
         || error instanceof db.UnknownDaemonSessionError) {
         ephemeralSessionRejections.inc({ message, reason: error.name });
         console.error('[router] ephemeral title event rejected', {
-          daemonId,
+          daemonId, message,
+          availability: error instanceof db.UnknownDaemonSessionError ? error.availability : 'foreign',
           errorName: error instanceof Error ? error.name : typeof error,
         });
         return false;
@@ -1413,7 +1415,7 @@ export class Router {
         return false;
       }
     }
-    db.cleanStaleSessions(this.controlPool).catch(console.error);
+    db.cleanStaleSessions(this.controlPool, [daemonId, ...this.daemons.keys()]).catch(console.error);
 
     // Initialise/reset the event delivery cursor. A changed started_at means the
     // daemon process restarted (its seq counter reset to 0), so we reset `high`;
@@ -2234,7 +2236,7 @@ export class Router {
     if (!current || current.ws !== daemon.ws || current.registrationId !== daemon.registrationId || !cursor?.accepting) return;
     daemon.lastHeartbeatAt = Date.now();
     this.send(daemon.ws, { type: 'pong' });
-    db.updateHeartbeat(this.controlPool, daemonId).catch(console.error);
+    db.updateHeartbeat(this.controlPool, daemonId, daemon.registrationId).catch(console.error);
     const openCodeRuntime = sanitizeOpenCodeRuntimeTelemetry(msg.opencode_runtime);
     if (msg.cpu_pct !== undefined || openCodeRuntime) {
       const previous = this.daemonMetrics.get(daemonId);
@@ -2579,8 +2581,18 @@ export class Router {
     }
     if (sessionId && msg.type === 'session_title_update') {
       if (!durableIngressOwnsAck) this.markPersisted(daemonId, msg.seq);
+      const sender = this.daemons.get(daemonId);
+      const { title_attempt: attempt, ...publicTitle } = msg;
       void this.authorizeEphemeralTitleSession(daemonId, sessionId, 'session_title_update').then(async (allowed) => {
-        if (!allowed) return;
+        if (!sender || this.daemons.get(daemonId) !== sender) return;
+        if (!allowed) {
+          // An identical private signal for missing, retired and foreign ids.
+          // Do not reveal existence, owner, canonical id or tombstone state.
+          if (typeof attempt === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(attempt)) {
+            this.send(sender.ws, { type: 'session_title_deferred', session_id: sessionId, request_id: attempt });
+          }
+          return;
+        }
         if (msg.title_source === 'codex-desktop') {
           if (typeof msg.title !== 'string' || typeof msg.title_updated_at !== 'string' ||
             !await db.updateCodexDesktopTitle(this.pool, sessionId, msg.title, msg.title_updated_at)) return;
@@ -2598,14 +2610,14 @@ export class Router {
         }
         this.deliverMaterializedEvent({
           eventId: null,
-          userId: this.daemons.get(daemonId)?.userId ?? null,
+          userId: sender.userId ?? null,
           audience: 'user',
           sessionId,
           requestId: typeof msg.request_id === 'string' ? msg.request_id : null,
           ordinal: 0,
           deliveryKey: `ephemeral:${daemonId}:${String(msg.seq ?? '')}:session_title_update`,
           type: 'session_title_update',
-          payload: msg,
+          payload: publicTitle,
         });
       }).catch((error) => this.logBestEffortFailure('session_title_update authorization', error));
       return;
@@ -2658,8 +2670,9 @@ export class Router {
         clearTimeout(pending.timer);
         this.computerUseRequests.delete(msg.request_id);
         const report = computerUseReport(msg.computer_use_report);
+        const reason = msg.reason === 'runtime_not_attached' || msg.reason === 'busy' ? msg.reason : 'unavailable'
         this.send(pending.client, { type: 'computer_use_report', session_id: pending.sessionId,
-          request_id: pending.requestId, ...(report ? { computer_use_report: report } : { reason: 'unavailable' }) });
+          request_id: pending.requestId, ...(report ? { computer_use_report: report } : { reason }) });
       }
       if (!durableIngressOwnsAck) this.markPersisted(daemonId, msg.seq);
       return;

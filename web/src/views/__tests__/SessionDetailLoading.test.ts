@@ -880,6 +880,33 @@ describe('SessionDetail history loading', () => {
     wrapper.unmount()
   })
 
+  test('waits for an authoritative personal list before displaying zero sessions and offers a bounded retry', async () => {
+    vi.useFakeTimers()
+    routeMock.current.params.id = 'default'
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      await flushPromises()
+      expect(wrapper.find('.chat-welcome').exists()).toBe(false)
+      expect(wrapper.get('.session-panel-heading-copy').text()).not.toContain('session.count_summary')
+      expect(wrapper.get('.session-panel-heading-copy h3').text()).toContain('nav.sessions')
+      expect(wrapper.find('.ungrouped-heading small').exists()).toBe(false)
+      expect(wrapper.find('.archived-entry span').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="session-list-loading"]').exists()).toBe(true)
+      websocketMock.handlers.get('session_list')?.({ daemon_id: 'd1', sessions: [] })
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(wrapper.find('.chat-welcome').exists()).toBe(false)
+      websocketMock.send.mockClear()
+      await wrapper.get('[data-testid="session-list-retry"]').trigger('click')
+      expect(websocketMock.send).toHaveBeenCalledWith({type:'list_sessions'})
+      websocketMock.handlers.get('session_list')?.({ sessions: [] })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="session-list-loading"]').exists()).toBe(false)
+      expect(wrapper.get('.archived-entry span').text()).toBe('0')
+      expect(wrapper.get('.session-panel-heading-copy').text()).toContain('session.count_summary')
+      expect(wrapper.find('.chat-welcome').exists()).toBe(true)
+    } finally { wrapper.unmount() }
+  })
+
   test('resolves default from the arriving list without requesting a placeholder session', async () => {
     routeMock.current.params.id = 'default'
     const wrapper = shallowMount(SessionDetail)

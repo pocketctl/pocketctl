@@ -59,6 +59,31 @@ describe('Router - session_title_update broadcasts to unsubscribed same-user cli
     vi.mocked(generateTitle).mockReset()
   })
 
+  test.each(['deleted', 'alias', 'missing', 'foreign'])('native title denial is opaque and scoped to the sending registration (%s)', async reason => {
+    const pool = createMockPool()
+    const router = new Router(pool)
+    const host = createMockWs(), client = createMockWs()
+    await router.registerDaemon(host, { type:'register', daemon_id:'d1', hostname:'h', agents:[] }, 1)
+    router.registerClient(client, 1)
+    const original = pool.query.getMockImplementation()
+    pool.query.mockImplementation((sql:string) => sql.includes('session_allowed')
+      ? Promise.resolve({ rows:[{ session_retired: reason === 'deleted' || reason === 'alias' ? reason : null,
+        session_exists: reason === 'foreign', session_allowed: false }], rowCount:1 }) : original(sql))
+    const title = {type:'session_title_update', session_id:'s', title:'private', title_source:'codex', title_updated_at:'2026-09-08T10:00:00Z', seq:1, title_attempt:'1234567890abcdefghij'}
+    router.handleDaemonMessage('d1', title)
+    await vi.waitFor(() => expect(host._sent.filter((event:any)=>event.type==='session_title_deferred')).toEqual([
+      {type:'session_title_deferred', session_id:'s', request_id:title.title_attempt}
+    ]))
+    expect(client._sent.find((event:any)=>event.type==='session_title_update')).toBeUndefined()
+    expect(pool.query.mock.calls.some(([sql]:string[])=>/UPDATE sessions SET title/.test(sql))).toBe(false)
+    pool.query.mockImplementation(original)
+    if (reason === 'missing') {
+      router.handleDaemonMessage('d1', {...title,seq:2})
+      await vi.waitFor(() => expect(client._sent.find((event:any)=>event.type==='session_title_update')).toBeDefined())
+      expect(client._sent.find((event:any)=>event.type==='session_title_update')).not.toHaveProperty('title_attempt')
+    }
+  })
+
   test.each(['codex', 'claude-code', 'claude-code-manual'])('native %s titles broadcast without calling the provider', async (source) => {
     const pool = createMockPool()
     const router = new Router(pool)

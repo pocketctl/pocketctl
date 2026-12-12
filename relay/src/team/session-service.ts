@@ -796,7 +796,7 @@ export class TeamSessionService {
          LEFT JOIN collaboration_team_daemon_bindings team_binding ON team_binding.daemon_id = offer.daemon_id
          ${includeActiveCalls ? `LEFT JOIN collaboration_calls active ON active.binding_id = binding.binding_id
            AND active.team_session_id = binding.team_session_id AND active.state = 'accepted'` : ''}
-         WHERE binding.team_session_id = ANY($1::text[]) AND binding.state = 'active' ORDER BY binding.created_at`, [ids],
+         WHERE binding.team_session_id = ANY($1::text[]) AND binding.state = 'active' ORDER BY binding.created_at, binding.binding_id`, [ids],
     )).rows
   }
 

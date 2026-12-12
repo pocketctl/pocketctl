@@ -32,6 +32,7 @@ func TestExecResumeProcessKillTerminatesDescendants(t *testing.T) {
 		t.Fatal(err)
 	}
 	var childPID int
+	var beating bool
 	t.Cleanup(func() {
 		_ = proc.Kill()
 		if childPID > 0 {
@@ -44,14 +45,19 @@ func TestExecResumeProcessKillTerminatesDescendants(t *testing.T) {
 		raw, readErr := os.ReadFile(childPIDFile)
 		if readErr == nil {
 			childPID, err = strconv.Atoi(strings.TrimSpace(string(raw)))
+			// The parent writes the PID before the child is necessarily
+			// scheduled. Observe actual work before signalling the group.
 			if err == nil && childPID > 0 {
-				break
+				if beat, statErr := os.Stat(heartbeatFile); statErr == nil && beat.Size() > 0 {
+					beating = true
+					break
+				}
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if childPID <= 0 {
-		t.Fatal("resume child did not publish its PID")
+	if !beating {
+		t.Fatal("resume child did not publish its PID and first heartbeat")
 	}
 
 	if err := proc.Kill(); err != nil {

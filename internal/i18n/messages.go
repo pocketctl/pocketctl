@@ -412,8 +412,8 @@ var messages = map[string]msg{
 	"agent.codex_client.installation-unverified": {"installation present, version unverified", "安装入口存在，版本待核对"},
 	"agent.codex_client_release":                 {"  Client release: %s", "  客户端发行包：%s"},
 	"agent.codex_help": {
-		"usage: pocketctl agent codex <enable|disable|status|help>\n  pocketctl agent codex submit <session-id>\n  pocketctl agent codex repair <exact-version> [--registry]\n\nSubmit reads one line from your terminal and reports the native turn that accepted it. A concurrent native input can share that turn on runtimes without atomic idle admission.\n\nManages Codex CLI terminal control (requires Codex CLI 0.144.1+). Codex Desktop sessions are auto-discovered by the daemon and read-only; no command is needed for them.",
-		"用法: pocketctl agent codex <enable|disable|status|help>\n  pocketctl agent codex submit <session-id>\n  pocketctl agent codex repair <exact-version> [--registry]\n\nsubmit 从终端读取一行输入，并显示接收它的原生回合 ID。运行时缺少原子空闲检查时，并发的原生输入可能进入同一回合。\n\n管理 Codex CLI 终端控制（要求 Codex CLI 0.144.1+）。Codex Desktop 会话由 daemon 自动发现且只读，无需任何命令。",
+		"usage: pocketctl agent codex <enable|disable|status|help>\n  pocketctl agent codex computer-use <session-id> [--new-runtime]\n  pocketctl agent codex submit <session-id>\n  pocketctl agent codex repair <exact-version> [--registry]\n\nSubmit reads one line from your terminal and reports the native turn that accepted it. A concurrent native input can share that turn on runtimes without atomic idle admission.\n\nManages Codex CLI terminal control (requires Codex CLI 0.144.1+). Codex Desktop sessions are auto-discovered by the daemon and read-only; no command is needed for them.",
+		"用法: pocketctl agent codex <enable|disable|status|help>\n  pocketctl agent codex computer-use <session-id> [--new-runtime]\n  pocketctl agent codex submit <session-id>\n  pocketctl agent codex repair <exact-version> [--registry]\n\nsubmit 从终端读取一行输入，并显示接收它的原生回合 ID。运行时缺少原子空闲检查时，并发的原生输入可能进入同一回合。\n\n管理 Codex CLI 终端控制（要求 Codex CLI 0.144.1+）。Codex Desktop 会话由 daemon 自动发现且只读，无需任何命令。",
 	},
 	"agent.claude-code_help": {
 		"usage: pocketctl agent claude-code <enable|disable|status|help>",

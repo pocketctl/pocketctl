@@ -284,6 +284,7 @@ func (i Installer) StatusAgent(ctx context.Context, agent string) Status {
 		ShimPath:      agentConfig.ShimPath,
 		EffectiveMode: string(LaunchNative),
 	}
+	probeInconclusive := false
 	path, version, detectErr := i.DetectAgent(ctx, agent)
 	if detectErr == nil {
 		status.Detected = true
@@ -293,6 +294,7 @@ func (i Installer) StatusAgent(ctx context.Context, agent string) Status {
 		}
 		if compatibilityErr := i.checkCompatibility(ctx, agent, path, version); compatibilityErr != nil {
 			status.CapabilityReason = compatibilityErr.Error()
+			probeInconclusive = agent == AgentCodex && errors.Is(compatibilityErr, ErrCodexProbeTimeout)
 		}
 	} else if !errors.Is(detectErr, ErrOpenCodeNotFound) && !errors.Is(detectErr, ErrCodexNotFound) && !errors.Is(detectErr, ErrClaudeNotFound) {
 		status.Error = detectErr.Error()
@@ -377,8 +379,15 @@ func (i Installer) StatusAgent(ctx context.Context, agent string) Status {
 		if agent == AgentCodex && !status.RuntimeReachable && status.Error == "" {
 			status.Error = runtime.Reason
 		}
-		if status.RuntimeReachable && status.State == StateEnabled && status.PathActive && status.CapabilityReason == "" {
-			status.EffectiveMode = string(LaunchManaged)
+		if status.RuntimeReachable && status.State == StateEnabled && status.PathActive {
+			switch {
+			case probeInconclusive:
+				// The endpoint is live. A diagnostic timeout says nothing about
+				// which mode the next launcher invocation will select.
+				status.EffectiveMode = "unknown"
+			case status.CapabilityReason == "":
+				status.EffectiveMode = string(LaunchManaged)
+			}
 		}
 	} else if agent == AgentCodex && status.Error == "" {
 		status.Error = runtimeErr.Error()

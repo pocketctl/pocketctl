@@ -81,6 +81,14 @@ func codexComputerUseCommand(ctx context.Context, relay, token, id string, recov
 				continue
 			}
 			if e.Report == nil {
+				switch e.Reason {
+				case "runtime_not_attached":
+					return errors.New("this session has no attached runtime. Recheck after the session resumes")
+				case "busy":
+					return errors.New("host diagnostics busy. Try again shortly")
+				case "daemon_offline":
+					return errors.New("host offline. Recheck after it reconnects")
+				}
 				return errors.New("diagnostics unavailable. Check host connectivity and version")
 			}
 			if !recoverRuntime {

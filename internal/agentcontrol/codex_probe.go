@@ -19,7 +19,9 @@ var (
 	ErrCodexProbeTimeout       = errors.New("codex capability probe timed out")
 )
 
-const defaultCodexProbeTimeout = 5 * time.Second
+// One bounded budget covers two CLI launches and schema generation. Match
+// the release-store cold probe and always honor a shorter caller deadline.
+const defaultCodexProbeTimeout = 15 * time.Second
 
 type CodexCapabilities struct {
 	Version         string

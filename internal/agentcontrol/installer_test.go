@@ -652,3 +652,36 @@ func TestUnixShimSecondHopFallsBackToRecordedRealBinary(t *testing.T) {
 		t.Fatalf("internal launcher env leaked into the real binary: %v", err)
 	}
 }
+
+func TestCodexStatusProbeTimeoutDoesNotAssertNative(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix launcher path")
+	}
+	t.Setenv("HOME", t.TempDir())
+	shim := testExecutable(t, "codex")
+	t.Setenv("PATH", filepath.Dir(shim))
+	real := testExecutable(t, "real-codex")
+	cfg := DefaultConfig()
+	cfg.Codex.State, cfg.Codex.ShimPath, cfg.Codex.RealBinary = StateEnabled, shim, real
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	probeErr := ErrCodexProbeTimeout
+	installer := Installer{
+		ResolveCodex: func(context.Context) (string, string, error) { return real, "0.177.3", nil },
+		ProbeCodex: func(context.Context, string, string) (CodexCapabilities, error) {
+			return CodexCapabilities{}, errors.Join(probeErr, context.DeadlineExceeded)
+		},
+		RuntimeStatusAgent: func(context.Context, string) (RuntimeStatusResult, error) {
+			return RuntimeStatusResult{Mode: string(LaunchManaged)}, nil
+		},
+	}
+	s := installer.StatusAgent(context.Background(), AgentCodex)
+	if !s.PathActive || !s.RuntimeReachable || s.EffectiveMode != "unknown" || s.CapabilityReason == "" {
+		t.Fatalf("inconclusive capability probe: %+v", s)
+	}
+	probeErr = ErrCodexCapabilities
+	if s := installer.StatusAgent(context.Background(), AgentCodex); s.EffectiveMode != string(LaunchNative) {
+		t.Fatalf("conclusive missing capability: %+v", s)
+	}
+}

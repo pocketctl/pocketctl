@@ -47,7 +47,7 @@ import { resolveSessionActivityAt } from './session-activity-policy.js'
 import { isObserverAgentType } from '../session-observer-policy.js'
 import { isSideEffectFreeReplay, REPLAY_BATCH_MAX_BYTES } from './replay-batch-policy.js'
 import { startLiveBatchPhases } from '../worker-observability.js'
-import { followsLiveContinuation, isBatchableLiveText } from '../ingress/live-continuation.js'
+import { followsLiveBatchMember, isBatchableLiveEvent } from '../ingress/live-continuation.js'
 import type { BatchCompletion } from './realtime-outbox.js'
 import { LostClaimError, type ClaimFence, type InboxRow } from '../ingress/inbox-repository.js'
 
@@ -60,6 +60,8 @@ export type MaterializationEffect = (effect: DurableEffectContext) => Promise<vo
 export interface EventMaterializerOptions {
   pool: pg.Pool
   effectPool?: pg.Pool
+  /** Fallback source for archive configuration only. Reads still use the fenced transaction. */
+  historyReaderFallback?: Pick<pg.Pool, 'query'>
   transactionClient?: Pick<pg.PoolClient, 'query'>
   durableHooks?: DurableMaterializationHooks
   hooks?: MaterializationHooks
@@ -1314,22 +1316,22 @@ export class EventMaterializer {
     }
     throw new AdmissionSessionMovedError('session identity did not stabilize')
   }
-  get supportsLiveTextBatch(): boolean {
+  get supportsLiveBatch(): boolean {
     return !this.options.teamEventProjector || !!this.options.fenceLiveTextTeamProjection
   }
 
-  async materializeLiveTextBatch(rows: InboxRow[], workerId: string, assertClaim: () => Promise<void>,
+  async materializeLiveBatch(rows: InboxRow[], workerId: string, assertClaim: () => Promise<void>,
     complete: (client: pg.PoolClient, rows: BatchCompletion[], workerId: string) => Promise<void>): Promise<void> {
     const head = rows[0]
-    if (!this.supportsLiveTextBatch || rows.length < 2 || rows.length > 8 || rows.some((row, i) =>
-      !isBatchableLiveText(row) || i > 0 && !followsLiveContinuation(rows[i - 1], row))) {
-      throw new Error('invalid live text prefix')
+    if (!this.supportsLiveBatch || rows.length < 2 || rows.length > 8 || rows.some((row, i) =>
+      !isBatchableLiveEvent(row) || i > 0 && !followsLiveBatchMember(rows[i - 1], row))) {
+      throw new Error('invalid live prefix')
     }
     await db.withSessionMaterializationFence(this.options.pool, head.sessionId!, async client => {
       const finishPhase = startLiveBatchPhases()
       const deadline = performance.now() + 750
       const checkBudget = () => {
-        if (performance.now() >= deadline) throw new Error('live text batch time budget exhausted')
+        if (performance.now() >= deadline) throw new Error('live batch time budget exhausted')
       }
       await assertClaim()
       await client.query("SET LOCAL statement_timeout='250ms'")
@@ -1348,14 +1350,21 @@ export class EventMaterializer {
       const userId = head.userId!
       if (await db.isSessionDeleted(scopedPool, sessionId)) throw new db.DeletedDaemonSessionError()
       await db.assertDaemonSessionAccess(scopedPool, { sessionId, userId, daemonId: head.daemonId, policy: 'must_exist' })
+      if (head.eventType !== 'agent_text') {
+        const observer = await client.query(`SELECT 1 FROM sessions
+          WHERE session_id=$1 AND user_id=$2 AND daemon_id=$3 AND is_subagent IS NOT TRUE
+            AND agent_type='codex-desktop' AND source='observer' AND control_mode='legacy_read_only'
+          FOR UPDATE NOWAIT`, [sessionId, userId, head.daemonId])
+        if (!observer.rowCount) throw new Error('tool batch requires the registered Desktop observer')
+      }
       if (this.options.teamEventProjector && !await this.options.fenceLiveTextTeamProjection!(client, head.daemonId, sessionId)) {
-        throw new Error('live text needs post-commit Team projection')
+        throw new Error('live batch needs post-commit Team projection')
       }
       const inputs: MaterializationInput[] = rows.map(row => ({ inboxId: row.inboxId, userId, daemonId: row.daemonId,
         daemonGeneration: row.daemonGeneration, sessionId, eventType: row.eventType, payload: row.payload,
         receivedAt: row.receivedAt, context: row.materializationContext }))
       finishPhase('admission')
-      const ids = await db.persistFreshLiveText(client, sessionId, inputs.map(input => ({ ...input, userId })))
+      const ids = await db.persistFreshLiveContent(client, sessionId, inputs.map(input => ({ ...input, userId })))
       const scoped = new EventMaterializer({ ...this.options, pool: scopedPool, extensionJournalSink: this.extensionJournalSink })
       finishPhase('persist')
       await recordLiveTextActivity(client, userId, sessionId, inputs, ids)
@@ -1367,10 +1376,10 @@ export class EventMaterializer {
         await db.advanceSessionActivity(client, sessionId, rows[i].receivedAt)
         // Memory's statement trigger bumps a root revision once per publishing
         // statement. Preserve each member's transition after its source header.
-        // Fresh ordinary text has exactly one durable step, session activity.
+        // Each eligible event has exactly one durable step, session activity.
         const ledger = await client.query(`UPDATE events SET effect_step=1,effect_status='completed'
           WHERE id=$1 AND effect_status='pending' AND effect_step=0`, [ids[i]])
-        if (ledger.rowCount !== 1) throw new Error('live text effect ledger changed')
+        if (ledger.rowCount !== 1) throw new Error('live effect ledger changed')
       }
       finishPhase('effects')
       await assertClaim()
@@ -1409,7 +1418,7 @@ export class EventMaterializer {
         throw new LostClaimError(head.inboxId);
       }
       const scopedPool = client as unknown as pg.Pool;
-      inheritPostgresHistoryBodyReader(this.options.pool, scopedPool);
+      inheritPostgresHistoryBodyReader(this.options.pool, scopedPool, this.options.historyReaderFallback);
       if (await db.isSessionDeleted(scopedPool, head.sessionId!))
         throw new db.DeletedDaemonSessionError();
       await db.assertDaemonSessionAccess(scopedPool, { sessionId: head.sessionId!, userId: head.userId, daemonId: head.daemonId, policy: 'must_exist' });
@@ -1484,7 +1493,7 @@ export class EventMaterializer {
         // one would wait on itself forever. Deferred effect closures are the
         // exception: they run post-commit and must use the original pool.
         const queryable = client as unknown as pg.Pool
-        inheritPostgresHistoryBodyReader(this.options.pool, queryable)
+        inheritPostgresHistoryBodyReader(this.options.pool, queryable, this.options.historyReaderFallback)
         const scoped = new EventMaterializer({
           ...this.options,
           pool: queryable,

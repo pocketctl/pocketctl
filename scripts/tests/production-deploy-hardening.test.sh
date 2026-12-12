@@ -126,8 +126,13 @@ done
 bash -n "$stub" || fail "scripts/deploy.sh has syntax errors"
 bash -n "$official" || fail "deploy/deploy.sh has syntax errors"
 
+socket="$repo_root/deploy/systemd/pocketctl-relay.socket"
+for setting in 'ListenStream=127.0.0.1:8080' 'Accept=no' 'PartOf=pocketctl-relay.service' 'FileDescriptorName=pocketctl-relay-8080'; do
+  grep -Fqx "$setting" "$socket" || fail "missing Relay socket setting $setting"
+done
+[[ $(grep -c '^ListenStream=' "$socket") == 1 ]] || fail 'unexpected extra listener'
 if command -v systemd-analyze >/dev/null 2>&1; then
-  systemd-analyze verify \
+  systemd-analyze verify "$socket" \
     "$repo_root/deploy/systemd/pocketctl-relay.service" \
     "$repo_root/deploy/systemd/pocketctl-relay-worker.service" \
     "$repo_root/deploy/systemd/pocketctl-memory-api.service" \

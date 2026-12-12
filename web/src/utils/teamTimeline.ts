@@ -1,4 +1,4 @@
-import { teamReplyText } from './teamReplyText'
+import { teamReplyText, withoutBuiltInTranscript } from './teamReplyText'
 import type { TeamCallSummary, TeamEvent } from '../types/team'
 
 export const teamActivityLabels = new Map<string, string>([
@@ -15,6 +15,7 @@ interface TimelineEvent extends TeamEvent {
   occurrences: number
   active?: boolean
   activityOutcome?: string
+  noFinalText?: boolean
   completedAt?: string
 }
 
@@ -74,21 +75,33 @@ export function teamTimeline(events: readonly TeamEvent[], calls: readonly TeamC
       row.active = !terminal.has(event.call_id) && latest.get(event.call_id)?.id === event.id
       row.activityOutcome = lastActivity.get(event.call_id) === event.id ? terminal.get(event.call_id)?.content : undefined
     }
-    if (event.kind === 'agent_message' && event.call_id) answerAnchor.set(event.call_id, row.id)
     anchorById.set(event.id, row.id)
   }
+  const completedRows = new Map<string, TimelineEvent>()
   for (const row of rows) {
     if (row.kind === 'agent_message') {
-      row.content = teamReplyText(row.content)
-      if (row.call_id) row.completedAt = completedByCall.get(row.call_id)
+      row.content = withoutBuiltInTranscript(teamReplyText(row.content))
+      if (row.call_id) {
+        row.completedAt = completedByCall.get(row.call_id)
+        if (row.content.trim()) answerAnchor.set(row.call_id, row.id)
+      }
+    } else if (row.kind === 'status' && row.content === 'completed' && row.call_id) {
+      completedRows.set(row.call_id, row)
     }
   }
+  const visible = rows.filter(row => row.kind !== 'agent_message' || row.content.trim())
+  const visibleIds = new Set(visible.map(row => row.id))
   for (const event of events) {
-    if (event.kind !== 'agent_message' || !event.call_id || anchorById.has(event.id)) continue
-    const anchor = answerAnchor.get(event.call_id)
+    if (event.kind !== 'agent_message' || visibleIds.has(anchorById.get(event.id) ?? '')) continue
+    const anchor = event.call_id && answerAnchor.get(event.call_id)
+    const completed = event.call_id && terminal.get(event.call_id)?.content === 'completed' && completedRows.get(event.call_id)
     if (anchor) anchorById.set(event.id, anchor)
+    else if (completed) {
+      completed.noFinalText = true
+      anchorById.set(event.id, completed.id)
+    } else anchorById.delete(event.id)
   }
-  return { latest, terminal, rows: rows.filter(row => row.kind !== 'agent_message' || row.content.trim()), anchorById, latestReplyByPrompt }
+  return { latest, terminal, rows: visible, anchorById, latestReplyByPrompt }
 }
 
 // One projector per open detail. Inputs are immutable server snapshots. Keep a

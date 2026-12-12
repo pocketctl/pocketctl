@@ -14,7 +14,7 @@ export async function observeWorkerStage<T>(stage:'materialize'|'complete'|'repl
   finally {workerStageSeconds.observe({stage,outcome},(performance.now()-started)/1000)}
 }
 const liveBatchPhaseSeconds = new Histogram({
-  name: 'pocketctl_inbox_live_batch_phase_seconds', help: 'Elapsed time of completed phases inside live text batch transaction attempts',
+  name: 'pocketctl_inbox_live_batch_phase_seconds', help: 'Elapsed time of completed phases inside live batch transaction attempts',
   labelNames: ['phase'], buckets: [.001,.005,.01,.025,.05,.1,.25,.5,1,2,5], registers: [registry],
 })
 
@@ -28,7 +28,7 @@ export function startLiveBatchPhases() {
 }
 
 export const liveBatchQueueSeconds = new Histogram({
-  name: 'pocketctl_inbox_live_batch_queue_seconds', help: 'Age of each successfully batched live text event at start of batch processing',
+  name: 'pocketctl_inbox_live_batch_queue_seconds', help: 'Age of each successfully batched live event at start of batch processing',
   buckets: [.001,.01,.05,.1,.25,.5,1,2,5,10,25,50,100,300], registers: [registry],
 })
 const queueRows=new Gauge({name:'pocketctl_inbox_unresolved_rows',help:'Database unresolved rows by scheduling state',labelNames:['state'],registers:[registry]})

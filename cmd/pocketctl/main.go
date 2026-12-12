@@ -1595,6 +1595,10 @@ func cmdDaemonStart(args []string) {
 		})
 	})
 	client.OnControlMessage = func(message protocol.ClientMessage) bool {
+		if message.Type == "session_title_deferred" {
+			sm.DeferNativeTitle(message.SessionID, message.RequestID, time.Now())
+			return true
+		}
 		if sessionHistoryBroker.Dispatch(message) {
 			return true
 		}
@@ -4159,10 +4163,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				case computerUseSlots <- struct{}{}:
 					daemon.Go("computer-use-check", logger, func() {
 						defer func() { <-computerUseSlots }()
-						reply.ComputerUseReport = sm.ComputerUseReport(ctx, reply.SessionID)
-						if reply.ComputerUseReport == nil {
-							reply.Reason = "unavailable"
-						}
+						reply.ComputerUseReport, reply.Reason = sm.CheckComputerUse(ctx, reply.SessionID)
 						client.SendMsg(reply)
 					})
 				default:

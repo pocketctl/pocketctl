@@ -132,7 +132,7 @@ func runInstalledNativeCodexAdoption(t *testing.T, fallback bool) {
 		sm.CodexRuntimeProvider().probe = (agentcontrol.CodexProbe{Timeout: 20 * time.Second}).Probe
 		allowCwdForTest(t, sm)
 		sm.SetRemotePermissionPolicy(adapter.RemotePermissionPolicy{AllowDangerous: true}) // exec selects never by default
-		t.Cleanup(func() { sm.ShutdownCodex() })
+		t.Cleanup(func() { shutdownInstalledCodexFixture(t, sm) })
 		return sm
 	}
 	sm := newManager()

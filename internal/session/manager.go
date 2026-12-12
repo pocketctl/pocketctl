@@ -72,6 +72,9 @@ type ProcessState struct {
 	CodexHomeLabel          string
 	ClaudeChannelInstanceID string
 
+	codexQuotaReadUntil    time.Time
+	nativeTitleAttempt     string
+	nativeTitleDenials     int
 	nativeTitleNextAttempt time.Time
 	nativeTitleBackoff     time.Duration
 	nativeTitleQueued      bool

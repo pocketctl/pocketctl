@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -80,24 +81,49 @@ func DiagnosticCode(err error) string {
 	return "delivery_retry_pending"
 }
 
+const jobPollInterval = 5 * time.Second
+
 func (w *Worker) Run(ctx context.Context) {
 	defer w.Close()
-	delay := 5 * time.Second
-	for {
-		if err := w.Tick(ctx); err != nil {
-			if ctx.Err() == nil && w.report != nil {
-				w.report("", DiagnosticCode(err))
-			}
-			delay = min(60*time.Second, delay*2)
-		} else {
-			delay = 5 * time.Second
+	credentials, _ := w.api.(interface{ credentialStamp() [32]byte })
+	delay := jobPollInterval
+	for ctx.Err() == nil {
+		var before [32]byte
+		if credentials != nil {
+			before = credentials.credentialStamp()
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		err := w.Tick(ctx)
+		var response *HTTPError
+		denied := errors.As(err, &response) && (response.Status == http.StatusUnauthorized || response.Status == http.StatusForbidden)
+		if err != nil && ctx.Err() == nil && w.report != nil {
+			w.report("", DiagnosticCode(err))
+		}
+		switch {
+		case denied:
+			delay = min(5*time.Minute, max(30*time.Second, delay*2))
+		case err != nil:
+			delay = min(time.Minute, delay*2)
+		default:
+			delay = jobPollInterval
+		}
+		// Recheck local credentials without contacting Relay while denied.
+		// A refreshed login wakes polling without waiting for the full backoff.
+		until := time.Now().Add(delay)
+		for remaining := delay; remaining > 0; remaining = time.Until(until) {
+			if denied && credentials != nil {
+				if credentials.credentialStamp() != before {
+					delay = jobPollInterval
+					break
+				}
+				remaining = min(remaining, jobPollInterval)
+			}
+			timer := time.NewTimer(remaining)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 	}
 }

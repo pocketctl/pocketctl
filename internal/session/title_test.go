@@ -319,3 +319,50 @@ func TestNativeTitleRetryFollowsRemapAndRetirement(t *testing.T) {
 		t.Fatal("retry sent after local session retirement")
 	}
 }
+
+func TestNativeTitleDenialsAreBoundToAttemptAndResetOnAnnouncement(t *testing.T) {
+	sm := NewSessionManager(make(chan protocol.DaemonEvent, 4))
+	ps := &ProcessState{SessionID: "sid", Agent: "codex"}
+	sm.sessions["sid"] = ps
+	now := time.Unix(1800000000, 0)
+	event := protocol.DaemonEvent{Type: "session_title_update", SessionID: "sid", Title: "label", TitleSource: "codex", TitleUpdatedAt: now.UTC().Format(time.RFC3339)}
+	if !sm.PrepareNativeTitle(&event, now) {
+		t.Fatal("first revision lost")
+	}
+	last := ""
+	for i := 0; i < 3; i++ {
+		if event.NativeTitleAttempt == "" || event.NativeTitleAttempt == last {
+			t.Fatal("attempt lacks unique correlation")
+		}
+		last = event.NativeTitleAttempt
+		sm.DeferNativeTitle("sid", last, now)
+		sm.DeferNativeTitle("sid", last, now)
+		if i == 2 {
+			break
+		}
+		now = now.Add(3 * time.Minute)
+		next := sm.pendingTitleEvents(now)
+		if len(next) != 1 || !sm.PrepareNativeTitle(&next[0], now) {
+			t.Fatal("transient registration grace lost")
+		}
+		event = next[0]
+	}
+	if len(sm.pendingTitleEvents(now.Add(2*time.Hour))) != 0 {
+		t.Fatal("continued to retry an unrecognized title")
+	}
+	sm.RecheckNativeTitleAfterAnnouncement(&protocol.DaemonEvent{Type: "session_created", SessionID: "sid"}, now)
+	sm.DeferNativeTitle("sid", last, now)
+	retry := sm.pendingTitleEvents(now)
+	if len(retry) != 1 || !sm.PrepareNativeTitle(&retry[0], now) {
+		t.Fatal("registration failed to resume title reconciliation")
+	}
+	event.Title = "renamed"
+	event.TitleUpdatedAt = now.UTC().Format(time.RFC3339)
+	if !sm.PrepareNativeTitle(&event, now) {
+		t.Fatal("new revision suppressed")
+	}
+	sm.DeferNativeTitle("sid", retry[0].NativeTitleAttempt, now)
+	if ps.nativeTitleNextAttempt.After(now.Add(time.Minute)) {
+		t.Fatal("stale reply postponed a new title")
+	}
+}

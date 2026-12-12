@@ -399,9 +399,11 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 	var leases []string
 	defer func() {
 		for _, id := range leases {
-			_ = p.Release(context.Background(), agentcontrol.ReleaseRequest{Payload: agentcontrol.ReleasePayload{LeaseID: id}})
+			if err := p.Release(context.Background(), agentcontrol.ReleaseRequest{ClientPID: os.Getpid(), Payload: agentcontrol.ReleasePayload{LeaseID: id}}); err != nil {
+				t.Errorf("release smoke lease: %v", err)
+			}
 		}
-		_ = sm.ShutdownCodex()
+		shutdownInstalledCodexFixture(t, sm)
 	}()
 	acquire := func(op string) agentcontrol.AcquireResult {
 		t.Helper()
@@ -714,4 +716,35 @@ func TestInstalledCodexDualGenerationUpgrade(t *testing.T) {
 	}
 	leases = append(leases, resumed.LeaseID)
 	_ = cb.Close()
+}
+
+// ShutdownCodex intentionally hands live work to a successor daemon. A smoke
+// fixture has no successor at final teardown. Retain only the handles for
+// listeners in this fixture's private socket directory, never discover by name.
+func shutdownInstalledCodexFixture(t *testing.T, sm *SessionManager) {
+	t.Helper()
+	dir := os.Getenv("POCKETCTL_CODEX_RUNTIME_DIR")
+	var owned []*codexAppServerRuntime
+	for _, coord := range sm.CodexRuntimeProvider().terminalCoordinators() {
+		coord.mu.Lock()
+		rt := coord.runtime
+		if rt != nil && rt.Stop != nil && filepath.IsAbs(dir) && filepath.Dir(rt.Endpoint) == dir && rt.ProcessStartIdentity != "" {
+			owned = append(owned, rt)
+		}
+		coord.mu.Unlock()
+	}
+	if err := sm.ShutdownCodex(); err != nil {
+		t.Errorf("shutdown smoke runtime: %v", err)
+	}
+	for _, rt := range owned {
+		if !codexProcessBirthMatches(rt.PID, rt.ProcessStartIdentity) {
+			continue
+		}
+		if err := rt.Stop(); err != nil {
+			t.Errorf("finish smoke listener: %v", err)
+		}
+		if err := waitForCodexProcessExit(context.Background(), rt.PID, rt.ProcessStartIdentity); err != nil {
+			t.Error(err)
+		}
+	}
 }

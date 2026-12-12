@@ -14,7 +14,7 @@ import (
 )
 
 func TestComputerUseCLI(t *testing.T) {
-	for _, mode := range []string{"report", "blocked", "create", "uncertain"} {
+	for _, mode := range []string{"report", "blocked", "create", "uncertain", "detached"} {
 		t.Run(mode, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				up := websocket.Upgrader{}
@@ -31,6 +31,10 @@ func TestComputerUseCLI(t *testing.T) {
 				report := map[string]any{"generation": "9007199254740993", "origin": "project", "last": "desktop_pipe_failed", "plugin": "ready", "can_retry": mode == "create" || mode == "uncertain", "page": "private"}
 				event := map[string]any{"type": "computer_use_report", "request_id": check["request_id"], "session_id": "wrong", "computer_use_report": report}
 				_ = c.WriteJSON(event)
+				if mode == "detached" {
+					delete(event, "computer_use_report")
+					event["reason"] = "runtime_not_attached"
+				}
 				event["session_id"] = "original"
 				_ = c.WriteJSON(event)
 				var retry map[string]string
@@ -59,6 +63,12 @@ func TestComputerUseCLI(t *testing.T) {
 			if mode == "uncertain" {
 				if err == nil || !strings.Contains(err.Error(), "unknown") || out.Len() != 0 {
 					t.Fatal("missing uncertainty warning")
+				}
+				return
+			}
+			if mode == "detached" {
+				if err == nil || !strings.Contains(err.Error(), "no attached runtime") || out.Len() != 0 {
+					t.Fatalf("not attached: %v", err)
 				}
 				return
 			}

@@ -1,5 +1,5 @@
 import { retiredIngressSessions } from './deleted-sessions.js';
-import { followsLiveContinuation } from './live-continuation.js'
+import { followsLiveBatchMember, OBSERVED_TOOL_MAX_BYTES } from './live-continuation.js'
 import type pg from 'pg'
 import type { AckCheckpoint, IngressEnvelope, PriorityClass } from './types.js'
 import type { MaterializationContext } from '../materialization/types.js'
@@ -520,6 +520,7 @@ export class InboxRepository {
   // Called inside the first child's completion transaction. Followers are
   // merely observed here. No attempt is spent until its predecessor completes.
   async readLiveFollowers(client: Pick<pg.PoolClient, 'query'>, head: InboxRow, limit: number): Promise<InboxRow[]> {
+    const text = head.eventType === 'agent_text'
     // The LIMIT precedes all eligibility checks so a blocker cannot expose its suffix.
     // Window the cheap checks first, avoiding JSON serialization after a non-live head.
     // Bound logical wire bytes too: TOAST can compress a very large envelope.
@@ -527,7 +528,7 @@ export class InboxRepository {
         SELECT i.* FROM event_inbox i WHERE daemon_id=$1 AND daemon_generation=$2 AND status IN (0,1) AND inbox_id<>$5
         ORDER BY seq,inbox_id LIMIT $3
       ), candidates AS (
-        SELECT h.*, bool_and(status=0 AND available_at<=NOW() AND priority_class=1 AND event_type='agent_text')
+        SELECT h.*, bool_and(status=0 AND available_at<=NOW() AND priority_class=1 AND event_type=ANY($6::text[]))
           OVER (ORDER BY seq,inbox_id) AS live_prefix FROM heads h
       ), bounded AS (
         SELECT inbox_id, bool_and(CASE
@@ -539,12 +540,13 @@ export class InboxRepository {
           OVER (ORDER BY seq,inbox_id) AS fits FROM candidates
       )
       SELECT h.* FROM heads h JOIN bounded USING(inbox_id) WHERE fits ORDER BY h.seq,h.inbox_id`,
-      [head.daemonId, head.daemonGeneration, Math.min(limit, 7), 8192, head.inboxId])
+      [head.daemonId, head.daemonGeneration, Math.min(limit, 7), text ? 8192 : OBSERVED_TOOL_MAX_BYTES,
+        head.inboxId, text ? ['agent_text'] : ['tool_call','tool_result']])
     const followers: InboxRow[] = []
     let previous = head
     for (const raw of result.rows) {
       const row = toInboxRow(raw)
-      if (!followsLiveContinuation(previous, row)) break
+      if (!followsLiveBatchMember(previous, row)) break
       followers.push(row)
       previous = row
     }

@@ -78,3 +78,41 @@ test('only an exact historical replay may omit live managed TUI correlation',()=
  expect(()=>assertReplayCompatible({...saved,request_id:'unrelated'},replay,'codex')).toThrow()
  expect(()=>assertReplayCompatible(replay,saved,'codex')).toThrow()
 })
+
+const desktop = { agent_type: 'codex-desktop', source: 'observer', control_mode: 'legacy_read_only' }
+const completed = { type:'turn_status', session_id:'s', turn_id:'t', event_id:'e', seq:1,
+  turn_status:'completed', memory_source:{...observed,source_role:'system'} }
+const diagnosed = { ...completed, seq:20, memory_source:{...completed.memory_source,
+  source_path:'readonly_observation', source_gap_reason:'native_metadata_unavailable'} }
+
+test('only the registered Desktop observer may add diagnostics to a legacy unknown completion', () => {
+  const original = structuredClone(completed)
+  expect(() => assertReplayCompatible(completed, diagnosed, desktop)).not.toThrow()
+  expect(completed).toEqual(original)
+  for (const registration of ['codex', undefined, {...desktop,agent_type:'codex'}, {...desktop,source:'daemon'},
+    {...desktop,control_mode:'managed'}]) {
+    expect(() => assertReplayCompatible(completed, diagnosed, registration)).toThrow('replay_provenance_conflict')
+  }
+})
+
+test.each([
+  {source_path:'managed_dispatch'}, {source_gap_reason:'no_live_dispatch_binding'}, {producer:'opencode'},
+  {source_role:'assistant'}, {session_id:'other'}, {event_id:'other'}, {turn_id:'other'}, {invocation_id:'other'},
+  {sequence:'2'}, {parent_invocation_id:'root'}, {derived_from_event_ids:['root']}, {skill_state:'skill'},
+  {lineage_complete:true}, {extra:'untrusted'},
+])('Desktop diagnostics cannot alter evidence %j', change => {
+  const raw = {...diagnosed, memory_source:{...diagnosed.memory_source,...change}}
+  expect(() => assertReplayCompatible(completed, raw, desktop)).toThrow('replay_provenance_conflict')
+})
+
+test('Desktop diagnostic compatibility is directional and restricted to the same completion', () => {
+  expect(() => assertReplayCompatible(diagnosed, completed, desktop)).toThrow('replay_provenance_conflict')
+  for (const field of [{turn_status:'failed'}, {type:'session_meta'}]) {
+    expect(() => assertReplayCompatible({...completed,...field}, {...diagnosed,...field}, desktop)).toThrow('replay_provenance_conflict')
+  }
+  for (const change of [{source_path:'managed_dispatch'}, {skill_state:'non_skill',lineage_complete:true}, {extra:'untrusted'}]) {
+    const saved = {...completed, memory_source:{...completed.memory_source,...change}}
+    expect(() => assertReplayCompatible(saved, diagnosed, desktop)).toThrow('replay_provenance_conflict')
+  }
+  expect(() => assertReplayCompatible(completed, {...diagnosed,turn_status:'running'}, desktop)).toThrow('replay_payload_conflict')
+})

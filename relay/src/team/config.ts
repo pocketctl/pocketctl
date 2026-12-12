@@ -53,10 +53,16 @@ function strictFlag(
   return value
 }
 
-// An explicit rollout override takes precedence over the standard Team + Inbox setup.
+// The read route requires Inbox projection even for an explicit rollout.
+// Observe may expose reads only with an explicit opt-in. Approval writes
+// remain separately gated on actionable Inbox mode in the server.
 export function teamPrivateInteractionsFlag(env: Record<string, string | undefined>): TeamFeatureFlag | undefined {
-  if (env.TEAM_PRIVATE_INTERACTIONS_V2?.trim()) return strictFlag(env, 'TEAM_PRIVATE_INTERACTIONS_V2')
-  if (env.TEAM_COLLABORATION?.trim() === 'on' && env.ATTENTION_INBOX_V1?.trim().toLowerCase() === 'on') return 'on'
+  const inbox = env.ATTENTION_INBOX_V1?.trim().toLowerCase()
+  if (env.TEAM_PRIVATE_INTERACTIONS_V2?.trim()) {
+    const flag = strictFlag(env, 'TEAM_PRIVATE_INTERACTIONS_V2')
+    return inbox === 'on' || inbox === 'observe' ? flag : 'off'
+  }
+  if (env.TEAM_COLLABORATION?.trim() === 'on' && inbox === 'on') return 'on'
   return undefined
 }
 

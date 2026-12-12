@@ -27,6 +27,7 @@ func TestInstalledCodexComputerUseRecovery(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
+	t.Setenv("POCKETCTL_CODEX_RUNTIME_DIR", shortCodexRuntimeDir(t))
 	for _, name := range []string{"unified-computer-use", "computer-use", "browser"} {
 		dst := filepath.Join(home, "plugins", "cache", "openai-bundled", name)
 		if err := os.CopyFS(dst, os.DirFS(filepath.Join(plugins, name))); err != nil {
@@ -52,7 +53,7 @@ enabled = true
 	allowCwdForTest(t, sm)
 	p := sm.CodexRuntimeProvider()
 	p.probe = (agentcontrol.CodexProbe{Timeout: 25 * time.Second}).Probe
-	defer func() { _ = sm.ShutdownCodex() }()
+	defer func() { shutdownInstalledCodexFixture(t, sm) }()
 	cwd, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -78,11 +79,10 @@ enabled = true
 		if err := client.Call(ctx, "thread/start", map[string]any{"cwd": cwd, "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "on-request"}, &terminal); err != nil {
 			t.Fatal(err)
 		}
-		status, _ := waitCUPlugin(ctx, client, terminal.Thread.ID)
-		if needsCURecheck(status) {
-			t.Logf("terminal plugin %s on first check, requesting a second report", status)
-			status, _ = waitCUPlugin(ctx, client, terminal.Thread.ID)
-		}
+		status := pollInstalledCUPlugin(ctx, 500*time.Millisecond, func(check context.Context) string {
+			value, _ := waitCUPlugin(check, client, terminal.Thread.ID)
+			return value
+		})
 		if status != "ready" {
 			t.Fatalf("terminal plugin: %s", status)
 		}
@@ -93,11 +93,14 @@ enabled = true
 		t.Fatal(err)
 	}
 	checkPlugin := func(id string) *protocol.ComputerUseReport {
-		r := sm.ComputerUseReport(ctx, id)
-		if r != nil && needsCURecheck(r.Plugin) {
-			t.Logf("%s plugin %s on first check, requesting a second report", r.Origin, r.Plugin)
-			r = sm.ComputerUseReport(ctx, id)
-		}
+		var r *protocol.ComputerUseReport
+		pollInstalledCUPlugin(ctx, 500*time.Millisecond, func(check context.Context) string {
+			r = sm.ComputerUseReport(check, id)
+			if r == nil {
+				return "unavailable"
+			}
+			return r.Plugin
+		})
 		return r
 	}
 	orig := checkPlugin(id)
@@ -176,8 +179,45 @@ enabled = true
 	}
 }
 
-// Exercise the explicit read-only recheck once on a cold launch. Never
-// resubmit a creation request or mask a failed/disabled plugin.
-func needsCURecheck(s string) bool {
-	return s == "unknown" || s == "starting" || s == "missing"
+// Cold plugin discovery can take several bounded reports. This loop belongs
+// only to the live fixture. Never repeat a create or retry a definitive failure.
+func pollInstalledCUPlugin(ctx context.Context, delay time.Duration, check func(context.Context) string) string {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	status := "unknown"
+	for ctx.Err() == nil {
+		status = check(ctx)
+		switch status {
+		case "unknown", "starting", "missing":
+		default:
+			return status
+		}
+		select {
+		case <-ctx.Done():
+			return status
+		case <-time.After(delay):
+		}
+	}
+	return status
+}
+
+func TestInstalledPluginColdStartFallback(t *testing.T) {
+	for _, want := range []string{"ready", "failed", "disabled"} {
+		checks := 0
+		got := pollInstalledCUPlugin(context.Background(), time.Millisecond, func(context.Context) string {
+			checks++
+			if want == "ready" && checks < 5 {
+				return "unknown"
+			}
+			return want
+		})
+		if got != want || want == "ready" && checks != 5 || want != "ready" && checks != 1 {
+			t.Fatalf("%s: %v after %d", want, got, checks)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	checks := 0
+	if status := pollInstalledCUPlugin(ctx, time.Second, func(context.Context) string { checks++; cancel(); return "starting" }); status != "starting" || checks != 1 {
+		t.Fatalf("cancelled lookup: %s (%d)", status, checks)
+	}
 }

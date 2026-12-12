@@ -6,7 +6,7 @@ import { startPlatformStatisticsCollector } from './platform-statistics/collecto
 import { registerPlatformStatisticsRoutes } from './platform-statistics/routes.js';
 import { createPlatformStatisticsMemoryReader } from './platform-statistics-upstream.js';
 import {registerMaintenanceRoutes} from './extensions/maintenance-routes.js'
-import { finishDatabaseStartup } from './startup-readiness.js';
+import { finishDatabaseStartup, inheritedRelayListener } from './startup-readiness.js';
 import {TeamExternalStopService} from './team/external-stop.js';
 import { registerDeliveryWithdrawalRoutes } from './extensions/delivery-withdrawal-routes.js';
 import {TeamTemplateService} from './team/template-service.js';
@@ -997,6 +997,7 @@ async function main() {
   // Production fails closed when a non-loopback listener has no trust list.
   const trustedProxy = resolveTrustedProxyConfig(process.env)
   const listenHost = resolveRelayListenHost(process.env)
+  const inherited = inheritedRelayListener(process.env, listenHost, PORT)
   // M-4: quota enforcement is fail-closed at startup — production SaaS must
   // run enforce; invalid or missing values abort the boot.
   resolveQuotaEnforcementMode(process.env)
@@ -1346,7 +1347,7 @@ async function main() {
       })
     })
     .catch((e) => { console.error('[startup] initDB failed:', e); process.exit(1) })
-  const tInit = tPool // listen 不再等 initDB
+  const tInit = tPool
 
   const connectionAdmission = new ConnectionAdmission({
     daemonGlobalMax: positiveEnvInt('RELAY_DAEMON_HANDSHAKE_MAX', 64),
@@ -2819,7 +2820,16 @@ async function main() {
   }));
 
   try {
-    await app.listen({ port: PORT, host: listenHost })
+    if (inherited) {
+      // Finish Fastify boot before the first database checkout. systemd
+      // already holds the loopback port, so no request needs an early 503.
+      await app.ready()
+      await initializeDatabase()
+      if (!databaseReady || shuttingDown) throw new Error('Relay is not ready for activation')
+      await app.listen(inherited)
+    } else {
+      await app.listen({ port: PORT, host: listenHost })
+    }
     const tListen = (typeof performance !== 'undefined' ? performance.now() : Date.now())
     console.log(`pocketctl relay listening on port ${PORT} [${NODE_ENV}]`)
     console.log(`[startup] pool=${(tPool - tStart).toFixed(0)}ms database=${databaseReady ? 'ready' : 'initializing'} listen=${(tListen - tInit).toFixed(0)}ms total=${(tListen - tStart).toFixed(0)}ms`)
@@ -2828,7 +2838,7 @@ async function main() {
   // Route registration and Fastify boot can occupy the event loop for longer
   // than the pool's connection timeout. Start the first checkout only once
   // the socket can make progress. Admission stays closed until markReady.
-  void initializeDatabase()
+  if (!inherited) void initializeDatabase()
 
   // Terminate each WebSocket after notifying peers so an unacknowledged close
   // frame cannot delay Fastify shutdown. Bound the Fastify and grant-audit

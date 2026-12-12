@@ -49,7 +49,7 @@ const hint = computed(() => {
   if (r?.home === 'different') return 'homeHint'
   if (r && ['failed','starting','missing','disabled'].includes(r.plugin)) return 'pluginHint'
   if (r?.last === 'desktop_pipe_failed') return 'pipeHint'
-  return r?.last === 'browser_host_unavailable' ? 'hostHint' : 'snapshot'
+  return r?.chrome === 'unavailable' || r?.last === 'browser_host_unavailable' ? 'hostHint' : 'snapshot'
 })
 function check() { props.diagnostics.request() }
 function retry() {

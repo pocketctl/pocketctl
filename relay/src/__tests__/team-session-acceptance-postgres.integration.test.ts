@@ -1,3 +1,5 @@
+import { observeTransactionQueries } from './fixtures/observed-client.js'
+import { TeamTaskService } from '../team/task-service.js'
 import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
@@ -120,28 +122,42 @@ describeWithDatabase('Team session acceptance boundaries (PostgreSQL)', () => {
     } finally { await app.close() }
   })
 
+  test('reads task holders and linked sessions without overlapping transaction queries', async () => {
+    const f = await fixture()
+    const observed = observeTransactionQueries(pool)
+    const task = await new TeamTaskService(observed.pool).createTask({
+      teamId: f.team.id, actorUserId: f.owner, requestId: 'create-task', title: 'QA task', background: '',
+    })
+    expect(observed.peak).toBe(1)
+    expect(task).toMatchObject({ title: 'QA task', holder_user_ids: [], session_ids: [] })
+  })
+
   test('builds a mutation response without overlapping queries on the transaction client', async () => {
     const f = await fixture()
-    let peak = 0
-    const observed = { connect: async () => {
-      const client = await pool.connect()
-      let active = 0
-      return {
-        release: () => client.release(),
-        query: async (sql: string, args?: unknown[]) => {
-          peak = Math.max(peak, ++active)
-          try { return await client.query(sql, args) } finally { active-- }
-        },
-      }
-    } } as unknown as pg.Pool
-    const updated = await new TeamSessionService(observed).updateSession({
+    const observed = observeTransactionQueries(pool)
+    const updated = await new TeamSessionService(observed.pool).updateSession({
       sessionId: f.session.id, actorUserId: f.owner, expectedRevision: 1, requestId: 'rename', title: 'Renamed',
     })
-    expect(peak).toBe(1)
+    expect(observed.peak).toBe(1)
     expect(updated).toMatchObject({ title: 'Renamed', revision: 2, current_user_role: 'admin' })
     expect(updated.participants).toHaveLength(2)
     expect(updated.agent_bindings).toHaveLength(2)
     expect((await f.service.getSession(updated.id, f.member)).current_user_role).toBe('member')
+  })
+
+  test('equal creation times give the owner and member the same stable agent order in lists and details', async () => {
+    const f = await fixture()
+    const ids = f.session.agent_bindings.map(b=>b.id).sort()
+    expect(ids).toHaveLength(2)
+    for (const id of [...ids].reverse()) {
+      await pool.query("UPDATE collaboration_session_agent_bindings SET created_at='2026-01-01' WHERE binding_id=$1",[id])
+    }
+    for (const actor of [f.owner, f.member]) {
+      const detail = await f.service.getSession(f.session.id,actor)
+      const list = await f.service.listSessions(f.team.id,actor)
+      expect(list.find(s=>s.id===f.session.id)?.agent_bindings.map(b=>b.id)).toEqual(ids)
+      expect(detail.agent_bindings.map(b=>b.id)).toEqual(ids)
+    }
   })
 
   test('creates a zero-Agent conversation, validates participants atomically and reauthorizes replay', async () => {

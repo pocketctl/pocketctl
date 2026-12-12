@@ -1388,7 +1388,7 @@ export class SessionOwnershipViolationError extends Error {
 export class UnknownDaemonSessionError extends Error {
   readonly code = 'unknown_daemon_session' as const;
   readonly permanent = true;
-  constructor() {
+  constructor(readonly availability: 'missing' | 'deleted' | 'alias' = 'missing') {
     super('daemon session not found');
     this.name = 'UnknownDaemonSessionError';
   }
@@ -1399,7 +1399,7 @@ export class UnknownDaemonSessionError extends Error {
  */
 export class DeletedDaemonSessionError extends UnknownDaemonSessionError {
   constructor() {
-    super();
+    super('deleted');
     this.name = 'DeletedDaemonSessionError';
   }
 }
@@ -1440,7 +1440,9 @@ export async function assertDaemonSessionAccess(
 ): Promise<DaemonSessionAccess> {
   const result = await queryable.query(
     `SELECT
-       EXISTS (SELECT 1 FROM session_aliases WHERE old_session_id=$1) OR EXISTS(SELECT 1 FROM deleted_sessions WHERE session_id=$1) AS session_retired,
+       CASE WHEN EXISTS(SELECT 1 FROM deleted_sessions WHERE session_id=$1) THEN 'deleted'
+            WHEN EXISTS(SELECT 1 FROM session_aliases WHERE old_session_id=$1) THEN 'alias'
+       END AS session_retired,
        EXISTS (SELECT session_id FROM sessions WHERE session_id = $1) AS session_exists,
        EXISTS (
          SELECT session_id FROM sessions
@@ -1451,14 +1453,14 @@ export async function assertDaemonSessionAccess(
        ) AS session_allowed`,
     [input.sessionId, input.userId, input.daemonId],
   );
-  const row = result.rows[0] as { session_retired?:boolean; session_exists?: boolean | 't' | 'f'; session_allowed?: boolean | 't' | 'f' } | undefined;
+  const row = result.rows[0] as { session_retired?: 'deleted' | 'alias' | null; session_exists?: boolean | 't' | 'f'; session_allowed?: boolean | 't' | 'f' } | undefined;
   const exists = row
     ? row.session_exists === true || row.session_exists === 't'
     : (result.rowCount ?? 0) > 0;
   const allowed = row
     ? row.session_allowed === true || row.session_allowed === 't'
     : true;
-  if (row?.session_retired) throw new UnknownDaemonSessionError();
+  if (row?.session_retired) throw new UnknownDaemonSessionError(row.session_retired);
   if (!exists) {
     if (input.policy === 'must_exist') throw new UnknownDaemonSessionError();
     return 'missing';
@@ -1833,8 +1835,8 @@ export async function getDaemonAlias(pool: pg.Pool, daemonId: string): Promise<s
   return result.rows[0]?.alias ?? null;
 }
 
-export async function updateHeartbeat(pool: pg.Pool, daemonId: string): Promise<void> {
-  await pool.query(`UPDATE daemons SET last_heartbeat = NOW() WHERE daemon_id = $1`, [daemonId]);
+export async function updateHeartbeat(pool: pg.Pool, daemonId: string, registrationId: string): Promise<void> {
+  await pool.query(`UPDATE daemons SET last_heartbeat = NOW() WHERE daemon_id = $1 AND registration_id = $2 AND status = 'online'`, [daemonId, registrationId]);
 }
 
 // Turn/classification enrichment is derived metadata attached by the daemon
@@ -2174,14 +2176,14 @@ function prepareContentBatch(sessionId: string, inputs: ContentBatchMember[]) {
 }
 
 /** Existing or repeated identities must use the exact canonical-replay and effect-resumption path. */
-export async function persistFreshLiveText(client: pg.PoolClient, sessionId: string, inputs: ContentBatchMember[]): Promise<number[]> {
+export async function persistFreshLiveContent(client: pg.PoolClient, sessionId: string, inputs: ContentBatchMember[]): Promise<number[]> {
   const members = prepareContentBatch(sessionId, inputs)
   const result = await client.query(`INSERT INTO events
       (session_id,event_type,payload,event_hash,effect_status,effect_step,user_id,logical_source_session_id)
     SELECT session_id,event_type,payload,event_hash,'pending',0,user_id,session_id
     FROM jsonb_to_recordset($1::jsonb) AS d(ordinal int,session_id text,event_type text,payload jsonb,event_hash text,user_id int)
     ORDER BY ordinal ON CONFLICT(session_id,event_hash) DO NOTHING RETURNING id,event_hash`, [JSON.stringify(members)])
-  if (result.rowCount !== members.length) throw new Error('live text identity requires canonical replay')
+  if (result.rowCount !== members.length) throw new Error('live identity requires canonical replay')
   const ids = new Map(result.rows.map(row => [row.event_hash, Number(row.id)]))
   return members.map(member => ids.get(member.event_hash)!)
 }
@@ -3511,12 +3513,20 @@ export async function listSubagentsByParent(pool: pg.Pool, parentSessionId: stri
 }
 
 /** Mark sessions as completed if their daemon has been offline for > 5 minutes. */
-export async function cleanStaleSessions(pool: pg.Pool): Promise<void> {
+export async function cleanStaleSessions(pool: pg.Pool, connected: readonly string[] = []): Promise<void> {
+  // A crashed Relay may never have persisted its disconnect. Reconcile on
+  // registration, preserving live sockets and other Relays' recent heartbeats.
+  // Keep the age check in the UPDATE so a concurrent reconnect wins.
+  await pool.query(`
+    UPDATE daemons SET status = 'offline'
+    WHERE status = 'online' AND last_heartbeat <= NOW() - INTERVAL '5 minutes'
+      AND daemon_id <> ALL($1::varchar[])`, [connected]);
   await pool.query(`
     UPDATE sessions SET status = 'completed', turn_started_at = NULL, updated_at = NOW()
     WHERE status IN ('running', 'busy', 'retry')
+      AND daemon_id <> ALL($1::varchar[])
       AND daemon_id NOT IN (SELECT daemon_id FROM daemons WHERE status = 'online' AND last_heartbeat > NOW() - INTERVAL '5 minutes')
-  `);
+  `, [connected]);
   // Also purge ghost pending-* sessions older than 10 minutes
   await pool.query(`
     DELETE FROM sessions
