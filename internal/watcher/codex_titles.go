@@ -72,7 +72,8 @@ func (index *CodexTitleIndex) Lookup(sessionID string) (CodexTitle, bool) {
 					strings.TrimSpace(record.Name) == "" || record.UpdatedAt.IsZero() {
 					continue
 				}
-				if previous, ok := titles[record.ID]; !ok || record.UpdatedAt.After(previous.UpdatedAt) {
+				// For a timestamp tie within this append-only file, the later line is the correction.
+				if previous, ok := titles[record.ID]; !ok || !record.UpdatedAt.Before(previous.UpdatedAt) {
 					titles[record.ID] = CodexTitle{strings.TrimSpace(record.Name), record.UpdatedAt}
 				}
 			}

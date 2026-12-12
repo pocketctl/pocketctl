@@ -65,8 +65,8 @@ export interface EventMaterializerOptions {
   hooks?: MaterializationHooks
   /** Idempotent Team projection; must finish before the ingress item is ACKed. */
   teamEventProjector?: (input: MaterializationInput, materializedEventId?: number | null) => Promise<void>
-  /** Available only for the built-in Team projector with its FK-backed guard. */
-  fenceDaemonWithoutTeamOffers?: (client: pg.PoolClient, daemonId: string) => Promise<boolean>
+  /** Available only for the built-in Team projector with its transactional absence checks. */
+  fenceLiveTextTeamProjection?: (client: pg.PoolClient, daemonId: string, sessionId: string) => Promise<boolean>
   /** Staged-rollout gate; production defaults to TOKEN_USAGE_FACTS_WRITE=false. */
   writeTokenUsageFacts?: boolean
   /**
@@ -450,7 +450,7 @@ export class EventMaterializer {
     }
     if (input.eventType === 'interaction_result'
       || (input.eventType === 'error'
-        && ['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(String(input.payload.operation ?? '')))) {
+        && ['approval_response', 'question_response', 'question_reject', 'interactive_response', 'mcp_elicitation_response'].includes(String(input.payload.operation ?? '')))) {
       return {
         eventId: null,
         inserted: false,
@@ -1315,7 +1315,7 @@ export class EventMaterializer {
     throw new AdmissionSessionMovedError('session identity did not stabilize')
   }
   get supportsLiveTextBatch(): boolean {
-    return !this.options.teamEventProjector || !!this.options.fenceDaemonWithoutTeamOffers
+    return !this.options.teamEventProjector || !!this.options.fenceLiveTextTeamProjection
   }
 
   async materializeLiveTextBatch(rows: InboxRow[], workerId: string, assertClaim: () => Promise<void>,
@@ -1348,7 +1348,7 @@ export class EventMaterializer {
       const userId = head.userId!
       if (await db.isSessionDeleted(scopedPool, sessionId)) throw new db.DeletedDaemonSessionError()
       await db.assertDaemonSessionAccess(scopedPool, { sessionId, userId, daemonId: head.daemonId, policy: 'must_exist' })
-      if (this.options.teamEventProjector && !await this.options.fenceDaemonWithoutTeamOffers!(client, head.daemonId)) {
+      if (this.options.teamEventProjector && !await this.options.fenceLiveTextTeamProjection!(client, head.daemonId, sessionId)) {
         throw new Error('live text needs post-commit Team projection')
       }
       const inputs: MaterializationInput[] = rows.map(row => ({ inboxId: row.inboxId, userId, daemonId: row.daemonId,

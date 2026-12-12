@@ -60,6 +60,7 @@ func (sm *SessionManager) turnEnabled() bool { return sm.turnMode != turnEnrichm
 // RequestID/MsgID so the daemon actually uses the relay-guaranteed ids.
 type UserMessageInput struct {
 	TerminalSubmit    bool
+	QueueTurnID       string
 	QueueDispatch     bool
 	MemoryContextHint *protocol.MemoryContextHint
 	RetryOfTurnID     string
@@ -84,6 +85,7 @@ var ErrQueuedSessionBusy = errors.New("queued session busy")
 var ErrSessionExecutionIdentityUnavailable = errors.New("session execution identity unavailable")
 
 type userMessageCorrelation struct {
+	QueueTurnID       string
 	TerminalSubmit    bool
 	MemorySource      *protocol.MemorySourceProvenance
 	RetryOfTurnID     string
@@ -369,6 +371,27 @@ func (sm *SessionManager) SendMessageWithInput(ctx context.Context, in UserMessa
 	agent, err := sm.executionAgent(in.SessionID)
 	if err != nil {
 		return err
+	}
+	if in.InputMode == protocol.InputModeSteer && in.QueueDispatch {
+		sm.mu.RLock()
+		ps := sm.sessions[in.SessionID]
+		supported := false
+		for _, capability := range sm.sessionCapabilitiesLocked(ps) {
+			if capability == "message_steer_v1" {
+				supported = true
+			}
+		}
+		sm.mu.RUnlock()
+		if !supported || in.TerminalSubmit || in.RetryOfTurnID != "" || in.InvocationID != "" || in.MsgID == "" || in.RequestID == "" || usesCodexSkillMention(in.Content, "") {
+			return ErrQueuedSessionBusy
+		}
+		// Do not turn an explicit steer into an ordinary send or prepare a fresh context.
+		active, ok := sm.turns.Active(turn.ActorKey{SessionID: in.SessionID})
+		if !ok || active.Restored || active.State != protocol.TurnStateRunning || (in.QueueTurnID != "" && active.TurnID != in.QueueTurnID) {
+			return ErrQueuedSessionBusy
+		}
+		ctx = withUserMessageCorrelation(ctx, userMessageCorrelation{InputMode: protocol.InputModeSteer, QueueTurnID: active.TurnID, MsgID: in.MsgID, RequestID: in.RequestID})
+		return sm.dispatchUserMessage(ctx, in.SessionID, in.Content)
 	}
 	if in.TerminalSubmit {
 		sm.mu.RLock()

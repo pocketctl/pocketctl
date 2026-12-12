@@ -2,6 +2,7 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { reactive, ref } from 'vue'
 import SessionDetail from '../SessionDetail.vue'
+import * as organization from '../../services/sessionOrganization'
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (message: any) => void>(),
@@ -33,7 +34,7 @@ let wrapper: ReturnType<typeof shallowMount>
 async function openPage(query: Record<string, string> = {}) {
   mocks.route = reactive({ params: { id: 's1' }, query })
   wrapper = shallowMount(SessionDetail, { attachTo: document.body })
-  mocks.handlers.get('session_list')!({ sessions })
+  mocks.handlers.get('session_list')!({ sessions: sessions.map(s => ({ ...s })) })
   mocks.handlers.get('daemon_list')!({ daemons: [
     { daemon_id: 'h1', hostname: 'MacBook', online: true },
     { daemon_id: 'h2', hostname: 'Server', online: false },
@@ -45,8 +46,15 @@ async function chooseHost(id: string) {
   await wrapper.get('.host-filter-trigger').trigger('click')
   await wrapper.get(`[data-host-filter="${id}"]`).trigger('click')
 }
-beforeEach(() => { mocks.handlers.clear(); vi.clearAllMocks() })
-afterEach(() => { wrapper?.unmount() })
+beforeEach(() => {
+  mocks.handlers.clear()
+  vi.clearAllMocks()
+  // Most cases exercise the WebSocket fallback while project organization is unavailable.
+  vi.spyOn(organization, 'listProjects').mockRejectedValue(new Error('no organization fixture'))
+  vi.spyOn(organization, 'markSessionSeen').mockResolvedValue({ seen: true })
+  vi.spyOn(organization, 'getSessionSummary').mockRejectedValue(new Error('no summary fixture'))
+})
+afterEach(() => { wrapper?.unmount(); vi.restoreAllMocks() })
 
 describe('SessionDetail host filtering', () => {
   test('keeps host scope available when the personal account has only one host', async () => {
@@ -178,5 +186,83 @@ describe('SessionDetail host filtering', () => {
     document.body.click()
     await flushPromises()
     expect(wrapper.find('.host-filter-menu').exists()).toBe(false)
+  })
+})
+
+
+describe('personal session sidebar in-progress group', () => {
+  const state = (session_id: string, status: string, project_id: string | null = null) => ({
+    ...sessions[0], session_id, title: session_id, project_id, status,
+  })
+  const row = (id: string) => wrapper.get(`[data-session-row="${id}"]`)
+  const ids = () => wrapper.findAll('.session-list-item').map(element => element.attributes('data-session-row'))
+
+  test('retains the row under the pointer and keyboard focus across a completion and opens the original ID', async () => {
+    await openPage()
+    const active = ['A', 'B', 'C'].map(id => state(id, 'running'))
+    const emit = (rows: typeof active) => mocks.handlers.get('session_list')!({ sessions: rows })
+    emit(active)
+    await flushPromises()
+    expect(ids()).toEqual(['A', 'B', 'C'])
+    expect(wrapper.get('.progress-section-label').text()).toContain('3')
+    await row('B').trigger('pointerover', { pointerType: 'mouse' })
+    const done = state('A', 'completed')
+    emit([state('C', 'retry'), active[1], done])
+    await flushPromises()
+    expect(ids()).toEqual(['A', 'B', 'C'])
+    expect(row('A').text()).toContain('session.status.completed')
+    await row('B').trigger('click')
+    expect(mocks.push).toHaveBeenLastCalledWith('/session/B')
+    expect(ids()).toEqual(['B', 'C', 'A'])
+    emit([active[0], active[2], active[1]])
+    await flushPromises()
+    expect(ids()).toEqual(['B', 'C', 'A'])
+    const keyboardTarget = row('C').element as HTMLElement
+    keyboardTarget.focus()
+    emit([active[2], active[0], state('B', 'idle')])
+    await flushPromises()
+    expect(ids()).toEqual(['B', 'C', 'A'])
+    await row('C').trigger('keydown', { key: 'Enter' })
+    expect(mocks.push).toHaveBeenLastCalledWith('/session/C')
+    expect(ids()).toEqual(['C', 'A', 'B'])
+    mocks.handlers.get('session_list')!({ daemon_id: 'h2', sessions: [], has_more: true })
+    await flushPromises()
+    expect(ids()).toEqual(['C', 'A', 'B'])
+    const old = row('A')
+    mocks.handlers.get('session_deleted')!({ session_id: 'A' })
+    await old.trigger('click')
+    expect(mocks.push).toHaveBeenLastCalledWith('/session/C')
+    expect(ids()).not.toContain('A')
+  })
+
+  test('includes collapsed and later-page sessions once and restores manual order after completion', async () => {
+    const lower = state('first', 'completed', 'p')
+    const later = { ...state('later', 'waiting_question', 'p'), pinned: true }
+    const project = { id: 'p', name: 'Project', count: 2, revision: 0, sort_position: 0, order_mode: 'manual' as const }
+    vi.spyOn(organization, 'listProjects').mockResolvedValue({ projects: [project], archived_count: 0, ungrouped_count: 0,
+      project_order_revision: 0, ungrouped_revision: 0, ungrouped_order_mode: 'manual' })
+    vi.spyOn(organization, 'listOrganizedSessions').mockImplementation(async options => ({
+      sessions: options.bucket === 'p' ? options.cursor ? [later] : [lower] : [],
+      has_more: options.bucket === 'p' && !options.cursor, next_cursor: options.bucket === 'p' && !options.cursor ? 'page-2' : null,
+      revision: 0, order_mode: 'manual',
+    }))
+    await openPage()
+    mocks.handlers.get('session_list')!({ sessions: [lower, later] })
+    await flushPromises()
+    expect(ids()).toEqual(['later', 'first'])
+    expect(row('later').attributes('draggable')).toBe('false')
+    expect(row('later').find('session-pin-badge-stub').exists()).toBe(true)
+    expect(row('later').element.compareDocumentPosition(wrapper.get('[data-list-entry="projectsLabel-projects"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    await wrapper.get('.project-toggle').trigger('click')
+    expect(ids()).toEqual(['later'])
+    await wrapper.get('.project-toggle').trigger('click')
+    await wrapper.get('[data-project-load-more="p"]').trigger('click')
+    expect(ids()).toEqual(['later', 'first'])
+    mocks.handlers.get('session_status')!({ session_id: 'later', status: 'completed' })
+    await flushPromises()
+    expect(ids()).toEqual(['first', 'later'])
+    expect(row('later').classes()).toContain('in-project')
+    expect(row('later').attributes('draggable')).toBe('true')
+    expect(wrapper.find('.progress-section-label').exists()).toBe(false)
   })
 })

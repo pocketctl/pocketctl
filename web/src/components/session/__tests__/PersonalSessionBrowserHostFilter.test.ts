@@ -45,7 +45,7 @@ beforeEach(() => {
   }))
 })
 afterEach(() => wrapper?.unmount())
-async function openPage(snapshot = sessions) {
+async function openPage(snapshot: any[] = sessions) {
   wrapper = shallowMount(PersonalSessionBrowser, {
     attachTo: document.body,
     global: { stubs: { RouterLink: { name: 'RouterLink', props: ['to'], template: '<a><slot /></a>' } } },
@@ -116,4 +116,65 @@ test('searches host names and IDs, resets search on reopen, focuses search, and 
   document.body.click()
   await flushPromises()
   expect(wrapper.find('.host-filter-menu').exists()).toBe(false)
+})
+
+test('shows personal work beyond project pages and holds a focused target until its row action ends', async () => {
+  const make = (id: string, status: string) => ({
+    ...sessions[0], session_id: id, title: id, status, project_id: 'p', created_at: '2026-01-01',
+  })
+  const [a, b, c] = ['stable-a', 'stable-b', 'stable-c'].map(id => make(id, 'running'))
+  const idle = make('ordinary', 'completed')
+  mocks.listProjects.mockResolvedValue({ projects: [{ id: 'p', name: 'Project', count: 4 }], ungrouped_count: 0 })
+  mocks.listOrganizedSessions.mockImplementation(async ({ bucket }) => ({
+    sessions: bucket === 'p' ? [a, b, idle] : [], next_cursor: bucket === 'p' ? 'page2' : null,
+  }))
+  await openPage([a, b, c, idle])
+  const active = () => wrapper.findAll('[data-in-progress]').map(row => row.attributes('data-session-row'))
+  expect(active()).toEqual([a.session_id, b.session_id, c.session_id])
+  expect(wrapper.findAll('[data-session-row="stable-c"]')).toHaveLength(1)
+  const second = wrapper.get('[data-session-row="stable-b"]')
+  await second.get('a').trigger('focusin')
+  mocks.handlers.get('session_status')!({ session_id: a.session_id, status: 'completed' })
+  await flushPromises()
+  expect(active()).toEqual([a.session_id, b.session_id, c.session_id])
+  expect(wrapper.get('[data-session-row="stable-a"]').text()).toContain(useLocale().t('session.status.completed'))
+  expect(wrapper.get('[data-session-row="stable-b"]').element).toBe(second.element)
+  await second.get('a').trigger('focusout')
+  expect(active()).toEqual([b.session_id, c.session_id])
+  expect(wrapper.get('[data-session-row="stable-a"]').attributes('data-in-progress')).toBeUndefined()
+  mocks.handlers.get('session_status')!({ session_id: a.session_id, status: 'waiting_approval' })
+  await flushPromises()
+  expect(active()).toEqual([b.session_id, c.session_id, a.session_id])
+  mocks.handlers.get('connection_restored')!({})
+  mocks.handlers.get('session_list')!({ daemon_id: 'mac', sessions: [] })
+  await flushPromises()
+  expect(active()).toEqual([b.session_id, c.session_id, a.session_id])
+  mocks.handlers.get('session_list')!({ sessions: [idle, c, b] })
+  await flushPromises()
+  expect(active()).toEqual([b.session_id, c.session_id])
+  expect(wrapper.find('[data-session-row="stable-a"]').exists()).toBe(false)
+})
+
+test('guards row actions after loss of access and excludes archived, shared and subagent rows', async () => {
+  const row = { ...sessions[0], session_id: 'guard-row', status: 'running' }
+  const other = { ...row, session_id: 'archive-me' }
+  const hidden = [
+    { ...row, session_id: 'child', is_subagent: true },
+    { ...row, session_id: 'team', team_session_id: 'team-123' },
+    { ...row, session_id: 'shared', share_id: 'share' },
+    { ...row, session_id: 'archived', archived_at: '2026-01-02' },
+  ]
+  mocks.listOrganizedSessions.mockResolvedValue({ sessions: [row, other, ...hidden], next_cursor: null })
+  await openPage([row, other, ...hidden])
+  const actions = wrapper.get('[data-session-row="guard-row"]').getComponent({ name: 'SessionActions' })
+  const canAct = actions.props('canAct') as (id: string) => boolean
+  expect(canAct(row.session_id)).toBe(true)
+  expect(wrapper.findAll('[data-in-progress]')).toHaveLength(2)
+  actions.vm.$emit('menu-state', row.session_id)
+  mocks.handlers.get('error')!({ operation: 'replay', session_id: row.session_id, code: 'FORBIDDEN' })
+  expect(canAct(row.session_id)).toBe(false)
+  mocks.handlers.get('session_organization_changed')!({ session_id: other.session_id, archived: true })
+  await flushPromises()
+  expect(wrapper.findAll('[data-session-row]')).toHaveLength(0)
+  expect(wrapper.find('.progress-heading').exists()).toBe(false)
 })

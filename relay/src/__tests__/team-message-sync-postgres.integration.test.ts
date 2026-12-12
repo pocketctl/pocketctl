@@ -1,11 +1,50 @@
 import { createHash } from 'node:crypto'
 import type pg from 'pg'
 import {beforeAll,afterAll,describe,test,expect} from 'vitest'
+import { TeamSessionService } from '../team/session-service.js'
 import {TeamReadStateService} from '../team/read-state-service.js'
 import {teamV2DatabaseEnabled,teamV2Pool,humanTeamFixture} from './fixtures/team-v2.js'
 ;(teamV2DatabaseEnabled?describe:describe.skip)('Team sync and reads (PostgreSQL)',()=>{
  let pool:pg.Pool
  beforeAll(async()=>{pool=await teamV2Pool()});afterAll(async()=>{if(pool){await pool.query('TRUNCATE users,daemons RESTART IDENTITY CASCADE');await pool.end()}})
+ test('loads all authorized session summaries with a fixed query budget and consistent member scope', async () => {
+  const f = await humanTeamFixture(pool)
+  const [author, viewer, third] = f.users
+  const read = new TeamReadStateService(pool)
+  const create = (id: string, participants: number[]) => f.service.createSession({
+    teamId:f.teamId,actorUserId:author,title:id,taskId:null,offerIds:[],participantUserIds:participants,requestId:id,
+  })
+  await f.send('seen')
+  await read.advance(f.session.id,viewer,1)
+  await f.send('new')
+  await create('excluded',[third])
+  const statements: string[] = []
+  const traced = new TeamSessionService({
+    query: (sql:string, args:unknown[]) => { statements.push(sql); return pool.query(sql,args) },
+    connect: async () => {
+      const client = await pool.connect()
+      return {
+        query: (sql:string, args:unknown[]) => { statements.push(sql); return client.query(sql,args) },
+        release: () => client.release(),
+      }
+    },
+  } as unknown as pg.Pool)
+  expect(await traced.listSessions(f.teamId,viewer)).toMatchObject([{id:f.session.id,preview:'new',unread_count:1,read_event_seq:1}])
+  const cost = statements.length
+  statements.length=0
+  for(let i=0;i<12;i++) await create('empty-'+i,[viewer])
+  const result = await traced.listSessions(f.teamId,viewer)
+  expect(result).toHaveLength(13)
+  expect(statements.length).toBe(cost)
+  expect(cost).toBeLessThanOrEqual(8)
+  expect(result.find(r=>r.id===f.session.id)?.participants).toHaveLength(3)
+  expect(result.filter(r=>r.id!==f.session.id).every(r=>r.participants.length===2 && r.preview===null && !r.unread_count)).toBe(true)
+  expect(result.every(r=>r.current_user_role==='member' && r.title!=='excluded')).toBe(true)
+  await f.service.removeParticipant({sessionId:f.session.id,actorUserId:author,userId:viewer,expectedRevision:1,requestId:'remove'})
+  expect((await traced.listSessions(f.teamId,viewer)).some(r=>r.id===f.session.id)).toBe(false)
+  await pool.query('UPDATE users SET team_enabled=false WHERE id=$1',[viewer])
+  await expect(traced.listSessions(f.teamId,viewer)).rejects.toMatchObject({code:'team_access_denied'})
+ })
  test('pages to an explicit completed interval, reconciles only own requests and resets retained history',async()=>{
   const f=await humanTeamFixture(pool)
   const messages=[]
@@ -49,6 +88,7 @@ import {teamV2DatabaseEnabled,teamV2Pool,humanTeamFixture} from './fixtures/team
   }
   await pool.query(`UPDATE collaboration_sessions SET latest_event_seq=4 WHERE team_session_id=$1`,[f.session.id])
   expect(await reads.summary(f.session.id,f.users[1])).toMatchObject({preview:'可读结论',unread_count:2})
+  expect(await f.service.listSessions(f.teamId,f.users[1])).toMatchObject([{preview:'可读结论',unread_count:2}])
   expect((await pool.query(`SELECT content FROM collaboration_events WHERE team_session_id=$1 ORDER BY event_seq DESC LIMIT 1`,[f.session.id])).rows[0].content).toBe('[]}')
   await f.send('member follow-up')
   expect(await reads.summary(f.session.id,f.users[1])).toMatchObject({preview:'member follow-up',unread_count:3})

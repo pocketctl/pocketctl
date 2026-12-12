@@ -106,4 +106,84 @@ describe('Team collaboration WebSocket subscriptions', () => {
       expect(newcomer.sent.at(-1)).toMatchObject({ type: 'team_collaboration_event', event: { event_seq: 2 } })
     } finally { router.stop() }
   })
+  test('authorizes one journal batch for all devices, scopes rooms, and checks fresh rights on every send', async () => {
+    const allowed = new Map([['a', new Set([7])], ['b', new Set([8])]])
+    const authorizer = { canSubscribe: vi.fn(async () => true), authorizedParticipants: vi.fn(async () => allowed) }
+    const router = new Router({ query: vi.fn() } as any, { teamSubscriptionAuthorizer: authorizer })
+    const one = socket(), other = socket(), two = socket()
+    const events = ['a', 'b', 'a'].map((team_session_id, i) => ({team_session_id, event_seq: i + 1})) as any
+    try {
+      router.registerClient(one, 7)
+      router.registerClient(other, 7)
+      router.registerClient(two, 8)
+      for (const ws of [one, two]) {
+        for (const id of ['a','b']) await router.handleClientMessage(ws, { type: 'team_collaboration_subscribe', team_session_id:id })
+        ws.sent.length = 0
+      }
+      await router.broadcastTeamEvents(events, {} as any)
+      expect(authorizer.authorizedParticipants).toHaveBeenCalledTimes(1)
+      expect(authorizer.authorizedParticipants).toHaveBeenCalledWith(['a','b'], [7,8], expect.anything())
+      expect(one.sent.filter((x:any) => x.event).map((x:any) => x.event.event_seq)).toEqual([1,3])
+      expect(two.sent.filter((x:any) => x.event).map((x:any) => x.event.event_seq)).toEqual([2])
+      expect(other.sent).toEqual(Array(2).fill({ type:'team_collaboration_session_changed', team_session_id:'a' }))
+      expect(one.sent.filter((x:any) => x.type.endsWith('revoked'))).toHaveLength(1)
+      allowed.clear()
+      await router.revalidateTeamSubscriptions()
+      expect(authorizer.authorizedParticipants).toHaveBeenCalledTimes(2)
+      expect(one.sent.at(-1)).toEqual({type:'team_collaboration_access_revoked',team_session_id:'a'})
+      expect(two.sent.at(-1)).toEqual({type:'team_collaboration_access_revoked',team_session_id:'b'})
+      await router.broadcastTeamEvents(events, {} as any)
+      expect(authorizer.authorizedParticipants).toHaveBeenCalledTimes(3)
+      expect(other.sent).toHaveLength(2)
+    } finally { router.stop() }
+  })
+
+  test('an authorization outage cannot deliver or acknowledge a journal batch, and retries keep their order', async () => {
+    const authorizer = { canSubscribe: async () => true, authorizedParticipants: vi.fn()
+      .mockRejectedValueOnce(new Error('temporarily unavailable')).mockResolvedValue(new Map([['a', new Set([7])]])) }
+    const router = new Router({ query: vi.fn() } as any, {teamSubscriptionAuthorizer: authorizer})
+    const ws = socket(), events = [{team_session_id:'a', event_seq:1}] as any
+    try {
+      router.registerClient(ws,7)
+      await router.handleClientMessage(ws, {type:'team_collaboration_subscribe',team_session_id:'a'})
+      await expect(router.broadcastTeamEvents(events, {} as any)).rejects.toThrow('temporarily unavailable')
+      expect(ws.sent).toHaveLength(1)
+      await router.broadcastTeamEvents(events, {} as any)
+      expect(ws.sent.at(-1)).toMatchObject({type:'team_collaboration_event',event:{event_seq:1}})
+    } finally { router.stop() }
+  })
+  test('disconnect and unsubscribe during authorization cannot leak a detail frame', async () => {
+    let resolve!: (value:Map<string,Set<number>>)=>void
+    const authorizer = {canSubscribe:async()=>true, authorizedParticipants:() => new Promise<Map<string,Set<number>>>(done=>{resolve=done})}
+    const router=new Router({query:vi.fn()} as any,{teamSubscriptionAuthorizer:authorizer})
+    const left=socket(),closed=socket()
+    try {
+      for (const ws of [left,closed]) {
+        router.registerClient(ws,7)
+        await router.handleClientMessage(ws,{type:'team_collaboration_subscribe',team_session_id:'a'})
+      }
+      const sending=router.broadcastTeamEvents([{team_session_id:'a',event_seq:1}] as any,{} as any)
+      await Promise.resolve()
+      await router.handleClientMessage(left,{type:'team_collaboration_unsubscribe',team_session_id:'a'})
+      router.unregisterClient(closed)
+      resolve(new Map([['a',new Set([7])]]))
+      await sending
+      expect(left.sent.at(-1)).toMatchObject({type:'team_collaboration_session_changed'})
+      expect(left.sent.some((x:any)=>x.event)).toBe(false)
+      expect(closed.sent).toHaveLength(1)
+    } finally {router.stop()}
+  })
+
+  test('wakes recovery on inline and durable native receipts only', async () => {
+    const wake=vi.fn()
+    const router=new Router({query:vi.fn()} as any,{onPrivateResolution:wake})
+    const delivery={audience:'session' as const,userId:7,sessionId:'native',requestId:'id',eventId:1,ordinal:1,deliveryKey:'key',payload:{}}
+    try {
+      router.deliverMaterializedEvent({...delivery,type:'agent_text'})
+      expect(wake).not.toHaveBeenCalled()
+      router.deliverMaterializedEvent({...delivery,type:'approval_resolved'})
+      await router.deliverDurableMaterializedEvent({...delivery,inboxId:1,type:'question_resolved'})
+      expect(wake).toHaveBeenCalledTimes(2)
+    } finally {router.stop()}
+  })
 })

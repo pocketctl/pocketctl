@@ -1,7 +1,9 @@
 import pg from 'pg';
 import * as platformActivity from '../platform-statistics/facts.js'
 import { ensurePlatformStatisticsSchema } from '../platform-statistics/schema.js'
-import { createTeamEventProjector, fenceDaemonWithoutTeamOffers } from '../team/event-projector.js'
+import { createTeamEventProjector, fenceDaemonWithoutTeamOffers, fenceLiveTextTeamProjection } from '../team/event-projector.js'
+import { TeamDispatchRepository } from '../team/dispatch-repository.js'
+import { initTeamNativeCallHistory } from '../team/native-call-history-schema.js'
 import { TeamDispatchService } from '../team/dispatch-service.js'
 import { RELAY_EVENT_CAPTURE_FUNCTION, RELAY_SOURCE_CAPTURE_SQL } from '../shared-source/capture-contract.js'
 import { RELAY_SOURCE_HEADER_SQL } from '../shared-source/header-contract.js'
@@ -9,7 +11,7 @@ import { liveBatchQueueSeconds } from '../worker-observability.js'
 import { workerBatchSize, workerLiveHandoffs } from '../metrics.js'
 import { INBOX_MAX_ATTEMPTS } from '../ingress/types.js'
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
-import { initDB } from '../db.js';
+import { initDB, lockSessionMaterializationFence } from '../db.js';
 import { InboxRepository } from '../ingress/inbox-repository.js';
 import { createInboxWorker } from '../inbox-worker.js';
 import { EventMaterializer } from '../materialization/event-materializer.js';
@@ -83,7 +85,7 @@ suite('contiguous worker batching', () => {
       ? createTeamEventProjector(new TeamDispatchService(measured, { send: () => false }))
       : async () => {})
     const materializer = new EventMaterializer({ pool: measured, teamEventProjector,
-      fenceDaemonWithoutTeamOffers: builtin ? fenceDaemonWithoutTeamOffers : undefined,
+      fenceLiveTextTeamProjection: builtin ? fenceLiveTextTeamProjection : undefined,
       extensionJournalSink: createPostgresExtensionJournalSink({sharedHeaders}) })
     const outbox = new RealtimeOutboxWriter(measured)
     const projected = vi.spyOn(materializer, 'materialize')
@@ -170,6 +172,7 @@ suite('contiguous worker batching', () => {
         vi.stubEnv('RELAY_LIVE_TEXT_BATCH', batch)
         await pool.query('TRUNCATE live_capture_test.memory_source_work')
         const f = await liveFixture(9, true, true)
+        await seedTeamCall('unrelated-native-session', 'accepted')
         await pool.query(`UPDATE event_inbox SET received_at='2026-01-01 15:59:59+00'::timestamptz
           + (ARRAY[1,2,0,4,2,3,5,5,6])[seq] * interval '400 milliseconds'`)
         await pool.query(`UPDATE event_inbox SET payload=jsonb_set(payload,'{text}',to_jsonb('   '::text)) WHERE seq=6`)
@@ -273,6 +276,103 @@ suite('contiguous worker batching', () => {
     await client.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider)
       VALUES ('offer','team',$1,'replay-batch','codex')`, [userId])
   }
+  async function seedTeamCall(nativeId: string | null, state: string) {
+    await pool.query("INSERT INTO collaboration_teams(team_id,name,creator_user_id) VALUES('team','fixture',$1)", [userId])
+    await insertTeamOffer(pool)
+    await pool.query(`INSERT INTO collaboration_sessions(team_session_id,team_id,creator_user_id,title,latest_event_seq)
+      VALUES ('team-session','team',$1,'fixture',1)`, [userId])
+    await pool.query(`INSERT INTO collaboration_session_agent_bindings(binding_id,team_session_id,offer_id,owner_user_id)
+      VALUES ('binding','team-session','offer',$1)`, [userId])
+    await pool.query(`INSERT INTO collaboration_events(event_id,team_session_id,event_seq,kind,content)
+      VALUES ('request','team-session',1,'member_message','fixture')`)
+    await pool.query(`INSERT INTO collaboration_calls(call_id,team_session_id,event_id,offer_id,binding_id,
+        native_session_id,state,operation,code_workspace)
+      VALUES ('call','team-session','request','offer','binding',$1,$2,'create','{}')`, [nativeId, state])
+  }
+  test('a code workspace call still projects each member in order with its original Relay event id', async () => {
+    await seedTeamCall(null, 'dispatched')
+    const repo = new TeamDispatchRepository(pool)
+    expect(await repo.bindNativeSession('call', 'replay-batch', userId, 'replay-session')).toBe(true)
+    expect((await pool.query("SELECT native_session_id FROM collaboration_session_agent_bindings WHERE binding_id='binding'")).rows[0].native_session_id).toBeNull()
+    const f = await liveFixture(9, true)
+    await f.worker.runOnce()
+    await f.worker.runOnce()
+    expect(f.teamEventProjector).toHaveBeenCalledTimes(9)
+    const projected = (await pool.query(`SELECT i.seq::int, t.event_seq::int AS team_seq
+      FROM collaboration_events t JOIN event_inbox i ON i.materialized_event_id=t.native_source_event_id
+      WHERE t.kind='agent_message' AND t.call_id='call' ORDER BY t.event_seq`)).rows
+    expect(projected).toEqual(Array.from({length: 9}, (_, i) => ({seq: i+1, team_seq: i+2})))
+  })
+  test('historical native ids survive removing or rebinding the call, including a retained pre-migration id', async () => {
+    await seedTeamCall('preexisting', 'completed')
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      // Recreate the old schema in this transaction and exercise the actual upgrade twice.
+      await client.query(`ALTER TABLE collaboration_calls DROP CONSTRAINT team_call_native_history_fk;
+        DROP TRIGGER team_call_native_history_v1 ON collaboration_calls;
+        DROP TABLE team_call_native_history`)
+      await initTeamNativeCallHistory(client)
+      await initTeamNativeCallHistory(client)
+      await client.query("UPDATE collaboration_calls SET native_session_id='replay-session', previous_native_session_id='fresh-handoff'")
+      await client.query('DELETE FROM collaboration_calls')
+      for (const sid of ['preexisting', 'fresh-handoff', 'replay-session', 'ordinary']) {
+        await lockSessionMaterializationFence(client, sid)
+        expect(await fenceLiveTextTeamProjection(client, 'replay-batch', sid)).toBe(sid === 'ordinary')
+      }
+    } finally { await client.query('ROLLBACK'); client.release() }
+  })
+  test('a batch fences bind-on-insert and direct call reassignment, without blocking unrelated sessions', async () => {
+    await seedTeamCall(null, 'dispatched')
+    await pool.query(`INSERT INTO collaboration_events(event_id,team_session_id,event_seq,kind,content)
+      VALUES ('second-request','team-session',2,'member_message','another call')`)
+    const batch = await pool.connect(), writer = await pool.connect()
+    try {
+      await batch.query('BEGIN')
+      await lockSessionMaterializationFence(batch, 'replay-session')
+      expect(await fenceLiveTextTeamProjection(batch, 'replay-batch', 'replay-session')).toBe(true)
+      await writer.query("UPDATE collaboration_calls SET native_session_id='unrelated'")
+      for (const sql of [
+        "UPDATE collaboration_calls SET native_session_id='replay-session'",
+        `INSERT INTO collaboration_calls(call_id,team_session_id,event_id,offer_id,native_session_id)
+          VALUES ('another','team-session','second-request','offer','replay-session')`,
+        'ALTER TABLE collaboration_calls DISABLE TRIGGER team_call_native_history_v1',
+      ]) {
+        await writer.query('BEGIN')
+        await writer.query("SET LOCAL lock_timeout='100ms'")
+        await expect(writer.query(sql)).rejects.toMatchObject({code:'55P03'})
+        await writer.query('ROLLBACK')
+      }
+      await batch.query('COMMIT')
+      await writer.query('BEGIN')
+      await writer.query("UPDATE collaboration_calls SET native_session_id='replay-session'")
+      await batch.query('BEGIN')
+      // Force the contrary lock order: the worker can only see the new positive
+      // after acquiring the fence in a fresh READ COMMITTED statement.
+      const acquired = lockSessionMaterializationFence(batch, 'replay-session')
+      await writer.query('COMMIT')
+      await acquired
+      expect(await fenceLiveTextTeamProjection(batch, 'replay-batch', 'replay-session')).toBe(false)
+    } finally {
+      await batch.query('ROLLBACK'); batch.release()
+      await writer.query('ROLLBACK'); writer.release()
+    }
+  })
+  test('an older or disabled session guard cannot authorize skipping Team, even before a direct bind', async () => {
+    await seedTeamCall(null, 'dispatched')
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
+      await lockSessionMaterializationFence(client, 'replay-session')
+      expect(await fenceLiveTextTeamProjection(client, 'replay-batch', 'replay-session')).toBe(false)
+      await client.query('ROLLBACK')
+      await client.query('BEGIN')
+      await client.query('ALTER TABLE collaboration_calls DISABLE TRIGGER team_call_native_history_v1')
+      await lockSessionMaterializationFence(client, 'replay-session')
+      expect(await fenceLiveTextTeamProjection(client, 'replay-batch', 'replay-session')).toBe(false)
+      await expect(client.query("UPDATE collaboration_calls SET native_session_id='replay-session'")).rejects.toMatchObject({code:'23503'})
+    } finally { await client.query('ROLLBACK'); client.release() }
+  })
   test('a concurrent or existing Team offer preserves the single-event post-commit projection', async () => {
     const f = await liveFixture(5, true)
     await pool.query("INSERT INTO collaboration_teams(team_id,name,creator_user_id) VALUES('team','fixture',$1)", [userId])

@@ -31,3 +31,26 @@ test('external revocation cancels delayed reads and clears account-visible cards
 test('a missing route on an older Relay hides the optional cards without treating it as revocation',async()=>{
  api.getSessionDeliveryCards.mockRejectedValueOnce(new TeamApiError(404,{error:{code:'request_failed'}}));const {state}=render();await flushPromises();expect(cache.purge).not.toHaveBeenCalled();expect(state.error.value).toBe('')
 })
+
+test('unchanged live pages reuse their rows and cache write, but cursor changes and failed writes retry',async()=>{
+ const {state}=render()
+ await flushPromises()
+ const first=state.items.value
+ await state.refresh()
+ expect(state.items.value).toBe(first)
+ expect(cache.write).toHaveBeenCalledTimes(1)
+ cache.write.mockRejectedValueOnce(new Error('retry'))
+ api.getSessionDeliveryCards.mockResolvedValue(page('session',['task'],'more'))
+ await state.refresh()
+ await flushPromises()
+ expect(state.more.value).toBe(true)
+ await state.refresh()
+ await flushPromises()
+ expect(cache.write).toHaveBeenCalledTimes(3)
+ await state.refresh()
+ expect(cache.write).toHaveBeenCalledTimes(3)
+ api.getSessionDeliveryCards.mockResolvedValue(page('session',['changed'],'more'))
+ await state.refresh()
+ expect(state.items.value[0].task_id).toBe('changed')
+ expect(cache.write).toHaveBeenCalledTimes(4)
+})

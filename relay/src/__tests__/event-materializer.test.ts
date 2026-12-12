@@ -41,6 +41,26 @@ function pools() {
 }
 
 describe('EventMaterializer', () => {
+  test('keeps MCP decisions and Computer Use outcomes in the session, but routes attempt errors privately', async () => {
+    const materializer = new EventMaterializer({ pool: pools() as never })
+    const base = { session_id: 'ses-1', request_id: 'grant', interaction_attempt_id: 'attempt-1' }
+    for (const payload of [
+      { ...base, type: 'mcp_elicitation_resolved', action: 'accept', elicitation_session: true, redacted: true },
+      { session_id: 'ses-1', type: 'tool_result', tool: 'cua_repl/js', call_id: 'chrome',
+        computer_use: 'browser_host_unavailable', status: 'failed' },
+    ]) {
+      const result = await materializer.materialize(inputFor(payload))
+      expect(result).toMatchObject({ eventId: 91, inserted: true, completed: false, deliveries: [{ audience: 'session', payload }] })
+    }
+    for (const type of ['interaction_result', 'error']) {
+      const payload = { ...base, type, operation: 'mcp_elicitation_response' }
+      const result = await materializer.materialize(inputFor(payload))
+      expect(result).toMatchObject({
+        eventId: null, inserted: false, completed: true, deliveries: [{ audience: 'interaction-origin', payload }],
+      })
+    }
+  })
+
   test('Team receipt projection failure propagates and retries even after canonical effects completed', async () => {
     const pool = pools()
     const input = inputFor({ type: 'collaboration_dispatch_receipt', session_id: 'ses-1', seq: 8, status: 'accepted', collaboration: { call_id: 'call-1' } })

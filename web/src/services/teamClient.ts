@@ -479,8 +479,12 @@ export async function saveTeamAgentConfig(session:string,offer:string,input:{req
 }
 export function assignTeamTask(session:string,input:import('./teamTaskAssignmentJournal').TaskAssignmentInput,identity?:TeamRequestIdentity):Promise<import('./teamTaskAssignmentJournal').TaskAssignmentResult>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/tasks`,{method:'POST',body:input,timeoutMs:30000,identity})}
 export function findTeamTaskAssignment(session:string,request:string,identity?:TeamRequestIdentity):Promise<import('./teamTaskAssignmentJournal').TaskAssignmentReceipt>{return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/tasks/by-request/${encodeURIComponent(request)}`,{timeoutMs:15000,identity})}
-export function listTeamInteractions(session: string, identity?: TeamRequestIdentity, limit=100): Promise<TeamInteractionList> {
-  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions${limit>100?'?limit='+limit:''}`, { identity, timeoutMs: 15000 })
+export function listTeamInteractions(session: string, identity?: TeamRequestIdentity, limit = 100, cursor?: { before: string } | { after: string }): Promise<TeamInteractionList> {
+  const query = new URLSearchParams({ limit: String(limit) })
+  if (limit === 100 || cursor) query.set('sync', '1')
+  if (cursor && 'before' in cursor) query.set('before', cursor.before)
+  if (cursor && 'after' in cursor) query.set('after', cursor.after)
+  return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions?${query}`, { identity, timeoutMs: 15000 })
 }
 export function setTeamApprovalPolicy(session: string, policy: import('../types/team').TeamApprovalPolicy, mode: 'off'|'all'|'search', identity: TeamRequestIdentity) {
   return teamRequest(`/api/team/sessions/${encodeURIComponent(session)}/interactions/calls/${encodeURIComponent(policy.call_id)}/policy`, {

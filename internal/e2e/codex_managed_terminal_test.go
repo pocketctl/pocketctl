@@ -3,7 +3,6 @@
 package e2e
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +21,8 @@ import (
 	"github.com/pocketctl/pocketctl/internal/codexapp"
 )
 
+const codexE2EThreadID = "b26ce3a2-02ee-4f0b-8762-d01953163515"
+
 type codexManagedProvider struct {
 	endpoint   string
 	realBinary string
@@ -37,7 +38,7 @@ func (p *codexManagedProvider) Acquire(_ context.Context, req agentcontrol.Acqui
 	p.mu.Unlock()
 	return agentcontrol.AcquireResult{
 		Mode: string(agentcontrol.LaunchManaged), RemoteURI: p.endpoint,
-		RealBinary: p.realBinary, ResolvedSessionID: "thr_e2e",
+		RealBinary: p.realBinary, ResolvedSessionID: codexE2EThreadID,
 		LeaseID: "lease-codex", Generation: 23,
 	}, nil
 }
@@ -133,7 +134,7 @@ func (f *fakeCodexAppServer) serve(client *fakeCodexConnection) {
 		if found {
 			f.broadcast(map[string]any{
 				"method": "serverRequest/resolved",
-				"params": map[string]any{"threadId": "thr_e2e", "requestId": json.RawMessage(envelope["id"])},
+				"params": map[string]any{"threadId": codexE2EThreadID, "requestId": json.RawMessage(envelope["id"])},
 			})
 		}
 	}
@@ -149,7 +150,7 @@ func (f *fakeCodexAppServer) broadcastRequest(id int, method string) {
 	request := map[string]any{
 		"id": id, "method": method,
 		"params": map[string]any{
-			"threadId": "thr_e2e", "turnId": "turn_e2e", "itemId": "cmd_e2e",
+			"threadId": codexE2EThreadID, "turnId": "turn_e2e", "itemId": "cmd_e2e",
 			"command": "git status", "cwd": "/fixture/repo", "availableDecisions": []string{"accept", "decline"},
 		},
 	}
@@ -245,10 +246,10 @@ func TestCodexManagedTerminalSharesAppServerAndWebFirstResolution(t *testing.T) 
 			tui = client
 			return client.Initialize(context.Background(), map[string]any{"clientInfo": map[string]string{"name": "codex-tui"}}, &map[string]any{})
 		},
-		Environ: func() []string { return []string{"HOME=/fixture/home", "TERM=xterm-256color"} },
+		Environ: func() []string { return []string{"HOME=" + dir, "TERM=xterm-256color"} },
 		Timeout: time.Second,
 	}
-	if err := launcher.Run(context.Background(), []string{"resume", "thr_e2e"}, "/fixture/repo"); err != nil {
+	if err := launcher.Run(context.Background(), []string{"resume", codexE2EThreadID}, dir); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -256,7 +257,7 @@ func TestCodexManagedTerminalSharesAppServerAndWebFirstResolution(t *testing.T) 
 			_ = tui.Close()
 		}
 	})
-	wantArgs := []string{"resume", "thr_e2e", "--remote", fake.endpoint()}
+	wantArgs := []string{"resume", codexE2EThreadID, "--remote", fake.endpoint()}
 	if executed.Path != realBinary || !reflect.DeepEqual(executed.Args, wantArgs) {
 		t.Fatalf("official TUI invocation=%+v", executed)
 	}
@@ -290,12 +291,12 @@ func TestCodexManagedTerminalSharesAppServerAndWebFirstResolution(t *testing.T) 
 	provider.mu.Lock()
 	acquire, bound, released := provider.acquire, provider.bound, provider.released
 	provider.mu.Unlock()
-	if acquire.Payload.Intent != agentcontrol.IntentResume || acquire.Payload.SessionID != "thr_e2e" || bound.Payload.PID != 4343 || released.Payload.LeaseID != "lease-codex" {
+	if acquire.Payload.Intent != agentcontrol.IntentResume || acquire.Payload.SessionID != codexE2EThreadID || bound.Payload.PID != 4343 || released.Payload.LeaseID != "lease-codex" {
 		t.Fatalf("managed lifecycle acquire=%+v bind=%+v release=%+v", acquire, bound, released)
 	}
 }
 
-func TestCodexManagedTerminalMissingDaemonPreservesNativeInvocation(t *testing.T) {
+func TestCodexManagedTerminalMissingDaemonRequiresExplicitNativeResume(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "pocketctl-codex-fallback-")
 	if err != nil {
 		t.Fatal(err)
@@ -303,25 +304,32 @@ func TestCodexManagedTerminalMissingDaemonPreservesNativeInvocation(t *testing.T
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	client := agentcontrol.NewAgentClient(filepath.Join(dir, "missing.sock"), agentcontrol.AgentCodex)
 	nativeExit := errors.New("fixture exit 29")
+	realBinary := writeRealAgentFixture(t, dir, "codex")
 	var executed agentcontrol.ExecSpec
-	var stderr bytes.Buffer
 	launcher := agentcontrol.CodexLauncher{
 		Acquire:       client.Acquire,
-		ResolveBinary: func() (string, error) { return "/fixture/real-codex", nil },
+		ResolveBinary: func() (string, error) { return realBinary, nil },
 		Execute:       func(spec agentcontrol.ExecSpec) error { executed = spec; return nativeExit },
-		Environ:       func() []string { return []string{"HOME=/fixture/home", "TERM=xterm"} },
-		Stderr:        &stderr, Timeout: 200 * time.Millisecond,
+		Environ:       func() []string { return []string{"HOME=" + dir, "TERM=xterm"} },
+		Timeout:       200 * time.Millisecond,
 	}
 	started := time.Now()
-	err = launcher.Run(context.Background(), []string{"resume", "thr_native"}, "/fixture/repo")
-	if !errors.Is(err, nativeExit) || time.Since(started) > 500*time.Millisecond {
-		t.Fatalf("native fallback err=%v elapsed=%v", err, time.Since(started))
+	resumeArgs := []string{"resume", codexE2EThreadID}
+	err = launcher.Run(context.Background(), resumeArgs, dir)
+	if err == nil || !strings.Contains(err.Error(), "managed resume unavailable") ||
+		!strings.Contains(err.Error(), "explicitly use --native") || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("managed resume err=%v", err)
 	}
-	if executed.Path != "/fixture/real-codex" || !reflect.DeepEqual(executed.Args, []string{"resume", "thr_native"}) {
+	if executed.Path != "" || time.Since(started) > 500*time.Millisecond {
+		t.Fatalf("managed resume executed=%+v elapsed=%v", executed, time.Since(started))
+	}
+
+	err = launcher.Run(context.Background(), append([]string{"--native"}, resumeArgs...), dir)
+	if !errors.Is(err, nativeExit) {
+		t.Fatalf("explicit native resume err=%v", err)
+	}
+	if executed.Path != realBinary || !reflect.DeepEqual(executed.Args, resumeArgs) || executed.Dir != dir {
 		t.Fatalf("native execution=%+v", executed)
-	}
-	if strings.Count(strings.TrimSpace(stderr.String()), "\n") != 0 {
-		t.Fatalf("fallback diagnostic must stay on one line: %q", stderr.String())
 	}
 }
 
@@ -335,7 +343,7 @@ func dialAndResumeCodexClient(t *testing.T, endpoint string) *codexapp.Client {
 		client.Close()
 		t.Fatal(err)
 	}
-	if err := client.Call(context.Background(), "thread/resume", map[string]string{"threadId": "thr_e2e"}, &map[string]any{}); err != nil {
+	if err := client.Call(context.Background(), "thread/resume", map[string]string{"threadId": codexE2EThreadID}, &map[string]any{}); err != nil {
 		client.Close()
 		t.Fatal(err)
 	}

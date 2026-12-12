@@ -99,7 +99,7 @@ func (c *codexCoordinator) admissionAllowed(id string) bool {
 	if id == "" {
 		return true
 	}
-	if peer := c.terminalPeer.Load(); peer != nil && peer.ownsTerminalThread(id) {
+	if c.transferAdmissionBlocked(id) || c.peerOwnsTerminalThread(id) {
 		return false
 	}
 	if _, fenced := c.adopting.Load(id); fenced {
@@ -149,6 +149,10 @@ func (c *codexCoordinator) handleAdmissionMessage(ctx context.Context, message c
 		return
 	}
 	id, ephemeral := codexAdmissionIdentity(message)
+	if c.transferAdmissionBlocked(id) {
+		c.rejectUnverifiedRequest(message, interactions)
+		return
+	}
 	if value, binding := c.adopting.Load(id); binding {
 		// Native may replay approval/question requests before returning resume.
 		// Retain them for verified binding. An unsuccessful candidate must never
@@ -305,7 +309,7 @@ func (c *codexCoordinator) dispatchAdmitted(ctx context.Context, message codexap
 		return
 	}
 	if id, _ := codexAdmissionIdentity(message); id != "" {
-		if peer := c.terminalPeer.Load(); peer != nil && peer.ownsTerminalThread(id) {
+		if c.transferAdmissionBlocked(id) || c.peerOwnsTerminalThread(id) {
 			c.rejectUnverifiedRequest(message, interactions)
 			return
 		}

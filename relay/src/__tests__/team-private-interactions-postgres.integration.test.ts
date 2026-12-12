@@ -6,6 +6,9 @@ import type WebSocket from 'ws'
 import {Router} from '../router.js'
 import {registerTeamInteractionRoutes} from '../team/interaction-routes.js'
 import {initTeamSchema} from '../team/schema.js'
+import {createAttentionNotifier} from '../attention-inbox/notifier.js'
+import {TeamEventFanout} from '../team/event-fanout.js'
+import {TeamCallApprovalPolicies} from '../team/call-approval-policy.js'
 import {TeamDispatchRepository} from '../team/dispatch-repository.js'
 import {createAttentionProjectionWorker} from '../attention-inbox/projection-worker.js'
 import {ensurePlatformStatisticsSchema} from '../platform-statistics/schema.js'
@@ -28,7 +31,12 @@ async function claudeApprovalGroup(pool:pg.Pool) {
 }
 ;(teamV2DatabaseEnabled?describe:describe.skip)('Team owner-private native Inbox view (PostgreSQL)',()=>{
  let pool:pg.Pool
- beforeAll(async()=>{pool=await teamV2Pool()});afterAll(async()=>{if(pool){await pool.query('TRUNCATE users,daemons RESTART IDENTITY CASCADE');await pool.end()}})
+ beforeAll(async()=>{
+  pool=await teamV2Pool()
+  // Other isolated suites can reset event identities while leaving this global cursor.
+  await pool.query("UPDATE attention_projection_cursor SET last_event_id=0 WHERE projector_name='attention-inbox-v1' AND NOT EXISTS(SELECT 1 FROM events)")
+ })
+ afterAll(async()=>{if(pool){await pool.query('TRUNCATE users,daemons RESTART IDENTITY CASCADE');await pool.end()}})
  test('recovers a trusted native resolution skipped by an older worker without replaying its cursor',async()=>{
   const f=await humanTeamFixture(pool),owner=f.users[1],daemon=`rollback-${f.key}`,native=`native-${f.key}`,item=randomUUID()
   await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id) VALUES($1,'rollback','online',$2)`,[daemon,owner])
@@ -41,6 +49,28 @@ async function claudeApprovalGroup(pool:pg.Pool) {
   expect((await pool.query(`SELECT state FROM attention_items WHERE item_id=$1`,[item])).rows[0].state).toBe('resolved')
   expect(await recoverTeamPrivateResolutions(pool,repository)).toBe(0)
   expect(Number((await pool.query(`SELECT last_event_id FROM attention_projection_cursor WHERE projector_name='attention-inbox-v1'`)).rows[0].last_event_id)).toBe(Number(event))
+ })
+ test('recovers questions by exact kind and session after unmatched items and uses the first matching receipt',async()=>{
+  const {owner,daemon,native}=await claudeApprovalGroup(pool)
+  const repository=new AttentionInboxRepository(pool,'questions')
+  await pool.query(`INSERT INTO attention_items(item_id,user_id,daemon_id,session_id,request_id,provider,kind,state,context,source_event_type)
+    SELECT md5(n::text)::uuid,$1,$2,$3,'never-'||n,'claude-code','approval','open','{"team_native_request":true}','approval_request'
+    FROM generate_series(1,60) n`,[owner,daemon,native])
+  const item='ffffffff-ffff-ffff-ffff-ffffffffffff'
+  await pool.query(`INSERT INTO attention_items(item_id,user_id,daemon_id,session_id,request_id,provider,kind,state,context,source_event_type)
+    VALUES ($1,$2,$3,$4,'same','claude-code','question','result_unknown','{"team_native_request":true}','question_request')`,[item,owner,daemon,native])
+  const other=(await claudeApprovalGroup(pool)).native
+  await pool.query(`INSERT INTO events(session_id,event_type,payload) VALUES
+    ($1,'approval_resolved','{"request_id":"same"}'),($2,'question_resolved','{"request_id":"same"}'),
+    ($1,'question_resolved','{"request_id":"same-extra"}')`,[native,other])
+  expect(await recoverTeamPrivateResolutions(pool,repository)).toBe(0)
+  const receipts=await pool.query(`INSERT INTO events(session_id,event_type,payload) VALUES
+    ($1,'question_resolved','{"request_id":"same","rejected":true}'),
+    ($1,'question_resolved','{"request_id":"same","rejected":false}') RETURNING id`,[native])
+  expect(await recoverTeamPrivateResolutions(pool,repository)).toBe(1)
+  expect((await pool.query('SELECT state,resolution,resolution_event_id FROM attention_items WHERE item_id=$1',[item])).rows[0])
+    .toEqual({state:'resolved',resolution:{source:'daemon',rejected:true},resolution_event_id:receipts.rows[0].id})
+  expect(await recoverTeamPrivateResolutions(pool,repository)).toBe(0)
  })
  test('links the same native request, excludes nonowners and closes Team access after removal',async()=>{
   const f=await humanTeamFixture(pool),owner=f.users[1],daemon=`d-${f.key}`,offer=`o-${f.key}`,item=randomUUID(),native=`n-${f.key}`
@@ -120,6 +150,101 @@ async function claudeApprovalGroup(pool:pg.Pool) {
     }
   } finally {vi.unstubAllEnvs()}
  },30_000)
+ test('selects only ready grants and rotates between multiple active calls with a backlog',async()=>{
+  vi.stubEnv('TEAM_COLLABORATION','on')
+  vi.stubEnv('ATTENTION_INBOX_V1','on')
+  const idle=await claudeApprovalGroup(pool), busy=await claudeApprovalGroup(pool), later=await claudeApprovalGroup(pool)
+  try {
+   const submitAction=vi.fn(async()=>({outcome:'submitted'}))
+   const policies=new TeamCallApprovalPolicies(pool,{submitAction} as unknown as AttentionInboxService)
+   const projection=createAttentionProjectionWorker({pool,repository:new AttentionInboxRepository(pool)})
+   const dispatch=new TeamDispatchRepository(pool)
+   for (const group of [idle,busy,later]) await policies.set(group.group.id,group.owner,group.sent.call_ids[0],'all',0)
+   for (const [group,n] of [[busy,9],[later,1]] as const) {
+    for (let seq=1;seq<=n;seq++) {
+     const request={type:'approval_request',request_id:randomUUID(),session_id:group.native,seq,tool:'Read'}
+     const result=await pool.query('INSERT INTO events(session_id,event_type,payload) VALUES($1,$2,$3) RETURNING id',[group.native,request.type,request])
+     await dispatch.projectDaemonEvent(group.daemon,group.owner,request,1,Number(result.rows[0].id))
+    }
+   }
+   while (await projection.runOnce()) { /* drain all fixture events */ }
+   await pool.query("UPDATE team_call_approval_policies SET last_scan='2000-01-01' WHERE call_id=$1",[later.sent.call_ids[0]])
+   expect(await policies.runOnce()).toBe(8)
+   expect(await policies.runOnce()).toBe(1)
+   expect((await pool.query('SELECT count(*)::int AS n FROM team_call_approval_attempts WHERE call_id=$1',[later.sent.call_ids[0]])).rows[0].n).toBe(1)
+   expect(await policies.runOnce()).toBe(1)
+   expect(await policies.runOnce()).toBe(0)
+   expect(submitAction).toHaveBeenCalledTimes(10)
+   expect((await pool.query('SELECT last_scan FROM team_call_approval_policies WHERE call_id=$1',[idle.sent.call_ids[0]])).rows[0].last_scan).toBeNull()
+   // An enabled policy belongs to the receiver revision captured by its owner.
+   const request={type:'approval_request',request_id:randomUUID(),session_id:idle.native,seq:1,tool:'Read'}
+   const source=await pool.query('INSERT INTO events(session_id,event_type,payload) VALUES($1,$2,$3) RETURNING id',[idle.native,request.type,request])
+   await dispatch.projectDaemonEvent(idle.daemon,idle.owner,request,1,Number(source.rows[0].id))
+   await projection.runOnce()
+   await pool.query('UPDATE collaboration_session_agent_bindings SET revision=revision+1 WHERE team_session_id=$1',[idle.group.id])
+   expect(await policies.runOnce()).toBe(0)
+   expect(submitAction).toHaveBeenCalledTimes(10)
+   await policies.set(idle.group.id,idle.owner,idle.sent.call_ids[0],'all',1)
+   expect(await policies.runOnce()).toBe(1)
+   expect(submitAction).toHaveBeenCalledTimes(11)
+  } finally {
+   await pool.query("UPDATE team_call_approval_policies SET mode='off' WHERE call_id=ANY($1::text[])",[[idle,busy,later].map(g=>g.sent.call_ids[0])])
+   vi.unstubAllEnvs()
+  }
+ },30_000)
+ test('wakes on the second committed half in either order, and on a policy enabled over pending work',async()=>{
+  vi.stubEnv('TEAM_COLLABORATION','on')
+  vi.stubEnv('ATTENTION_INBOX_V1','on')
+  const {f,owner,daemon,native,group,sent}=await claudeApprovalGroup(pool)
+  const repository=new AttentionInboxRepository(pool)
+  const projection=createAttentionProjectionWorker({pool,repository})
+  const submitAction=vi.fn(async()=>({outcome:'submitted'}))
+  const policies=new TeamCallApprovalPolicies(pool,{submitAction} as unknown as AttentionInboxService)
+  const scans=vi.spyOn(policies,'runOnce')
+  const dispatch=new TeamDispatchRepository(pool)
+  const fanout=new TeamEventFanout(pool,'approval-scheduler-'+f.key,async events=>events.forEach(event=>policies.onTeamEvent(event)))
+  const notifier=createAttentionNotifier({pool,loadItem:async(user,id,rev)=>{
+   const item=await repository.getItem(user,id,rev)
+   policies.onInboxChange(item)
+   return item
+  },broadcast:()=>{}})
+  const scannedAfter=async(count:number)=>vi.waitFor(()=>{
+   expect(scans.mock.settledResults.slice(count).some(result=>result.type==='fulfilled')).toBe(true)
+  },{timeout:3000,interval:10})
+  try {
+   await policies.set(group.id,owner,sent.call_ids[0],'all',0)
+   await fanout.pollOnce()
+   await notifier.start()
+   policies.start()
+   await scannedAfter(0)
+   for (const [index,first] of ['notice','item','policy'].entries()) {
+    if (first==='policy') await policies.set(group.id,owner,sent.call_ids[0],'off',1)
+    const request={type:'approval_request',request_id:randomUUID(),session_id:native,seq:index+1,tool:'Read'}
+    const source=await pool.query('INSERT INTO events(session_id,event_type,payload) VALUES($1,$2,$3) RETURNING id',[native,request.type,request])
+    const notice=async()=>{
+     await dispatch.projectDaemonEvent(daemon,owner,request,1,Number(source.rows[0].id))
+     await fanout.pollOnce()
+    }
+    const before=scans.mock.calls.length
+    if (first==='notice') await notice()
+    else await projection.runOnce()
+    await scannedAfter(before)
+    expect(submitAction).toHaveBeenCalledTimes(index)
+    if (first==='notice') await projection.runOnce()
+    else await notice()
+    if (first==='policy') {
+     await scannedAfter(before+1)
+     expect(submitAction).toHaveBeenCalledTimes(index)
+     await policies.set(group.id,owner,sent.call_ids[0],'all',2)
+    }
+    await vi.waitFor(()=>expect(submitAction).toHaveBeenCalledTimes(index+1),{timeout:3000,interval:10})
+   }
+  } finally {
+   await policies.stop();await notifier.stop()
+   await pool.query("UPDATE team_call_approval_policies SET mode='off' WHERE call_id=$1",[sent.call_ids[0]])
+   vi.unstubAllEnvs()
+  }
+ },30_000)
  test('call owner grants cover existing and future native requests, stop, quotas and final receipts',async()=>{
   vi.stubEnv('TEAM_COLLABORATION','on')
   vi.stubEnv('ATTENTION_INBOX_V1','on')
@@ -131,7 +256,8 @@ async function claudeApprovalGroup(pool:pg.Pool) {
    const forwarded: Record<string,unknown>[]=[]
    ;(router as any).daemons.set(daemon,{ws:{readyState:1,bufferedAmount:0,send:(raw:string)=>forwarded.push(JSON.parse(raw))},daemonId:daemon,userId:owner,lastHeartbeatAt:Date.now(),collaborationCapabilities:['team_private_interactions_v2']})
    const repository=new AttentionInboxRepository(pool,'scope-test'), projection=createAttentionProjectionWorker({pool,repository})
-   const service=new TeamInteractionService(pool,new AttentionInboxService({mode:'on',repository,router}),repository)
+   const inbox=new AttentionInboxService({mode:'on',repository,router})
+   const service=new TeamInteractionService(pool,inbox,repository)
    registerTeamInteractionRoutes(app,{service,enabled:()=>true,verifyAccessToken:async token=>({userId:token==='owner'?owner:member})})
    const route='/api/team/sessions/'+group.id+'/interactions'
    const set=(mode:string,revision:number,token='owner')=>app.inject({method:'POST',url:route+'/calls/'+call+'/policy',headers:{authorization:'Bearer '+token},payload:{mode,expected_revision:revision}})
@@ -149,8 +275,8 @@ async function claudeApprovalGroup(pool:pg.Pool) {
     const queries = vi.spyOn(pg.Client.prototype, 'query')
     try {
      await service.policies.runOnce()
-     expect(queries.mock.calls.map(args => String(args[0]))).toEqual([
-      expect.stringContaining('FROM team_call_approval_policies g'),
+     expect(queries.mock.calls.map(args => args[0])).toEqual([
+      expect.objectContaining({name:'team-approval-ready-calls-v1'}),
      ])
     } finally { queries.mockRestore() }
    }
@@ -159,6 +285,7 @@ async function claudeApprovalGroup(pool:pg.Pool) {
    expect((await set('search',0)).statusCode).toBe(200)
    await Promise.all([service.policies.runOnce(),service.policies.runOnce()])
    expect(forwarded.map(x=>x.request_id)).toEqual([first])
+   await expectIdlePoll() // the remaining open Read item does not match search
    const snapshot=await service.list(group.id,owner)
    expect(snapshot.approval_calls?.[0]).toMatchObject({mode:'search',remaining:19,approved:0})
    expect(snapshot.items.find(i=>i.request_id===first)).toMatchObject({shared_state:'submitting'})
@@ -166,8 +293,20 @@ async function claudeApprovalGroup(pool:pg.Pool) {
    expect((await set('all',1)).statusCode).toBe(200)
    await service.policies.runOnce()
    expect(forwarded.map(x=>x.request_id)).toEqual([first,second])
+   await expectIdlePoll() // active unlimited grant, existing requests already handled
    const later=await add('Write')
-   await service.policies.runOnce()
+   // The reservation and its key survive a process loss before native admission.
+   const interrupted=new TeamCallApprovalPolicies(pool,{submitAction:async()=>{throw Error('worker interrupted')}} as unknown as AttentionInboxService)
+   await expect(interrupted.runOnce()).rejects.toThrow('worker interrupted')
+   // A reserved item whose public source link is gone cannot be authorized.
+   // Leave its quota and identity available if the exact source is restored.
+   const link=(await pool.query(`SELECT e.event_id,e.native_source_event_id FROM collaboration_events e JOIN attention_items i
+     ON i.source_event_id=e.native_source_event_id WHERE e.call_id=$1 AND i.request_id=$2`,[call,later])).rows[0]
+   await pool.query('UPDATE collaboration_events SET native_source_event_id=NULL WHERE event_id=$1',[link.event_id])
+   await expectIdlePoll()
+   await pool.query('UPDATE collaboration_events SET native_source_event_id=$2 WHERE event_id=$1',[link.event_id,link.native_source_event_id])
+   const restarted=new TeamCallApprovalPolicies(pool,inbox)
+   await Promise.all([service.policies.runOnce(),restarted.runOnce()])
    expect(forwarded.map(x=>x.request_id)).toEqual([first,second,later])
    await pool.query("INSERT INTO events(session_id,event_type,payload) VALUES($1,'approval_resolved',$2)",[native,{request_id:first,approved:true}])
    await projection.runOnce()
@@ -193,7 +332,7 @@ async function claudeApprovalGroup(pool:pg.Pool) {
    const restored = await pool.query(`UPDATE team_call_approval_attempts SET state='reserved'
      WHERE call_id=$1 AND policy_revision=5 AND state='sent' RETURNING item_id`, [call])
    expect(restored.rowCount).toBe(1)
-   await service.policies.runOnce()
+   await new TeamCallApprovalPolicies(pool,inbox).runOnce()
    const recovered = await pool.query('SELECT state FROM team_call_approval_attempts WHERE item_id=$1', [restored.rows[0].item_id])
    expect(recovered.rows[0].state).toBe('sent')
    expect(forwarded).toHaveLength(4)

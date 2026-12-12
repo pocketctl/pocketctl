@@ -28,6 +28,25 @@ func TestAgentCodexCommandsUseCodexManager(t *testing.T) {
 	}
 }
 
+func TestAgentCodexStatusShowsLocalResourceAndCoverage(t *testing.T) {
+	cache, free, rss := uint64(1<<20), uint64(2<<20), uint64(3<<20)
+	manager := &fakeCodexAgentManager{status: agentcontrol.Status{
+		Agent:             agentcontrol.AgentCodex,
+		CodexStorage:      &agentcontrol.CodexStorageStatus{CacheBytes: &cache, AvailableBytes: &free},
+		CodexGenerations:  []agentcontrol.CodexGenerationStatus{{Generation: 15, Version: "0.173.0", Draining: true, Leases: 1, ResidentBytes: &rss, RetirementBlockers: []string{"terminal_lease"}}},
+		CodexLaunchReport: &agentcontrol.CodexLaunchReport{Requests: 3, Exposed: 1, OldClientFailed: 1, DaemonVersionCounts: "0.5.34 (3)"},
+	}}
+	var stdout, stderr bytes.Buffer
+	if err := runAgentCommand([]string{"codex", "status"}, &stdout, &stderr, manager); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"1.0 MiB", "2.0 MiB", "3.0 MiB", "0.173.0", "terminal_lease", "0.5.34 (3)"} {
+		if !strings.Contains(stdout.String(), v) {
+			t.Fatalf("missing %q: %s", v, stdout.String())
+		}
+	}
+}
+
 func TestDaemonRegistersCodexProviderWithoutRestart(t *testing.T) {
 	sm := session.NewSessionManager(make(chan protocol.DaemonEvent, 1))
 	providers := daemonRuntimeProviders(sm)

@@ -16,6 +16,7 @@ enableAutoUnmount(afterEach)
 
 const sendMessage = vi.hoisted(() => vi.fn())
 const extraEvents: any[] = []
+const activeCalls = new Map<string, {id: string; accepted_at: string | null; waiting_owner: boolean}>()
 const sessionLoading = ref(false)
 const calls = ref<any[]>([])
 const teamCapabilities = ref({ writes_enabled: true, private_interactions_v2: true })
@@ -39,7 +40,7 @@ vi.mock('../../composables/useAuth', async () => {
   return { useAuth: () => auth }
 })
 vi.mock('../../composables/useTeamSession', () => ({ useTeamSession: () => {
-  const session = ref<any>({ ...teamSession, agent_bindings: teamSession.agent_bindings.map(item => ({ ...item })) })
+  const session = ref<any>({ ...teamSession, agent_bindings: teamSession.agent_bindings.map(item => ({ ...item, active_call: activeCalls.get(item.offer_id) })) })
   return {
     pendingMessages:ref([]),retryMessage:vi.fn(),reconcileMessage:vi.fn(),markRead:vi.fn(async()=>{}),
     session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), loading: sessionLoading, sending: ref(false), error: ref(''),
@@ -47,7 +48,8 @@ vi.mock('../../composables/useTeamSession', () => ({ useTeamSession: () => {
   }
 } }))
 vi.mock('../../composables/useTeamAccess', () => ({useTeamAccess: () => ({capabilities: teamCapabilities})}))
-const api = vi.hoisted(() => ({ listTeamInteractions:vi.fn<() => Promise<{ items: any[]; shared_approvals?: any[] }>>(),actTeamInteraction:vi.fn(), getTeamContext:vi.fn(), listTeamAgentCandidates: vi.fn(async()=>[]), listTeams: vi.fn(), listTeamMembers: vi.fn(), listTeamAgentOffers: vi.fn(), listTeamSessions: vi.fn(), updateTeamSession: vi.fn() }))
+type InteractionFixture = { items: any[]; shared_approvals?: any[]; approval_groups_v1?: boolean; more_approvals?: boolean; sync_cursor?: string; next_before?: string; removed_item_ids?: string[]; removed_event_ids?: string[]; reset_required?: boolean }
+const api = vi.hoisted(() => ({ listTeamInteractions:vi.fn<(...args: Parameters<typeof import('../../services/teamClient').listTeamInteractions>) => Promise<InteractionFixture>>(),actTeamInteraction:vi.fn(), getTeamContext:vi.fn(), listTeamAgentCandidates: vi.fn(async()=>[]), listTeams: vi.fn(), listTeamMembers: vi.fn(), listTeamAgentOffers: vi.fn(), listTeamSessions: vi.fn(), updateTeamSession: vi.fn() }))
 vi.mock('../../services/teamClient', async original => ({ ...await original<typeof import('../../services/teamClient')>(), ...api }))
 vi.mock('../../services/teamDeliveryClient', async original => ({
   ...await original<typeof import('../../services/teamDeliveryClient')>(),
@@ -69,6 +71,7 @@ async function render(attachTo?: HTMLElement, query = '') {
 
 beforeEach(() => {
   useLocale().setLocale('zh')
+  activeCalls.clear()
   extraEvents.length = 0; calls.value = []; sessionLoading.value = false
   useAuth().accessToken.value = 'token'
   useWebSocket().connected.value = false
@@ -83,6 +86,51 @@ beforeEach(() => {
 afterEach(() => { document.body.innerHTML = ''; vi.useRealTimers() })
 
 describe('team session detail', () => {
+  test('shows separate current activities and restores each accepted call’s wall clock', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    vi.setSystemTime(new Date('2026-09-25T00:02:10Z'))
+    activeCalls.set('offer-1', {id:'call-1', accepted_at:'2026-09-25T00:01:02Z', waiting_owner:false})
+    activeCalls.set('offer-2', {id:'call-2', accepted_at:null, waiting_owner:true})
+    extraEvents.push({...events[1], id:'tool', event_seq:3, kind:'status', content:'reading_files'})
+    const {wrapper} = await render()
+    const rows = wrapper.findAll('.running-agent')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('正在读取文件')
+    expect(rows[0].get('time').text()).toBe('1m 8s')
+    expect(rows[1].text()).toContain('等待 Agent 所有者确认')
+    expect(rows[1].find('time').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(rows[0].get('time').text()).toBe('1m 10s')
+  })
+
+  test('a terminal event retires only its own running agent before the next snapshot', async () => {
+    activeCalls.set('offer-1', {id:'call-1', accepted_at:null, waiting_owner:false})
+    activeCalls.set('offer-2', {id:'call-2', accepted_at:null, waiting_owner:true})
+    extraEvents.push({...events[1], id:'end', event_seq:3, kind:'status', content:'completed'})
+    const {wrapper} = await render()
+    expect(wrapper.findAll('.running-agent')).toHaveLength(1)
+    expect(wrapper.get('.running-agent').text()).toContain('Claude')
+  })
+
+  test('shows one pending approval history read and removes the footer after the final page', async () => {
+    api.listTeamInteractions.mockResolvedValue({ items: [], more_approvals: true })
+    const { wrapper } = await render()
+    let finish!: () => void
+    api.listTeamInteractions.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ items: [], more_approvals: false })
+    }))
+    const button = wrapper.get('.messages .approval-history-footer button')
+    expect(button.text()).toBe('查看更多审批记录')
+    await button.trigger('click')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.text()).toBe('正在加载审批记录…')
+    await button.trigger('click')
+    expect(api.listTeamInteractions).toHaveBeenCalledTimes(2)
+    finish()
+    await flushPromises()
+    expect(wrapper.find('.approval-history-footer').exists()).toBe(false)
+  })
+
   test('toggles fullscreen on the existing timeline and lets the mention list handle Escape first', async () => {
     const { wrapper, router } = await render(document.body)
     const toggle = wrapper.get('.session-fullscreen-toggle')
@@ -207,6 +255,77 @@ describe('team session detail', () => {
   const ownerItem = { item_id: 'mine', event_id: 'e1', call_id: 'call-1', revision: 1, provider: 'codex',
     state: 'open', title: 'Owner approval', context: { command: 'private owner command' }, allowed_actions: [{ id: 'once' }] }
   const sharedItem = { event_id: 'e2', call_id: 'call-2', provider: 'claude-code', state: 'pending' }
+
+  test('pages older approvals once and applies subsequent changes against the live cursor', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const list = api.listTeamInteractions
+    list.mockResolvedValueOnce({items: [ownerItem], sync_cursor: 'live-1', next_before: 'older-1'})
+    const {wrapper} = await render()
+    list.mockResolvedValueOnce({items: [{...ownerItem, item_id: 'older-copy'}], shared_approvals: [sharedItem], sync_cursor: 'page-snapshot'})
+    await wrapper.get('.approval-history-footer button').trigger('click')
+    await flushPromises()
+    expect(list.mock.lastCall?.slice(2)).toEqual([100, {before: 'older-1'}])
+    expect(wrapper.findAll('.team-approval')).toHaveLength(2)
+    expect(wrapper.find('.approval-history-footer').exists()).toBe(false)
+
+    list.mockResolvedValueOnce({items: [], sync_cursor: 'live-2'})
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(list.mock.lastCall?.slice(2)).toEqual([100, {after: 'live-1'}])
+    expect(wrapper.findAll('.team-approval')).toHaveLength(2)
+
+    list.mockResolvedValueOnce({items: [{...ownerItem, item_id: 'second', event_id: sharedItem.event_id}],
+      removed_item_ids: [ownerItem.item_id], sync_cursor: 'live-3'})
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(list.mock.lastCall?.slice(2)).toEqual([100, {after: 'live-2'}])
+    expect(wrapper.findAll('.private-approval')).toHaveLength(1)
+    expect(wrapper.find('.shared-approval').exists()).toBe(false)
+  })
+
+  test('drops owner details when a live event becomes public or disappears', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const list = api.listTeamInteractions
+    list.mockResolvedValueOnce({items: [ownerItem, {...ownerItem, item_id: 'other', event_id: 'e2'}], sync_cursor: 'head'})
+    const {wrapper} = await render()
+    expect(wrapper.findAll('.private-approval')).toHaveLength(2)
+    list.mockResolvedValueOnce({items: [], removed_event_ids: ['e1'], shared_approvals: [sharedItem], sync_cursor: 'next'})
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.find('.private-approval').exists()).toBe(false)
+    expect(wrapper.findAll('.shared-approval')).toHaveLength(1)
+    expect(wrapper.html()).not.toContain('private owner command')
+  })
+
+  test('clears an invalidated cursor before fetching the new authorized snapshot', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const list = api.listTeamInteractions
+    list.mockResolvedValueOnce({items: [ownerItem], sync_cursor: 'previous'})
+    const {wrapper} = await render()
+    list.mockResolvedValueOnce({items: [], reset_required: true})
+    list.mockRejectedValueOnce(new TeamApiError(503, {error: {code: 'unavailable'}}))
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(list.mock.lastCall?.slice(2)).toEqual([100])
+    expect(wrapper.find('.private-approval').exists()).toBe(false)
+    list.mockResolvedValueOnce({items: [], shared_approvals: [sharedItem], sync_cursor: 'new'})
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.find('.shared-approval').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('private owner command')
+  })
+
+  test('an open batch review drops private details when a live delta removes the item', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    useWebSocket().connected.value = true
+    const first = {...ownerItem, provider: 'claude-code', kind: 'approval', shared_state: 'pending'}
+    const second = {...first, item_id: 'keep', event_id: 'keep-event', context: {command: 'still visible'}}
+    api.listTeamInteractions.mockResolvedValueOnce({items: [first,second], approval_groups_v1: true, sync_cursor: 'open'})
+    const {wrapper} = await render()
+    await wrapper.get('.call-card .actions button').trigger('click')
+    expect(wrapper.get('.call-card dialog').text()).toContain('private owner command')
+    api.listTeamInteractions.mockResolvedValueOnce({items: [], removed_item_ids: [first.item_id], sync_cursor: 'removed'})
+    await vi.advanceTimersByTimeAsync(2000)
+    const review = wrapper.get('dialog')
+    expect(review.text()).toContain('still visible')
+    expect(review.text()).not.toContain('private owner command')
+    expect(review.findAll('.review-row details')).toHaveLength(1)
+  })
 
   test('displays one public status per approval and anchors through merged notices without exposing private fields', async () => {
     const wait = { ...events[1], kind: 'status', content: 'waiting_owner' }

@@ -123,6 +123,7 @@ import { hostname as teamRelayHostname } from 'node:os';
 import { TeamInteractionService,recoverTeamPrivateResolutions } from './team/interaction-service.js';
 import { registerTeamInteractionRoutes } from './team/interaction-routes.js';
 import { TeamReadStateService } from './team/read-state-service.js';
+import { TeamPoller } from './team/poller.js';
 import { TeamEventFanout } from './team/event-fanout.js';
 import { TeamAgentConfigService } from './team/agent-config-service.js';
 import { TeamSessionService } from './team/session-service.js';
@@ -381,12 +382,12 @@ export async function handleDeleteAccountRequest(
     return { error: 'user not found' };
   }
   // Dissolution also revokes surviving members' shared-session subscriptions.
-  // The durable fanout repeats this across Relay instances; a transient
+  // Each Relay heartbeat repeats this check. A transient
   // revalidation failure must not report a committed account deletion as failed.
   try {
     await router.revalidateTeamSubscriptions();
   } catch {
-    console.warn('[account-delete] team subscription revalidation deferred to fanout');
+    console.warn('[account-delete] team subscription revalidation deferred to heartbeat');
   }
   return { success: true };
 }
@@ -1073,7 +1074,9 @@ async function main() {
     },
   } : undefined
   let router: Router
-  let teamFanout: TeamEventFanout | undefined
+  const teamResolutions = new TeamPoller('resolutions',
+    () => recoverTeamPrivateResolutions(pool, attentionRepository), 500, 8_000)
+  const teamCommands = new TeamPoller('commands', () => router.drainTeamPrivateCommands(), 250, 2_000)
   const teamDeliveryProjector = new TeamDeliveryProjector(pool)
   const teamDeliveryStagingCleanup = new TeamDeliveryStagingCleanup(pool,teamConfig.deliveryTeams ?? [])
   const stagingCleanupEnabled = deliveryStagingCleanupEnabled(process.env,teamConfig.deliveryTeams ?? [])
@@ -1107,7 +1110,8 @@ async function main() {
       })
     : undefined
   router = new Router(pools, {
-    teamSubscriptionAuthorizer: { sharedHighWater: (userId,sessionId) => teamSessionService.sharedHighWater(userId,sessionId), canSubscribe: (userId, sessionId) => teamSessionService.canSubscribe(userId, sessionId) },
+    teamSubscriptionAuthorizer: teamSessionService,
+    onPrivateResolution: () => teamResolutions.wake(),
     teamDispatchBroker: {
       handleDaemonEvent: (daemonId, ownerUserId, message, generation, materializedEventId) => teamDispatchService?.handleDaemonEvent(daemonId, ownerUserId, message, generation, materializedEventId) ?? Promise.resolve(),
       handleDaemonDisconnected: daemonId => teamDispatchService?.handleDaemonDisconnected(daemonId) ?? Promise.resolve(),
@@ -1176,10 +1180,6 @@ async function main() {
     memorySources: teamMemorySources,
     memoryContextBridge: teamMemoryContextBridge,
   })
-  const realtimeOutboxConsumer = new RealtimeOutboxConsumer({
-    repository: new RealtimeOutboxRepository(pools.query),
-    deliver: (delivery) => router.deliverDurableMaterializedEvent(delivery),
-  })
   const attentionService = new AttentionInboxService({
     mode: attentionConfig.mode,
     repository: attentionRepository,
@@ -1187,6 +1187,18 @@ async function main() {
     requestHashSecret: process.env.JWT_SECRET!,
   })
   const teamInteractions=new TeamInteractionService(pool,attentionService,attentionRepository)
+  const teamFanout = new TeamEventFanout(pool, process.env.TEAM_RELAY_NODE_ID || teamRelayHostname(),
+    (events, db) => {
+      for (const event of events) teamInteractions.policies.onTeamEvent(event)
+      return router.broadcastTeamEvents(events, db)
+    })
+  const realtimeOutboxConsumer = new RealtimeOutboxConsumer({
+    repository: new RealtimeOutboxRepository(pools.query, {
+      events: () => teamFanout.wake(),
+      commands: () => teamCommands.wake(),
+    }),
+    deliver: (delivery) => router.deliverDurableMaterializedEvent(delivery),
+  })
   const teamApprovalWrites=()=>teamConfig.collaboration==='on' && teamConfig.privateInteractions==='on' && attentionConfig.mode==='on'
   const attentionProjection = createAttentionProjectionWorker({
     pool: pools.worker,
@@ -1212,6 +1224,11 @@ async function main() {
     loadItem: async (userId, itemId, revision) => {
       if (!attentionConfig.enabled) return null
       const item = await attentionRepository.getItem(userId, itemId, revision)
+      teamInteractions.policies.onInboxChange(item)
+      // The native receipt can commit before the original Inbox projection.
+      if (item?.context.team_native_request === true &&
+        (['open','snoozed','submitting','result_unknown'].includes(item.state)
+          || item.resolution?.reason === 'claude_result_unconfirmed')) teamResolutions.wake()
       return item ? serializeAttentionItem(item) : null
     },
     loadRecovery: async (userId, itemId, revision) => {
@@ -1300,14 +1317,12 @@ async function main() {
         if(stagingCleanupEnabled)teamDeliveryStagingCleanup.start()
         if (teamConfig.collaboration === 'on') teamDispatchService?.start()
         if ((teamConfig.deliveryTeams ?? []).some(teamId => teamStepExecutionEnabled(teamConfig, teamId))) teamStepWorker.start()
-        {
-          // Durable history and original Inbox recovery continue during a write rollback.
-          teamFanout ??= new TeamEventFanout(pool,process.env.TEAM_RELAY_NODE_ID || teamRelayHostname(),
-            (sessionId,participants,event) => router.broadcastTeamEvent(sessionId,participants,event),
-            async () => {await router.revalidateTeamSubscriptions();await router.drainTeamPrivateCommands();await recoverTeamPrivateResolutions(pool,attentionRepository)})
-          teamFanout.start()
-          if (teamApprovalWrites()) teamInteractions.policies.start()
-        }
+        // Keep durable reads and recovery live even during a write rollback.
+        // Idle subscription checks are already covered by the Router heartbeat.
+        teamFanout.start()
+        teamCommands.start()
+        teamResolutions.start()
+        if (teamApprovalWrites()) teamInteractions.policies.start()
       }
       await finishDatabaseStartup({
         isShuttingDown: () => shuttingDown,
@@ -2825,7 +2840,7 @@ async function main() {
     }
     try {
       await teamInteractions.policies.stop()
-      await teamFanout?.stop()
+      await Promise.all([teamFanout.stop(), teamCommands.stop(), teamResolutions.stop()])
       await teamDeliveryProjector.stop()
       await teamDeliveryStagingCleanup.stop()
       await teamStepWorker.stop()

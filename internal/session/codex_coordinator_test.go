@@ -343,7 +343,7 @@ func TestCodexCoordinatorResumedThreadStatusWinsHistoricalHydration(t *testing.T
 				}
 				if event.Type == "session_meta" {
 					seenMeta = true
-					if event.ControlMode != protocol.ControlManaged || !sameStrings(event.Capabilities, []string{CodexCapabilityMessageAcceptance, CodexTerminalSubmitCapability, "message_queue_v1"}) {
+					if event.ControlMode != protocol.ControlManaged || !sameStrings(event.Capabilities, []string{CodexCapabilityMessageAcceptance, CodexTerminalSubmitCapability, "message_queue_v1", "message_steer_v1"}) {
 						t.Fatalf("restored metadata revoked managed composer: %+v", event)
 					}
 				}
@@ -1393,13 +1393,21 @@ func TestCodexCoordinatorStaleHandoffAdvancesGeneration(t *testing.T) {
 	}
 }
 
+type codexHandoffTestClient struct {
+	*fakeCodexRuntimeClient
+	closed bool
+}
+
+func (c *codexHandoffTestClient) Close() error { c.closed = true; return nil }
+
 func TestCodexCoordinatorShutdownRelinquishesRuntimeWithActiveLease(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	sm := NewSessionManager(make(chan protocol.DaemonEvent, 1))
 	coord := newVerifiedTestCodexCoordinator(sm)
 	stopped := false
+	client := &codexHandoffTestClient{fakeCodexRuntimeClient: newFakeCodexRuntimeClient()}
 	coord.start = func(context.Context, string, string, uint64) (*codexAppServerRuntime, error) {
-		return &codexAppServerRuntime{PID: os.Getpid(), Endpoint: "/tmp/live.sock", RemoteURI: "unix:///tmp/live.sock", Stop: func() error { stopped = true; return nil }}, nil
+		return &codexAppServerRuntime{PID: os.Getpid(), Client: client, Endpoint: "/tmp/live.sock", RemoteURI: "unix:///tmp/live.sock", Stop: func() error { stopped = true; return nil }}, nil
 	}
 	snapshot, err := coord.ensureStarted(context.Background(), "/opt/codex", "0.144.1", agentcontrol.CodexCapabilities{Core: true, TerminalRemote: true, SchemaHash: "abc"})
 	if err != nil {
@@ -1414,8 +1422,8 @@ func TestCodexCoordinatorShutdownRelinquishesRuntimeWithActiveLease(t *testing.T
 	if err := coord.shutdown(); err != nil {
 		t.Fatal(err)
 	}
-	if stopped {
-		t.Fatal("active terminal lease was stopped")
+	if stopped || !client.closed {
+		t.Fatalf("invalid handoff: server stopped=%v, daemon connection closed=%v", stopped, client.closed)
 	}
 	state, err := daemon.ReadCodexAppServerState()
 	if err != nil {

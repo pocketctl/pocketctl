@@ -79,7 +79,8 @@ func planCodexReconnect(args []string, cwd string, env []string) (CodexLaunchPla
 	stripped = append(stripped, args[end:]...)
 	// Preserve explicit remote behavior for commands other than the two
 	// reconnect forms printed by Codex itself.
-	if len(stripped) == 0 || (stripped[0] != "resume" && stripped[0] != "agents") {
+	resume := PlanCodex(stripped, cwd)
+	if len(stripped) == 0 || (resume.Intent != IntentResume && stripped[0] != "agents") {
 		return CodexLaunchPlan{}, false, nil
 	}
 	name := filepath.Base(path)
@@ -110,11 +111,12 @@ func planCodexReconnect(args []string, cwd string, env []string) (CodexLaunchPla
 	}
 	plan := CodexLaunchPlan{GenerationHint: generation, Mode: LaunchManaged, Intent: IntentContinue, CWD: cwd,
 		TUIArgs: stripped, Reason: "PocketCtl runtime reconnect"}
-	if stripped[0] == "resume" {
-		if len(stripped) < 2 || strings.HasPrefix(stripped[1], "-") || strings.TrimSpace(stripped[1]) == "" {
+	if resume.Intent == IntentResume {
+		if resume.SessionID == "" {
 			return CodexLaunchPlan{}, true, fmt.Errorf("PocketCtl reconnect requires an explicit session ID")
 		}
-		plan.Intent, plan.SessionID = IntentResume, stripped[1]
+		resume.GenerationHint, resume.Reason = generation, plan.Reason
+		plan = resume
 	}
 	return plan, true, nil
 }

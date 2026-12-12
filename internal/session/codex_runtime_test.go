@@ -410,6 +410,51 @@ func TestCodexRuntimeAcquireStartsNewGenerationWhilePreviousHasActiveLease(t *te
 	if provider.coordinatorForGeneration(4) == nil || provider.coordinatorForGeneration(5) == nil {
 		t.Fatal("both generations must remain addressable")
 	}
+	// A third installed release must be usable even when both predecessors
+	// have leases and neither has a recoverable terminal client.
+	provider.resolve = func() (string, string, error) { return "/opt/codex", "0.177.0", nil }
+	third, err := provider.Acquire(context.Background(), agentcontrol.AcquireRequest{
+		Agent: agentcontrol.AgentCodex, ClientPID: os.Getpid(),
+		Payload: agentcontrol.AcquirePayload{CWD: "/repo", Intent: agentcontrol.IntentNew, OperationID: "third-version"},
+	})
+	if err != nil || third.Generation != 6 {
+		t.Fatalf("third version: %+v, %v", third, err)
+	}
+	generations := provider.generationStatus(context.Background())
+	if len(generations) != 3 {
+		t.Fatalf("three generations have live terminals, got %d", len(generations))
+	}
+	for _, g := range generations {
+		if g.Draining && (len(g.RetirementBlockers) != 1 || g.RetirementBlockers[0] != "terminal_lease") {
+			t.Fatalf("missing lease blocker: %+v", g)
+		}
+	}
+
+	// A failed fourth start must leave the healthy default published.
+	factory := provider.coordinatorFactory
+	provider.coordinatorFactory = func(profile adapter.CodexHomeProfile) *codexCoordinator {
+		c := factory(profile)
+		c.start = func(context.Context, string, string, uint64) (*codexAppServerRuntime, error) {
+			return nil, errors.New("injected fourth version startup failure")
+		}
+		return c
+	}
+	provider.resolve = func() (string, string, error) { return "/opt/codex", "0.178.0", nil }
+	_, err = provider.Acquire(context.Background(), agentcontrol.AcquireRequest{Agent: agentcontrol.AgentCodex, ClientPID: os.Getpid(), Payload: agentcontrol.AcquirePayload{Intent: agentcontrol.IntentNew, OperationID: "failed-fourth"}})
+	if err == nil {
+		t.Fatal("injected startup failure ignored")
+	}
+	current, _, err := provider.coordinatorForHomeID("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap, live := current.status(); !live || snap.Generation != third.Generation {
+		t.Fatalf("lost healthy default after failed start: %+v", snap)
+	}
+	report, err := agentcontrol.LoadCodexLaunchReport()
+	if err != nil || report == nil || report.Requests != 3 || report.Exposed != 2 || report.TargetSelected != 1 || report.ExposedFailed != 1 {
+		t.Fatalf("version overlap report: %+v, err %v", report, err)
+	}
 }
 
 func TestCodexRuntimeRecoverAdoptsIncompatibleHandoffWithActiveLease(t *testing.T) {
@@ -436,7 +481,7 @@ func TestCodexRuntimeRecoverAdoptsIncompatibleHandoffWithActiveLease(t *testing.
 
 	sm := NewSessionManager(make(chan protocol.DaemonEvent, 1))
 	provider := newCodexRuntimeProvider(sm)
-	provider.resolve = func() (string, string, error) { return "/opt/codex", "0.147.0", nil }
+	provider.resolve = func() (string, string, error) { return "", "", errors.New("npm is replacing the installed CLI") }
 	provider.probe = func(context.Context, string, string) (agentcontrol.CodexCapabilities, error) {
 		return agentcontrol.CodexCapabilities{Core: true, TerminalRemote: true, SchemaHash: "new-schema"}, nil
 	}

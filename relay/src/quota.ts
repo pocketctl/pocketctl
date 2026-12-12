@@ -57,6 +57,7 @@ export type QuotaDecision =
   | { allowed: false; reason: 'concurrent_session_quota_exceeded'; used: number; reserved: number; limit: number }
   | { allowed: false; reason: 'quota_reservation_binding_conflict' }
   | { allowed: false; reason: 'quota_request_already_finalized' }
+  | { allowed: false; reason: 'invalid_project' }
 
 export interface QuotaResource {
   used: number
@@ -569,6 +570,13 @@ export async function reserveConcurrentSessionInTransaction(
     }
   }
 
+  if (input.projectId) {
+    // Hold the destination until the reservation commits. A concurrent delete
+    // must see this grant, or finish before we authorize the create.
+    const project = await client.query('SELECT id FROM session_projects WHERE user_id=$1 AND id=$2 FOR KEY SHARE',
+      [input.userId, input.projectId])
+    if (!project.rowCount) return { allowed: false, reason: 'invalid_project' }
+  }
   const reservationId = randomUUID()
   await client.query(
     `INSERT INTO quota_reservations

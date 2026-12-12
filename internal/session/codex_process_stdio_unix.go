@@ -111,5 +111,5 @@ func startCodexStdioProcess(ctx context.Context, cmd *exec.Cmd, dir string, gene
 		return nil, errors.Join(fmt.Errorf("initialize Codex stdio app-server: %w", err), stop())
 	}
 	phase = ""
-	return &codexAppServerRuntime{PID: pid, ProcessStartIdentity: identity, PrivateStdio: true, Client: client, Stop: stop}, nil
+	return &codexAppServerRuntime{launch: computerUseLaunchFromEnv(cmd.Env), PID: pid, ProcessStartIdentity: identity, PrivateStdio: true, Client: client, Stop: stop}, nil
 }

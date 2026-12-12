@@ -137,6 +137,78 @@ describe('SessionList latest iOS mobile parity', () => {
     expect(wrapper.text()).not.toContain(child.title)
   })
 
+  test('the global snapshot promotes a later-page root in a collapsed project and applies host, agent and search filters', async () => {
+    const project = { id: 'project2', name: 'Mobile project', count: 10, sort_position: 1, order_mode: 'manual' as const, revision: 1 }
+    const quiet = { ...sessions[1], project_id: project.id, session_id: 'page-one' }
+    const active = { ...sessions[0], project_id: project.id, session_id: 'page-two', title: 'Second page job', status: 'waiting_question' }
+    const otherHost = { ...active, session_id: 'elsewhere', daemon_id: 'daemon-2' }
+    vi.spyOn(organization, 'listProjects').mockResolvedValue({ projects: [project], ungrouped_count: 0, archived_count: 0, project_order_revision: 1, ungrouped_revision: 0, ungrouped_order_mode: 'activity' })
+    vi.spyOn(organization, 'listOrganizedSessions').mockImplementation(async options => ({
+      sessions: options.bucket === project.id ? [quiet] : [], has_more: options.bucket === project.id, next_cursor: options.bucket === project.id ? 'second' : null, revision: 1, order_mode: 'manual',
+    }))
+    const wrapper = mount(SessionList)
+    await flushPromises()
+    await wrapper.get('.organization-fold').trigger('click')
+    emitEvent?.({ type: 'session_list', daemon_id: 'daemon-1', sessions: [quiet], has_more: true, next_cursor: 'host-page-two' })
+    emitEvent?.({ type: 'session_list', sessions: [otherHost, active, quiet] })
+    await nextTick()
+    const activeIds = () => wrapper.findAll('[data-in-progress]').map(row => row.attributes('data-session-row'))
+    expect(activeIds()).toEqual(['page-two'])
+    expect(wrapper.get('.in-progress-heading').text()).toContain('1')
+    expect(wrapper.get('.mobile-progress-status').text()).toBe('等待回答')
+    expect(wrapper.findAll('[data-session-row="page-two"]')).toHaveLength(1)
+    expect(wrapper.findAll('.mobile-agent-chips button').find(node => node.text().includes('Codex'))?.text()).toContain('1')
+    await wrapper.findAll('.mobile-agent-chips button').find(node => node.text().includes('Claude'))!.trigger('click')
+    expect(activeIds()).toEqual([])
+    await wrapper.findAll('.mobile-agent-chips button')[0].trigger('click')
+    await wrapper.get('[data-testid="session-list-search-toggle"]').trigger('click')
+    await wrapper.get('input[type=search]').setValue('Second page')
+    expect(activeIds()).toEqual(['page-two'])
+    expect(wrapper.get('.mobile-result-bar').text()).toContain('1 个会话')
+    expect(wrapper.find('.mobile-filter-empty').exists()).toBe(false)
+    await wrapper.get('input[type=search]').setValue('no matching titles')
+    expect(activeIds()).toEqual([])
+    wrapper.unmount()
+    localStorage.clear()
+  })
+
+  test.each([true, false])('protects the second session through touch or keyboard activation (mobile=%s)', async mobile => {
+    routeQuery.value = {}
+    mobileLayout.value = mobile
+    const a = { ...sessions[0], session_id: 'ordered-a-' + mobile, title: 'A', pinned: true }
+    const b = { ...sessions[0], session_id: 'ordered-b-' + mobile, title: 'B' }
+    const wrapper = mount(SessionList, { attachTo: document.body })
+    emitEvent?.({ type: 'session_list', sessions: [a, b] })
+    await nextTick()
+    if (mobile) await wrapper.get('.mobile-active-filter').trigger('click')
+    const target = wrapper.get('[data-session-row="' + b.session_id + '"] ' + (mobile ? '.mobile-session-card' : '.session-row'))
+    await target.trigger(mobile ? 'pointerdown' : 'focusin', mobile ? { pointerType: 'touch' } : {})
+    emitEvent?.({ type: 'session_status', session_id: a.session_id, status: 'completed' })
+    await nextTick()
+    expect(wrapper.findAll('[data-session-row]').map(node => node.attributes('data-session-row'))).toEqual([a.session_id, b.session_id])
+    expect(wrapper.get('[data-session-row="' + a.session_id + '"]').text()).toContain('已完成')
+    if (mobile) { await target.trigger('pointerup', { pointerType: 'touch' }); await target.trigger('click') }
+    else await target.trigger('keydown.enter')
+    expect(push).toHaveBeenCalledWith('/session/' + b.session_id)
+    expect(wrapper.findAll('[data-in-progress]').map(node => node.attributes('data-session-row'))).toEqual([b.session_id])
+    wrapper.unmount()
+  })
+
+  test('cancels an open session menu when the global snapshot drops its target', async () => {
+    routeQuery.value = {}
+    const wrapper = mount(SessionList)
+    emitEvent?.({ type: 'session_list', sessions })
+    await nextTick()
+    wrapper.get('[data-session-row="alpha"] .mobile-session-card').element.dispatchEvent(new Event('contextmenu', { bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(document.querySelector('.workspace-action-list')?.textContent).toContain('复制会话 ID')
+    emitEvent?.({ type: 'session_list', sessions: [sessions[1]] })
+    await nextTick()
+    expect(wrapper.find('[data-session-row="alpha"]').exists()).toBe(false)
+    expect(document.querySelector('.workspace-action-list')).toBeNull()
+    wrapper.unmount()
+  })
+
   test('renders host navigation, daemon status, fixed search and new-session controls', async () => {
     const wrapper = mount(SessionList)
     emitEvent?.({ type: 'daemon_list', daemons: [{ daemon_id: 'daemon-1', daemon_alias: 'Mac Studio', hostname: 'mac-studio.local', daemon_online: true }] })

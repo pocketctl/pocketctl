@@ -1,4 +1,4 @@
-import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 
 import {
   appendTeamMessage,
@@ -19,6 +19,7 @@ import {
 } from '../services/teamClient'
 import type { TeamCallSummary, TeamCapabilities, TeamContextSnapshot, TeamEvent, TeamMessageTargetMode, TeamRun, TeamSession, TeamTask } from '../types/team'
 import { matchesTeamHistory, participantVersion, RecentTeamHistory, type TeamHistoryWindow } from '../utils/teamHistoryWindow'
+import { sameTeamSnapshot } from '../utils/teamSnapshot'
 import { useAuth } from './useAuth'
 import { getRelayOrigin } from './useEnv'
 import { teamOutbox,TeamContinuousCursor,type TeamOutboxMessage } from '../services/teamOutbox'
@@ -31,6 +32,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '共享会话请求失败'
 }
 
+// The history is in sequence order. WebSocket replays and a matching HTTP
+// receipt need neither a full ID map nor a replacement of the shallow snapshot.
+function isReplay(history: readonly TeamEvent[], event: TeamEvent): boolean {
+  let lo = 0, hi = history.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (history[mid].event_seq < event.event_seq) lo = mid + 1
+    else hi = mid
+  }
+  return history[lo]?.id === event.id && sameTeamSnapshot(history[lo], event)
+}
+
 export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonly<Ref<string>>) {
   const { t } = useLocale()
   const {user}=useAuth()
@@ -38,6 +51,8 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   const pendingMessages=ref<TeamOutboxMessage[]>([])
   const continuous=new TeamContinuousCursor()
   const contiguousEventSeq=ref(0)
+  const newReadPosition = () => ({ observed: 0, acknowledged: 0, busy: false, nextWrite: 0 })
+  let readPosition = newReadPosition()
   let syncPromise:Promise<void>|undefined
   const recentHistory = new RecentTeamHistory()
   let confirmed: TeamHistoryWindow | undefined
@@ -47,8 +62,9 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   const scope = computed(() => ({ type: 'team' as const, teamId: teamID.value }))
   const { draft, clearDraft } = useScopedSessionDraft(scope, sessionID, accountScope)
   const session = ref<TeamSession | null>(null)
-  const events = ref<TeamEvent[]>([])
-  const calls = ref<TeamCallSummary[]>([])
+  // Immutable snapshots: consumers replace the array, never mutate historical rows.
+  const events = shallowRef<TeamEvent[]>([])
+  const calls = shallowRef<TeamCallSummary[]>([])
   const context = ref<TeamContextSnapshot | null>(null)
   const runContext = ref<TeamContextSnapshot | null>(null)
   const runs = ref<TeamRun[]>([])
@@ -63,9 +79,17 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   const subscribed = ref(false)
   const { connect, connected, onEvent, subscribeTeamSession, unsubscribeTeamSession } = useWebSocket()
   let generation = 0
-  let callRequest = 0
+  let callRefreshing = false
+  let callDirty = false
+  let nextCallAt = 0
+  let callPollAt = 0
   let disposers: Array<() => void> = []
   let runPollTimer: ReturnType<typeof setTimeout> | undefined
+  let runEventTimer: ReturnType<typeof setTimeout> | undefined
+  let runRefresh: Promise<void> | undefined
+  let runDirty = false
+  let nextRunEventAt = 0
+  let runMutation = 0
   let disposed = false
   let sessionPollTimer: ReturnType<typeof setTimeout> | undefined
   let callPollTimer: ReturnType<typeof setTimeout> | undefined
@@ -95,16 +119,24 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         if(pending){pendingMessages.value=pendingMessages.value.filter(p=>p.key!==pending.key);void teamOutbox.remove(pending.key).catch(()=>{})}
       }
     }
+    if (advance && historyReady && nextEvents.some(event => event.event_seq > last && (
+      event.call_id || event.kind === 'run' || (event.kind === 'member_message' && event.target_mode !== 'discussion')
+    ))) wakeCalls()
     if (append) events.value = events.value.concat(nextEvents)
-    else {
+    else if (!nextEvents.every(event => isReplay(events.value, event))) {
       const byID = new Map(events.value.map(event => [event.id, event]))
       for (const event of nextEvents) byID.set(event.id, event)
       events.value = [...byID.values()].sort((left, right) => left.event_seq - right.event_seq)
     }
   }
 
+  function hasHistoryGap(): boolean {
+    return (events.value.at(-1)?.event_seq ?? 0) > contiguousEventSeq.value
+  }
+
   async function catchUp(afterSequence = contiguousEventSeq.value, saved?: TeamHistoryWindow, latest = 0): Promise<void> {
     if (syncPromise) return syncPromise
+    const beforeSync = contiguousEventSeq.value, fillingGap = hasHistoryGap()
     const currentGeneration = generation, room = sessionID.value
     const current = () => currentGeneration === generation && room === sessionID.value && !accessRevoked.value
     const run = async () => {
@@ -148,15 +180,20 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         }
         if (page.reset_required) {
           events.value = []
+          readPosition = newReadPosition()
           continuous.reset(floor)
           contiguousEventSeq.value = floor
           before = floor
           if (confirmed) confirmed = { ...confirmed, after: floor, through: floor, rows: [] }
-        } else if (floor > 0 && events.value.some(row => row.event_seq <= floor)) {
+        } else if (floor > 0 && (events.value[0]?.event_seq ?? Infinity) <= floor) {
           events.value = events.value.filter(row => row.event_seq > floor)
         }
         for (const event of page.events) tailIds.delete(event.id)
         if (page.next_cursor === null && tailIds.size) events.value = events.value.filter(row => !tailIds.has(row.id))
+        // Catch-up can be the only source of a Run change after a gap.
+        // Older history is already covered by the initial Run snapshot.
+        const seenThrough = Math.max(latest, contiguousEventSeq.value)
+        if (page.events.some(row => row.event_seq > seenThrough && changesRun(row))) requestRunRefresh()
         mergeEvents(page.events)
         if (through !== undefined) contiguousEventSeq.value = continuous.completed(through)
         if (confirmed) {
@@ -181,7 +218,9 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     syncPromise = work
     try {
       await work
-      if (current() && events.value.some(event => event.event_seq > contiguousEventSeq.value)) {
+      // One immediate follow-up can cover a gap opened during the read. If
+      // the server cannot certify any progress, let the regular poll retry.
+      if (current() && hasHistoryGap() && (!fillingGap || contiguousEventSeq.value > beforeSync)) {
         queueMicrotask(() => { if (current()) void catchUp().catch(() => {}) })
       }
     } catch (failure) {
@@ -201,8 +240,9 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     generation++
     pendingMessages.value = []; calls.value = []; events.value = []; session.value = null; context.value = null
     capabilities.value = null; runs.value = []; runContext.value = null; task.value = null; draft.value = ''
+    readPosition = newReadPosition()
     continuous.reset(); contiguousEventSeq.value = 0; syncPromise = undefined
-    clearCallPoll(); clearSessionPoll(); clearRunPoll()
+    clearCallPoll(); clearSessionPoll(); resetRunRefresh()
     accessRevoked.value = true; subscribed.value = false; loading.value = false
     unsubscribeTeamSession(sessionID.value)
   }
@@ -235,6 +275,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     }
   }
   async function flushOutbox(){
+    if (!pendingMessages.value.some(row => row.state === 'queued')) return
     if(flushing||capabilities.value?.writes_enabled!==true||!connected.value||navigator.onLine===false||!user.value||accessRevoked.value||!session.value)return
     flushing=true
     let madeProgress=false
@@ -250,7 +291,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         try{
           const result=await appendTeamMessage(row.session_id,{requestID:row.request_id,content:row.content,targetMode:row.target_mode,targetOfferIDs:row.target_offer_ids,referenceEventID:row.reference_event_id,...(row.target_mode === 'readonly_offer' ? {contextVersion:row.context_version} : {})})
           if(g!==generation||scope!==accountScope.value)break
-          mergeEvents([result.event]);pendingMessages.value=pendingMessages.value.filter(p=>p.key!==row.key);await teamOutbox.remove(row.key);madeProgress=true;void refreshCalls()
+          mergeEvents([result.event]);pendingMessages.value=pendingMessages.value.filter(p=>p.key!==row.key);await teamOutbox.remove(row.key);madeProgress=true
         }catch(failure){
           if(!pendingMessages.value.some(p=>p.key===row.key))continue
           row.state=failure instanceof TeamApiError && failure.status>=400 && failure.status<500 ? 'failed':'unknown'
@@ -286,8 +327,30 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     if(!pendingMessages.value.includes(row) || row.scope!==accountScope.value || accessRevoked.value)return
     row.state='queued';await teamOutbox.put({...row});await flushOutbox()
   }
-  async function markRead(){
-    if(capabilities.value?.reads_enabled!==undefined && !accessRevoked.value && document.visibilityState==='visible' && contiguousEventSeq.value>0)await markTeamRead(sessionID.value,contiguousEventSeq.value)
+  async function markRead(): Promise<void> {
+    const position = readPosition, room = sessionID.value, scope = accountScope.value
+    if (disposed || capabilities.value?.reads_enabled === undefined || accessRevoked.value ||
+        document.visibilityState !== 'visible' || contiguousEventSeq.value <= position.acknowledged) return
+    // Capture only positions actually observed at the bottom, never the cursor
+    // at the end of the delay (which may include unseen messages).
+    position.observed = Math.max(position.observed, contiguousEventSeq.value)
+    if (position.busy) return
+    position.busy = true
+    try {
+      while (position.observed > position.acknowledged) {
+        const delay = position.nextWrite - Date.now()
+        if (delay > 0) await new Promise(resolve => setTimeout(resolve, Math.min(delay, 200)))
+        if (position !== readPosition || disposed || accessRevoked.value || scope !== accountScope.value) return
+        const through = position.observed
+        position.nextWrite = Date.now() + 200
+        try {
+          await markTeamRead(room, through)
+          position.acknowledged = through
+        } catch (failure) {
+          if (position.observed === through) throw failure
+        }
+      }
+    } finally { position.busy = false }
   }
 
   function clearSessionPoll(): void {
@@ -307,14 +370,17 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         if (disposed || accessRevoked.value || currentGeneration !== generation) return
         // A sidebar mutation or another participant can change metadata without
         // appending a discussion event. Do not overwrite a newer local mutation.
-        if (!session.value || nextSession.revision >= session.value.revision) session.value = nextSession
-        if(nextSession.latest_event_seq>contiguousEventSeq.value)await catchUp()
-        if (context.value?.version !== session.value.current_context_version) {
+        if (!session.value || (nextSession.revision >= session.value.revision && !sameTeamSnapshot(session.value, nextSession))) {
+          session.value = nextSession
+          if (nextSession.agent_bindings.some(binding => binding.active_call)) wakeCalls()
+        }
+        if (!subscribed.value || hasHistoryGap() || nextSession.latest_event_seq > contiguousEventSeq.value) await catchUp()
+        if (disposed || accessRevoked.value || currentGeneration !== generation) return
+        if ((context.value?.version ?? 0) !== session.value.current_context_version) {
           const nextContext = await getTeamContext(currentSessionID)
           if (!disposed && !accessRevoked.value && currentGeneration === generation
             && nextContext?.version === session.value?.current_context_version) context.value = nextContext
         }
-        if(!subscribed.value)await catchUp()
       } catch (failure) {
         if (!disposed && !accessRevoked.value && currentGeneration === generation) {authorityFailure(failure);error.value = errorMessage(failure)}
       } finally {
@@ -323,75 +389,138 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     }, 5_000)
   }
 
+  const callInterval = 1_500
   function clearCallPoll(): void {
-    if (callPollTimer) clearTimeout(callPollTimer)
+    clearTimeout(callPollTimer)
     callPollTimer = undefined
+    callDirty = callRefreshing = false
+    nextCallAt = callPollAt = 0
+  }
+
+  function scheduleCalls(delay: number): void {
+    const at = Date.now() + delay
+    if (callPollTimer && at >= callPollAt) return
+    clearTimeout(callPollTimer)
+    callPollAt = at
+    callPollTimer = setTimeout(() => { void refreshCalls() }, delay)
+  }
+
+  function wakeCalls(): void {
+    if (disposed || accessRevoked.value || !historyReady) return
+    if (callRefreshing) { callDirty = true; return }
+    scheduleCalls(Math.max(0, nextCallAt - Date.now()))
   }
 
   async function refreshCalls(): Promise<void> {
-    clearCallPoll()
-    const request = ++callRequest
-    const currentGeneration = generation
-    const currentSessionID = sessionID.value
-    if (disposed || accessRevoked.value) return
+    if (disposed || accessRevoked.value || callRefreshing) return
+    clearTimeout(callPollTimer)
+    callPollTimer = undefined
+    callRefreshing = true
+    callDirty = false
+    nextCallAt = Date.now() + callInterval
+    const g = generation, room = sessionID.value
+    const current = () => !disposed && !accessRevoked.value && g === generation && room === sessionID.value
+    let active = true
     try {
-      const nextCalls = await listTeamCalls(currentSessionID)
-      if (request === callRequest && currentGeneration === generation && !accessRevoked.value) {
-        const previousStates = new Map(calls.value.map(call => [call.id, call.state]))
-        calls.value = nextCalls
-        // A first call creates the native binding asynchronously; make the
-        // owner's confirmation link available without requiring a page reload.
-        // Foreign native IDs remain null by design; only a changed call needs
-        // to refresh bindings, rather than refetching them on every poll.
-        if (nextCalls.some(call => call.state !== 'pending' && previousStates.get(call.id) !== call.state && session.value?.agent_bindings.some(binding => binding.offer_id === call.offer_id && !binding.native_session_id))) {
-          const nextSession = await getTeamSession(currentSessionID)
-          if (request === callRequest && currentGeneration === generation && !accessRevoked.value) session.value = nextSession
-        }
+      const next = await listTeamCalls(room)
+      if (!current()) return
+      active = next.some(call => ['pending', 'dispatched', 'accepted'].includes(call.state))
+      if (sameTeamSnapshot(calls.value, next)) return
+      const previousStates = new Map(calls.value.map(call => [call.id, call.state]))
+      calls.value = next
+      // Native bindings may appear asynchronously. Foreign owners' IDs stay hidden.
+      if (next.some(call => call.state !== 'pending' && previousStates.get(call.id) !== call.state &&
+        session.value?.agent_bindings.some(binding => binding.offer_id === call.offer_id && !binding.native_session_id))) {
+        const updated = await getTeamSession(room)
+        if (current() && (!session.value || updated.revision >= session.value.revision) &&
+          !sameTeamSnapshot(session.value, updated)) session.value = updated
       }
     } catch (failure) {
-      if (currentGeneration === generation) {authorityFailure(failure);error.value = errorMessage(failure)}
+      if (current()) { authorityFailure(failure); error.value = errorMessage(failure) }
     } finally {
-      if (request === callRequest && currentGeneration === generation && !disposed && !accessRevoked.value) {
-        callPollTimer = setTimeout(() => { void refreshCalls() }, 1_500)
+      if (current()) {
+        callRefreshing = false
+        // Retain a bounded fallback for a missed frame or a late reconciliation.
+        scheduleCalls(callDirty ? Math.max(0, nextCallAt - Date.now()) : active ? callInterval : 8_000)
       }
     }
   }
 
-  function clearRunPoll(): void {
-    if (runPollTimer) clearTimeout(runPollTimer)
-    runPollTimer = undefined
+  function resetRunRefresh(): void {
+    clearTimeout(runPollTimer)
+    clearTimeout(runEventTimer)
+    runPollTimer = runEventTimer = undefined
+    runRefresh = undefined
+    runDirty = false
+    nextRunEventAt = 0
+    runBusy.value = false
+  }
+
+  function changesRun(event: TeamEvent): boolean {
+    if (event.kind === 'run') return true
+    // A supplement is saved as a normal member message, without a Run frame.
+    const current = latestRun.value
+    return event.kind === 'member_message' && (current?.state === 'waiting_input'
+      || (current?.state === 'blocked' && current.terminal_reason === 'no_progress'))
+  }
+
+  function requestRunRefresh(): void {
+    if (disposed || accessRevoked.value || runEventTimer) return
+    const wait = nextRunEventAt - Date.now()
+    const fire = () => {
+      nextRunEventAt = Date.now() + 250
+      void refreshRuns()
+    }
+    if (wait <= 0) fire()
+    else runEventTimer = setTimeout(fire, wait)
   }
 
   function scheduleRunPoll(): void {
-    clearRunPoll()
-    if (disposed) return
+    clearTimeout(runPollTimer)
     const current = latestRun.value
-    if (!current || (!['ready', 'running'].includes(current.state) && !current.stop_requested)) return
-    runPollTimer = setTimeout(() => {
-      runPollTimer = undefined
-      void refreshRuns().finally(scheduleRunPoll)
-    }, 1_500)
+    if (disposed || accessRevoked.value || !current || ['completed','failed','cancelled'].includes(current.state)) return
+    if (['ready', 'running'].includes(current.state) || current.stop_requested) {
+      runPollTimer = setTimeout(() => { void refreshRuns() }, 1_500)
+    }
   }
 
-  async function refreshRuns(): Promise<void> {
-    const currentGeneration = generation
-    const currentSessionID = sessionID.value
-    try {
-      const nextRuns = await listTeamRuns(currentSessionID)
-      if (currentGeneration !== generation || currentSessionID !== sessionID.value) return
-      runs.value = nextRuns
-      const currentRun = nextRuns[0]
-      if (!currentRun) {
-        runContext.value = null
-      } else if (context.value?.version === currentRun.context_version) {
-        runContext.value = context.value
-      } else if (runContext.value?.version !== currentRun.context_version) {
-        const frozenContext = await getTeamContext(currentSessionID, currentRun.context_version)
-        if (currentGeneration === generation && currentSessionID === sessionID.value) runContext.value = frozenContext
-      }
-    } catch (failure) {
-      if (currentGeneration === generation) runError.value = errorMessage(failure)
+  function refreshRuns(): Promise<void> {
+    if (disposed || accessRevoked.value) return Promise.resolve()
+    clearTimeout(runPollTimer)
+    clearTimeout(runEventTimer)
+    runEventTimer = undefined
+    if (runRefresh) {
+      runDirty = true
+      return runRefresh
     }
+    const currentGeneration = generation, room = sessionID.value, mutation = runMutation
+    const current = () => !disposed && !accessRevoked.value && generation === currentGeneration && room === sessionID.value
+    const refresh = async () => {
+      try {
+        const nextRuns = await listTeamRuns(room)
+        if (!current() || mutation !== runMutation) return
+        if (!sameTeamSnapshot(runs.value, nextRuns)) runs.value = nextRuns
+        const run = nextRuns[0]
+        if (!run) runContext.value = null
+        else if (context.value?.version === run.context_version) runContext.value = context.value
+        else if (runContext.value?.version !== run.context_version) {
+          const frozen = await getTeamContext(room, run.context_version)
+          if (current() && mutation === runMutation) runContext.value = frozen
+        }
+      } catch (failure) {
+        if (current() && mutation === runMutation) runError.value = errorMessage(failure)
+      }
+    }
+    runRefresh = refresh().finally(() => {
+      if (!current()) return
+      runRefresh = undefined
+      if (runDirty) {
+        runDirty = false
+        return refreshRuns()
+      }
+      scheduleRunPoll()
+    })
+    return runRefresh
   }
 
   async function loadLinkedTask(nextSession: TeamSession, currentGeneration: number): Promise<void> {
@@ -420,8 +549,9 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     error.value = ''; runError.value = ''; accessRevoked.value = false; subscribed.value = false
     session.value = null; context.value = null; capabilities.value = null
     events.value = []; calls.value = []; runs.value = []; runContext.value = null; task.value = null
+    readPosition = newReadPosition()
     continuous.reset(); contiguousEventSeq.value = 0; syncPromise = undefined; pendingMessages.value = []
-    clearCallPoll(); clearSessionPoll(); clearRunPoll()
+    clearCallPoll(); clearSessionPoll(); resetRunRefresh()
     connect()
     const outbox = restoreOutbox().catch(report)
     try {
@@ -437,7 +567,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         context.value = snapshot
         if (snapshot && latestRun.value?.context_version === snapshot.version) runContext.value = snapshot
       }).catch(report)
-      void refreshRuns().then(() => { if (current()) scheduleRunPoll() })
+      void refreshRuns()
       void loadLinkedTask(nextSession, currentGeneration)
       void getTeamCapabilities().then(async caps => {
         if (!current()) return
@@ -482,57 +612,50 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     }
   }
 
-  function replaceRun(nextRun: TeamRun): void {
-    runs.value = [nextRun, ...runs.value.filter(run => run.id !== nextRun.id)]
-    scheduleRunPoll()
+  async function mutateRun(send: () => Promise<TeamRun>, snapshot?: TeamContextSnapshot): Promise<boolean> {
+    const g = generation, room = sessionID.value
+    const current = () => !disposed && !accessRevoked.value && generation === g && room === sessionID.value
+    runBusy.value = true
+    runError.value = ''
+    try {
+      const next = await send()
+      if (!current() || next.team_session_id !== room) return false
+      // A list read started before this command cannot undo its result.
+      // Conversely, a faster journal notification may already have settled it.
+      const known = runs.value.find(run => run.id === next.id)
+      if (known && (known !== latestRun.value || known.revision > next.revision)) return true
+      runMutation++
+      runs.value = [next, ...runs.value.filter(run => run.id !== next.id)]
+      if (snapshot) runContext.value = snapshot
+      scheduleRunPoll()
+      return true
+    } catch (failure) {
+      if (current()) {
+        runError.value = errorMessage(failure)
+        await refreshRuns()
+      }
+      return false
+    } finally { if (current()) runBusy.value = false }
   }
 
   async function createRun(coordinatorOfferID: string,options?:{mode:import('../types/team').TeamRunMode;participantOfferIDs:string[];maxRounds:number;budget:TeamRun['budget'];requestID:string}): Promise<boolean> {
     if (!context.value || !autorunEnabled.value || runBusy.value) return false
-    runBusy.value = true
-    runError.value = ''
-    try {
-      const created = await createTeamRun(sessionID.value, {
-        coordinatorOfferID, contextVersion: context.value.version,...options,
-      })
-      replaceRun(created)
-      runContext.value = context.value
-      return true
-    } catch (failure) {
-      runError.value = errorMessage(failure)
-      await refreshRuns()
-      return false
-    } finally { runBusy.value = false }
+    const snapshot = context.value
+    return mutateRun(() => createTeamRun(sessionID.value, {
+      coordinatorOfferID, contextVersion: snapshot.version, ...options,
+    }), snapshot)
   }
 
   async function controlRun(action: 'pause' | 'resume' | 'cancel'): Promise<boolean> {
     const current = latestRun.value
     if (!current || runBusy.value) return false
-    runBusy.value = true
-    runError.value = ''
-    try {
-      replaceRun(await controlTeamRun(current, action))
-      return true
-    } catch (failure) {
-      runError.value = errorMessage(failure)
-      await refreshRuns()
-      return false
-    } finally { runBusy.value = false }
+    return mutateRun(() => controlTeamRun(current, action))
   }
 
   async function supplementRunInput(content: string): Promise<boolean> {
     const current = latestRun.value
     if (!current || current.state !== 'waiting_input' || !content.trim() || runBusy.value) return false
-    runBusy.value = true
-    runError.value = ''
-    try {
-      replaceRun(await supplementTeamRun(current, content.trim()))
-      return true
-    } catch (failure) {
-      runError.value = errorMessage(failure)
-      await refreshRuns()
-      return false
-    } finally { runBusy.value = false }
+    return mutateRun(() => supplementTeamRun(current, content.trim()))
   }
 
   async function suggestRunPause(): Promise<boolean> {
@@ -588,9 +711,10 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     disposers = [
       onEvent('team_collaboration_event', message => {
         if (!historyReady || accessRevoked.value || message.team_session_id !== sessionID.value || !message.event) return
+        const fillingGap = hasHistoryGap()
         mergeEvents([message.event])
-        if(message.event.event_seq>contiguousEventSeq.value)void catchUp().catch(f=>{error.value=errorMessage(f)})
-        if (['run', 'status', 'agent_message'].includes(message.event.kind)) void refreshRuns().finally(scheduleRunPoll)
+        if (!fillingGap && hasHistoryGap()) void catchUp().catch(f=>{error.value=errorMessage(f)})
+        if (changesRun(message.event)) requestRunRefresh()
       }),
       onEvent('team_collaboration_subscription', message => {
         if(historyReady && message.team_session_id===sessionID.value){subscribed.value=message.subscribed===true;if(subscribed.value)void catchUp().catch(f=>{error.value=errorMessage(f)})}
@@ -615,10 +739,11 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         if (loading.value || accessRevoked.value) return
         if (!historyReady || !session.value || !capabilities.value) { recoverOnline(); return }
         if(capabilities.value?.collaboration)subscribeTeamSession(sessionID.value)
+        wakeCalls()
         const latestSequence = contiguousEventSeq.value
         void catchUp(latestSequence).catch(failure => { error.value = errorMessage(failure) })
         void restoreOutbox().then(flushOutbox).catch(f=>{error.value=errorMessage(f)})
-        void refreshRuns().finally(scheduleRunPoll)
+        void refreshRuns()
       }),
     ]
   }
@@ -630,7 +755,18 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
 
   watch(() => connected.value, online => { if (online) recoverOnline() })
 
-  watch(()=>user.value?.id,()=>{recentHistory.clear();confirmed=undefined;historyReady=false;generation++;pendingMessages.value=[];events.value=[];session.value=null;accessRevoked.value=true;unsubscribeTeamSession(sessionID.value)})
+  watch(() => user.value?.id, () => {
+    generation++
+    clearCallPoll(); clearSessionPoll(); resetRunRefresh()
+    readPosition = newReadPosition()
+    recentHistory.clear()
+    confirmed = undefined
+    historyReady = false
+    runs.value = []; runContext.value = null; pendingMessages.value = []; events.value = []; calls.value = []
+    session.value = null
+    accessRevoked.value = true
+    unsubscribeTeamSession(sessionID.value)
+  })
   onMounted(() => {
     disposed = false
     installSubscriptionHandlers()
@@ -643,7 +779,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     generation++
     clearCallPoll()
     clearSessionPoll()
-    clearRunPoll()
+    resetRunRefresh()
     unsubscribeTeamSession(sessionID.value)
     disposers.forEach(dispose => dispose())
   })

@@ -3,8 +3,9 @@
     <header>
       <span class="badge">MCP</span>
       <strong>{{ message.mcpServer || 'MCP Server' }}</strong>
-      <span v-if="isPending" class="waiting">{{ message.submitting ? 'Submitting…' : 'Waiting for input' }}</span>
+      <span v-if="isPending" class="waiting">{{ computer ? t(message.resultUnknown ? 'cu.unconfirmed' : message.submitting ? 'cu.pending' : 'cu.waiting') : message.submitting ? 'Submitting…' : 'Waiting for input' }}</span>
     </header>
+    <small v-if="computer && host">{{ host }}</small>
     <p v-if="message.message" class="prompt">{{ message.message }}</p>
 
     <a v-if="message.elicitationMode === 'url' && message.url" :href="message.url" target="_blank" rel="noopener noreferrer" class="url">
@@ -50,11 +51,13 @@
       <span>{{ disabledReason }}</span>
       <button v-if="message.resultUnknown" type="button" @click="$emit('resync')">{{ t('interaction.resync') }}</button>
     </div>
+    <small v-if="isPending && sessionAllowed">{{ t('cu.hint') }}</small>
     <footer v-if="isPending">
-      <button v-if="message.elicitationMode === 'form'" class="submit" :disabled="controlsDisabled" @click="submit">Submit</button>
+      <button v-if="message.elicitationMode === 'form'" class="submit" :disabled="controlsDisabled" @click="submit()">{{ computer ? t('cu.once') : 'Submit' }}</button>
       <button v-else class="submit" :disabled="controlsDisabled" @click="respond('accept')">Continue</button>
-      <button class="decline" :disabled="controlsDisabled" @click="respond('decline')">Decline</button>
-      <button class="cancel" :disabled="controlsDisabled" @click="respond('cancel')">Cancel</button>
+      <button v-if="sessionAllowed" class="session" :disabled="controlsDisabled" @click="submit(true)">{{ t('cu.session') }}</button>
+      <button class="decline" :disabled="controlsDisabled" @click="respond('decline')">{{ computer ? t('cu.decline') : 'Decline' }}</button>
+      <button class="cancel" :disabled="controlsDisabled" @click="respond('cancel')">{{ computer ? t('cu.stop') : 'Cancel' }}</button>
     </footer>
     <p v-else class="resolved">{{ resolvedLabel }}</p>
   </section>
@@ -65,10 +68,10 @@ import ActionSelect from '../ActionSelect.vue'
 import { computed, reactive } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 
-type Action = 'accept' | 'decline' | 'cancel'
+type Action = 'accept_session' | 'accept' | 'decline' | 'cancel'
 type Option = { value: string; title: string }
 const { t } = useLocale()
-const props = defineProps<{ message: any; disabled?: boolean; disabledReason?: string }>()
+const props = defineProps<{ message: any; host?: string; disabled?: boolean; disabledReason?: string }>()
 const emit = defineEmits<{
   (event: 'respond', message: any, action: Action, content?: Record<string, unknown>): void
   (event: 'resync'): void
@@ -77,6 +80,9 @@ const schema = computed(() => props.message.elicitationSchema || { properties: {
 const fields = computed(() => Object.entries(schema.value.properties || {}).map(([name, value]) => ({
   name, schema: value as any, required: (schema.value.required || []).includes(name),
 })))
+const computer = computed(() => props.message.mcpServer === 'cua_repl' && props.message.elicitationMode === 'form'
+  && props.message.elicitationSchema?.type === 'object' && !!props.message.elicitationSchema.properties && !fields.value.length)
+const sessionAllowed = computed(() => computer.value && props.message.elicitationSession === true)
 const values = reactive<Record<string, any>>({})
 for (const field of fields.value) {
   const fallback = field.schema.type === 'array' ? [] : field.schema.type === 'boolean' ? false : ''
@@ -84,8 +90,11 @@ for (const field of fields.value) {
 }
 const validationError = computed(() => validate())
 const isPending = computed(() => props.message.status === 'pending')
-const controlsDisabled = computed(() => !!props.disabled || !!props.message.submitting)
-const resolvedLabel = computed(() => props.message.reason === 'resolved_elsewhere'
+const controlsDisabled = computed(() => !!props.disabled || !!props.disabledReason || !!props.message.submitting || !!props.message.resultUnknown)
+const resolvedLabel = computed(() => computer.value
+  ? t(props.message.reason === 'resolved_elsewhere' ? 'cu.elsewhere' : props.message.action === 'accept'
+    ? props.message.sessionGranted ? 'cu.grantedSession' : 'cu.granted' : props.message.action === 'cancel' ? 'cu.cancel' : 'cu.denied')
+  : props.message.reason === 'resolved_elsewhere'
   ? 'Handled on another device'
   : props.message.action === 'accept' ? 'Submitted (values hidden)' : props.message.action === 'cancel' ? 'Canceled' : 'Declined')
 
@@ -133,14 +142,15 @@ function validate(): string {
   }
   return ''
 }
-function submit() {
+function submit(session = false) {
+  if (session && !sessionAllowed.value) return
   if (controlsDisabled.value || validationError.value) return
   const content: Record<string, unknown> = {}
   for (const field of fields.value) {
     const value = normalized(field)
     if (value !== undefined) content[field.name] = value
   }
-  emit('respond', props.message, 'accept', content)
+  emit('respond', props.message, session ? 'accept_session' : 'accept', content)
 }
 function respond(action: Action) {
   if (!controlsDisabled.value) emit('respond', props.message, action, undefined)
@@ -149,6 +159,8 @@ function respond(action: Action) {
 
 <style scoped>
 .mcp-card { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-lg); background: var(--surface); }
+footer { flex-wrap: wrap; }
+.session { color: var(--accent); background: var(--surface-active); }
 header, footer { display: flex; align-items: center; gap: 8px; }
 .badge { color: var(--accent); font-size: 11px; font-weight: 700; }
 .waiting { margin-left: auto; color: var(--fg-tertiary); font-size: 12px; }

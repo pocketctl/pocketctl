@@ -1,8 +1,51 @@
 import { describe,expect,it,vi } from 'vitest'
+import type pg from 'pg'
+import { observeChunkPage } from '../session-lifecycle/purge-diagnostics.js'
 import { maintenanceLoop } from '../session-lifecycle/maintenance-loop.js'
 import { PurgePressure,slowAckReporter } from '../session-lifecycle/purge-pressure.js'
 
 describe('purge work yields to foreground pressure',()=>{
+  it('cancels fast-page timers and never queues diagnostic reads on a saturated pool',async()=>{
+    vi.useFakeTimers()
+    const query=vi.fn()
+    const pool={query,waitingCount:0,idleCount:0,totalCount:1,options:{max:1}} as unknown as pg.Pool
+    try{
+      const fast=observeChunkPage(pool,17,'tx',()=>1800)
+      expect(fast().wait_sample).toBeUndefined()
+      const busy=observeChunkPage(pool,18,'tx',()=>-1)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(busy()).toMatchObject({backend_pid:18,remaining_ms:0,wait_sample:{status:'busy'}})
+      expect(query).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    }finally{vi.useRealTimers()}
+  })
+
+  it('bounds observers and keeps errors and late samples out of the attempt',async()=>{
+    vi.useFakeTimers()
+    let resolve!:(value:unknown)=>void
+    const query=vi.fn().mockReturnValueOnce(new Promise(done=>{resolve=done}))
+      .mockRejectedValueOnce(Error('private detail')).mockResolvedValueOnce({rows:[]})
+    const pool={query,waitingCount:0,idleCount:1} as unknown as pg.Pool
+    const observe=()=>observeChunkPage(pool,19,'tx-time',()=>970)
+    try{
+      const a=observe(),b=observe()
+      await vi.advanceTimersByTimeAsync(200)
+      expect(query).toHaveBeenCalledTimes(1)
+      expect(query).toHaveBeenCalledWith(expect.stringContaining('xact_start=$2'),[19,'tx-time'])
+      const snapshot=a()
+      expect(b().wait_sample).toEqual({status:'busy'})
+      resolve({rows:[{wait_event_type:'Lock',wait_event:'tuple'}]})
+      await vi.advanceTimersByTimeAsync(1)
+      expect(snapshot.wait_sample).toEqual({status:'pending'})
+      const failed=observe()
+      await vi.advanceTimersByTimeAsync(200)
+      expect(failed().wait_sample).toEqual({status:'unavailable'})
+      const missed=observe()
+      await vi.advanceTimersByTimeAsync(200)
+      expect(missed().wait_sample).toEqual({status:'missed'})
+    }finally{vi.useRealTimers()}
+  })
+
   it('requires sustained CPU pressure and a full cool interval; stale samples pause work',()=>{
     const gate=new PurgePressure()
     let total=0,idle=0

@@ -4,17 +4,20 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
+	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 )
 
 const codexThreadIdleGrace = 60 * time.Second
 
-func (c *codexCoordinator) threadStateSnapshot() ([]string, []string, uint64) {
+func (c *codexCoordinator) threadStateSnapshot() ([]string, []string, []string, map[string]daemon.CodexThreadTransfer, uint64) {
 	c.subscribeMu.Lock()
 	defer c.subscribeMu.Unlock()
 	var threads, detached []string
@@ -26,7 +29,7 @@ func (c *codexCoordinator) threadStateSnapshot() ([]string, []string, uint64) {
 	}
 	sort.Strings(threads)
 	sort.Strings(detached)
-	return threads, detached, c.threadStateVersion
+	return threads, detached, slices.Sorted(maps.Keys(c.releasedThreads)), maps.Clone(c.pendingTransfers), c.threadStateVersion
 }
 
 func (c *codexCoordinator) detachedSessionStatus(id string) string {
@@ -79,6 +82,10 @@ func (c *codexCoordinator) restoreDetachedThreads(ids []string) {
 }
 
 func (c *codexCoordinator) threadInUse(id string, generation uint64) bool {
+	return c.threadBusy(id, generation, true)
+}
+
+func (c *codexCoordinator) threadBusy(id string, generation uint64, includeAnonymous bool) bool {
 	if c.currentTurn(id) != "" {
 		return true
 	}
@@ -88,7 +95,7 @@ func (c *codexCoordinator) threadInUse(id string, generation uint64) bool {
 	for _, lease := range c.sm.leases.Active(generation) {
 		// A new TUI has no thread id at acquire time. Until it exits, retain
 		// this generation's threads rather than guess which one it owns.
-		if lease.Agent == agentcontrol.AgentCodex && (lease.SessionID == "" || lease.SessionID == id) {
+		if lease.Agent == agentcontrol.AgentCodex && ((includeAnonymous && lease.SessionID == "") || lease.SessionID == id) {
 			return true
 		}
 	}
@@ -110,13 +117,17 @@ func (c *codexCoordinator) threadInUse(id string, generation uint64) bool {
 // backend, but drop this connection's subscription. Unsubscribe acknowledges
 // detachment, not writer-lock release: app-server performs the idle unload.
 func (c *codexCoordinator) releaseThread(ctx context.Context, id string, client codexRuntimeClient, generation uint64) error {
+	return c.detachThread(ctx, id, client, generation, true)
+}
+
+func (c *codexCoordinator) detachThread(ctx context.Context, id string, client codexRuntimeClient, generation uint64, includeAnonymous bool) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if active, gen, ok := c.backendClient(); ok && (active != client || gen != generation) {
 		return fmt.Errorf("Codex runtime changed before thread release")
 	}
-	if c.threadInUse(id, generation) {
+	if c.threadBusy(id, generation, includeAnonymous) {
 		return fmt.Errorf("Codex session is still in use; finish or interrupt the active task and detach other terminals before closing")
 	}
 	if c.threadDetached(id) {
@@ -157,6 +168,10 @@ func (b *CodexAppServerBackend) beginThreadOperation(ctx context.Context, id str
 	lock := b.coord.threadOperationLock(id)
 	lock.Lock()
 	unlock := lock.Unlock
+	if b.coord.transferBlocked(id) || b.coord.peerOwnsTerminalThread(id) {
+		unlock()
+		return nil, nil, fmt.Errorf("Codex thread changed runtime generation; retry the operation")
+	}
 	current := *b
 	b.coord.mu.Lock()
 	stopped := b.coord.shuttingDown

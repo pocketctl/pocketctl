@@ -32,7 +32,12 @@ var (
 
 var openCodeVersionRE = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
 
+// Prerelease and build suffixes distinguish different Codex executables
+// even when their RPC schemas are identical.
+var codexVersionRE = regexp.MustCompile(`[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?`)
+
 const minimumManagedOpenCodeVersion = "1.17.11"
+const codexColdVersionTimeout = 5 * time.Second
 const minimumManagedCodexVersion = "0.144.1"
 
 // AgentClaudeCode is the canonical agent type token for Claude Code in the
@@ -121,7 +126,9 @@ func ResolveConfiguredCodex() (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	return NewBinaryResolver().ResolveCodex(cfg.Codex)
+	r := NewBinaryResolver()
+	r.Timeout = codexColdVersionTimeout
+	return r.ResolveCodex(cfg.Codex)
 }
 
 // ResolveClaude resolves a Claude Code binary for the Channel probe. It does
@@ -200,11 +207,16 @@ func (r BinaryResolver) resolve(agent string, cfg AgentConfig, notFound, version
 
 	var storedErr error
 	if cfg.RealBinary != "" {
-		if path, version, err := r.validate(normalize(cfg.RealBinary), excluded, notFound, versionError, timeoutError); err == nil {
-			return path, version, nil
-		} else {
-			storedErr = err
+		path, version, err := r.validate(normalize(cfg.RealBinary), excluded, notFound, versionError, timeoutError)
+		if agent == AgentCodex && errors.Is(err, timeoutError) {
+			// The file is present. Switching PATH installations after a slow
+			// cold start could select a different user-configured release.
+			return r.validate(normalize(cfg.RealBinary), excluded, notFound, versionError, timeoutError)
 		}
+		if err == nil {
+			return path, version, nil
+		}
+		storedErr = err
 	}
 
 	// A generated v3 wrapper records the real binary it validated at install
@@ -245,6 +257,10 @@ func (r BinaryResolver) withDefaults() BinaryResolver {
 }
 
 func (r BinaryResolver) validate(path string, excluded []string, notFound, versionError, timeoutError error) (string, string, error) {
+	return r.validateContext(context.Background(), path, excluded, notFound, versionError, timeoutError)
+}
+
+func (r BinaryResolver) validateContext(parent context.Context, path string, excluded []string, notFound, versionError, timeoutError error) (string, string, error) {
 	resolved, info, err := inspectExecutable(path)
 	if err != nil {
 		if errors.Is(err, ErrOpenCodeNotFound) {
@@ -264,7 +280,7 @@ func (r BinaryResolver) validate(path string, excluded []string, notFound, versi
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), r.Timeout)
+	ctx, cancel := context.WithTimeout(parent, r.Timeout)
 	defer cancel()
 	out, err := r.RunVersion(ctx, resolved)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
@@ -273,7 +289,11 @@ func (r BinaryResolver) validate(path string, excluded []string, notFound, versi
 	if err != nil {
 		return "", "", fmt.Errorf("%w: %v", versionError, err)
 	}
-	version := openCodeVersionRE.FindString(out)
+	pattern := openCodeVersionRE
+	if notFound == ErrCodexNotFound {
+		pattern = codexVersionRE
+	}
+	version := pattern.FindString(out)
 	if version == "" {
 		return "", "", versionError
 	}
@@ -356,10 +376,29 @@ func compactPaths(paths []string) []string {
 	return out
 }
 
-// MatchingCodexBinary validates an exact release path. Resolving through the
-// configured current alias here would accidentally select the upgraded CLI.
-func MatchingCodexBinary(path, want string) (string, bool) {
+// VerifyCodexRelease executes only the exact candidate. A newly copied macOS
+// binary can take several seconds to launch for the first time.
+func VerifyCodexRelease(ctx context.Context, path, want string) (string, error) {
 	r := NewBinaryResolver()
-	resolved, version, err := r.validate(path, []string{defaultCodexShimPath()}, ErrCodexNotFound, ErrCodexVersion, ErrCodexVersionTimeout)
-	return resolved, err == nil && version == want
+	r.Timeout = codexColdVersionTimeout
+	return r.verifyCodexRelease(ctx, path, want)
+}
+
+func (r BinaryResolver) verifyCodexRelease(ctx context.Context, path, want string) (string, error) {
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		resolved, version, err := r.validateContext(ctx, path, []string{defaultCodexShimPath()}, ErrCodexNotFound, ErrCodexVersion, ErrCodexVersionTimeout)
+		if err != nil {
+			if attempt == 1 && errors.Is(err, ErrCodexVersionTimeout) && ctx.Err() == nil {
+				continue
+			}
+			return "", fmt.Errorf("verify Codex %s at %s (attempt %d): %w", want, path, attempt, err)
+		}
+		if version != want {
+			return "", fmt.Errorf("Codex executable %s reports %s, expected %s", path, version, want)
+		}
+		return resolved, nil
+	}
 }

@@ -75,14 +75,17 @@
         <button v-if="!hasNoSessions" type="button" class="session-search-toggle" :aria-label="t('workspace.search_sessions')" :aria-expanded="sessionSearchOpen" @click="sessionSearchOpen = !sessionSearchOpen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/></svg></button>
       </div>
       <div v-if="sessionSearchOpen" class="session-browser-search"><input v-model="sessionSearch" type="search" :aria-label="t('workspace.search_session_titles')" :placeholder="t('workspace.search_sessions_placeholder')" /></div>
-      <div class="session-list">
+      <div class="session-list" v-on="interaction">
         <button v-if="archivedView" type="button" class="archive-back" @click="leaveArchived">‹ <span> {{ t('mobile.back_to_sessions') }} </span></button>
-        <div v-else class="project-section-label">
-          <span> {{ t('workspace.projects') }} </span>
-          <CreateProjectControl @created="refreshProjects" />
-        </div>
-        <template v-for="s in sidebarEntries" :key="s.kind === 'session' ? s.session_id : `${s.kind}-${s.id}`">
-          <div v-if="s.kind === 'project'" class="project-heading" :draggable="!s.__cached" @dragstart="dragProjectId = s.id" @dragover.prevent @drop.prevent="dropOnProject(s.id)">
+        <template v-for="s in sidebarEntries" :key="sidebarEntryKey(s)">
+          <div v-if="s.kind === 'inProgress'" class="project-section-label progress-section-label" :data-list-entry="sidebarEntryKey(s)">
+            {{ t('session.in_progress_group') }} · {{ s.count }}
+          </div>
+          <div v-else-if="s.kind === 'projectsLabel'" class="project-section-label" :data-list-entry="sidebarEntryKey(s)">
+            <span>{{ t('workspace.projects') }}</span>
+            <CreateProjectControl @created="refreshProjects" />
+          </div>
+          <div v-else-if="s.kind === 'project'" class="project-heading" :data-list-entry="sidebarEntryKey(s)" :draggable="!s.__cached" @dragstart="dragProjectId = s.id" @dragover.prevent @drop.prevent="dropOnProject(s.id)">
             <button type="button" class="project-toggle" :aria-expanded="!collapsedProjects[s.id]" @click="toggleProject(s.id)">
               <svg v-if="collapsedProjects[s.id]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
               <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M3 10V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2M4 10h17l-3 10H2z"/></svg>
@@ -91,35 +94,39 @@
             <button type="button" v-if="!s.__cached" class="project-menu-button" :title="t('workspace.project_actions')" @click="projectMenuId = projectMenuId === s.id ? null : s.id">···</button>
             <div v-if="projectMenuId === s.id" class="project-menu">
               <button @click="newSessionProjectId = s.id; emitNewSession(); projectMenuId = null"> {{ t('workspace.create_in_project') }} </button>
-              <button @click="editProjectName(s)"> {{ t('workspace.rename') }} </button>
+              <button @click="editProjectName(s.id)"> {{ t('workspace.rename') }} </button>
               <button @click="shiftProject(s.id, -1)"> {{ t('workspace.move_up') }} </button>
               <button @click="shiftProject(s.id, 1)"> {{ t('workspace.move_down') }} </button>
+              <button v-if="s.can_delete" class="danger" @click="confirmProjectDeletion(s.id)">{{ t('workspace.delete_project') }}</button>
             </div>
           </div>
-          <div v-else-if="s.kind === 'ungrouped'" class="project-heading ungrouped-heading" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small>{{ s.count }}</small></div>
-          <button v-else-if="s.kind === 'loadMore'" type="button" :class="['archive-back', { 'project-load-more': s.id !== 'ungrouped' }]" :data-project-load-more="s.id" @click="loadMoreSidebar(s.id)"> {{ t('attention.load_more') }} </button>
-          <div v-else :class="['session-list-item', { active: s.session_id === sessionId, 'pending-delete': (s as any).__pendingDelete, 'has-children': s.children && s.children.length, 'in-project': !!s.project_id }]"
-            :draggable="!s.__cached" @dragstart="dragSessionId = s.session_id" @dragend="dragSessionId = null" @dragover.prevent @drop.prevent="dropOnSession(s)"
-            @click="!(s as any).__pendingDelete && $router.push(archivedView ? {path:`/session/${s.session_id}`, query:{...route.query, view:'archived'}} : `/session/${s.session_id}`)">
-            <span v-if="s.children && s.children.length" class="sl-fold" @click.stop="toggleFold(s.session_id)">{{ folded[s.session_id] ? '▾' : '▸' }}</span>
-            <span :class="['status-dot', s.statusEffective || s.status]" style="width:7px;height:7px;"></span>
+          <div v-else-if="s.kind === 'ungrouped'" class="project-heading ungrouped-heading" :data-list-entry="sidebarEntryKey(s)" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small>{{ s.count }}</small></div>
+          <button v-else-if="s.kind === 'loadMore'" type="button" :class="['archive-back', { 'project-load-more': s.id !== 'ungrouped' }]" :data-list-entry="sidebarEntryKey(s)" :data-project-load-more="s.id" @click="loadMoreSidebar(s.id)"> {{ t('attention.load_more') }} </button>
+          <div v-else :class="['session-list-item', { active: s.session_id === sessionId, 'pending-delete': s.__pendingDelete, 'has-children': s.children?.length, 'in-project': s.project_id && !s.__inProgress }]"
+            :data-session-row="s.session_id" :data-list-entry="sidebarEntryKey(s)" role="link" tabindex="0"
+            :draggable="!s.__cached && !s.__inProgress" @dragstart="dragSessionId = s.__inProgress ? null : s.session_id" @dragend="dragSessionId = null" @dragover.prevent @drop.prevent="dropOnSession(s)"
+            @click="openSidebarSession(s)" @keydown.enter.self.stop.prevent="openSidebarSession(s)">
+            <span v-if="s.children && s.children.length" class="sl-fold" role="button" tabindex="0" :aria-expanded="!!folded[s.session_id]" @click.stop="toggleFold(s.session_id)" @keydown.enter.stop.prevent="toggleFold(s.session_id)" @keydown.space.stop.prevent="toggleFold(s.session_id)">{{ folded[s.session_id] ? '▾' : '▸' }}</span>
+            <span :class="['status-dot', sidebarRowStatus(s)]" style="width:7px;height:7px;"></span>
             <div class="sl-info">
               <div :class="['sl-title', { mono: !s.title || s.title.startsWith('Terminal Session') }]">
                 <SessionPinBadge v-if="!archivedView && s.pinned" />
                 <input v-if="renamingId === s.session_id" class="ss-rename-input" v-model="renameInput" maxlength="60"
-                  @click.stop @keydown.enter="commitRename(s)" @keydown.escape="cancelRename" @blur="commitRename(s)" />
+                  @click.stop @keydown.enter.stop="finishSidebarRename(s)" @keydown.escape.stop="cancelRename" @blur="finishSidebarRename(s)" />
                 <template v-else>{{ s.title || s.session_id.slice(0, 8) }}</template><span v-if="s.new_badge_pending" class="session-new-badge">NEW</span>
               </div>
-              <div class="sl-meta"><AgentBadge :agent="s.agent_type" size="sm" />{{ formatRelativeTime(s.last_activity_at || s.created_at) }}<span v-if="!selectedHostId && uniqueHosts.length > 1" :title="sessionHostName(s)"> · {{ sessionHostName(s) }}</span><span v-if="s.subagent_count > 0"> · {{ t('session.sub_agents', { n: s.subagent_count }) }}</span></div>
+              <div class="sl-meta"><AgentBadge :agent="s.agent_type" size="sm" /><span v-if="s.__inProgress" class="sl-status">{{ sessionStatusLabel(sidebarRowStatus(s)) }}</span>{{ formatRelativeTime(s.last_activity_at || s.created_at) }}<span v-if="!selectedHostId && uniqueHosts.length > 1" :title="sessionHostName(s)"> · {{ sessionHostName(s) }}</span><span v-if="s.subagent_count > 0"> · {{ t('session.sub_agents', { n: s.subagent_count }) }}</span></div>
             </div>
-            <SessionActions v-if="!s.__cached" :session="s" :projects="projects" :archived-view="archivedView" @startRename="startRename" @deleted="onDeleted" @pinned="onPinned" @moved="onMoved" @archived="onArchived" />
+            <SessionActions v-if="!s.__cached" :session="s" :projects="projects" :archived-view="archivedView"
+              :can-act="canUseSidebarActions" @menu-state="holdMenu"
+              @startRename="startRename" @deleted="onDeleted" @pinned="onPinned" @moved="onMoved" @archived="onArchived" />
           </div>
-          <div v-if="s.kind === 'session' && s.children && s.children.length && folded[s.session_id]" class="sl-children">
+          <div v-if="s.kind === 'session' && s.children && s.children.length && folded[s.session_id]" class="sl-children" :data-session-row="s.session_id">
             <div v-for="c in s.children" :key="c.agentId" class="sl-child" role="button" tabindex="0"
               :class="{ active: s.session_id === sessionId && c.agentId === focusedSubAgentId }"
               :title="c.title || c.agentId.slice(0, 8)"
-              @click.stop="router.push(`/session/${s.session_id}?subagent=${c.agentId}`)"
-              @keydown.enter="router.push(`/session/${s.session_id}?subagent=${c.agentId}`)">
+              @click.stop="openSidebarSession(s, c.agentId)"
+              @keydown.enter.stop.prevent="openSidebarSession(s, c.agentId)">
               <span class="sl-child-indent">↳</span>
               <span class="sl-child-title">{{ c.title || c.agentId.slice(0, 8) }}</span>
             </div>
@@ -225,6 +232,8 @@
             :disabled="!connected || latestRequest !== null || (latestCursor === undefined && isLoading)" @click="refreshLatestMessages">
             <span>{{ t('session.actions.refresh_latest') }}</span><span aria-hidden="true">↻</span>
           </button>
+          <ComputerUseStatus v-if="computerUseSession" :key="sessionId" :host="daemonName" :messages="messages"
+            :writable="computerUseWritable" :busy="computerUseBusy" :diagnostics="cuDiagnostics" @draft="prepareComputerUseDraft" />
           <button v-if="currentSessionAgent==='codex' && currentSession?.control_mode==='managed' && !focusedSubAgentId" type="button" class="toolbar-overflow-item" data-toolbar-action="codex-quota" role="menuitem" @click="openCodexQuota"><span>{{ codexQuota?.title || t('codex_quota.title') }}<small class="tool-visibility-hint">{{ codexQuota?.summary }}</small></span></button>
           <button v-if="currentSessionAgent==='zcode' && !focusedSubAgentId" type="button" class="toolbar-overflow-item" data-toolbar-action="zcode-quota" role="menuitem" @click="openZcodeQuota"><span>{{ zcodeQuota?.title || t('zcode_quota.title') }}<small class="tool-visibility-hint">{{ zcodeQuota?.summary }}</small></span></button>
           <button v-if="isMobile" type="button" class="toolbar-overflow-item toolbar-overflow-action" role="menuitemcheckbox"
@@ -506,10 +515,11 @@
 
           <McpElicitationCard
             v-else-if="msg.type === 'mcp_elicitation_request'"
+            :host="daemonName"
             :data-request-id="msg.request_id"
             :data-status="msg.status"
             :message="msg"
-            :disabled="interactionCardsDisabled"
+            :disabled="interactionCardsDisabled || (msg.mcpServer === 'cua_repl' && !computerUseWritable)"
             :disabled-reason="interactionDisabledReason(msg)"
             @respond="onMcpElicitationRespond"
             @resync="resyncInteractionState"
@@ -606,7 +616,26 @@
           <span role="status">{{ t(personalTeamBinding.state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active') }}</span>
         </div>
         <template v-else-if="isComposerVisible">
-          <div class="chat-input-container" :class="{ focused: isInputFocused, 'composer-pending': composerAccess === 'pending' }" @transitionend.self="handleComposerTransitionEnd">
+          <div v-if="queueEnabled && (queueItems.length || queueError || queuePending)" class="followup-queue">
+            <div v-if="queueError" role="status">{{ t(queueError) }}
+              <button type="button" @click="refreshQueue">{{ t('session.queue.refresh') }}</button>
+            </div>
+            <span v-else-if="queuePending" role="status">{{ t('session.queue.checking') }}</span>
+            <div v-if="queueBlocked && queueItems.length" class="queue-line">
+              <span>{{ t(queueBlocked === 'execution_unresolved' ? 'session.queue.unknown' : 'session.queue.held') }}</span>
+              <button type="button" :disabled="!queueCanResume" @click="submitQueue('resume')">{{ t('session.queue.resume') }}</button>
+            </div>
+            <div v-for="(item,index) in queueItems" :key="item.id" class="queue-line">
+              <span class="queue-content" :title="item.content">{{ t(item.state === 'pending' ? 'session.queue.pending' : item.state === 'failed' ? 'session.queue.not_started' : 'session.queue.checking') }} · {{ item.content }}</span>
+              <template v-if="item.state === 'pending'">
+                <button v-if="supportsSteer" type="button" :disabled="!canSteerNow" @click="submitQueue('steer',{item_id:item.id})">{{ t('session.queue.now') }}</button>
+                <button v-if="queueItems.slice(0,index).some(i => i.state === 'pending')" type="button" :disabled="!queueReady" :aria-label="t('session.queue.up')" @click="moveQueuedItem(item.id,-1)">↑</button>
+                <button v-if="queueItems.slice(index+1).some(i => i.state === 'pending')" type="button" :disabled="!queueReady" :aria-label="t('session.queue.down')" @click="moveQueuedItem(item.id,1)">↓</button>
+              </template>
+              <button v-if="['pending','failed'].includes(item.state)" type="button" class="queue-cancel" :disabled="!queueReady" :aria-label="t('session.queue.remove')" @click="submitQueue('cancel',{item_id:item.id})">×</button>
+            </div>
+          </div>
+          <div class="chat-input-container" :class="{ focused: isInputFocused, 'has-steer': queueDraft && supportsSteer, 'composer-pending': composerAccess === 'pending' }" @transitionend.self="handleComposerTransitionEnd">
             <!-- Slash command popover -->
             <CommandPopover
               v-if="showPopover"
@@ -639,7 +668,7 @@
               :aria-autocomplete="showSkillMentionPopover ? 'list' : undefined"
               :aria-activedescendant="showSkillMentionPopover && skillMentionIndex >= 0 ? 'codex-skill-mention-' + skillMentionIndex : undefined"
               :style="{ height: composerTextareaHeight + 'px' }"
-              :placeholder="composerAccess === 'pending' ? '' : isPendingSession ? t('session.input_creating') : (isDaemonSession && isTerminalStatus ? t('session.input_resume') : t(isMobile ? 'session.input_send_mobile' : 'session.input_send'))"
+              :placeholder="composerAccess === 'pending' ? '' : isPendingSession ? t('session.input_creating') : queueWorking ? t('session.queue.placeholder') : (isDaemonSession && isTerminalStatus ? t('session.input_resume') : t(isMobile ? 'session.input_send_mobile' : 'session.input_send'))"
               @keydown="onInputKeydown"
               @input="updateSkillCaret"
               @select="updateSkillCaret"
@@ -713,14 +742,16 @@
               </div>
 
               <div class="input-actions">
-                <!-- Send button (idle) -->
-                <button v-if="!composerState.sendEnabled || !composerTurnActive || (isManagedOpenCode && messageInput.trim())" class="action-btn send-btn"
+                <button v-if="queueDraft && supportsSteer" type="button" class="steer-btn"
+                  :disabled="!canSteerNow" @pointerdown="preserveComposerFocus" @click="submitFollowup(true)">{{ t('session.queue.now') }}</button>
+                <button v-if="!composerState.sendEnabled || !composerTurnActive || queueDraft || (isManagedOpenCode && messageInput.trim())" class="action-btn send-btn"
                   @pointerdown="preserveComposerFocus"
                   @click="sendMessage"
-                  :aria-label="t(isMobile ? 'session.send_mobile' : 'session.send_enter')"
-                  :disabled="!composerState.sendEnabled || isPendingSession || !messageInput.trim()"
-                  :title="t(isMobile ? 'session.send_mobile' : 'session.send_enter')">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+                  :aria-label="t(queueLabel)"
+                  :disabled="!composerState.sendEnabled || isPendingSession || !messageInput.trim() || !!queuePending?.content || (queueDraft && !queueReady)"
+                  :title="t(queueLabel)">
+                  <svg v-if="queueDraft" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 5h16M4 11h10M4 17h6M18 14v8M14 18h8"/></svg>
+                  <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
                 </button>
 
                 <!-- Stop button (executing). 1st click = graceful Ctrl+C;
@@ -798,6 +829,7 @@
         </div>
       </section>
     </ActionList>
+    <DeleteProjectAction v-if="deletingProject" :project="deletingProject" @close="deletingProject = null" @refresh="refreshProjects" />
     <RenameProjectAction v-if="editingProject" :project="editingProject" @close="editingProject = null" @saved="refreshProjects" />
     <FileChangeBottomSheet
       v-if="mobileFileChange"
@@ -830,9 +862,11 @@
 </template>
 
 <script setup lang="ts">
+import { fmtDuration } from '../utils/executionDuration'
 import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import { personalReadCache } from '../services/personalReadCache'
 import { forgetReceipts, moveReceipts, pendingReceiptIds, rememberReceipt } from '../services/sessionReceiptJournal'
+import { isInProgressStatus, useStableSessionEntries } from '../composables/useStableSessionEntries'
 import { getSessionMessageReceipts, type SessionReceiptStatus } from '../services/sessionOrganization'
 import { HistoryPageCapture, extendWarmPages, type HistoryPage, type WarmHistory } from '../utils/warmHistory'
 import { navigationSessions, historyPreview, restoreCodexPreviewRows, cacheReadDenied } from '../services/sessionCacheProjection'
@@ -841,12 +875,14 @@ import InvocationDialog from '../components/InvocationDialog.vue'
 import { searchInvocationItems, searchInvocations, completeInvocation } from '../utils/invocations'
 import { skillMentionAtCaret, skillMentionItems, skillMentionNames, type SkillMentionItem } from '../utils/skillMentions'
 import SessionAdoptionNotice from '../components/session/SessionAdoptionNotice.vue'
+import { useSessionMessageQueue } from '../composables/useSessionMessageQueue'
 import { useSessionAdoption } from '../composables/useSessionAdoption'
 import SessionFullscreenToggle from '../components/session/SessionFullscreenToggle.vue'
 import type { ComputedRef } from 'vue'
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, nextTick, watch, provide } from 'vue'
 import CreateProjectControl from '../components/CreateProjectControl.vue'
 import ActionList from '../components/ActionList.vue'
+import DeleteProjectAction from '../components/DeleteProjectAction.vue'
 import RenameProjectAction from '../components/RenameProjectAction.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { normalizeEffort, shouldShowEffort } from '../utils/effort'
@@ -884,6 +920,9 @@ import QuestionCard from '../components/messages/QuestionCard.vue'
 import ApprovalCard from '../components/messages/ApprovalCard.vue'
 import { trustedApprovalActions } from '../utils/trustedApprovalActions'
 import OpenCodeQuestionCard from '../components/messages/OpenCodeQuestionCard.vue'
+import { useComputerUseDiagnostics } from '../composables/useComputerUseDiagnostics'
+import ComputerUseStatus from '../components/messages/ComputerUseStatus.vue'
+import { computerUseSummary, mergeMcpResolution, toolOutcome } from '../utils/computerUse'
 import McpElicitationCard from '../components/messages/McpElicitationCard.vue'
 import OpenCodeReasoningCard from '../components/messages/OpenCodeReasoningCard.vue'
 import OpenCodePartCard from '../components/messages/OpenCodePartCard.vue'
@@ -1154,7 +1193,7 @@ function isOpenCodeStructuredType(type: string): type is OpenCodeStructuredType 
 const explicitlyRoutedLiveEventTypes = new Set<string>([
   ...knownNonTimelineControlEventTypes,
   'connection_restored', 'session_list', 'session_created', 'daemon_list',
-  'daemon_status', 'session_adoption_result', 'invocation_result', 'command_list', 'session_agent_list', 'session_agent_changed',
+  'daemon_status', 'computer_use_report', 'session_create_failed', 'session_adoption_result', 'invocation_result', 'command_list', 'session_agent_list', 'session_agent_changed',
   'session_meta', 'session_model_changed', 'replay_batch', 'replay_end',
   'user_message_ack', 'user_message_nack', 'user_message_receipt',
   'user_text', 'agent_text', 'agent_plan', 'agent_reasoning', 'agent_retry',
@@ -1195,10 +1234,12 @@ function applyLiveControlFields(msg: any): boolean {
   }
   return true
 }
+const sidebarSnapshotFresh = ref(false)
 const freshSessionIds = ref(new Set<string>())
 const freshHostIds = ref(new Set<string>())
 let controlGeneration = 0
 function invalidateConnectionFacts() {
+  sidebarSnapshotFresh.value = false
   bindingGeneration++
   pendingControl.value.clear()
   controlGeneration++
@@ -2066,7 +2107,7 @@ function sessionHostName(session: any): string {
   return d?.daemon_alias || d?.hostname || session.daemon_alias || session.hostname || session.daemon_id?.slice(0, 8) || t('session.unknown_host')
 }
 const hostScopedSessions = computed(() => {
-  const active = listedSessions.value.filter((s: any) => !s.archived_at)
+  const active = listedSessions.value.filter(isPersonalSidebarRow)
   if (!selectedHostId.value) return active
   return active.filter((s: any) => s.daemon_id === selectedHostId.value)
 })
@@ -2122,6 +2163,7 @@ const sidebarPresenceDetail = computed(() => showingCachedNavigation.value
   ? t('session.cache_status_unknown') + ' · ' + sidebarPresenceLabel.value
   : sidebarPresenceLabel.value)
 const projectMenuId = ref<string | null>(null)
+const deletingProject = ref<SessionProject | null>(null)
 const editingProject = ref<SessionProject | null>(null)
 const newSessionProjectId = ref<string | null>(null)
 const dragSessionId = ref<string | null>(null)
@@ -2192,34 +2234,110 @@ function sortBucket(sessions: any[], mode: string) {
       || Math.max(new Date(b.last_activity_at || 0).getTime(),new Date(b.membership_changed_at || 0).getTime(),new Date(b.created_at || 0).getTime())
         - Math.max(new Date(a.last_activity_at || 0).getTime(),new Date(a.membership_changed_at || 0).getTime(),new Date(a.created_at || 0).getTime())))
 }
-const sidebarEntries = computed<any[]>(() => {
+const sidebarRowsById = computed(() => {
+  const members = new Map<string, any>(allSessions.value.filter(isPersonalSidebarRow).map(row => [row.session_id, row]))
+  // Organization refreshes can deliver a newly discovered child before the next global snapshot.
+  for (const bucket of Object.values(sidebarBuckets.value)) {
+    for (const row of bucket) {
+      const member = members.get(row.session_id)
+      if (member && row.children?.length) {
+        members.set(row.session_id, { ...member, children: row.children, subagent_count: row.children.length })
+      }
+    }
+  }
+  return members
+})
+function isPersonalSidebarRow(row: any) {
+  return !!row.session_id && !row.archived_at && !row.is_subagent && !row.team_id && !row.share_id
+    && !row.shared && !deniedSessions.value.has(row.session_id)
+}
+function matchesSidebarFilters(row: any) {
+  return (!selectedHostId.value || row.daemon_id === selectedHostId.value)
+    && (selectedAgentType.value === 'all' || normalizedAgentType(row) === selectedAgentType.value)
+    && matchesSessionSearch(row)
+}
+function sidebarEntryKey(entry: any) {
+  return entry.kind === 'session' ? `session-${entry.session_id}` : `${entry.kind}-${entry.id}`
+}
+function sidebarRowStatus(row: any) {
+  const value = row.statusEffective || row.status
+  const offline = !connected.value || row.daemon_online === false
+  return row.__inProgress && offline && isInProgressStatus(value) ? 'disconnected' : value
+}
+const ordinarySidebarEntries = computed<any[]>(() => {
   if (!archivedView.value && organizationPreview.value) {
     const snapshot = organizationPreview.value
-    const rows = (id: string) => (snapshot.buckets?.[id] || []).filter((s: any) => matchesSessionSearch(s) && (selectedAgentType.value === 'all' || normalizedAgentType(s) === selectedAgentType.value)).map((s: any) => ({ ...s, kind: 'session', __cached: true }))
-    return [...snapshot.projects.flatMap((p: any) => [{ ...p, kind: 'project', __cached: true }, ...(collapsedProjects.value[p.id] ? [] : rows(p.id))]), { kind: 'ungrouped', id: 'ungrouped', count: snapshot.ungrouped_count }, ...rows('ungrouped')]
+    const rows = (id: string) => (snapshot.buckets?.[id] || [])
+      .filter((s: any) => isPersonalSidebarRow(s) && matchesSidebarFilters(s)
+        && (!navigationFresh.value || sidebarRowsById.value.has(s.session_id)))
+      .map((s: any) => ({ ...s, kind: 'session', __cached: true }))
+    return [{ kind: 'projectsLabel', id: 'projects' }, ...snapshot.projects.flatMap((p: any) => [{ ...p, kind: 'project', __cached: true }, ...(collapsedProjects.value[p.id] ? [] : rows(p.id))]), { kind: 'ungrouped', id: 'ungrouped', count: snapshot.ungrouped_count }, ...rows('ungrouped')]
   }
-  if (archivedView.value) return [...archivedSessions.value.filter(s => !!s.archived_at && matchesSessionSearch(s)).map(s => ({ ...s, kind: 'session' })),...(archivedCursor.value ? [{kind:'loadMore',id:'archived'}] : [])]
-  const out: any[] = []
-  const live = new Map(allSessions.value.map((s:any) => [s.session_id,s]))
-  const enriched = (rows: any[]) => rows.filter(s => !s.archived_at && matchesSessionSearch(s)).map(s => ({
-    ...s, status: live.get(s.session_id)?.status || s.status, kind: 'session',
-  }))
+  if (archivedView.value) return [...archivedSessions.value.filter(s => !!s.archived_at && !deniedSessions.value.has(s.session_id) && matchesSessionSearch(s)).map(s => ({ ...s, kind: 'session' })),...(archivedCursor.value ? [{kind:'loadMore',id:'archived'}] : [])]
+  const out: any[] = [{ kind: 'projectsLabel', id: 'projects' }]
+  const enriched = (rows: any[]) => rows.flatMap(s => {
+    const live = sidebarRowsById.value.get(s.session_id)
+    if (!live && (navigationFresh.value || !isPersonalSidebarRow(s))) return []
+    const row = { ...s, ...live, kind: 'session' }
+    return matchesSidebarFilters(row) ? [row] : []
+  })
   for (const project of projects.value) {
     const members = organizationLoaded.value ? (sidebarBuckets.value[project.id] || []) : sortBucket(visibleSessions.value.filter((s:any) => s.project_id === project.id),project.order_mode).slice(0,5)
-    const filtered = selectedAgentType.value === 'all' ? members : members.filter((s:any) => normalizedAgentType(s) === selectedAgentType.value)
     out.push({ ...project, kind: 'project' })
-    if (!collapsedProjects.value[project.id]) out.push(...enriched(filtered))
+    if (!collapsedProjects.value[project.id]) out.push(...enriched(members))
     if (!collapsedProjects.value[project.id] && sidebarCursors.value[project.id]) out.push({kind:'loadMore',id:project.id})
   }
   const ungrouped = organizationLoaded.value ? (sidebarBuckets.value.ungrouped || []) : visibleSessions.value.filter((s:any) => !s.project_id)
-  const filteredUngrouped = selectedAgentType.value === 'all' ? ungrouped : ungrouped.filter((s:any) => normalizedAgentType(s) === selectedAgentType.value)
   out.push({ kind: 'ungrouped', id: 'ungrouped', name: t('workspace.ungrouped'), count: organizationLoaded.value ? ungroupedCount.value : ungrouped.length })
-  out.push(...enriched(filteredUngrouped))
+  out.push(...enriched(ungrouped))
   if (sidebarCursors.value.ungrouped) out.push({kind:'loadMore',id:'ungrouped'})
   return out
 })
-function editProjectName(project: SessionProject) {
+const { entries: sidebarEntries, interaction, holdMenu, releaseInteraction } = useStableSessionEntries({
+  scope: () => JSON.stringify([getRelayOrigin() || location.origin, user?.value?.id ?? null]),
+  viewKey: () => JSON.stringify([
+    selectedHostId.value, selectedAgentType.value, sessionSearch.value.trim().toLocaleLowerCase(),
+    archivedView.value, browseScope.value.type, cachePrivacyBlocked.value,
+  ]),
+  enabled: () => browseScope.value.type === 'personal' && !cachePrivacyBlocked.value && !archivedView.value
+    && (!showingCachedNavigation.value || navigationFresh.value),
+  sessions: () => Array.from(sidebarRowsById.value.values()),
+  entries: () => ordinarySidebarEntries.value,
+  matches: matchesSidebarFilters,
+  fresh: () => connected.value && sidebarSnapshotFresh.value,
+})
+function currentSidebarRow(id: string) {
+  if (cachePrivacyBlocked.value || browseScope.value.type !== 'personal' || deniedSessions.value.has(id)) return
+  if (!archivedView.value && navigationFresh.value && !sidebarRowsById.value.has(id)) return
+  return sidebarEntries.value.find(row => row.kind === 'session' && row.session_id === id && !row.__pendingDelete)
+}
+function canUseSidebarActions(id: string) {
+  const row = currentSidebarRow(id)
+  return !!row && !row.__cached
+}
+function openSidebarSession(row: any, agentId?: string) {
+  const current = currentSidebarRow(row.session_id)
+  if (!current || (agentId && !current.children?.some((child: any) => child.agentId === agentId))) return
+  const path = `/session/${encodeURIComponent(current.session_id)}`
+  if (agentId) void router.push({ path, query: { subagent: agentId } })
+  else if (archivedView.value) void router.push({ path, query: { ...route.query, view: 'archived' } })
+  else void router.push(path)
+  releaseInteraction()
+}
+function finishSidebarRename(row: any) {
+  if (!currentSidebarRow(row.session_id)) cancelRename()
+  else void commitRename(row)
+  releaseInteraction()
+}
+function confirmProjectDeletion(id: string) {
   projectMenuId.value = null
+  const project = projects.value.find(item => item.id === id)
+  if (project?.can_delete) deletingProject.value = project
+}
+function editProjectName(id: string) {
+  projectMenuId.value = null
+  const project = projects.value.find(item => item.id === id)
+  if (!project) return
   editingProject.value = project
 }
 async function shiftProject(id: string, direction: number) {
@@ -2241,13 +2359,13 @@ async function dropOnProject(id: string | null) {
   }
   const sessionId = dragSessionId.value
   dragSessionId.value = null
-  if (!sessionId) return
+  if (!sessionId || !currentSidebarRow(sessionId)) return
   try { await moveSession(sessionId,id); onMoved(sessionId,id) }
   catch (error) { window.alert(error instanceof Error ? error.message : t('workspace.move_failed')) }
 }
 async function dropOnSession(target: any) {
   const movingId = dragSessionId.value; dragSessionId.value = null
-  if (!movingId || movingId === target.session_id) return
+  if (!movingId || target.__inProgress || movingId === target.session_id || !currentSidebarRow(target.session_id) || !currentSidebarRow(movingId)) return
   const moving = allSessions.value.find((s:any) => s.session_id === movingId)
   if (!moving) return
   if (moving.project_id !== target.project_id) {
@@ -2340,9 +2458,12 @@ const statusClass = computed(() => {
 
 const statusLabel = computed(() => {
   if (!runtimeSnapshotReady.value || !statusReady.value) return t('session.loading_history')
-  const STATUS_KEYS: Record<string, string> = { running: 'session.status.running', busy: 'session.status.busy', retry: 'session.status.retry', waiting_approval: 'session.status.waiting_approval', waiting_question: 'session.status.waiting_question', idle: 'session.status.idle', completed: 'session.status.completed', error: 'session.status.error', killed: 'session.status.killed', disconnected: 'session.status.disconnected', exited: 'session.status.exited' }
-  return t(STATUS_KEYS[status.value] || 'session.status.idle')
+  return sessionStatusLabel(status.value)
 })
+function sessionStatusLabel(value: string) {
+  const STATUS_KEYS: Record<string, string> = { running: 'session.status.running', busy: 'session.status.busy', retry: 'session.status.retry', waiting_approval: 'session.status.waiting_approval', waiting_question: 'session.status.waiting_question', waiting: 'session.status.waiting', idle: 'session.status.idle', completed: 'session.status.completed', error: 'session.status.error', killed: 'session.status.killed', disconnected: 'session.status.disconnected', exited: 'session.status.exited' }
+  return t(STATUS_KEYS[value] || 'session.status.idle')
+}
 
 // Conversation connectivity must not follow the list filter.
 const currentHostId = computed(() => currentSession.value?.daemon_id || '')
@@ -2657,12 +2778,9 @@ const EXECUTING_SESSION_STATUSES = new Set(['running', 'busy', 'retry', 'waiting
 function isExecutingStatus(value: unknown): boolean {
   return typeof value === 'string' && EXECUTING_SESSION_STATUSES.has(value)
 }
-function isTurnActiveStatus(value: unknown): boolean {
-  return isExecutingStatus(value) || value === 'waiting_approval' || value === 'waiting_question'
-}
-const isTurnActive = computed(() => runtimeSnapshotReady.value && statusReady.value && isTurnActiveStatus(status.value))
+const isTurnActive = computed(() => runtimeSnapshotReady.value && statusReady.value && isInProgressStatus(status.value))
 const composerTurnActive = computed(() => runtimeSnapshotReady.value ? isTurnActive.value
-  : isTurnActiveStatus(sessionRuntimeStatus(currentSession.value)))
+  : isInProgressStatus(sessionRuntimeStatus(currentSession.value)))
 const isExecuting = computed(() => runtimeSnapshotReady.value && statusReady.value && isExecutingStatus(status.value))
 const pickerEffortLabel = (effort: string) => codexEffortLabel(effort, t)
 const modelPickerScope = computed(() => JSON.stringify([user.value?.id, currentHostId.value, sessionId.value]))
@@ -2727,7 +2845,7 @@ function applySessionRuntime(meta: any) {
   if (!nextStatus) return
   status.value = nextStatus
   statusReady.value = true
-  resumeStartAt = isTurnActiveStatus(nextStatus) ? parseTurnStart(meta.turn_started_at) : null
+  resumeStartAt = isInProgressStatus(nextStatus) ? parseTurnStart(meta.turn_started_at) : null
 }
 
 function startTurnTimer(startAt?: number) {
@@ -2815,15 +2933,6 @@ const completedTurnEndedAt = computed(() => lastTurnEndedAt.value || (
 function fmtTokens(n: number): string {
   return formatTokenCount(n)
 }
-// Format a duration (seconds) as Xs / Xm Ys / Xh Ym Zs for the turn timer.
-function fmtDuration(sec: number): string {
-  if (sec < 60) return `${sec}s`
-  const h = Math.floor(sec / 3600)
-  const m = Math.floor((sec % 3600) / 60)
-  const s = sec % 60
-  return h > 0 ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`
-}
-
 function formatDateTime(ts: string): string {
   const date = new Date(ts)
   if (Number.isNaN(date.getTime())) return '—'
@@ -3617,16 +3726,19 @@ function recordInteractionResolution(
   subagentOverride?: Record<string, any[]>,
 ): void {
   const prior = interactionResolutions.get(requestId)
+  const owner = findInteractionOwner(type, requestId, rootTarget, subagentOverride)
+  const request = owner?.find(message => message.type === type && message.request_id === requestId)
+  if (type === 'mcp_elicitation_request') {
+    resolution = mergeMcpResolution(request ?? (prior?.type === type ? prior.resolution : undefined), resolution)
+  }
   const entry = {
     type, resolution,
     metadata: { ...(prior?.metadata ?? {}), ...eventWithTurnMetadata(evt) },
   }
-  const owner = findInteractionOwner(type, requestId, rootTarget, subagentOverride)
   if (!owner) {
     interactionResolutions.set(requestId, entry)
     return
   }
-  const request = owner.find(message => message.type === type && message.request_id === requestId)
   if (request) preserveTurnMetadataRecord(request, entry.metadata)
   resolveInteractionRequest(owner, type, requestId, resolution)
   interactionResolutions.delete(requestId)
@@ -3743,7 +3855,30 @@ function onQuestionReject(msg: any) {
   }
 }
 
-function onMcpElicitationRespond(msg: any, action: 'accept' | 'decline' | 'cancel', content?: Record<string, unknown>) {
+const computerUseSession = computed(() => currentSessionAgent.value === 'codex'
+  && currentSession.value?.control_mode === 'managed' && !focusedSubAgentId.value && !personalTeamBinding.value)
+const computerUseWritable = computed(() => computerUseSession.value && !interactionCardsDisabled.value
+  && canInput.value && isComposerVisible.value && interactionConnectivity.value === 'ready')
+const computerUseBusy = computed(() => !!messageInput.value || composerTurnActive.value || awaitingStart.value)
+const cuDiagnostics = useComputerUseDiagnostics({
+  session: () => sessionId.value,
+  scope: () => JSON.stringify([user.value?.id, currentHostId.value, sessionId.value, computerUseSession.value]),
+  connected: () => connected.value,
+  writable: () => computerUseWritable.value,
+  idle: () => !computerUseBusy.value && computerUseSummary(messages.value).canCheck,
+  send, open: id => { toolbarOverflowOpen.value = false; void router.push('/session/' + encodeURIComponent(id)) },
+})
+function prepareComputerUseDraft(desktop: boolean) {
+  const state = computerUseSummary(messages.value)
+  if (!computerUseWritable.value || computerUseBusy.value || cuDiagnostics.state.pending || !state.canCheck
+      || desktop !== (state.canContinue && !cuDiagnostics.state.desktopBlocked)) return
+  toolbarOverflowOpen.value = false
+  messageInput.value = t(desktop ? 'cu.draft' : 'cu.checkDraft')
+  nextTick(() => inputEl.value?.focus())
+}
+
+function onMcpElicitationRespond(msg: any, action: 'accept_session' | 'accept' | 'decline' | 'cancel', content?: Record<string, unknown>) {
+  if (msg.mcpServer === 'cua_repl' && !computerUseWritable.value) return
   if (!markInteractionSubmitting(msg, 'MCP elicitation')) return
   const sent = send({
     type: 'mcp_elicitation_response', session_id: sessionId.value, request_id: msg.request_id,
@@ -3768,6 +3903,28 @@ function onChoiceRespond(msg: any, choice: string) {
     clearInteractionSubmitting(msg.request_id)
     msg.error = 'Interactive response failed'
   }
+}
+
+const queueEnabled = computed(() => isComposerVisible.value && !personalTeamBinding.value && !focusedSubAgentId.value
+  && !isSubagent.value && !isReadOnlyObserverSession.value && !archivedView.value
+  && ['claude-code', 'codex', 'opencode', 'dsh'].includes(currentSessionAgent.value)
+  && currentSessionCapabilities.value.includes('message_queue_v1'))
+const { visible: queueItems, blocked: queueBlocked, ready: queueReady, canResume: queueCanResume,
+  canSteer: queueCanSteer, error: queueError, pending: queuePending, receive: receiveQueue,
+  submit: submitQueue, move: moveQueuedItem, refresh: refreshQueue } = useSessionMessageQueue(
+  sessionId, receiptScope, queueEnabled, computed(() => composerState.value.sendEnabled), messageInput, send)
+const queueWorking = computed(() => queueEnabled.value && (composerTurnActive.value || awaitingStart.value))
+const queueDraft = computed(() => queueWorking.value && !!messageInput.value.trim() && !messageInput.value.trimStart().startsWith('/'))
+const supportsSteer = computed(() => queueEnabled.value && currentSessionAgent.value === 'codex'
+  && currentSession.value?.control_mode === 'managed' && ['running', 'busy'].includes(status.value)
+  && currentSessionCapabilities.value.includes('message_steer_v1'))
+const canSteerNow = computed(() => supportsSteer.value && queueCanSteer.value)
+const queueLabel = computed(() => queueDraft.value ? 'session.queue.add' : isMobile.value ? 'session.send_mobile' : 'session.send_enter')
+
+function submitFollowup(immediate = false) {
+  if (!queueDraft.value || isPendingSession.value || skillMentionComposing.value) return
+  if (immediate && (!canSteerNow.value || resolveDraftSkillMention() !== undefined)) return
+  submitQueue(immediate ? 'steer' : 'enqueue', {content: messageInput.value})
 }
 
 function sendMessage() {
@@ -3805,6 +3962,11 @@ function sendMessage() {
     const resolved = resolveDraftSkillMention()
     if (resolved === false) return
     skill = resolved
+  }
+  if (queuePending.value?.content) return
+  if (queueDraft.value && !skill) {
+    submitFollowup()
+    return
   }
   if (sendPromptText(skill ? messageInput.value : text, skill?.id, undefined, skill)) {
     messageInput.value = ''
@@ -4935,6 +5097,10 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       output = update.content
       resultStatus = update.completed ? 'completed' : 'running'
     }
+    resultStatus = toolOutcome(evt, resultStatus)
+    const computerUse = evt.computer_use ?? evt.payload?.computer_use
+    // A terminal CUA result may arrive before (or without) the call event.
+    // A late start merges into this row, preserving the confirmed outcome.
     // Find last matching tool_call (matches iOS app lastIndex logic)
     let idx = -1
     for (let i = target.length - 1; i >= 0; i--) {
@@ -4945,8 +5111,13 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     }
     if (idx >= 0) {
       if (output !== undefined && output !== null) target[idx].output = output
+      if (computerUse) target[idx].computerUse = computerUse
       target[idx].status = resultStatus
       preserveTurnMetadata(target[idx], evt)
+    } else if (computerUse && (evt.tool ?? evt.payload?.tool) === 'cua_repl/js') {
+      target.push({ id: nextId('t'), type: 'tool_call', call_id: callId, tool: 'cua_repl/js',
+        computerUse, output: output ?? null, status: resultStatus, expanded: false, outputExpanded: false,
+        ...eventWithTurnMetadata(evt) })
     } else {
       // tool_call hasn't been created yet (out-of-order replay) — buffer the
       // result so it's applied when the matching tool_call arrives.
@@ -4998,7 +5169,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     // During a session switch, capture the turn start time from the last
     // executing status (busy/running/waiting) so the timer can resume the
     // accumulated elapsed instead of restarting from zero.
-    if (sessionSwitching && isTurnActiveStatus(s)) {
+    if (sessionSwitching && isInProgressStatus(s)) {
       const ts = evt.turn_started_at || evt.payload?.turn_started_at
       if (ts) resumeStartAt = new Date(ts).getTime()
     }
@@ -5081,6 +5252,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       elicitationMode: evt.elicitation_mode || evt.payload?.elicitation_mode,
       elicitationId: evt.elicitation_id || evt.payload?.elicitation_id,
       elicitationSchema: evt.elicitation_schema || evt.payload?.elicitation_schema,
+      elicitationSession: (evt.elicitation_session ?? evt.payload?.elicitation_session) === true,
       message: evt.message || evt.payload?.message, url: evt.url || evt.payload?.url,
       ...eventWithTurnMetadata(evt),
     })
@@ -5089,7 +5261,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
   } else if (type === 'mcp_elicitation_resolved') {
     const requestId = evt.request_id || evt.payload?.request_id
     if (!requestId) return
-    const resolution = { action: evt.action || evt.payload?.action, reason: evt.reason || evt.payload?.reason, redacted: !!(evt.redacted ?? evt.payload?.redacted) }
+    const resolution = { sessionGranted: (evt.elicitation_session ?? evt.payload?.elicitation_session) === true, action: evt.action || evt.payload?.action, reason: evt.reason || evt.payload?.reason, redacted: !!(evt.redacted ?? evt.payload?.redacted) }
     recordInteractionResolution('mcp_elicitation_request', requestId, resolution, evt, rootTarget, interactionBuckets)
   } else if (type === 'interactive_resolved') {
     const payload = evt.payload ?? evt
@@ -5325,6 +5497,9 @@ onMounted(() => {
 		send({ type: 'list_sessions' })
 	}))
 	cleanups.push(onEvent('session_discovered', (msg: any) => {
+    if (!msg.resync && isPersonalSidebarRow(msg) && !sidebarRowsById.value.has(msg.session_id)) {
+      send({ type: 'list_sessions' })
+    }
     applyLiveControlFields(msg)
     void refreshProjects()
   }))
@@ -5363,6 +5538,9 @@ onMounted(() => {
 	}))
 
 	cleanups.push(onEvent('session_list', (msg: any) => {
+    // One socket also serves host-specific pages. Only the global list is a complete personal snapshot.
+    if (msg.daemon_id || !Array.isArray(msg.sessions) || cachePrivacyBlocked.value) return
+    sidebarSnapshotFresh.value = true
     navigationFresh.value = true; cachedSessions.value = []
     allSessions.value = (msg.sessions || []).filter((row: any) => !deniedSessions.value.has(row.session_id)).map(mergePendingControl)
     freshSessionIds.value = new Set(allSessions.value.map(row => row.session_id))
@@ -5465,6 +5643,9 @@ onMounted(() => {
     if (!msg.daemon_id) return
     setDaemonConnectivity(msg.daemon_id, msg.status === 'online', msg)
   }))
+  for (const type of ['computer_use_report', 'session_created', 'session_create_failed', 'error']) {
+    cleanups.push(onEvent(type, cuDiagnostics.receive))
+  }
   cleanups.push(onEvent('invocation_result',handleInvocationResult))
   cleanups.push(onEvent('session_created',(msg:any)=>{if(msg.request_id===invocationCreateRequest&&msg.session_id){invocationCreateRequest='';router.push('/session/'+msg.session_id)}}))
   cleanups.push(onEvent('session_create_failed',(msg:any)=>{if(msg.request_id===invocationCreateRequest){invocationError.value=msg.error||msg.reason;invocationCreateRequest=''}}))
@@ -5472,6 +5653,7 @@ onMounted(() => {
     if (msg.session_id !== sessionId.value) return // discard stale responses from other sessions
     if(!invocationEnabled.value) commandsCache.value = msg.commands || []
   }))
+  cleanups.push(onEvent('message_queue_state', receiveQueue))
   cleanups.push(onEvent('session_agent_list', (msg: any) => {
     if (msg.session_id !== sessionId.value) return
     sessionAgents.value = normalizeSessionAgents(msg.agents)
@@ -5726,8 +5908,8 @@ onMounted(() => {
         const turnStartedAt = Object.prototype.hasOwnProperty.call(msg, 'turn_started_at')
           ? msg.turn_started_at
           : meta?.turn_started_at
-        resumeStartAt = isTurnActiveStatus(nextStatus) ? parseTurnStart(turnStartedAt) : null
-        if (statusReady.value && isTurnActiveStatus(nextStatus) && resumeStartAt !== null && !isDisconnected.value) {
+        resumeStartAt = isInProgressStatus(nextStatus) ? parseTurnStart(turnStartedAt) : null
+        if (statusReady.value && isInProgressStatus(nextStatus) && resumeStartAt !== null && !isDisconnected.value) {
           startTurnTimer(resumeStartAt)
         }
         resumeStartAt = null
@@ -5915,7 +6097,7 @@ onMounted(() => {
     if (msg.session_id === sessionId.value) {
       scheduleHistoryPreview()
       const wasTurnActive = isTurnActive.value
-      if (!wasTurnActive && isTurnActiveStatus(msg.status)) {
+      if (!wasTurnActive && isInProgressStatus(msg.status)) {
         resumeStartAt = parseTurnStart(msg.turn_started_at || msg.payload?.turn_started_at) ?? Date.now()
       }
       status.value = msg.status
@@ -6260,6 +6442,7 @@ onMounted(() => {
 .project-menu-button { border: 0; background: transparent; color: var(--fg-tertiary); cursor: pointer; padding: 4px; }
 .project-menu { position: absolute; right: 4px; top: 32px; z-index: 40; min-width: 155px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow-lg); }
 .project-menu button { display: block; width: 100%; padding: 7px 9px; border: 0; border-radius: 5px; background: none; color: var(--fg); text-align: left; cursor: pointer; }
+.project-menu button.danger { color: var(--error); }
 .project-menu button:hover { background: var(--surface-hover); }
 .ungrouped-heading { margin-top: 14px; border-top: 1px solid var(--border); border-radius: 0; }
 .archived-entry,.archive-back { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; margin-top: 8px; padding: 0 10px; background: transparent; border: 0; border-radius: 8px; color: var(--fg-secondary); text-align: left; cursor: pointer; }
@@ -6268,6 +6451,8 @@ onMounted(() => {
 .session-list-item:hover { border-color: var(--border); background: var(--surface-hover); }
 .session-list-item.pending-delete { opacity: 0.35; pointer-events: none; }
 .session-list-item.active { border-color: color-mix(in srgb, var(--accent) 28%, transparent); background: var(--sidebar-active); box-shadow: inset 2px 0 0 var(--accent); }
+.session-list-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.session-list-item .sl-status { flex-shrink: 0; }
 .session-list-item .sl-info { flex: 1; min-width: 0; }
 .session-list-item .sl-title { overflow: hidden; color: var(--fg); font-size: 13px; font-weight: 600; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
 .session-list-item .session-pin-badge { margin-right: 5px; }
@@ -6335,7 +6520,7 @@ onMounted(() => {
 .toolbar-more-btn { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: var(--radius-md); color: var(--fg-secondary); background: transparent; cursor: pointer; }
 .toolbar-more-btn:hover, .toolbar-more-btn[aria-expanded="true"] { color: var(--fg); border-color: var(--accent); background: var(--accent-muted); }
 .toolbar-more-btn svg { width: 17px; height: 17px; fill: currentColor; }
-.toolbar-overflow-menu { position: absolute; z-index: 55; top: calc(100% + 8px); right: 0; width: 248px; display: block; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); animation: menu-in .14s ease-out; }
+.toolbar-overflow-menu { max-height: 75dvh; overflow-y: auto; position: absolute; z-index: 55; top: calc(100% + 8px); right: 0; width: 248px; display: block; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); animation: menu-in .14s ease-out; }
 .toolbar-overflow-metrics { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 5px 9px; border-bottom: 1px solid var(--border); }
 .toolbar-overflow-metrics:empty { display: none; }
 .toolbar-overflow-metric { max-width: 100%; overflow: hidden; padding: 4px 7px; border-radius: var(--radius-full); color: var(--fg-secondary); background: var(--surface-active); font: 10px/1 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
@@ -6611,7 +6796,7 @@ onMounted(() => {
   .session-toolbar-identity { min-width: 0; }
 }
 @media (max-width: 768px) {
-  .session-layout { height: calc(var(--visual-viewport-bottom, 100dvh) - var(--mobile-topbar-h)); }
+  .session-layout { height: calc(var(--visual-viewport-bottom, 100dvh) - var(--mobile-topbar-h, 56px)); }
   .chat-area { --composer-float-clearance: 112px; }
   .session-layout > .session-panel,
   .session-layout .chat-toolbar { display: none; }
@@ -6637,10 +6822,10 @@ onMounted(() => {
   .mobile-session-toolbar-overflow .toolbar-more-btn svg { width: 21px; height: 21px; }
   .mobile-session-toolbar-overflow .toolbar-overflow-menu {
     position: fixed;
-    top: calc(var(--mobile-topbar-h) + 7px);
+    top: calc(var(--mobile-topbar-h, 56px) + 7px);
     right: 10px;
     width: min(300px, calc(100vw - 20px));
-    max-height: calc(var(--visual-viewport-height, 100dvh) - var(--mobile-topbar-h) - 20px);
+    max-height: calc(var(--visual-viewport-height, 100dvh) - var(--mobile-topbar-h, 56px) - 20px);
     overflow-y: auto;
     padding: 8px;
     border-color: var(--border-light);
@@ -6678,6 +6863,11 @@ onMounted(() => {
     box-shadow: none;
     transition: grid-template-columns 250ms ease-out;
   }
+  .chat-input-container.has-steer { grid-template-columns: 12% minmax(0, 1fr) max-content 12%; }
+  .chat-input-container.has-steer.focused { grid-template-columns: 12px minmax(0, 1fr) max-content 12px; }
+  .chat-input-container.has-steer .input-actions { display: flex; }
+  .chat-input-container.has-steer .steer-btn { min-height: 44px; }
+  .chat-input-area .followup-queue { margin-inline: 12px; }
   .chat-input-container::before {
     content: '';
     grid-column: 2 / 4;
@@ -6843,6 +7033,19 @@ onMounted(() => {
 </style>
 
 <style scoped>
+.followup-queue {
+  pointer-events:auto; max-height: 9rem; overflow-y: auto; padding: 4px 10px; margin-bottom: 5px;
+  background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 14px; font-size: 13px;
+}
+.queue-line { display:flex; align-items:center; gap:6px; min-height:34px }
+.queue-content { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.followup-queue button, .steer-btn {
+  font:inherit; font-size:13px; border:none; background:none; color:var(--accent);
+  min-width:32px; min-height:32px; padding:4px; cursor:pointer; white-space:nowrap;
+}
+.followup-queue button:disabled, .steer-btn:disabled { opacity:.5; cursor:default }
+.followup-queue .queue-cancel { font-size:18px; color:var(--fg-secondary) }
+
 .team-bound-notice { pointer-events: auto; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border: 1px solid var(--border); border-radius: 12px; color: var(--fg); background: var(--surface); }
 .message-delivery { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; text-align: end; }
 

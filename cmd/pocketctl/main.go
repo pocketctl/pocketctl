@@ -58,7 +58,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.34"
+var version = "0.5.35"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -1519,6 +1519,7 @@ func cmdDaemonStart(args []string) {
 	// official TUI still held a lease, adopt it immediately and resume the
 	// persisted managed threads. With no handoff this is a no-op and Codex stays
 	// lazy until the next acquire/session start.
+	sm.CodexRuntimeProvider().SetLaunchMetricVersion(version)
 	codexRecoveryDone := make(chan struct{})
 	daemon.Go("codex-runtime-recover", logger, func() {
 		defer close(codexRecoveryDone)
@@ -1810,6 +1811,7 @@ func cmdDaemonStart(args []string) {
 		sendStarted := time.Now()
 		for _, evt := range reconnectEvents {
 			client.SendMsg(evt)
+			sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
 		}
 		snapshotSend := time.Since(sendStarted)
 		_ = agentcontrol.RecordClaudeReplay(len(reconnectEvents) - len(sessions))
@@ -1875,7 +1877,14 @@ func cmdDaemonStart(args []string) {
 		}
 	}
 	client.OnEvent = func(evt protocol.DaemonEvent) []protocol.DaemonEvent {
-		sm.ObserveNativeTitle(evt)
+		switch evt.Type {
+		case "session_title_update":
+			if !sm.PrepareNativeTitle(&evt, time.Now()) {
+				return nil
+			}
+		case "session_created", "session_discovered":
+			sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
+		}
 		openSpecTasks.Observe(evt)
 		enrichRepositoryFacts(context.Background(), &evt)
 		// Turn lifecycle chokepoint: registry sync + single (turn, state)
@@ -3532,7 +3541,6 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 					titlePending := false
 					hydrating := true
 					var lastNativeTitle watcher.CodexTitle
-					var lastNativeTitleSent time.Time
 					for {
 						periodic := false
 						select {
@@ -3596,15 +3604,14 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						if publishedAgent == adapter.AgentCodexDesktop {
 							if title, ok := codexTitles.Lookup(sessionSnapshot.SessionID); ok {
 								hasNativeTitle = true
-								// Retry ephemeral delivery after registration races/reconnects,
-								// even when the idle rollout receives no new content.
-								if title != lastNativeTitle || time.Since(lastNativeTitleSent) >= 30*time.Second {
+								// Forward renames on the next poll. Maintenance owns retries.
+								if title != lastNativeTitle {
 									outputCh <- protocol.DaemonEvent{
 										Type: "session_title_update", SessionID: sessionSnapshot.SessionID,
 										Title: title.Name, TitleSource: "codex-desktop",
 										TitleUpdatedAt: title.UpdatedAt.UTC().Format(time.RFC3339Nano),
 									}
-									lastNativeTitle, lastNativeTitleSent = title, time.Now()
+									lastNativeTitle = title
 								}
 							}
 						}
@@ -3818,6 +3825,10 @@ func deliverUserMessage(
 	agent, exists := sm.GetSessionAgent(cmd.SessionID)
 	emitsReceipt := exists && agent != "" && cmd.MsgID != ""
 	defersReceipt := agent == adapter.AgentOpencode && sm.SessionControlMode(cmd.SessionID) == protocol.ControlManaged
+	mode := protocol.InputModeAuto
+	if cmd.QueueDispatch && cmd.QueueSteer {
+		mode = protocol.InputModeSteer
+	}
 	err := sm.SendMessageWithInput(ctx, session.UserMessageInput{
 		TerminalSubmit:    cmd.TerminalSubmit,
 		QueueDispatch:     cmd.QueueDispatch,
@@ -3828,7 +3839,8 @@ func deliverUserMessage(
 		Content:           cmd.Content,
 		RequestID:         cmd.RequestID,
 		MsgID:             cmd.MsgID,
-		InputMode:         protocol.InputModeAuto,
+		InputMode:         mode,
+		QueueTurnID:       cmd.QueueTurnID,
 	})
 	if err == nil && cmd.QueueDispatch {
 		send(protocol.DaemonEvent{Type: "queue_dispatch_started", SessionID: cmd.SessionID, RequestID: cmd.RequestID, MsgID: cmd.MsgID})
@@ -4070,6 +4082,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 	resetHome, _ := os.UserHomeDir()
 	resetStore := quotareset.New(filepath.Join(resetHome, ".pocketctl", "quota-resets"))
 	adoptionSlots := make(chan struct{}, 4)
+	computerUseSlots := make(chan struct{}, 4)
 	var directoryRequests sync.Map
 	for {
 		select {
@@ -4151,7 +4164,24 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					runMessage()
 				}
 				continue
-			case "session_create":
+			case "computer_use_check":
+				// Read-only, request-scoped diagnostics. Never stall approvals on plugin startup.
+				reply := protocol.DaemonEvent{Type: "computer_use_report", RequestID: cmd.RequestID, SessionID: cmd.SessionID}
+				select {
+				case computerUseSlots <- struct{}{}:
+					daemon.Go("computer-use-check", logger, func() {
+						defer func() { <-computerUseSlots }()
+						reply.ComputerUseReport = sm.ComputerUseReport(ctx, reply.SessionID)
+						if reply.ComputerUseReport == nil {
+							reply.Reason = "unavailable"
+						}
+						client.SendMsg(reply)
+					})
+				default:
+					reply.Reason = "busy"
+					client.SendMsg(reply)
+				}
+			case "session_create", "computer_use_recovery_create":
 				duplicate, grantErr := quotaGrants.ClaimPersonalCreate(cmd.RequestID, cmd.QuotaGrant, time.Now())
 				if duplicate {
 					// The first command owns the receipt. A second rejection could
@@ -4188,16 +4218,28 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				if config.Prompt != "" && (config.Agent == adapter.AgentClaude || config.Agent == adapter.AgentCodex || config.Agent == adapter.AgentOpencode || config.Agent == adapter.AgentZcodeManaged || config.Agent == adapter.AgentDSH) {
 					config.DeferInitialPrompt = true
 				}
-				sessionID, err := sm.CreateSession(ctx, config)
+				var sessionID string
+				var err error
+				if cmd.Type == "computer_use_recovery_create" {
+					config = protocol.SessionConfig{Agent: adapter.AgentCodex}
+					sessionID, err = sm.CreateComputerUseRecovery(ctx, cmd.ComputerUseRetry)
+				} else {
+					sessionID, err = sm.CreateSession(ctx, config)
+				}
 				if err != nil {
 					logger.Error("create session failed", "error", err)
-					reason := classifyCreateError(err.Error())
+					message := err.Error()
+					reason := classifyCreateError(message)
+					if cmd.Type == "computer_use_recovery_create" {
+						message = "Computer Use recovery unavailable"
+						reason = "computer_use_recheck_required"
+					}
 					if session.IsNativeSessionCreateUncertain(err) {
 						reason = "native_session_create_uncertain"
 					}
 					client.SendMsg(protocol.DaemonEvent{
 						Type: "session_create_failed", RequestID: cmd.RequestID,
-						ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: reason, Error: err.Error(),
+						ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: reason, Error: message,
 					})
 					continue
 				}
@@ -4237,6 +4279,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 				enrichRepositoryFacts(ctx, &evt)
 				client.SendMsg(evt)
+				sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
 				if prompt, deferred := sm.TakeDeferredInitialPrompt(sessionID); deferred {
 					// The command loop must remain free to receive and dispatch the
 					// registration ACK that this goroutine is waiting for.
@@ -4713,8 +4756,12 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 
 			case "mcp_elicitation_response":
-				if err := sm.ResolveMcpElicitation(cmd.SessionID, cmd.RequestID, cmd.ElicitationAction, cmd.ElicitationContent); err != nil {
+				if err := sm.ResolveMcpElicitationAttempt(cmd.SessionID, cmd.RequestID, cmd.ElicitationAction, cmd.ElicitationContent, cmd.InteractionAttemptID); err != nil {
 					event := interactionCommandResultEvent("mcp_elicitation_response", cmd.SessionID, cmd.RequestID, err)
+					event.InteractionAttemptID = cmd.InteractionAttemptID
+					if cmd.InteractionAttemptID != "" {
+						event.EventID = "mcp-reply:" + cmd.InteractionAttemptID
+					}
 					if event.Type == "error" {
 						logger.Error("resolve MCP elicitation failed", "session", cmd.SessionID, "req", cmd.RequestID, "error", err)
 					} else {
@@ -5225,6 +5272,20 @@ func cmdDaemonUpdate(args []string) {
 	}
 	fmt.Println(i18n.T("update.download_ok"))
 
+	// Hold compatibility admission through replacement and service restart.
+	userHome, err := config.HomeDir()
+	if err != nil {
+		os.Remove(tmpPath)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	unlockHandoffs, err := update.GuardLocalCodexUpdate(userHome, tmpPath, binInfo.SHA)
+	if err != nil {
+		os.Remove(tmpPath)
+		fmt.Fprintln(os.Stderr, i18n.T("update.replace_fail", err))
+		os.Exit(1)
+	}
+	defer unlockHandoffs()
 	// 4. Replace binary
 	fmt.Println()
 	fmt.Println(i18n.T("update.replacing"))

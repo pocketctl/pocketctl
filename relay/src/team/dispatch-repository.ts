@@ -506,19 +506,36 @@ export class TeamDispatchRepository {
       // A reconnect can replay an old turn after a new call is dispatched to
       // the same native session. Sequence identity belongs to the daemon,
       // so an event already projected for any earlier call must stay there.
-      const duplicate = await client.query(`SELECT 1 FROM collaboration_events
-        WHERE team_session_id = $1 AND request_id = $2 AND call_id IS NOT NULL`, [call.team_session_id, projectionKey])
-      if (duplicate.rows[0]) return null
-      if (call.provider !== 'dsh' && daemonGeneration !== undefined) {
-        // Pre-upgrade projections used daemon:seq. Match their original durable
-        // receipt, not merely the sequence, or a later process loses its terminal
-        // event. Ingress retains original generation when replaying its spool.
-        const legacy = await client.query(`SELECT 1 FROM collaboration_events e
-          WHERE e.team_session_id=$1 AND e.request_id=$2 AND e.call_id IS NOT NULL
-            AND EXISTS(SELECT 1 FROM event_inbox i WHERE i.daemon_id=$3 AND i.user_id=$4
-              AND i.daemon_generation=$5 AND i.seq=$6 AND i.session_id=$7 AND i.received_at<=e.created_at)`,
-        [call.team_session_id, `${daemonId}:${seq}`, daemonId, ownerUserId, daemonGeneration, seq, sessionId])
-        if (legacy.rows[0]) return null
+      const legacyKey = call.provider !== 'dsh' && daemonGeneration !== undefined ? `${daemonId}:${seq}` : null
+      // The pre-upgrade key is trustworthy only with its original durable
+      // generation. Coalesced activity needs the same replay protection as
+      // visible events, including across native-thread continuations.
+      const duplicate = await client.query(`
+        SELECT 1 FROM (
+          SELECT request_id,created_at FROM collaboration_events
+            WHERE team_session_id=$1 AND request_id IN ($2,$3) AND call_id IS NOT NULL
+          UNION ALL
+          SELECT request_id,created_at FROM team_activity_receipts
+            WHERE team_session_id=$1 AND request_id IN ($2,$3)
+        ) seen
+        WHERE seen.request_id=$2 OR (seen.request_id=$3 AND EXISTS (
+          SELECT 1 FROM event_inbox i WHERE i.daemon_id=$4 AND i.user_id=$5
+            AND i.daemon_generation=$6 AND i.seq=$7 AND i.session_id=$8 AND i.received_at<=seen.created_at
+        )) LIMIT 1`, [call.team_session_id, projectionKey, legacyKey, daemonId, ownerUserId, daemonGeneration ?? null, seq, sessionId])
+      if (duplicate.rowCount) return null
+
+      // The Call row is locked. Inspect its latest event (not the group's),
+      // including text and waits, so a return to an earlier state is visible.
+      // Unknown tools share a fallback label but may be different operations.
+      if (activity && activity !== 'using_tool') {
+        const merged = await client.query(`
+          INSERT INTO team_activity_receipts(team_session_id,request_id)
+          SELECT $1,$2 FROM (
+            SELECT kind,content FROM collaboration_events
+            WHERE team_session_id=$1 AND call_id=$3 ORDER BY event_seq DESC LIMIT 1
+          ) last_event WHERE kind='status' AND content=$4`,
+          [call.team_session_id, projectionKey, call.call_id, activity])
+        if (merged.rowCount) return null
       }
       const sequence = await client.query<{ latest_event_seq: string }>(
         `UPDATE collaboration_sessions SET latest_event_seq = latest_event_seq + 1, updated_at = NOW()

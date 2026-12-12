@@ -118,7 +118,7 @@ func (c *codexCoordinator) restoreDialogueInputsLocked(state *daemon.CodexAppSer
 	}
 	now := time.Now()
 	entries := make(map[codexDialogueKey]codexDialogueInput, len(h.Inputs))
-	threads, _, _ := c.threadStateSnapshot()
+	threads, _, _, _, _ := c.threadStateSnapshot()
 	for _, d := range h.Inputs {
 		if !dispatchIdentifier.MatchString(d.Session) || !dispatchIdentifier.MatchString(d.NativeTurn) || !dispatchIdentifier.MatchString(d.RequestID) || !dispatchIdentifier.MatchString(d.MessageID) || d.RootID != protocol.MemoryInputEventID(d.Session, d.RequestID, d.MessageID) {
 			slog.Warn("Codex dispatch handoff invalidated", "reason", "invalid_identity")

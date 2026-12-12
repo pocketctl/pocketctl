@@ -51,6 +51,9 @@ func (sm *SessionManager) sessionCapabilitiesLocked(state *ProcessState) []strin
 	}
 	if state != nil && sm.turnEnabled() && (state.Agent == adapter.AgentClaude && state.Source == "daemon" || state.Agent == adapter.AgentDSH || (state.Agent == adapter.AgentCodex || state.Agent == adapter.AgentOpencode) && state.ControlMode == protocol.ControlManaged) {
 		caps = append(caps, "message_queue_v1")
+		if backend, ok := state.Backend.(*CodexAppServerBackend); state.Agent == adapter.AgentCodex && ok && backend != nil {
+			caps = append(caps, "message_steer_v1")
+		}
 	}
 	return caps
 }

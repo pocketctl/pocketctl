@@ -99,6 +99,8 @@ type MemoryContextHint struct {
 
 // Client → Daemon commands
 type ClientMessage struct {
+	ComputerUseRetry *ComputerUseRetry `json:"computer_use_retry,omitempty"`
+
 	UpdateChallenge string    `json:"update_challenge,omitempty"`
 	UpdateSource    string    `json:"source_version,omitempty"`
 	UpdateTarget    string    `json:"target_version,omitempty"`
@@ -110,6 +112,8 @@ type ClientMessage struct {
 	WaitMS            int64                       `json:"wait_ms,omitempty"`
 	Unarchive         bool                        `json:"unarchive,omitempty"`
 	TerminalSubmit    bool                        `json:"terminal_submit,omitempty"`
+	QueueSteer        bool                        `json:"queue_steer,omitempty"`
+	QueueTurnID       string                      `json:"queue_turn_id,omitempty"`
 	QueueDispatch     bool                        `json:"queue_dispatch,omitempty"`
 	MemoryContextHint *MemoryContextHint          `json:"memory_context_hint,omitempty"`
 	RetryOfTurnID     string                      `json:"retry_of_turn_id,omitempty"`
@@ -142,8 +146,9 @@ type ClientMessage struct {
 	// ElicitationAction and ElicitationContent answer a Codex MCP elicitation.
 	// Content remains opaque JSON on the wire and is never copied into a
 	// durable daemon event after the native app-server accepts it.
-	ElicitationAction  string          `json:"elicitation_action,omitempty"`
-	ElicitationContent json.RawMessage `json:"elicitation_content,omitempty"`
+	InteractionAttemptID string          `json:"interaction_attempt_id,omitempty"`
+	ElicitationAction    string          `json:"elicitation_action,omitempty"`
+	ElicitationContent   json.RawMessage `json:"elicitation_content,omitempty"`
 	// Phase 1 memory MCP grant broker (daemon<->relay control plane).
 	Grant                string   `json:"grant,omitempty"`
 	ExpiresIn            int      `json:"expires_in,omitempty"`
@@ -246,6 +251,10 @@ type ApprovalSecurityContext struct {
 
 // Daemon → Client events
 type DaemonEvent struct {
+	ComputerUseStartMissing bool `json:"-"`
+
+	ComputerUseReport *ComputerUseReport `json:"computer_use_report,omitempty"`
+
 	Adoption            *AdoptionReceipt            `json:"adoption,omitempty"`
 	MemoryObservationID string                      `json:"-"` // physical JSONL locator only, never causal evidence
 	MemoryNative        *MemoryNativeEvent          `json:"-"`
@@ -348,6 +357,7 @@ type DaemonEvent struct {
 	Title                  string                     `json:"title,omitempty"`
 	TitleSource            string                     `json:"title_source,omitempty"`
 	TitleUpdatedAt         string                     `json:"title_updated_at,omitempty"`
+	NativeTitleRecheck     bool                       `json:"-"` // local maintenance hint, resolved before sequencing
 	Cwd                    string                     `json:"cwd,omitempty"`
 	Source                 string                     `json:"source,omitempty"`
 	Resync                 bool                       `json:"resync,omitempty"` // reconnect replay, not a newly discovered session
@@ -414,6 +424,9 @@ type DaemonEvent struct {
 	AutoResolutionMs       uint64                     `json:"auto_resolution_ms,omitempty"`
 	Redacted               bool                       `json:"redacted,omitempty"`
 	MCPServer              string                     `json:"mcp_server,omitempty"`
+	InteractionAttemptID   string                     `json:"interaction_attempt_id,omitempty"`
+	ElicitationSession     bool                       `json:"elicitation_session,omitempty"`
+	ComputerUse            string                     `json:"computer_use,omitempty"`
 	ElicitationMode        string                     `json:"elicitation_mode,omitempty"`
 	ElicitationID          string                     `json:"elicitation_id,omitempty"`
 	ElicitationSchema      json.RawMessage            `json:"elicitation_schema,omitempty"`

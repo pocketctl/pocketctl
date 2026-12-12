@@ -1,3 +1,5 @@
+import { prepareChatIndexes } from './team/chat-schema.js'
+import {prepareApprovalIndexes} from './team/approval-history-indexes.js'
 import { visibleSubagent } from './session-lifecycle/visibility.js'
 import {consolidatePersonalUsage} from './usage-analytics/machine-consolidation.js';
 import {initUsageTeamHistory} from './usage-analytics/team-history.js';
@@ -111,6 +113,8 @@ export async function initDB(pool: pg.Pool): Promise<void> {
       try {
         await client.query('BEGIN');
         await client.query(`SELECT pg_advisory_xact_lock(hashtext('pocketctl-schema-init-v1'))`);
+        await prepareChatIndexes(client);
+        await prepareApprovalIndexes(client);
         await assertNativeInputStartCompatible({query:client.query.bind(client)} as pg.Pool);
         await assertNativeRetirementUpgradeInput({query:client.query.bind(client)} as pg.Pool);
         await initDBUnlocked({ query: client.query.bind(client) } as pg.Pool);

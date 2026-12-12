@@ -133,12 +133,13 @@ func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, conf
 	if !capabilities.ThreadInjection {
 		return "", true, fmt.Errorf("Codex %s 不支持空会话持久化，请升级 Codex 后重试", version)
 	}
-	coord, err := provider.projectCoordinatorForHome(cwd, config.CodexHomeID)
+	coord, err := provider.recoveryCoordinator(ctx, cwd, config.CodexHomeID)
 	if err != nil {
 		return "", true, err
 	}
 	snapshot, err := coord.ensureStarted(ctx, binary, version, capabilities)
 	if err != nil {
+		provider.discardUnstartedRecovery(coord)
 		return "", true, err
 	}
 	client, generation, ok := coord.backendClient()
@@ -386,6 +387,9 @@ func (b *CodexAppServerBackend) sendWithContextResult(ctx context.Context, sessi
 		// Steering stays addendum-only: no pack, no injection.
 		return false, current.send(ctx, sessionID, content)
 	}
+	if correlation.InputMode == protocol.InputModeSteer {
+		return false, ErrQueuedSessionBusy
+	}
 	return current.startTurnWithContextResult(ctx, sessionID, content, current.followupConfig(sessionID), hidden)
 }
 
@@ -441,6 +445,9 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 			usesCodexSkillMention(content, codexInvocationFrom(ctx)) {
 			return ErrQueuedSessionBusy
 		}
+		if expected := userMessageCorrelationFrom(ctx).QueueTurnID; expected != "" && logicalCodexTurnID(sessionID, turnID) != expected {
+			return ErrQueuedSessionBusy
+		}
 		params := map[string]any{"threadId": sessionID, "expectedTurnId": turnID, "input": input}
 		correlation := userMessageCorrelationFrom(ctx)
 		if correlation.MsgID != "" {
@@ -466,6 +473,9 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 			_, _ = b.sm.turns.Addendum(turn.ActorKey{SessionID: sessionID}, "")
 		}
 		return nil
+	}
+	if userMessageCorrelationFrom(ctx).InputMode == protocol.InputModeSteer {
+		return ErrQueuedSessionBusy
 	}
 	return b.startTurn(ctx, sessionID, content, b.followupConfig(sessionID))
 }

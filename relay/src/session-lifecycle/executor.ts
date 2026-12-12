@@ -295,7 +295,8 @@ export class SessionLifecycleExecutor {
   }
   private async purge(lease:LifecycleJob,options:NonNullable<Parameters<typeof deleteSessionInTransaction>[2]>):Promise<'partial'|'cancelled'>{
     if((await this.pool.query('SELECT 1 FROM session_lifecycle_purge_progress WHERE operation_id=$1',[lease.operationId])).rowCount){
-      return runAcceptedPurge(this.pool,lease)
+      await runAcceptedPurge(this.pool,lease)
+      return 'partial'
     }
     try{
       await purgeTransaction(this.pool,async db=>{

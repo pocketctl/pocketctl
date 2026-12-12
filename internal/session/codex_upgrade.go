@@ -6,9 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -33,10 +34,10 @@ func (p *CodexRuntimeProvider) lockHome(id string) func() {
 	return lock.Unlock
 }
 
-func (p *CodexRuntimeProvider) drainingForHome(id string) *codexCoordinator {
+func (p *CodexRuntimeProvider) drainingForHome(id string) []*codexCoordinator {
 	p.homesMu.Lock()
 	defer p.homesMu.Unlock()
-	return p.draining[id]
+	return slices.Collect(maps.Values(p.draining[id]))
 }
 
 func (p *CodexRuntimeProvider) terminalCoordinators() []*codexCoordinator {
@@ -49,8 +50,10 @@ func (p *CodexRuntimeProvider) terminalCoordinators() []*codexCoordinator {
 	for _, c := range p.homeCoordinators {
 		out = append(out, c)
 	}
-	for _, c := range p.draining {
-		out = append(out, c)
+	for _, group := range p.draining {
+		for _, c := range group {
+			out = append(out, c)
+		}
 	}
 	return out
 }
@@ -61,16 +64,33 @@ func (c *codexCoordinator) ownsTerminalThread(id string) bool {
 	}
 	c.subscribeMu.Lock()
 	_, known := c.managedThreads[id]
+	released := c.releasedThreads[id]
 	c.subscribeMu.Unlock()
-	return known || c.ownsInvocationThread(id)
+	return !released && (known || c.ownsInvocationThread(id))
+}
+
+func (c *codexCoordinator) peerOwnsTerminalThread(id string) bool {
+	p := c.terminalRegistry.Load()
+	if p == nil {
+		return false
+	}
+	for _, peer := range p.terminalCoordinators() {
+		if peer != c && peer.codexHomeID == c.codexHomeID && peer.ownsTerminalThread(id) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *codexCoordinator) shouldRouteTerminal(ctx context.Context, req agentcontrol.AcquirePayload, generation uint64) (bool, error) {
 	if req.SessionID == "" {
 		return req.Intent == agentcontrol.IntentContinue && req.GenerationHint == generation, nil
 	}
+	if c.threadReleased(req.SessionID) {
+		return false, nil
+	}
 	owns := c.ownsTerminalThread(req.SessionID)
-	if peer := c.terminalPeer.Load(); peer != nil && peer.ownsTerminalThread(req.SessionID) {
+	if c.peerOwnsTerminalThread(req.SessionID) {
 		if owns {
 			return false, errors.New("ambiguous Codex thread ownership during upgrade")
 		}
@@ -92,14 +112,17 @@ func (p *CodexRuntimeProvider) setTerminalPair(id string, current, old *codexCoo
 	p.homesMu.Lock()
 	defer p.homesMu.Unlock()
 	if p.draining == nil {
-		p.draining = make(map[string]*codexCoordinator)
+		p.draining = make(map[string]map[string]*codexCoordinator)
 	}
 	if p.homeCoordinators == nil {
 		p.homeCoordinators = make(map[string]*codexCoordinator)
 	}
-	current.terminalPeer.Store(old)
-	old.terminalPeer.Store(current)
-	p.draining[id] = old
+	current.terminalRegistry.Store(p)
+	old.terminalRegistry.Store(p)
+	if p.draining[id] == nil {
+		p.draining[id] = make(map[string]*codexCoordinator)
+	}
+	p.draining[id][old.statePath] = old
 	p.homeCoordinators[id] = current
 }
 
@@ -113,6 +136,9 @@ func (p *CodexRuntimeProvider) rollTerminalGeneration(profile adapter.CodexHomeP
 	}
 	path := old.runtimeStatePath()
 	drain := path + ".draining"
+	if _, err := os.Lstat(drain); err == nil {
+		drain += "." + strconv.FormatUint(snapshot.Generation, 10)
+	}
 	if _, err := os.Lstat(drain); !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("unresolved Codex upgrade handoff at %s", drain)
 	}
@@ -128,10 +154,43 @@ func (p *CodexRuntimeProvider) rollTerminalGeneration(profile adapter.CodexHomeP
 	next.configureCodexHome(profile)
 	next.terminalProvider = p
 	next.statePath = path
-	next.generation = old.generation
-	p.setTerminalPair(profile.ID, next, old)
+	next.generation = max(old.generation, old.generationFloor)
+	next.terminalRegistry.Store(p)
 	slog.Info("preserving active Codex runtime during upgrade", "home", profile.ID, "previous_generation", old.generation, "previous_version", old.version)
 	return next, nil
+}
+
+// The caller serializes Home changes. Re-publish the last healthy default
+// when its replacement failed before producing a durable handoff.
+func (p *CodexRuntimeProvider) restoreDefaultGeneration(homeID string, live, empty *codexCoordinator) error {
+	empty.mu.Lock()
+	defer empty.mu.Unlock()
+	if empty.runtime != nil {
+		return errors.New("replacement runtime is already live")
+	}
+	path := empty.runtimeStatePath()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("default handoff is no longer empty at %s", path)
+	}
+	live.mu.Lock()
+	defer live.mu.Unlock()
+	if live.runtime == nil || live.shuttingDown {
+		return errors.New("previous Codex runtime is no longer available")
+	}
+	live.generationFloor = max(live.generationFloor, empty.generationFloor, empty.generation)
+	if err := live.persistLocked(); err != nil {
+		return err
+	}
+	if err := os.Rename(live.statePath, path); err != nil {
+		return err
+	}
+	p.homesMu.Lock()
+	defer p.homesMu.Unlock()
+	delete(p.draining[homeID], live.statePath)
+	live.statePath, live.draining = path, false
+	live.terminalProvider = p
+	p.homeCoordinators[homeID] = live
+	return nil
 }
 
 // Attach to the old server by its saved process identity, independent of the
@@ -154,14 +213,51 @@ func (p *CodexRuntimeProvider) recoverDraining(ctx context.Context) error {
 }
 
 func (p *CodexRuntimeProvider) recoverDrainingHome(ctx context.Context, profile adapter.CodexHomeProfile) error {
-	if p.drainingForHome(profile.ID) != nil {
-		return nil
-	}
 	current, _, err := p.coordinatorForHomeID(profile.ID)
 	if err != nil {
 		return err
 	}
-	path := current.runtimeStatePath() + ".draining"
+	base := current.runtimeStatePath() + ".draining"
+	paths, err := agentcontrol.CodexDrainingHandoffs(base)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, path := range paths {
+		p.homesMu.Lock()
+		known := p.draining[profile.ID][path] != nil
+		p.homesMu.Unlock()
+		if !known {
+			errs = append(errs, p.recoverDrainingFile(ctx, profile, current, base, path))
+		}
+	}
+	// A daemon can exit between renaming the predecessor and publishing the
+	// next handoff. Recover the most recent live predecessor in that window.
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(current.runtimeStatePath()); errors.Is(err, os.ErrNotExist) {
+		var newest *codexCoordinator
+		var highest uint64
+		for _, c := range p.drainingForHome(profile.ID) {
+			if snap, live := c.status(); live && snap.Generation > highest {
+				newest, highest = c, snap.Generation
+			}
+		}
+		if newest != nil {
+			return p.restoreDefaultGeneration(profile.ID, newest, current)
+		}
+	}
+	// A crash after publishing a client ref but before writing the runtime
+	// handoff can leave an unreachable package. All Home launches share this lock.
+	if err := p.reconcileReleaseRefs(profile.ID, current.runtimeStatePath(), paths); err != nil {
+		slog.Warn("could not reclaim unreferenced Codex release", "home", profile.ID, "error", err)
+	}
+
+	return nil
+}
+
+func (p *CodexRuntimeProvider) recoverDrainingFile(ctx context.Context, profile adapter.CodexHomeProfile, current *codexCoordinator, base, path string) error {
 	state, err := daemon.ReadCodexAppServerStateAt(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -169,8 +265,16 @@ func (p *CodexRuntimeProvider) recoverDrainingHome(ctx context.Context, profile 
 	if err != nil {
 		return err
 	}
-	if state.CodexHomeID != profile.ID || state.CodexHome != profile.Home || state.PrivateStdio || state.Generation == 0 {
+	if (path != base && path != base+"."+strconv.FormatUint(state.Generation, 10)) || state.CodexHomeID != profile.ID || state.CodexHome != profile.Home || state.PrivateStdio || state.Generation == 0 {
 		return fmt.Errorf("invalid draining Codex runtime for %s", profile.ID)
+	}
+	for _, known := range p.drainingForHome(profile.ID) {
+		known.mu.Lock()
+		duplicate := known.generation == state.Generation
+		known.mu.Unlock()
+		if duplicate {
+			return fmt.Errorf("duplicate Codex generation %d for %s", state.Generation, profile.ID)
+		}
 	}
 	old := p.coordinatorFactory(profile)
 	old.configureCodexHome(profile)
@@ -180,9 +284,8 @@ func (p *CodexRuntimeProvider) recoverDrainingHome(ctx context.Context, profile 
 	old.statePath, old.draining = path, true
 	current.mu.Lock()
 	current.terminalProvider = p
-	if current.generation < state.Generation {
-		current.generation = state.Generation
-	}
+	current.generationFloor = max(current.generationFloor, state.Generation, state.GenerationFloor)
+	old.generationFloor = state.GenerationFloor
 	current.mu.Unlock()
 	if platform.NewProcessController().IsAlive(state.PID) && (state.ProcessStartIdentity == "" || codexProcessBirthMatches(state.PID, state.ProcessStartIdentity)) {
 		if state.OwnerPID > 0 && state.OwnerPID != os.Getpid() && platform.NewProcessController().IsAlive(state.OwnerPID) {
@@ -193,6 +296,7 @@ func (p *CodexRuntimeProvider) recoverDrainingHome(ctx context.Context, profile 
 			return fmt.Errorf("recover draining Codex generation %d: %w", state.Generation, err)
 		}
 	}
+	old.restoreReleasedThreads(state.ReleasedThreads, state.PendingTransfers)
 	old.restoreManagedThreads(state.Threads)
 	old.restoreDetachedThreads(state.DetachedThreads)
 	p.setTerminalPair(profile.ID, current, old)
@@ -208,6 +312,10 @@ func (p *CodexRuntimeProvider) recoverDrainingHome(ctx context.Context, profile 
 func (p *CodexRuntimeProvider) acquireExisting(ctx context.Context, req agentcontrol.AcquireRequest, coord *codexCoordinator, snapshot codexRuntimeSnapshot) (agentcontrol.AcquireResult, error) {
 	binary, err := p.matchingTerminalBinary(ctx, coord, snapshot)
 	if err != nil {
+		var missing *codexClientUnavailableError
+		if ctx.Err() == nil && errors.As(err, &missing) {
+			return agentcontrol.AcquireResult{}, &codexClientUnavailableError{version: missing.version, err: upgradeError(err)}
+		}
 		return agentcontrol.AcquireResult{}, upgradeError(err)
 	}
 	coord.mu.Lock()
@@ -226,30 +334,8 @@ func (p *CodexRuntimeProvider) acquireExisting(ctx context.Context, req agentcon
 
 // Never use an overwritten npm launcher to attach a newer TUI to an old server.
 func (p *CodexRuntimeProvider) matchingTerminalBinary(ctx context.Context, coord *codexCoordinator, snapshot codexRuntimeSnapshot) (string, error) {
-	candidates := []string{snapshot.Binary}
-	_, target := codexNpmPlatform(runtime.GOOS, runtime.GOARCH)
-	name := "codex"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	candidates = append(candidates, filepath.Join(pinnedReleaseDir(coord.codexHomeID, snapshot), "bin", name))
-	if target != "" && filepath.Base(snapshot.Version) == snapshot.Version {
-		for _, kind := range []string{"standalone", "app-server-daemon"} {
-			candidates = append(candidates, filepath.Join(coord.codexHome, "packages", kind, "releases", snapshot.Version+"-"+target, "bin", name))
-		}
-	}
-	for _, candidate := range candidates {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		if path, ok := agentcontrol.MatchingCodexBinary(candidate, snapshot.Version); ok {
-			capabilities, err := p.probe(ctx, path, snapshot.Version)
-			if err == nil && capabilities.Managed() && capabilities.SchemaHash == snapshot.SchemaHash {
-				return path, nil
-			}
-		}
-	}
-	return "", fmt.Errorf("Codex %s terminal executable unavailable for generation %d", snapshot.Version, snapshot.Generation)
+	return p.repairGenerationClient(ctx, coord, snapshot, false)
+
 }
 
 // Called by the default generation's reaper. The previous coordinator keeps
@@ -260,19 +346,43 @@ func (p *CodexRuntimeProvider) retireDraining(ctx context.Context, current *code
 		return nil
 	}
 	defer lock.Unlock()
-	old := p.drainingForHome(current.codexHomeID)
-	if old == nil || old == current {
+	p.homesMu.Lock()
+	isDefault := p.homeCoordinators[current.codexHomeID] == current
+	p.homesMu.Unlock()
+	if !isDefault {
+		return nil
+	}
+	var errs []error
+	for _, old := range p.drainingForHome(current.codexHomeID) {
+		errs = append(errs, p.retireGeneration(ctx, current, old))
+	}
+	return errors.Join(errs...)
+}
+
+func (p *CodexRuntimeProvider) retireGeneration(ctx context.Context, current, old *codexCoordinator) error {
+	if len(old.pendingTransferSnapshot()) != 0 {
+		if old.mu.TryLock() {
+			old.lastRetirementCheck = "thread_handoff_pending"
+			old.mu.Unlock()
+		}
+		// Preserve the receipt for Recover or an explicit resume. Reaping the
+		// source first would discard the only verified rollout identity.
 		return nil
 	}
 	ids := old.managedThreadSnapshot()
 	for _, id := range ids {
 		operation := old.threadOperationLock(id)
 		if !operation.TryLock() {
+			if old.mu.TryLock() {
+				old.lastRetirementCheck = "thread_operation"
+				old.mu.Unlock()
+			}
 			return nil
 		}
 		defer operation.Unlock()
 	}
 	old.mu.Lock()
+	old.lastRetirementCheck = ""
 	if old.runtime != nil {
 		if old.pendingStarts != 0 || old.hasActiveNativeTurn() || old.pendingInteractionLocked() || hasActiveCodexLease(p.sm.leases.Snapshot(), old.generation) {
 			old.mu.Unlock()
@@ -282,21 +392,28 @@ func (p *CodexRuntimeProvider) retireDraining(ctx context.Context, current *code
 		busy := len(old.subscribing) > 0 || len(old.subscribed) > 0 || len(ids) != len(old.managedThreads)
 		old.subscribeMu.Unlock()
 		if busy {
+			old.lastRetirementCheck = "thread_inventory_changed_or_subscribed"
 			old.mu.Unlock()
 			return nil
 		}
 		if old.runtime.Client != nil {
 			active, err := codexRuntimeHasLoadedWork(ctx, old.runtime.Client)
 			if err != nil || active {
+				old.lastRetirementCheck = "loaded_work"
+				if err != nil {
+					old.lastRetirementCheck = "native_status_unknown"
+				}
 				old.mu.Unlock()
 				return err
 			}
 		}
 		if err := old.persistLocked(); err != nil {
+			old.lastRetirementCheck = "persistence_failed"
 			old.mu.Unlock()
 			return err
 		}
 		old.shuttingDown = true
+		old.lastRetirementCheck = "process_exit_pending"
 		old.stopEventPumpLocked()
 		if old.reconnectCancel != nil {
 			old.reconnectCancel()
@@ -361,15 +478,14 @@ func (p *CodexRuntimeProvider) retireDraining(ctx context.Context, current *code
 		}
 		p.sm.mu.Unlock()
 	}
-	if err := os.RemoveAll(pinnedTerminalDir(old.codexHomeID, old.generation)); err != nil {
-		return err
-	}
 	if err := old.removeState(); err != nil {
 		return err
 	}
+	if err := p.releases.detach(old.codexHomeID, old.generation); err != nil {
+		return err
+	}
 	p.homesMu.Lock()
-	current.terminalPeer.Store(nil)
-	delete(p.draining, current.codexHomeID)
+	delete(p.draining[current.codexHomeID], old.statePath)
 	p.homesMu.Unlock()
 	slog.Info("retired previous Codex runtime", "home", current.codexHomeID, "generation", old.generation, "detached_threads", len(ids))
 	return nil
@@ -392,46 +508,4 @@ func pinnedTerminalDir(homeID string, generation uint64) string {
 func pinnedReleaseDir(home string, snapshot codexRuntimeSnapshot) string {
 	identity := sha256.Sum256([]byte(snapshot.Version + "\x00" + snapshot.SchemaHash))
 	return filepath.Join(pinnedTerminalDir(home, snapshot.Generation), fmt.Sprintf("%x", identity[:12]))
-}
-
-// npm replaces the native distribution as a unit. Preserve helpers and resources
-// alongside the TUI without copying the user's CODEX_HOME.
-func pinTerminalRelease(snapshot codexRuntimeSnapshot, homeID string) error {
-	if filepath.Base(snapshot.Binary) != "codex.js" {
-		return nil
-	}
-	dir := pinnedReleaseDir(homeID, snapshot)
-	if _, err := os.Stat(dir); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	native := codexNpmNativePath(snapshot.Binary, snapshot.Version)
-	if native == "" {
-		return fmt.Errorf("could not identify native npm distribution for %s", snapshot.Version)
-	}
-	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
-		return err
-	}
-	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".install-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
-	source := filepath.Dir(filepath.Dir(native))
-	before, err := os.Stat(native)
-	if err != nil {
-		return err
-	}
-	if err := os.CopyFS(tmp, os.DirFS(source)); err != nil {
-		return err
-	}
-	after, err := os.Stat(native)
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || before.ModTime() != after.ModTime() || codexNpmNativePath(snapshot.Binary, snapshot.Version) != native {
-		return errors.New("Codex npm installation changed while copying")
-	}
-	if _, ok := agentcontrol.MatchingCodexBinary(filepath.Join(tmp, "bin", filepath.Base(native)), snapshot.Version); !ok {
-		return errors.New("copied Codex version did not match the runtime")
-	}
-	return os.Rename(tmp, dir)
 }

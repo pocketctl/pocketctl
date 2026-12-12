@@ -1,10 +1,10 @@
 <template>
   <div class="ss-wrap">
-    <button ref="trigger" type="button" :aria-label="t('session.actions.more')" :aria-expanded="menuOpen || moveOpen || archiveOpen || exportOpen || deleteOpen" class="ss-more-btn" :title="t('session.actions.more')" @click.stop.prevent="toggleMenu($event)">
+    <button ref="trigger" type="button" :aria-label="t('session.actions.more')" :aria-expanded="panelOpen" class="ss-more-btn" :title="t('session.actions.more')" @click.stop.prevent="toggleMenu($event)">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
     </button>
 
-    <ActionList v-if="menuOpen || moveOpen || archiveOpen || exportOpen || deleteOpen" :anchor="trigger" :title="panelTitle" :back="!menuOpen" @back="backToMenu" @close="closeAll"><template v-if="menuOpen">
+    <ActionList v-if="panelOpen" :anchor="trigger" :title="panelTitle" :back="!menuOpen" @back="backToMenu" @close="closeAll"><template v-if="menuOpen">
       <button class="ss-menu-item action-item" @click="copyId">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
         <span>{{ copied ? t('common.copied') : t('session.actions.copy_id') }}</span>
@@ -15,7 +15,7 @@
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.8V4h6v6.8l3 3.2v2H6v-2l3-3.2z"/></svg>
         <span>{{ session.pinned ? t('session.actions.unpin') : t('session.actions.pin') }}</span>
       </button>
-      <button class="ss-menu-item action-item" @click="emit('startRename', props.session.session_id, props.session.title || props.session.session_id?.slice(0, 8) || '')">
+      <button class="ss-menu-item action-item" @click="permitted() && emit('startRename', props.session.session_id, props.session.title || props.session.session_id?.slice(0, 8) || '')">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
         <span>{{ t('session.actions.rename') }}</span>
       </button>
@@ -70,7 +70,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, onUnmounted } from 'vue'
+import { computed, ref, watch, onUnmounted } from 'vue'
 import ActionList from './ActionList.vue'
 import WorkspaceIcon from './WorkspaceIcon.vue'
 import { useWebSocket } from '../composables/useWebSocket'
@@ -80,8 +80,9 @@ import { getRelayOrigin } from '../composables/useEnv'
 import { buildResumeCommand } from '../utils/resumeCommand'
 import { moveSession, archiveSession, type SessionProject } from '../services/sessionOrganization'
 
-const props = withDefaults(defineProps<{ session: any; projects?: SessionProject[]; archivedView?: boolean }>(), { projects: () => [], archivedView: false })
+const props = withDefaults(defineProps<{ session: any; projects?: SessionProject[]; archivedView?: boolean; canAct?: (id: string) => boolean }>(), { projects: () => [], archivedView: false })
 const emit = defineEmits<{
+  'menu-state': [id: string | null]
   renamed: [sessionId: string, title: string]
   deleted: [sessionId: string]
   pinned: [sessionId: string, pinned: boolean]
@@ -114,7 +115,13 @@ let mounted = true
 const displayTitle = () => props.session.title || props.session.session_id?.slice(0, 8) || t('session.title_default')
 const resumeCommand = computed(() => buildResumeCommand(props.session))
 
+const panelOpen = computed(() => menuOpen.value || moveOpen.value || archiveOpen.value || exportOpen.value || deleteOpen.value)
+const permitted = () => props.canAct?.(props.session.session_id) !== false
+watch(panelOpen, open => emit('menu-state', open ? props.session.session_id : null))
+watch(() => panelOpen.value && !permitted(), denied => { if (denied) closeAll() })
+
 function toggleMenu(e: MouseEvent) {
+  if (!permitted()) return
   if (menuOpen.value) { menuOpen.value = false; return }
   const btn = e.currentTarget as HTMLButtonElement
   trigger.value = btn
@@ -125,12 +132,14 @@ const panelTitle = computed(() => moveOpen.value ? t('workspace.move_to_project'
 function closeAll() { menuOpen.value=false; exportOpen.value=false; deleteOpen.value=false; moveOpen.value=false; archiveOpen.value=false }
 function backToMenu() { closeAll(); menuOpen.value=true }
 onUnmounted(() => {
+  if (panelOpen.value) emit('menu-state', null)
   mounted = false
   if (toastTimer) clearTimeout(toastTimer)
 })
 
 // 1. Copy ID
 async function copyId() {
+  if (!permitted()) return
   const id = props.session.session_id
   if (!id) return
   try { await navigator.clipboard.writeText(id) }
@@ -141,6 +150,7 @@ async function copyId() {
 
 // 1b. Copy resume command
 async function copyResumeCmd() {
+  if (!permitted()) return
   if (props.archivedView) return
   const cmd = resumeCommand.value
   if (!cmd) return
@@ -152,6 +162,7 @@ async function copyResumeCmd() {
 
 // 2. Pin
 function togglePin() {
+  if (!permitted()) return
   if (props.archivedView) return
   closeMenu()
   const newPinned = !props.session.pinned
@@ -159,6 +170,7 @@ function togglePin() {
   send({ type: 'session_pin', session_id: props.session.session_id, pinned: newPinned })
   emit('pinned', props.session.session_id, newPinned)
   showToast(newPinned ? t('session.actions.pinned_toast') : t('session.actions.unpinned_toast'), () => {
+    if (!permitted()) return
     props.session.pinned = !newPinned
     send({ type: 'session_pin', session_id: props.session.session_id, pinned: !newPinned })
     emit('pinned', props.session.session_id, !newPinned)
@@ -168,6 +180,7 @@ function togglePin() {
 // 4. Export
 function openExport() { closeMenu(); exportFmt.value = 'md'; exportOpen.value = true }
 async function doExport() {
+  if (!permitted()) return
   if (exporting.value) return
   exporting.value = true
   const origin = getRelayOrigin()
@@ -189,6 +202,7 @@ async function doExport() {
 
 // 5. Delete
 async function moveTo(projectId: string | null) {
+  if (!permitted()) return
   moving.value = true
   try {
     await moveSession(props.session.session_id, projectId)
@@ -200,6 +214,7 @@ async function moveTo(projectId: string | null) {
 }
 function openArchive() { closeMenu(); archiveOpen.value = true }
 async function confirmArchive() {
+  if (!permitted()) return
   archiving.value = true
   try {
     await archiveSession(props.session.session_id, true)
@@ -209,6 +224,7 @@ async function confirmArchive() {
   finally { archiving.value = false }
 }
 async function restoreArchive() {
+  if (!permitted()) return
   closeMenu()
   try {
     await archiveSession(props.session.session_id, false)
@@ -217,6 +233,7 @@ async function restoreArchive() {
 }
 function openDelete() { closeMenu(); deleteOpen.value = true }
 function confirmDelete() {
+  if (!permitted()) return
   if (deleting.value || props.session.__pendingDelete) return
   // A confirmed operation belongs to its original session, even if navigation
   // removes this row or reuses it before the undo window expires.

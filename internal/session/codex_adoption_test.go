@@ -656,3 +656,43 @@ func TestCodexAdoptionIdleResumeRechecksOriginalPermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestAdoptionPublishesNativeStatusInsteadOfStaleWatcher(t *testing.T) {
+	for _, tc := range []struct{ old, native, want string }{
+		{"running", "idle", "idle"}, {"busy", "idle", "idle"}, {"retry", "idle", "idle"}, {"waiting_approval", "idle", "idle"}, {"idle", "active", "running"}, {"completed", "systemError", "error"},
+	} {
+		t.Run(tc.old+"-"+tc.native, func(t *testing.T) {
+			f := newAdoptionTest(t)
+			if !f.sm.RegisterTerminalSession(f.id, f.cwd, 0, "", tc.old, adapter.AgentCodex) {
+				t.Fatal("register")
+			}
+			var response map[string]any
+			if err := json.Unmarshal(f.client.results["thread/resume"], &response); err != nil {
+				t.Fatal(err)
+			}
+			response["thread"].(map[string]any)["status"] = map[string]string{"type": tc.native}
+			f.client.results["thread/resume"], _ = json.Marshal(response)
+			op := f.start("status", 0)
+			awaitAdoption(t, f.sm, f.id, op.OperationID, "managed")
+			discovered, live := false, false
+			for len(f.sm.outputCh) > 0 {
+				e := <-f.sm.outputCh
+				if e.SessionID != f.id {
+					continue
+				}
+				switch e.Type {
+				case "session_discovered":
+					if e.Status != tc.want || !slices.Contains(e.Capabilities, "message_steer_v1") {
+						t.Fatalf("status=%q capabilities=%v", e.Status, e.Capabilities)
+					}
+					discovered = true
+				case "session_status":
+					live = discovered && !e.Resync && e.Status == tc.want
+				}
+			}
+			if !discovered || !live {
+				t.Fatalf("discovery=%t live status=%t", discovered, live)
+			}
+		})
+	}
+}

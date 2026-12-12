@@ -327,10 +327,31 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     })
     expect(read?.event.content).toBe('reading_files')
     expect(JSON.stringify(read)).not.toContain('/secret')
+    const activityFrame = (seq: number, type = 'agent_reasoning', tool?: string) =>
+      repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
+        type, tool, session_id: 'native-team-session', seq, text: 'never shared',
+      }, 100)
+    const before = (await sessions.getSession(shared.id, ownerUserId)).latest_event_seq
+    expect(await activityFrame(112, 'tool_call', 'Read')).toBeNull()
+    const thinking = await Promise.all([activityFrame(113), activityFrame(114)])
+    expect(thinking.filter(Boolean)).toHaveLength(1)
+    expect(await activityFrame(115)).toBeNull()
+    expect((await activityFrame(116, 'tool_call', 'Edit'))?.event.content).toBe('editing_files')
+    // A replay after a status change cannot resurrect a coalesced activity.
+    expect(await activityFrame(115)).toBeNull()
+    expect((await activityFrame(117))?.event.content).toBe('thinking')
+    expect((await activityFrame(118, 'agent_text'))?.event.kind).toBe('agent_message')
+    expect((await activityFrame(119))?.event.content).toBe('thinking')
+    const delta = await sessions.listEvents(shared.id, ownerUserId, before, 100)
+    expect(delta.events.map(e => e.event_seq)).toEqual([1,2,3,4,5].map(i => before+i))
+    expect((await pool.query('SELECT count(*)::int n FROM team_event_journal WHERE team_session_id=$1', [shared.id])).rows[0].n).toBe(before+5)
     const waiting = await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'interactive_prompt', session_id: 'native-team-session', seq: 13, input: { prompt: 'private folder /secret' },
     })
     expect(waiting?.event.content).toBe('waiting_owner')
+    const acceptedAt = (await pool.query('SELECT accepted_at FROM collaboration_calls WHERE call_id=$1', [first!.callId])).rows[0].accepted_at
+    const binding = (await sessions.getSession(shared.id, ownerUserId)).agent_bindings.find(binding => binding.offer_id === offer.id)
+    expect(binding?.active_call).toEqual({ id: first!.callId, accepted_at: acceptedAt.toISOString(), waiting_owner: true })
     const summaries = await sessions.listCalls(shared.id, ownerUserId)
     expect(summaries.find(call => call.id === first!.callId)).toMatchObject({ state: 'accepted', outcome: 'waiting_owner' })
     expect(JSON.stringify(summaries)).not.toContain('native-team-session')
@@ -339,6 +360,7 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     const terminal = await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {
       type: 'turn_status', session_id: 'native-team-session', seq: 12, turn_status: 'completed',
     })
+    expect((await sessions.getSession(shared.id, ownerUserId)).agent_bindings.some(binding => binding.active_call)).toBe(false)
     const promptId = summaries.find(call => call.id === first!.callId)!.event_id
     expect(terminal?.event).toMatchObject({ kind: 'status', content: 'completed', prompt_event_id: promptId })
     const history = await sessions.listEvents(shared.id, ownerUserId, 0, 100)
@@ -362,6 +384,7 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
     })
     const next = await repository.claim(continuation.call_ids[0])
     expect(next?.nativeSessionId).toBe('native-team-session')
+    expect(await activityFrame(115)).toBeNull()
     // Spool replay belongs to the original call even when a continuation is
     // now active. It must neither copy the old answer nor finish the new call.
     expect(await repository.projectDaemonEvent('dispatch-daemon', ownerUserId, {

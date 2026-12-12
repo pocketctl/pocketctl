@@ -10,11 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/pocketctl/pocketctl/internal/config"
 )
+
+// Codex acquire may copy a native distribution and cold-probe its schema.
+const codexAcquireTimeout = 45 * time.Second
 
 const codexOriginatorOverrideEnv = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"
 
@@ -25,6 +30,7 @@ type CodexLauncher struct {
 	ResolveBinary  func() (string, error)
 	Execute        func(ExecSpec) error
 	Environ        func() []string
+	Stdin          io.Reader
 	Stderr         io.Writer
 	Timeout        time.Duration
 	AcquireTimeout time.Duration
@@ -34,7 +40,16 @@ func NewCodexLauncher() CodexLauncher {
 	client := NewAgentClient("", AgentCodex)
 	return CodexLauncher{
 		Acquire: func(ctx context.Context, payload AcquirePayload) (AcquireResult, error) {
-			return client.Acquire(ctx, payload)
+			// Persist intent before IPC so a killed launcher or daemon leaves an
+			// unknown outcome, including during a mixed-version upgrade.
+			o := CodexLaunchObservation{Intent: payload.Intent, Stage: CodexStageLauncher, Outcome: CodexUnconfirmed}
+			_ = RecordCodexLaunch(payload.OperationID, o)
+			result, err := client.Acquire(ctx, payload)
+			if errors.Is(err, errAgentControlConnect) {
+				o.Outcome = CodexNoConnection
+				_ = RecordCodexLaunch(payload.OperationID, o)
+			}
+			return result, err
 		},
 		BindLease:      client.BindLease,
 		Release:        client.Release,
@@ -43,7 +58,7 @@ func NewCodexLauncher() CodexLauncher {
 		Environ:        os.Environ,
 		Stderr:         os.Stderr,
 		Timeout:        DefaultLauncherTimeout,
-		AcquireTimeout: DefaultAcquireTimeout,
+		AcquireTimeout: codexAcquireTimeout,
 	}
 }
 
@@ -54,6 +69,9 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 	plan := PlanCodex(args, cwd)
 	if l.Environ == nil {
 		l.Environ = os.Environ
+	}
+	if l.Stdin == nil {
+		l.Stdin = os.Stdin
 	}
 	if l.Stderr == nil {
 		l.Stderr = io.Discard
@@ -70,7 +88,12 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 	if l.AcquireTimeout <= 0 {
 		l.AcquireTimeout = l.Timeout
 	}
-	reconnectPlan, reconnect, reconnectErr := planCodexReconnect(args, cwd, l.Environ())
+	env := l.Environ()
+	managedEnv, resolveHomeErr := codexLauncherHomeEnvironment(env, plan.CWD)
+	if resolveHomeErr != nil {
+		managedEnv = env
+	}
+	reconnectPlan, reconnect, reconnectErr := planCodexReconnect(args, cwd, managedEnv)
 	if reconnectErr != nil {
 		return reconnectErr
 	}
@@ -82,22 +105,47 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 		if err != nil {
 			return err
 		}
-		return l.Execute(ExecSpec{Path: binary, Args: plan.NativeArgs, Env: codexCLIEnvironment(l.Environ()), Dir: plan.CWD})
+		return l.Execute(ExecSpec{Path: binary, Args: plan.NativeArgs, Env: codexCLIEnvironment(env), Dir: plan.CWD})
 	}
-	codexHomeID, homeErr := CodexHomeIDFromEnvironment(l.Environ())
+	if resolveHomeErr != nil {
+		return resolveHomeErr
+	}
+	env = managedEnv
+	codexHomeID, homeErr := CodexHomeIDFromEnvironment(env)
 	if homeErr != nil {
 		return homeErr
 	}
 
+	if plan.parseErr != nil {
+		return plan.parseErr
+	}
+	if plan.selection != nil {
+		id, err := uuid.Parse(plan.SessionID)
+		if err == nil {
+			plan.selectThread(id.String())
+		} else {
+			thread, err := l.resolveResumeSelection(ctx, plan, env, codexHomeID)
+			if errors.Is(err, errCodexPickerCanceled) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("PocketCtl managed resume: %w", err)
+			}
+			plan.selectThread(thread)
+		}
+	}
 	acquire := l.Acquire
 	if acquire == nil {
 		acquire = NewCodexLauncher().Acquire
 	}
+	fullAccess := plan.selection != nil && plan.selection.fullAccess
 	requestCtx, cancel := context.WithTimeout(ctx, l.AcquireTimeout)
 	result, err := acquire(requestCtx, AcquirePayload{
-		GenerationHint: plan.GenerationHint,
-		TUIBridge:      runtime.GOOS == "linux" || runtime.GOOS == "darwin",
-		CWD:            plan.CWD, Intent: plan.Intent, SessionID: plan.SessionID,
+		ResumeFullAccess: fullAccess,
+		PackageSource:    true,
+		GenerationHint:   plan.GenerationHint,
+		TUIBridge:        runtime.GOOS == "linux" || runtime.GOOS == "darwin",
+		CWD:              plan.CWD, Intent: plan.Intent, SessionID: plan.SessionID,
 		OperationID: newOperationID(), CodexHomeID: codexHomeID,
 	})
 	cancel()
@@ -130,6 +178,9 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 		if reconnect {
 			return fmt.Errorf("PocketCtl reconnect unavailable (%s); check pocketctl daemon status and pocketctl agent codex status, then retry with the original CODEX_HOME; no native fallback was started", oneLine(reason))
 		}
+		if plan.Intent == IntentResume {
+			return fmt.Errorf("PocketCtl managed resume unavailable (%s); retry or explicitly use --native", oneLine(reason))
+		}
 		fmt.Fprintf(l.Stderr, "pocketctl: managed Codex unavailable; starting native Codex (%s)\n", oneLine(reason))
 		binary, valid := validatedRealAgentPath(result.RealBinary)
 		if !valid {
@@ -138,7 +189,27 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 				return err
 			}
 		}
-		return l.Execute(ExecSpec{Path: binary, Args: args, Env: codexCLIEnvironment(l.Environ()), Dir: plan.CWD})
+		return l.Execute(ExecSpec{Path: binary, Args: args, Env: codexCLIEnvironment(env), Dir: plan.CWD})
+	}
+	if result.LeaseID != "" {
+		release := l.Release
+		if release == nil {
+			release = NewAgentClient("", AgentCodex).Release
+		}
+		defer func() {
+			releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = release(releaseCtx, ReleasePayload{LeaseID: result.LeaseID})
+		}()
+	}
+	if fullAccess {
+		if !result.ResumeFullAccessConfirmed || result.ResolvedSessionID != plan.SessionID {
+			return errors.New("daemon did not confirm the requested Codex resume permissions on this thread; retry with a compatible daemon")
+		}
+		// Codex rejects this CLI preset with --remote on resume. The daemon
+		// confirmed the same effective settings on this thread before leasing.
+		i := plan.selection.permissionArg
+		plan.TUIArgs = append(plan.TUIArgs[:i], plan.TUIArgs[i+1:]...)
 	}
 	if result.Reason != "" {
 		fmt.Fprintf(l.Stderr, "pocketctl: %s\n", oneLine(result.Reason))
@@ -148,7 +219,10 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 		return errors.New("daemon returned an incomplete managed Codex runtime")
 	}
 	spec := ExecSpec{
-		Path: managedBinary, Args: plan.ManagedArgs(result.RemoteURI), Env: codexCLIEnvironment(l.Environ()), Dir: plan.CWD,
+		Path: managedBinary, Args: plan.ManagedArgs(result.RemoteURI), Env: codexCLIEnvironment(env), Dir: plan.CWD,
+	}
+	if result.CodexNPMRoot != "" {
+		spec.Env = codexNPMReleaseEnvironment(spec.Env, result.CodexNPMRoot)
 	}
 	if result.LeaseID != "" {
 		bind := l.BindLease
@@ -166,15 +240,7 @@ func (l CodexLauncher) Run(ctx context.Context, args []string, cwd string) error
 	} else {
 		err = l.Execute(spec)
 	}
-	if result.LeaseID != "" {
-		release := l.Release
-		if release == nil {
-			release = NewAgentClient("", AgentCodex).Release
-		}
-		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = release(releaseCtx, ReleasePayload{LeaseID: result.LeaseID})
-		releaseCancel()
-	}
+
 	return err
 }
 
@@ -219,6 +285,30 @@ func resolveLauncherCodexWithResolver(resolver BinaryResolver) (string, error) {
 	return path, err
 }
 
+// CodexDrainingHandoffs returns the legacy slot and canonical numbered
+// siblings. Editor backups and unrelated files are never handoff records.
+func CodexDrainingHandoffs(base string) ([]string, error) {
+	paths := []string{base}
+	entries, err := os.ReadDir(filepath.Dir(base))
+	if errors.Is(err, os.ErrNotExist) {
+		return paths, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		suffix, ok := strings.CutPrefix(e.Name(), filepath.Base(base)+".")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseUint(suffix, 10, 64)
+		if err == nil && n > 0 && strconv.FormatUint(n, 10) == suffix {
+			paths = append(paths, filepath.Join(filepath.Dir(base), e.Name()))
+		}
+	}
+	return paths, nil
+}
+
 // A lost IPC response during an upgrade must not start a separate native writer.
 // Only this user's handoff for the requested home is evidence of an upgrade.
 func codexUpgradeHandoffExists(homeID string) bool {
@@ -227,7 +317,12 @@ func codexUpgradeHandoffExists(homeID string) bool {
 		return false
 	}
 	dir := filepath.Join(home, ".pocketctl")
-	for _, name := range []string{filepath.Join(dir, "codex-app-server.state.draining"), filepath.Join(dir, "codex-home-runtimes", homeID+".state.draining")} {
+	var candidates []string
+	for _, path := range []string{filepath.Join(dir, "codex-app-server.state.draining"), filepath.Join(dir, "codex-home-runtimes", homeID+".state.draining")} {
+		more, _ := CodexDrainingHandoffs(path)
+		candidates = append(candidates, more...)
+	}
+	for _, name := range candidates {
 		info, err := os.Lstat(name)
 		if err != nil || !info.Mode().IsRegular() {
 			continue

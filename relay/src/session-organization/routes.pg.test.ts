@@ -167,6 +167,61 @@ testWithDatabase('session projects, archive, and NEW PostgreSQL contract', () =>
       {name:'Other account',expected_revision:Number(initial.revision)})).statusCode).toBe(404)
   })
 
+  test('deletes only an account-wide empty project and invalidates cached catalogs', async () => {
+    const created = await request('POST', '/api/session-projects', tokenA, { name: 'Delete empty project' })
+    const { id } = created.json()
+    const path = `/api/session-projects/${id}`
+    const remove = (token = tokenA, revision = 0) => request('DELETE', path, token, { expected_revision: revision })
+    const member = `org-project-delete-${suffix}`
+    const host = `org-host-a-${suffix}`
+    const catalog = async () => (await request('GET', `/api/session-projects?daemon_id=${host}`, tokenA)).json()
+    const before = await catalog()
+    expect(before.projects.find((p: any) => p.id === id)).toMatchObject({ count: 0, can_delete: true })
+    expect((await remove(tokenB)).statusCode).toBe(404)
+    await pool.query(`INSERT INTO sessions(session_id,user_id,daemon_id,project_id,archived_at)
+      VALUES($1,$2,$3,$4,NOW())`, [member, userA, `org-host-b-${suffix}`, id])
+    expect((await catalog()).projects.find((p: any) => p.id === id)).toMatchObject({ count: 0, can_delete: false })
+    expect((await remove()).json()).toEqual({ error: 'project_not_empty' })
+    expect((await request('GET', '/api/session-list-refresh', tokenA)).json().projects).toContainEqual(expect.objectContaining({ id, can_delete: false }))
+    await pool.query("UPDATE sessions SET content_state='deleting' WHERE session_id=$1", [member])
+    expect((await remove(tokenA, 99)).statusCode).toBe(409)
+    expect((await remove()).statusCode).toBe(200)
+    const after = await catalog()
+    expect(after.projects.map((p: any) => p.id)).not.toContain(id)
+    expect(after.project_order_revision).toBe(before.project_order_revision + 1)
+    expect((await request('GET', '/api/session-list-refresh', tokenA)).json().projects.map((p: any) => p.id)).not.toContain(id)
+    expect((await pool.query('SELECT project_id,content_state FROM sessions WHERE session_id=$1', [member])).rows[0])
+      .toEqual({ project_id: null, content_state: 'deleting' })
+    expect((await remove()).statusCode).toBe(404)
+    await pool.query('DELETE FROM sessions WHERE session_id=$1', [member])
+  })
+
+  test('an in-flight session creation and project deletion cannot both win', async () => {
+    const makeProject = async (name: string) => (await request('POST', '/api/session-projects', tokenA, { name })).json().id
+    const reserve = (projectId: string) => reserveConcurrentSession(pool, { userId: userA, operation: 'create',
+      daemonId: `org-host-a-${suffix}`, requestId: `delete-race-${projectId}`, projectId, limit: null })
+    const remove = (id: string) => request('DELETE', `/api/session-projects/${id}`, tokenA, { expected_revision: 0 })
+    const id = await makeProject('Pending creation')
+    expect((await reserve(id)).allowed).toBe(true)
+    expect((await remove(id)).statusCode).toBe(409)
+    await pool.query("UPDATE quota_reservations SET state='uncertain' WHERE project_id=$1", [id])
+    expect((await remove(id)).json()).toEqual({ error: 'project_not_empty' })
+    await pool.query("UPDATE quota_reservations SET state='settled',settled_at=now() WHERE project_id=$1", [id])
+    expect((await remove(id)).statusCode).toBe(200)
+    const raced = await makeProject('Concurrent creation')
+    const [grant, deletion] = await Promise.all([reserve(raced), remove(raced)])
+    if (grant.allowed) {
+      expect(deletion.statusCode).toBe(409)
+      await pool.query("UPDATE quota_reservations SET state='settled',settled_at=now() WHERE project_id=$1", [raced])
+      expect((await remove(raced)).statusCode).toBe(200)
+    } else {
+      expect(grant.reason).toBe('invalid_project')
+      expect(deletion.statusCode).toBe(200)
+    }
+    expect(await reserveConcurrentSession(pool, { userId: userA, operation: 'create', daemonId: `org-host-a-${suffix}`,
+      requestId: `after-delete-${suffix}`, projectId: raced, limit: null })).toEqual({ allowed: false, reason: 'invalid_project' })
+  })
+
   test('bucket pagination, reorder conflict, archive/restore, and seen', async () => {
     const first = (await request('GET','/api/organized-sessions?bucket=ungrouped&limit=1',tokenA)).json()
     expect(first.sessions).toHaveLength(1)

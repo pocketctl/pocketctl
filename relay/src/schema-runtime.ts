@@ -1,3 +1,5 @@
+import { chatIndexesReady } from './team/chat-schema.js'
+import {approvalIndexesReady} from './team/approval-history-indexes.js'
 import {teamPrivateInteractionsFlag} from './team/config.js'
 import {assertHistorySchema} from './usage-analytics/history-schema.js'
 import {assertUsageAnalyticsSchema} from './usage-analytics/schema.js'
@@ -73,11 +75,34 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
    const actual=(await c.query('SELECT attname FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped',['public.'+table])).rows.map(r=>r.attname)
    if(columns.some(column=>!actual.includes(column)))throw new Error('relay_schema_contract_missing')
   }
+  if (process.env.TEAM_COLLABORATION?.trim() === 'on') {
+   const chat = await c.query(`SELECT ${chatIndexesReady}
+     AND COALESCE(has_table_privilege(to_regclass('public.team_activity_receipts'),'SELECT'),false)
+     AND COALESCE(has_table_privilege(to_regclass('public.team_activity_receipts'),'INSERT'),false) AS ready`)
+   if (!chat.rows[0]?.ready) throw Error('team_chat_migrator_required')
+  }
   if (teamPrivateInteractionsFlag(process.env) === 'on') {
    const access = await c.query(`SELECT bool_and(COALESCE(has_table_privilege(to_regclass(name), privilege),false)) AS ready
      FROM unnest(ARRAY['public.team_call_approval_policies','public.team_call_approval_attempts']) AS tables(name)
      CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE']) AS required(privilege)`)
    if (!access.rows[0]?.ready) throw Error('team_call_approval_migrator_required')
+   const history = await c.query(`SELECT
+     COALESCE(has_table_privilege(to_regclass('public.team_interaction_changes'),'SELECT'),false)
+     AND ${approvalIndexesReady}
+     AND NOT EXISTS (
+       SELECT 1 FROM (VALUES
+         ('attention_items','team_history_item'),('team_private_interaction_links','team_history_link'),
+         ('team_call_approval_attempts','team_history_attempt'),('collaboration_events','team_history_new_notice'),
+         ('collaboration_events','team_history_changed_notice'),('collaboration_events','team_history_delete_notice'),('events','team_history_new_source'),
+         ('events','team_history_changed_source'),('events','team_history_removed_source'),
+         ('collaboration_calls','team_history_call'),('collaboration_calls','team_history_insert_call'),
+         ('collaboration_calls','team_history_delete_call'),('sessions','team_history_native'),('daemons','team_history_daemon'),
+         ('team_agent_offers','team_history_offer'),('collaboration_session_agent_bindings','team_history_binding')
+       ) required(relation,name)
+       WHERE NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.'||required.relation)
+         AND tgname=required.name AND tgenabled IN ('O','A')))
+     AS ready`)
+   if (!history.rows[0]?.ready) throw Error('team_approval_history_migrator_required')
   }
   const revocation=(await c.query(`SELECT
     COALESCE(has_table_privilege(to_regclass('public.session_usage_revocations'),'SELECT'),false)

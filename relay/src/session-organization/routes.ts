@@ -97,6 +97,15 @@ const sessionListColumns = `s.session_id,s.daemon_id,s.agent_type,s.active_agent
       s.pinned,s.pinned_at,s.project_id,s.archived_at,s.manual_rank,s.new_badge_pending,s.model,s.effort,s.parent_session_id,s.is_subagent,s.root_session_id,
       s.total_tokens,s.tok_input,s.tok_output,s.tok_cache_read,s.tok_cache_create`;
 
+// Project membership spans all hosts and includes archived sessions. A create
+// grant also owns its destination until the daemon supplies a terminal result.
+const projectIsEmpty = `NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=p.user_id
+    AND s.project_id=p.id AND s.content_state NOT IN ('deleting','deleted'))
+  AND NOT EXISTS (SELECT 1 FROM quota_reservations r WHERE r.user_id=p.user_id
+    AND r.project_id=p.id AND r.state IN ('pending','uncertain'))`;
+const projectCatalog = `SELECT p.id,p.name,p.sort_position,p.order_mode,p.revision,
+  (${projectIsEmpty}) AS can_delete FROM session_projects p WHERE p.user_id=$1 ORDER BY p.sort_position,p.id`;
+
 async function readSessionRefreshPage(pool: pg.Pool, userId: number, daemonId?: string) {
   const params = [userId, daemonId ?? null];
   const client = await pool.connect();
@@ -123,7 +132,7 @@ async function readSessionRefreshPage(pool: pg.Pool, userId: number, daemonId?: 
       FROM sessions WHERE user_id=$1 AND content_state NOT IN ('deleting','deleted') AND ($2::text IS NULL OR daemon_id=$2)
         AND NOT COALESCE(is_subagent,false) AND session_id NOT LIKE 'pending-%'
       GROUP BY daemon_id,project_id`, params);
-    const projects = await client.query('SELECT id,name,order_mode,revision FROM session_projects WHERE user_id=$1 ORDER BY sort_position,id', [userId]);
+    const projects = await client.query(projectCatalog, [userId]);
     const page = { sessions: await addChildren(client, recent.rows), counts: counts.rows, projects: projects.rows };
     await client.query('COMMIT');
     return page;
@@ -173,7 +182,7 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     const daemonId = (req.query as any)?.daemon_id || null;
     if (daemonId !== null && (typeof daemonId !== 'string' || daemonId.length > 64)) bad('invalid daemon_id');
     const [projects, counts, archive, currentSettings] = await Promise.all([
-      pool.query('SELECT id,name,sort_position,order_mode,revision FROM session_projects WHERE user_id=$1 ORDER BY sort_position,id', [userId]),
+      pool.query(projectCatalog, [userId]),
       pool.query(`SELECT project_id,COUNT(*)::int AS count FROM sessions WHERE user_id=$1 AND content_state NOT IN ('deleting','deleted') AND archived_at IS NULL
         AND COALESCE(is_subagent,false)=false AND session_id NOT LIKE 'pending-%' AND ($2::text IS NULL OR daemon_id=$2)
         GROUP BY project_id`, [userId, daemonId]),
@@ -196,7 +205,7 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
       const id = randomUUID();
       await db.query('INSERT INTO session_projects(id,user_id,name,sort_position) VALUES($1,$2,$3,$4)', [id, userId, name, position]);
       await db.query('UPDATE session_organization_settings SET project_order_revision=project_order_revision+1 WHERE user_id=$1', [userId]);
-      return { id, name, sort_position: position, order_mode: 'activity', count: 0 };
+      return { id, name, sort_position: position, order_mode: 'activity', revision: 0, count: 0, can_delete: true };
     });
     reply.code(201); changed(userId, { project_id: result.id }); return result;
   }));
@@ -208,6 +217,26 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     const row = (await pool.query('UPDATE session_projects SET name=$3,updated_at=NOW(),revision=revision+1 WHERE user_id=$1 AND id=$2 AND revision=$4 RETURNING id,name,revision', [userId, id, name, expected])).rows[0];
     if (!row) { await project(pool,userId,id); conflict(); }
     changed(userId, { project_id: id }); return row;
+  }));
+  app.delete('/api/session-projects/:id', (req, reply) => run(req, reply, async userId => {
+    const { id } = req.params as { id: string };
+    if (!validProject(id)) missing();
+    const expected = (req.body as { expected_revision?: number } | null)?.expected_revision;
+    if (typeof expected !== 'number' || !Number.isSafeInteger(expected) || expected < 0) bad('invalid project revision');
+    await transaction(pool, userId, async db => {
+      const args = [userId, id];
+      const row = (await db.query('SELECT revision FROM session_projects WHERE user_id=$1 AND id=$2 FOR UPDATE', args)).rows[0];
+      if (!row) missing();
+      const occupancy = await db.query(`SELECT (${projectIsEmpty}) AS empty FROM session_projects p WHERE p.user_id=$1 AND p.id=$2`, args);
+      if (!occupancy.rows[0].empty) throw new ApiError(409, 'project_not_empty');
+      if (Number(row.revision) !== expected) conflict();
+      // Accepted session purges can retain a physical FK until cleanup finishes.
+      await db.query("UPDATE sessions SET project_id=NULL WHERE user_id=$1 AND project_id=$2 AND content_state IN ('deleting','deleted')", args);
+      await db.query('DELETE FROM session_projects WHERE user_id=$1 AND id=$2', args);
+      await db.query('UPDATE session_organization_settings SET project_order_revision=project_order_revision+1 WHERE user_id=$1', [userId]);
+    });
+    changed(userId, { project_id: id });
+    return { id };
   }));
   app.put('/api/session-projects/order', (req, reply) => run(req, reply, async userId => {
     const body = req.body as any; const ids = body?.project_ids; const expected = body?.expected_revision;
@@ -230,8 +259,8 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     reply.header('Cache-Control', 'private, no-store');
     // Invalidate previously cached pages on every Relay replica as soon as
     // deletion is accepted, even while physical cleanup is still pending.
-    const revision = await pool.query('SELECT deletion_revision FROM session_organization_settings WHERE user_id=$1', [userId]);
-    const key = JSON.stringify([userId, daemonId ?? null, revision.rows[0]?.deletion_revision ?? '0']);
+    const revision = await pool.query('SELECT deletion_revision,project_order_revision FROM session_organization_settings WHERE user_id=$1', [userId]);
+    const key = JSON.stringify([userId, daemonId ?? null, revision.rows[0]?.deletion_revision ?? '0', revision.rows[0]?.project_order_revision ?? '0']);
     const previous = refreshes.get(key);
     if (previous && previous.expires > performance.now()) return previous.result;
     const entry = { expires: Infinity, result: readSessionRefreshPage(pool, userId, daemonId) };

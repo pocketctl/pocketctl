@@ -1,5 +1,5 @@
 <template>
-  <div ref="listRoot" class="session-list">
+  <div ref="listRoot" class="session-list" v-on="interaction">
     <template v-if="isMobile">
       <header class="mobile-session-nav">
         <button class="mobile-session-back" type="button" :aria-label="t('workspace.open_navigation')" @click="openWorkspaceNavigation">
@@ -65,7 +65,7 @@
         </button>
       </div>
       <div class="mobile-result-bar" role="status">
-        <span>{{ t('mobile.sessions_result_count', { count: mobileMatchingSessions.length }) }}</span>
+        <span>{{ t('mobile.sessions_result_count', { count: mobileResultCount }) }}</span>
         <span v-if="mobileFiltering && !archivedView">{{ t('mobile.sessions_matching_expanded') }}</span>
         <CreateProjectControl v-if="hostId && hostStatus === 'online' && organizationReady && !archivedView" labeled @created="refreshOrganization" />
       </div>
@@ -95,12 +95,13 @@
       :install-command="getInstallCommand()"
       @create="showNewSession = true"
     />
-    <div v-if="isMobile && sessionDataReady && mobileFiltering && !mobileMatchingSessions.length" class="mobile-filter-empty">
+    <div v-if="isMobile && sessionDataReady && mobileFiltering && !mobileResultCount" class="mobile-filter-empty">
       <p>{{ t('mobile.sessions_no_match') }}</p>
       <button type="button" @click="clearMobileFilters">{{ t('mobile.sessions_clear_filters') }}</button>
     </div>
-    <div v-for="s in visibleEntries" :key="s.kind === 'session' ? s.session_id : `${s.kind}-${s.daemonId || ''}-${s.id}`" :class="['session-group', { 'mobile-host-nested': isMobile && !hostId && organizationReady && !archivedView && s.nested, 'mobile-host-end': s.hostEnd }]" :data-session-drop="s.kind === 'session' ? s.session_id : undefined" :data-project-drop="s.kind === 'project' ? s.id : s.kind === 'ungrouped' ? 'ungrouped' : undefined" :data-daemon-drop="s.daemonId || s.daemon_id">
-      <div v-if="s.kind === 'host'" class="mobile-host-section">
+    <div v-for="s in visibleEntries" :key="s.kind === 'session' ? s.session_id : `${s.kind}-${s.daemonId || ''}-${s.id}`" :class="['session-group', { 'mobile-host-nested': isMobile && !hostId && organizationReady && !archivedView && s.nested, 'mobile-host-end': s.hostEnd }]" :data-in-progress="s.__inProgress || undefined" :data-session-row="s.kind === 'session' ? s.session_id : undefined" :data-session-drop="s.kind === 'session' ? s.session_id : undefined" :data-project-drop="s.kind === 'project' ? s.id : s.kind === 'ungrouped' ? 'ungrouped' : undefined" :data-daemon-drop="s.daemonId || s.daemon_id">
+      <h3 v-if="s.kind === 'inProgress'" class="in-progress-heading">{{ t('session.in_progress_group') }} · {{ s.count }}</h3>
+      <div v-else-if="s.kind === 'host'" class="mobile-host-section">
         <strong>{{ s.name }}</strong>
         <CreateProjectControl v-if="s.online" labeled @created="refreshOrganization" />
       </div>
@@ -119,6 +120,7 @@
         </button>
         <button v-if="isMobile" type="button" class="organization-action" :aria-label="t('mobile.sessions_manage_project', { name: s.name })" @click="mobileProjectMenu = s"><WorkspaceIcon name="more" /></button>
         <button v-else type="button" class="organization-action" :aria-label="t('session.new_session')" @click="pendingDaemonId = s.daemonId || hostId; pendingProjectId = s.id; showNewSession = true"><WorkspaceIcon name="plus" /><span>{{ t('workspace.plus_new_session') }}</span></button>
+        <button v-if="!isMobile && s.can_delete" type="button" class="organization-action delete-project" @click="confirmProjectDeletion(s.id)">{{ t('workspace.delete_project') }}</button>
       </div>
       <div v-else-if="s.kind === 'ungrouped'" class="organization-header ungrouped" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small>{{ s.count }}</small></div>
       <button v-else-if="s.kind === 'archiveBack'" class="organization-back" @click="archivedView = false"> {{ t('workspace.back_to_sessions') }} </button>
@@ -130,7 +132,9 @@
         :relative-time="formatRelativeTime(s.last_activity_at || s.started_at)"
         :expanded="!!folded[s.session_id]"
         :archived="archivedView"
-        :reorderable="organizationReady && !archivedView && !mobileFiltering"
+        :reorderable="organizationReady && !archivedView && !mobileFiltering && !s.__inProgress"
+        :location="s.__inProgress ? progressLocation(s) : undefined"
+        @tray-change="handleTrayChange(s.session_id, $event)"
         @pin="toggleMobilePin(s)"
         @delete="pendingDeleteSession = s"
         @drop="handleMobileDrop(s, $event)"
@@ -148,8 +152,8 @@
         </div>
         <div v-for="c in visibleChildren(s)" :key="c.agentId" :class="['child-row', { 'child-row-sdk': c.kind === 'sdk_session' }]" role="button" tabindex="0"
           :title="c.title || c.agentId.slice(0, 8)"
-          @click.stop="$router.push(`/session/${s.session_id}?subagent=${c.agentId}`)"
-          @keydown.enter="$router.push(`/session/${s.session_id}?subagent=${c.agentId}`)">
+          @click.stop="openChildSession(s, c)"
+          @keydown.enter="openChildSession(s, c)">
           <span class="child-indent">↳</span>
           <span v-if="isMobile" :class="['child-status-dot', c.status || 'completed']" aria-hidden="true"></span>
           <span v-if="c.kind === 'sdk_session'" class="child-kind-icon" aria-hidden="true">⚙️</span>
@@ -163,7 +167,7 @@
         </button>
       </div>
       </MobileSessionCard>
-      <div v-else :class="['session-row', { 'pending-delete': s.__pendingDelete }]" draggable="true" @dragstart="dragSessionId = s.session_id" @dragover.prevent @drop.prevent="dropOnSession(s)" @click="!s.__pendingDelete && openSession(s)">
+      <div v-else :class="['session-row', { 'pending-delete': s.__pendingDelete }]" role="button" tabindex="0" @keydown.enter.self="openSession(s)" @keydown.space.self.prevent="openSession(s)" :draggable="!s.__inProgress" @dragstart="!s.__inProgress && (dragSessionId = s.session_id)" @dragover.prevent @drop.prevent="!s.__inProgress && dropOnSession(s)" @click="!s.__pendingDelete && openSession(s)">
         <span class="status-indicator" :class="getEffectiveStatus(s)">
           <span v-if="getEffectiveStatus(s) === 'running' || getEffectiveStatus(s) === 'busy' || getEffectiveStatus(s) === 'retry'" class="pulse-ring"></span>
           <span v-if="getEffectiveStatus(s) === 'completed'" class="icon">✓</span>
@@ -174,12 +178,13 @@
             <span v-if="s.children && s.children.length" class="fold-toggle" @click.stop="toggleFold(s.session_id)">{{ folded[s.session_id] ? '▾' : '▸' }}</span>
             <SessionPinBadge v-if="!archivedView && s.pinned" />
             <input v-if="renamingId === s.session_id" class="ss-rename-input" v-model="renameInput" maxlength="60"
-              @click.stop @keydown.enter="commitRename(s)" @keydown.escape="cancelRename" @blur="commitRename(s)" />
+              @click.stop @keydown.enter="saveRowRename(s)" @keydown.escape="cancelRename" @blur="saveRowRename(s)" />
             <span v-else class="session-title-copy">{{ s.title || s.session_id.slice(0, 8) }}</span>
             <span v-if="s.new_badge_pending" class="session-new-badge">NEW</span>
           </div>
           <div class="session-meta">
             <span class="source-badge" :class="s.source">{{ s.source === 'terminal' ? '📺 终端' : '🌐 Web' }}</span>
+            <span v-if="s.__inProgress" class="progress-status">{{ t('session.status.' + getEffectiveStatus(s)) }}</span>
             <span v-if="s.hostname" class="hostname-badge">💻 {{ s.hostname }}</span>
             <span v-if="subagentBadgeCount(s) > 0" class="subagent-badge">🤖 {{ subagentBadgeCount(s) }}</span>
             <span v-if="sdkChildCount(s) > 0" class="system-badge" :title="t('workspace.sdk_system_session')">⚙️ {{ sdkChildCount(s) }}</span>
@@ -191,7 +196,7 @@
           </div>
         </div>
         <span class="session-time">{{ formatRelativeTime(s.last_activity_at || s.started_at) }}</span>
-        <SessionActions :session="s" :projects="projects" :archived-view="archivedView" @startRename="startRename" @deleted="onDeleted" @pinned="onPinned" @moved="onMoved" @archived="onArchived" />
+        <SessionActions @menu-state="onRowMenuState" :can-act="canActOnSession" :session="s" :projects="projects" :archived-view="archivedView" @startRename="startRename" @deleted="onDeleted" @pinned="onPinned" @moved="onMoved" @archived="onArchived" />
       </div>
       <div v-if="!isMobile && s.kind === 'session' && s.children && s.children.length && folded[s.session_id]" :class="['child-rows', { 'mobile-child-panel': isMobile }]">
         <div v-if="isMobile" class="mobile-child-header">
@@ -202,8 +207,8 @@
         </div>
         <div v-for="c in visibleChildren(s)" :key="c.agentId" :class="['child-row', { 'child-row-sdk': c.kind === 'sdk_session' }]" role="button" tabindex="0"
           :title="c.title || c.agentId.slice(0, 8)"
-          @click.stop="$router.push(`/session/${s.session_id}?subagent=${c.agentId}`)"
-          @keydown.enter="$router.push(`/session/${s.session_id}?subagent=${c.agentId}`)">
+          @click.stop="openChildSession(s, c)"
+          @keydown.enter="openChildSession(s, c)">
           <span class="child-indent">↳</span>
           <span v-if="isMobile" :class="['child-status-dot', c.status || 'completed']" aria-hidden="true"></span>
           <span v-if="c.kind === 'sdk_session'" class="child-kind-icon" aria-hidden="true">⚙️</span>
@@ -225,18 +230,20 @@
       </button>
     </div>
     <ActionList v-if="mobileChildrenSession" mobile-sheet :title="t('workspace.derived_activity', { count: mobileChildrenSession.children.length })" @close="mobileChildrenSession = null">
-      <button v-for="child in mobileChildrenSession.children" :key="child.agentId" type="button" class="action-item mobile-child-action" @click="$router.push(`/session/${mobileChildrenSession.session_id}?subagent=${child.agentId}`)"><span :class="['child-status-dot', child.status || 'completed']" /><span>{{ child.title || child.agentId.slice(0, 8) }}</span><small>↑{{ formatCompactToken(child.tokenIn || 0) }} ↓{{ formatCompactToken(child.tokenOut || 0) }}</small><WorkspaceIcon name="chevron" /></button>
+      <button v-for="child in mobileChildrenSession.children" :key="child.agentId" type="button" class="action-item mobile-child-action" @click="openChildSession(mobileChildrenSession, child)"><span :class="['child-status-dot', child.status || 'completed']" /><span>{{ child.title || child.agentId.slice(0, 8) }}</span><small>↑{{ formatCompactToken(child.tokenIn || 0) }} ↓{{ formatCompactToken(child.tokenOut || 0) }}</small><WorkspaceIcon name="chevron" /></button>
     </ActionList>
     <ActionList v-if="hostPickerOpen" mobile-sheet :title="t('mobile.sessions_choose_host')" @close="hostPickerOpen = false">
       <button type="button" class="mobile-host-picker-row" :aria-pressed="!hostId" @click="selectMobileHost('')"><WorkspaceIcon name="hosts" /><span><strong>{{ t('token.all_hosts') }}</strong><small>{{ t('mobile.sessions_grouped_hosts', { count: daemons.length }) }}</small></span><WorkspaceIcon v-if="!hostId" name="check" /></button>
-      <button v-for="daemon in orderedMobileHosts" :key="daemon.daemon_id" type="button" class="mobile-host-picker-row" :aria-pressed="hostId === daemon.daemon_id" @click="selectMobileHost(daemon.daemon_id)"><WorkspaceIcon name="hosts" /><span><strong>{{ daemon.daemon_alias || daemon.hostname || daemon.daemon_id }}</strong><small>{{ t(daemon.daemon_online ? 'team.availability.online' : 'mobile.sessions_offline_viewable') }}<template v-if="!hostId || hostId === daemon.daemon_id"> · {{ t('mobile.sessions_result_count', { count: mobileFilterSessions.filter(item => item.daemon_id === daemon.daemon_id).length }) }}</template></small></span><WorkspaceIcon v-if="hostId === daemon.daemon_id" name="check" /></button>
+      <button v-for="daemon in orderedMobileHosts" :key="daemon.daemon_id" type="button" class="mobile-host-picker-row" :aria-pressed="hostId === daemon.daemon_id" @click="selectMobileHost(daemon.daemon_id)"><WorkspaceIcon name="hosts" /><span><strong>{{ daemon.daemon_alias || daemon.hostname || daemon.daemon_id }}</strong><small>{{ t(daemon.daemon_online ? 'team.availability.online' : 'mobile.sessions_offline_viewable') }}<template v-if="!hostId || hostId === daemon.daemon_id"> · {{ t('mobile.sessions_result_count', { count: mobileFilterPool.filter(item => item.daemon_id === daemon.daemon_id).length }) }}</template></small></span><WorkspaceIcon v-if="hostId === daemon.daemon_id" name="check" /></button>
     </ActionList>
     <ActionList v-if="mobileProjectMenu" mobile-sheet :title="mobileProjectMenu.name" @close="mobileProjectMenu = null">
       <button type="button" class="action-item" :disabled="!daemons.some(item => item.daemon_id === mobileProjectMenu.daemonId && item.daemon_online)" @click="newSessionInProject"><WorkspaceIcon name="plus" />{{ t('workspace.plus_new_session') }}</button>
       <button type="button" class="action-item" @click="renamingProject = mobileProjectMenu; mobileProjectMenu = null"><WorkspaceIcon name="pencil" />{{ t('workspace.rename_project') }}</button>
       <button type="button" class="action-item" :disabled="projectMenuIndex <= 0" @click="shiftMobileProject(-1)"><WorkspaceIcon name="down" class="point-up" />{{ t('workspace.move_up') }}</button>
       <button type="button" class="action-item" :disabled="projectMenuIndex >= mobileHostProjects.length - 1" @click="shiftMobileProject(1)"><WorkspaceIcon name="down" />{{ t('workspace.move_down') }}</button>
+      <button v-if="mobileProjectMenu.can_delete" type="button" class="action-item danger" @click="confirmProjectDeletion(mobileProjectMenu.id)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6"/></svg>{{ t('workspace.delete_project') }}</button>
     </ActionList>
+    <DeleteProjectAction v-if="deletingProject" :project="deletingProject" @close="deletingProject = null" @refresh="refreshOrganization" />
     <RenameProjectAction v-if="renamingProject" :project="renamingProject" @close="renamingProject = null" @saved="refreshOrganization" />
     <ActionList v-if="mobileMenuSession" mobile-sheet :title="mobileMenuSession.title || mobileMenuSession.session_id.slice(0, 8)" @close="closeMobileMenu">
       <button v-if="!archivedView" type="button" class="action-item" @click="menuTogglePin"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8V4h6v6.8l3 3.2v2H6v-2l3-3.2z"/></svg><span>{{ t(mobileMenuSession.pinned ? 'session.actions.unpin' : 'session.actions.pin') }}</span></button>
@@ -271,6 +278,7 @@
 <script setup lang="ts">
 import { ref, computed, inject, onMounted, onBeforeUnmount, watch, nextTick, type Ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { isInProgressStatus, useStableSessionEntries } from '../composables/useStableSessionEntries'
 import { useWebSocket } from '../composables/useWebSocket'
 import type { DaemonEvent } from '../composables/useWebSocket'
 import { formatRelativeTime } from '../composables/useRelativeTime'
@@ -281,6 +289,7 @@ import SessionActions from '../components/SessionActions.vue'
 import AgentBadge from '../components/AgentBadge.vue'
 import MobileSessionCard from '../components/MobileSessionCard.vue'
 import WorkspaceIcon from '../components/WorkspaceIcon.vue'
+import DeleteProjectAction from '../components/DeleteProjectAction.vue'
 import RenameProjectAction from '../components/RenameProjectAction.vue'
 import { rememberComposerSelection, sessionComposerAccess } from '../utils/sessionComposerPolicy'
 import { agentDisplayName } from '../utils/agentDisplay'
@@ -307,12 +316,16 @@ import AttentionInboxEntryButton from '../components/attention-inbox/AttentionIn
 const { renamingId, renameInput, startRename, commitRename, cancelRename } = useSessionRename()
 const { t } = useLocale()
 
-const { connect, send, onEvent, effectiveStatus } = useWebSocket()
+const { connect, send, onEvent, effectiveStatus, connected } = useWebSocket()
 const { isLoggedIn, accessToken, logout, user, renameSession } = useAuth()
 const teamAccess = useTeamAccess()
 const $router = useRouter()
 const route = useRoute()
 const sessions = ref<any[]>([])
+// Host pages drive ordinary pagination. Only a global snapshot covers every active root.
+const allRoots = ref<Map<string, any> | null>(null)
+const snapshotFresh = ref(false)
+const removedIds = ref(new Set<string>())
 const daemons = ref<any[]>([])
 const showNewSession = ref(false)
 const lastError = ref('')
@@ -409,6 +422,7 @@ const mobileAgent = ref('all')
 const mobileActiveOnly = ref(false)
 const hostPickerOpen = ref(false)
 const mobileProjectMenu = ref<any>(null)
+const deletingProject = ref<SessionProject | null>(null)
 const renamingProject = ref<SessionProject | null>(null)
 const listRoot = ref<HTMLElement>()
 const hostLimits = ref<Record<string, number>>({})
@@ -434,37 +448,73 @@ async function selectMobileHost(id: string) {
   const scroller = listScroller(); if (scroller) scroller.scrollTop = hostScrolls.get(id) || 0
 }
 const sessionAgent = (session: any) => session.agent_type || session.agent || 'unknown'
+const organizedById = computed(() => new Map(Object.values(bucketSessions.value).flat().map(row => [row.session_id, row])))
+const liveById = computed(() => allRoots.value || new Map(sessions.value.map(row => [row.session_id, row])))
+function withCurrentStatus(row: any) {
+  const current = liveById.value.get(row.session_id)
+  if (!current) return row
+  return { ...current, ...row, status: current.status, title: current.title || row.title, pinned: current.pinned,
+    new_badge_pending: current.new_badge_pending ?? row.new_badge_pending, model: current.model || row.model, last_activity_at: current.last_activity_at || row.last_activity_at }
+}
+function isPersonalRoot(row: any) {
+  return !!row.session_id && !row.session_id.startsWith('pending-') && !removedIds.value.has(row.session_id)
+    && !row.is_subagent && !row.isSubagent && !row.team_session_id && !row.team_id && !row.share_id && !row.shared
+}
+const membershipRows = computed(() => {
+  const rows = allRoots.value ? [...allRoots.value.values()] : [...organizedById.value.values(), ...sessions.value, ...serverSearchResults.value]
+  return [...new Map(rows.map(row => [row.session_id, row])).values()]
+    .filter(row => !row.archived_at && isPersonalRoot(row))
+    .map(row => {
+      const current = withCurrentStatus(organizedById.value.get(row.session_id) || row)
+      return { ...current, statusEffective: getEffectiveStatus(current) }
+    })
+})
+const membershipById = computed(() => new Map(membershipRows.value.map(row => [row.session_id, row])))
 const mobileFilterSessions = computed(() => {
   const rows = archivedView.value ? archivedSessions.value.filter(item => !!item.archived_at)
-    : organizationReady.value ? Object.values(bucketSessions.value).flat() : sortedSessions.value.filter(item => !item.archived_at)
-  const live = new Map(sessions.value.map(item => [item.session_id, item]))
-  return [...new Map(rows.map(item => {
-    const current = live.get(item.session_id)
-    return [item.session_id, current ? { ...item, status: current.status, title: current.title || item.title, pinned: current.pinned, model: current.model || item.model } : item]
-  })).values()].filter(item => !hostId.value || item.daemon_id === hostId.value)
+    : organizationReady.value ? [...organizedById.value.values()] : sortedSessions.value.filter(item => !item.archived_at)
+  return rows.filter(row => isPersonalRoot(row) && (!hostId.value || row.daemon_id === hostId.value) &&
+    (archivedView.value || !allRoots.value || allRoots.value.has(row.session_id))).map(withCurrentStatus)
+})
+// Include active roots beyond a host's loaded project pages in filter totals.
+const mobileFilterPool = computed(() => {
+  if (archivedView.value || !allRoots.value) return mobileFilterSessions.value
+  const rows = new Map(mobileFilterSessions.value.map(row => [row.session_id, row]))
+  for (const row of membershipRows.value) {
+    if ((!hostId.value || row.daemon_id === hostId.value) && isInProgressStatus(row.statusEffective)) rows.set(row.session_id, row)
+  }
+  return [...rows.values()]
 })
 const mobileAgentOptions = computed(() => [
-  { value: 'all', label: t('common.all'), count: mobileFilterSessions.value.length },
-  ...[...new Set(mobileFilterSessions.value.map(sessionAgent))].map(value => ({
-    value, label: agentDisplayName(value), count: mobileFilterSessions.value.filter(item => sessionAgent(item) === value).length,
+  { value: 'all', label: t('common.all'), count: mobileFilterPool.value.length },
+  ...[...new Set(mobileFilterPool.value.map(sessionAgent))].map(value => ({
+    value, label: agentDisplayName(value), count: mobileFilterPool.value.filter(item => sessionAgent(item) === value).length,
   })),
 ])
 const mobileFiltering = computed(() => hasSearchQuery.value || mobileActiveOnly.value || mobileAgent.value !== 'all')
-const matchesMobileFilters = (item: any) => (mobileAgent.value === 'all' || sessionAgent(item) === mobileAgent.value)
-  && (!mobileActiveOnly.value || (daemons.value.find(host => host.daemon_id === item.daemon_id)?.daemon_online !== false && ['running', 'busy', 'retry', 'waiting_approval', 'waiting_question'].includes(getEffectiveStatus(item))))
+const matchesMobileScope = (item: any) => (mobileAgent.value === 'all' || sessionAgent(item) === mobileAgent.value)
+  && (!mobileActiveOnly.value || getEffectiveStatus(item) !== 'disconnected')
+const matchesMobileFilters = (item: any) => matchesMobileScope(item)
+  && (!mobileActiveOnly.value || isInProgressStatus(getEffectiveStatus(item)))
+function matchesLocalSearch(item: any) {
+  if (!hasSearchQuery.value) return true
+  const daemon = daemons.value.find(host => host.daemon_id === item.daemon_id)
+  return matchesSessionSearch(item, searchQuery.value) || matchesSessionSearch({ title: [item.cwd, item.hostname, daemon?.hostname, daemon?.daemon_alias, projects.value.find(project => project.id === item.project_id)?.name].filter(Boolean).join(' ') }, searchQuery.value)
+}
 const mobileMatchingSessions = computed(() => {
-  const local = mobileFilterSessions.value.filter(item => {
-    if (!hasSearchQuery.value) return true
-    const daemon = daemons.value.find(host => host.daemon_id === item.daemon_id)
-    return matchesSessionSearch(item, searchQuery.value) || matchesSessionSearch({ title: [item.cwd, daemon?.hostname, daemon?.daemon_alias, projects.value.find(project => project.id === item.project_id)?.name].filter(Boolean).join(' ') }, searchQuery.value)
-  })
-  const remote = hasSearchQuery.value && !archivedView.value ? serverSearchResults.value.filter(item => !item.archived_at && (!hostId.value || item.daemon_id === hostId.value)) : []
+  const local = mobileFilterSessions.value.filter(matchesLocalSearch)
+  const remote = hasSearchQuery.value && !archivedView.value ? serverSearchResults.value.filter(item => isPersonalRoot(item) && !item.archived_at && (!allRoots.value || allRoots.value.has(item.session_id)) && (!hostId.value || item.daemon_id === hostId.value)) : []
   return [...new Map([...remote, ...local].map(item => [item.session_id, item])).values()].filter(matchesMobileFilters)
     .sort((a, b) => archivedView.value ? 0 : Number(!!b.pinned) - Number(!!a.pinned))
 })
 const orderedMobileHosts = computed(() => [...daemons.value].sort((a,b) => Number(!!b.daemon_online) - Number(!!a.daemon_online)))
 const mobileHostProjects = computed(() => projects.value.filter(project => !project.count || mobileFilterSessions.value.some(item => item.project_id === project.id && item.daemon_id === mobileProjectMenu.value?.daemonId)))
 const projectMenuIndex = computed(() => mobileHostProjects.value.findIndex(project => project.id === mobileProjectMenu.value?.id))
+function confirmProjectDeletion(id: string) {
+  mobileProjectMenu.value = null
+  const project = projects.value.find(item => item.id === id)
+  if (project?.can_delete) deletingProject.value = project
+}
 function newSessionInProject() {
   pendingDaemonId.value = mobileProjectMenu.value.daemonId
   pendingProjectId.value = mobileProjectMenu.value.id
@@ -483,7 +533,7 @@ async function shiftMobileProject(direction: number) {
 function isProjectCollapsed(id: string, daemonId?: string) {
   return isMobile.value ? !mobileFiltering.value && !!collapsedProjects.value[`${daemonId || hostId.value}:${id}`] : !!collapsedProjects.value[id]
 }
-const visibleEntries = computed<any[]>(() => {
+const ordinaryEntries = computed<any[]>(() => {
   if (!isMobile.value) return renderedEntries.value
   if (archivedView.value) return [{ kind:'archiveBack', id:'back' }, ...mobileMatchingSessions.value.map(item => ({ ...item, kind:'session' })), ...(archivedCursor.value ? [{ kind:'loadMore', id:'archived' }] : [])]
   if (!organizationReady.value) return mobileMatchingSessions.value.slice(0, mobileFiltering.value ? undefined : visibleCount.value).map(item => ({ ...item, kind:'session' }))
@@ -521,6 +571,54 @@ const visibleEntries = computed<any[]>(() => {
   if (hasSearchQuery.value && serverSearchCursor.value) result.push({kind:'loadMore',id:'search'})
   return result
 })
+const searchResultIds = computed(() => new Set(serverSearchResults.value.map(row => row.session_id)))
+const stableScope = computed(() => JSON.stringify([getRelayOrigin() || location.origin, user?.value?.id ?? null]))
+const { entries: visibleEntries, interaction, holdMenu, releaseInteraction } = useStableSessionEntries({
+  scope: () => stableScope.value,
+  viewKey: () => JSON.stringify([hostId.value, mobileAgent.value, mobileActiveOnly.value, searchQuery.value, archivedView.value, isMobile.value]),
+  enabled: () => !archivedView.value && !!accessToken.value,
+  sessions: () => membershipRows.value,
+  entries: () => !accessToken.value ? [] : ordinaryEntries.value
+    .filter(row => row.kind !== 'session' || isPersonalRoot(row) && (!hostId.value || row.daemon_id === hostId.value)
+      && (archivedView.value || !allRoots.value || allRoots.value.has(row.session_id)))
+    .map(row => row.kind === 'session' && !archivedView.value ? withCurrentStatus(row) : row),
+  matches: row => (!hostId.value || row.daemon_id === hostId.value) && (!isMobile.value || matchesMobileScope(row))
+    && (matchesLocalSearch(row) || searchResultIds.value.has(row.session_id)),
+  fresh: () => snapshotFresh.value && connected?.value !== false,
+})
+const mobileResultCount = computed(() => new Set([
+  ...mobileMatchingSessions.value.map(row => row.session_id),
+  ...visibleEntries.value.filter(row => row.__inProgress).map(row => row.session_id),
+]).size)
+const openTrayId = ref('')
+function handleTrayChange(id: string, open: boolean) {
+  if (open) openTrayId.value = id
+  else if (openTrayId.value === id) openTrayId.value = ''
+}
+function onRowMenuState(id: string | null) {
+  if (id) holdMenu(id)
+  else releaseInteraction()
+}
+const rowSheets = [mobileMenuSession, mobileChildrenSession, mobileRenameSession, mobileMoveSession, pendingArchiveSession, pendingDeleteSession]
+const mobileActionId = computed(() => rowSheets.find(sheet => sheet.value)?.value?.session_id || openTrayId.value)
+watch(mobileActionId, (id, previous) => {
+  if (id || previous) onRowMenuState(id || null)
+})
+watch(() => {
+  const id = mobileActionId.value || renamingId.value
+  return id && !canActOnSession(id)
+}, unavailable => {
+  if (unavailable) {
+    for (const sheet of rowSheets) sheet.value = null
+    openTrayId.value = ''
+    cancelRename()
+    releaseInteraction()
+  }
+})
+function progressLocation(row: any) {
+  const daemon = daemons.value.find(item => item.daemon_id === row.daemon_id)
+  return [!hostId.value && (daemon?.daemon_alias || daemon?.hostname || row.hostname || row.daemon_id), row.cwd].filter(Boolean).join(' · ')
+}
 async function loadMoreHost(daemonId: string) {
   if (loadingHost.value) return
   hostLimits.value[daemonId] = (hostLimits.value[daemonId] || 3) + 3
@@ -532,6 +630,7 @@ async function loadMoreHost(daemonId: string) {
   finally { loadingHost.value = '' }
 }
 async function handleMobileDrop(moving: any, target: HTMLElement) {
+  if (moving.__inProgress || target.dataset.inProgress) return
   if (target.dataset.daemonDrop !== moving.daemon_id) { showMobileToast(t('mobile.sessions_same_host_only')); return }
   dragSessionId.value = moving.session_id
   if (target.dataset.sessionDrop) {
@@ -592,9 +691,10 @@ function toggleProject(id: string, daemonId?: string) {
 async function openArchived(cursor?: string) {
   archivedView.value = true
   const archiveHost = hostId.value
+  const archiveScope = stableScope.value
   try {
     const page = await listOrganizedSessions({ view:'archived', daemonId:hostId.value || undefined, limit:100, cursor })
-    if (archiveHost !== hostId.value) return
+    if (archiveHost !== hostId.value || archiveScope !== stableScope.value || !accessToken.value) return
     archivedSessions.value = cursor ? [...archivedSessions.value,...page.sessions.filter(s => !archivedSessions.value.some(old => old.session_id === s.session_id))] : page.sessions
     archivedCursor.value = page.next_cursor
     archiveReady.value = true
@@ -607,15 +707,35 @@ async function loadMoreOrganization(id: string) {
   try { await loadBucket(id,bucketCursors.value[id] || undefined) }
   catch (error) { lastError.value = String(error) }
 }
+function canActOnSession(id: string) {
+  if (!accessToken.value || removedIds.value.has(id)) return false
+  const target = archivedView.value ? archivedSessions.value.find(row => row.session_id === id) : membershipById.value.get(id)
+  return !!target && (!hostId.value || target.daemon_id === hostId.value)
+}
+function saveRowRename(row: any) {
+  if (canActOnSession(row.session_id)) void commitRename(row)
+  else cancelRename()
+  releaseInteraction()
+}
+function openChildSession(session: any, child: any) {
+  if (!canActOnSession(session.session_id)) return
+  releaseInteraction()
+  $router.push(`/session/${session.session_id}?subagent=${child.agentId}`)
+}
 function openSession(s: any) {
+  if (s.__pendingDelete || !canActOnSession(s.session_id)) return
+  releaseInteraction()
   void markSessionSeen(s.session_id).then(() => { s.new_badge_pending = false }).catch(() => {})
-  rememberComposerSelection(user.value?.id, s)
+  rememberComposerSelection(user?.value?.id, s)
   $router.push(`/session/${s.session_id}`)
 }
 function onMoved(_id: string, _projectId: string | null) { void refreshOrganization() }
 function onArchived(id: string, archived: boolean) {
-  if (archived) for (const bucket of Object.keys(bucketSessions.value)) bucketSessions.value[bucket] = bucketSessions.value[bucket].filter(s => s.session_id !== id)
-  else archivedSessions.value = archivedSessions.value.filter(s => s.session_id !== id)
+  if (archived) removeSessionFromLists(id)
+  else {
+    archivedSessions.value = archivedSessions.value.filter(s => s.session_id !== id)
+    send({ type: 'list_sessions' })
+  }
   void refreshOrganization()
 }
 async function dropOnProject(id: string | null) {
@@ -658,7 +778,8 @@ async function loadSearch(cursor?: string) {
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 watch(searchQuery, query => {
   if (searchTimer) clearTimeout(searchTimer)
-  if (!query.trim()) { serverSearchResults.value = []; serverSearchCursor.value = null; return }
+  serverSearchResults.value = []; serverSearchCursor.value = null
+  if (!query.trim()) return
   searchTimer = setTimeout(() => { void loadSearch() }, 250)
 })
 watch(hostId, () => {
@@ -683,10 +804,11 @@ const canLoadMore = computed(() =>
   (Boolean(hostId.value) && hasMoreRemoteSessions.value),
 )
 
-function requestSessionPage(cursor?: string) {
+function requestSessionPage(cursor?: string, refreshAll = false) {
   isLoadingPage.value = true
   requestingNextPage.value = Boolean(cursor)
   if (hostId.value) {
+    if (!cursor && (refreshAll || !allRoots.value) && !archivedView.value) send({ type: 'list_sessions' })
     send({
       type: 'list_sessions',
       daemon_id: hostId.value,
@@ -709,6 +831,9 @@ function loadMoreSessions() {
   }
 }
 
+watch(archivedView, archived => {
+  if (!archived && !snapshotFresh.value) send({ type: 'list_sessions' })
+})
 watch([canLoadMore, loadMoreSentinel], async ([canLoad]) => {
   await nextTick()
   loadMoreObserver?.disconnect()
@@ -720,6 +845,10 @@ watch([canLoadMore, loadMoreSentinel], async ([canLoad]) => {
 })
 
 function getEffectiveStatus(s: any): string {
+  if (connected?.value === false) return 'disconnected'
+  const host = daemons.value.find(item => item.daemon_id === s.daemon_id)
+  const online = host?.daemon_online ?? s.daemon_online
+  if (typeof online === 'boolean') return online ? s.status : 'disconnected'
   return effectiveStatus({ status: s.status, daemon_id: s.daemon_id })
 }
 
@@ -788,6 +917,7 @@ watch(hasSearchQuery, active => {
 })
 
 function toggleMobilePin(session: any) {
+  if (!canActOnSession(session.session_id)) return
   const pinned = !session.pinned
   session.pinned = pinned
   send({ type: 'session_pin', session_id: session.session_id, pinned })
@@ -795,11 +925,14 @@ function toggleMobilePin(session: any) {
 }
 
 // ---- m 端长按上下文菜单(方案 B) ----
-const mobileMenuSessionTerminal = computed(() =>
-  mobileMenuSession.value && ['exited', 'completed', 'killed', 'error'].includes(mobileMenuSession.value.status)
-)
+const mobileMenuSessionTerminal = computed(() => {
+  const id = mobileMenuSession.value?.session_id
+  const row = archivedView.value ? mobileMenuSession.value : membershipById.value.get(id)
+  return ['exited', 'completed', 'killed', 'error'].includes(row?.status)
+})
 
 function openMobileMenu(session: any) {
+  if (!canActOnSession(session.session_id)) return
   mobileMenuSession.value = session
 }
 
@@ -816,7 +949,7 @@ function showMobileToast(text: string) {
 function menuTogglePin() {
   if (archivedView.value) return
   const session = mobileMenuSession.value
-  if (!session) return
+  if (!session || !canActOnSession(session.session_id)) return
   toggleMobilePin(session)
   closeMobileMenu()
   showMobileToast(session.pinned ? t('workspace.pinned') : t('workspace.unpinned'))
@@ -824,7 +957,7 @@ function menuTogglePin() {
 
 function menuCopyId() {
   const session = mobileMenuSession.value
-  if (!session) return
+  if (!session || !canActOnSession(session.session_id)) return
   navigator.clipboard?.writeText(session.session_id).catch(() => undefined)
   closeMobileMenu()
   showMobileToast(t('workspace.session_id_copied'))
@@ -835,18 +968,21 @@ function menuRequestDelete() {
   closeMobileMenu()
 }
 function menuRenameSession() {
+  if (!mobileMenuSession.value || !canActOnSession(mobileMenuSession.value.session_id)) return
   mobileRenameSession.value = mobileMenuSession.value
   mobileRenameTitle.value = mobileMenuSession.value.title || ''
   mobileRenameError.value = ''; closeMobileMenu()
   void nextTick(() => document.querySelector<HTMLInputElement>('#mobile-session-rename input')?.focus())
 }
 async function saveMobileRename() {
-  if (!mobileRenameSession.value || mobileRenameBusy.value || !mobileRenameTitle.value.trim()) return
+  if (!mobileRenameSession.value || !canActOnSession(mobileRenameSession.value.session_id) || mobileRenameBusy.value || !mobileRenameTitle.value.trim()) return
   const id = mobileRenameSession.value.session_id, title = mobileRenameTitle.value.trim()
   mobileRenameBusy.value = true; mobileRenameError.value = ''
   try {
     const error = await renameSession(id,title)
     if (error) throw new Error(error)
+    const current = allRoots.value?.get(id)
+    if (current) current.title = title
     for (const row of [...sessions.value, ...Object.values(bucketSessions.value).flat(), ...archivedSessions.value, ...serverSearchResults.value]) if (row.session_id === id) row.title = title
     mobileRenameSession.value = null
   } catch (error) { mobileRenameError.value = error instanceof Error ? error.message : t('workspace.rename_failed') }
@@ -855,21 +991,21 @@ async function saveMobileRename() {
 function menuMoveSession() { mobileMoveSession.value = mobileMenuSession.value; closeMobileMenu() }
 async function confirmMobileMove(projectId: string | null) {
   const session = mobileMoveSession.value
-  if (!session) return
+  if (!session || !canActOnSession(session.session_id)) return
   try { await moveSession(session.session_id,projectId); mobileMoveSession.value = null; await refreshOrganization() }
   catch (error) { showMobileToast(error instanceof Error ? error.message : t('workspace.move_failed')) }
 }
 async function menuArchiveSession() {
   const session = mobileMenuSession.value
   closeMobileMenu()
-  if (!session) return
+  if (!session || !canActOnSession(session.session_id)) return
   if (!archivedView.value) { pendingArchiveSession.value = session; return }
   try { await archiveSession(session.session_id,false); onArchived(session.session_id,false) }
   catch (error) { showMobileToast(error instanceof Error ? error.message : t('workspace.restore_failed')) }
 }
 async function confirmMobileArchive() {
   const session = pendingArchiveSession.value
-  if (!session) return
+  if (!session || !canActOnSession(session.session_id)) return
   try { await archiveSession(session.session_id,true); onArchived(session.session_id,true); pendingArchiveSession.value = null }
   catch (error) { showMobileToast(error instanceof Error ? error.message : t('workspace.archive_failed')) }
 }
@@ -885,7 +1021,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onMobileSheetKeydown
 
 function confirmMobileDelete() {
   const session = pendingDeleteSession.value
-  if (!session) return
+  if (!session || !canActOnSession(session.session_id)) return
+  const current = archivedView.value ? session : membershipById.value.get(session.session_id)
+  if (!['exited', 'completed', 'killed', 'error'].includes(current?.status)) return
   session.__pendingDelete = true
   send({ type: 'session_delete', session_id: session.session_id })
   onDeleted(session.session_id)
@@ -905,11 +1043,30 @@ onMounted(() => {
   send({ type: 'list_daemons' })
 
   unsubscribeEvents = onEvent((evt: DaemonEvent) => {
+    if (!accessToken.value) return
+    if (evt.type === 'connection_restored') {
+      snapshotFresh.value = false
+      requestSessionPage(undefined, true)
+      void refreshOrganization()
+    }
+    if (evt.type === 'session_organization_changed') {
+      const change = evt as any
+      if (change.archived === true && evt.session_id) removeSessionFromLists(evt.session_id)
+      if (change.archived === false || (change.session_id && change.archived === undefined && !change.seen && change.project_id === undefined)) {
+        send({ type: 'list_sessions' })
+      }
+      const current = evt.session_id && allRoots.value?.get(evt.session_id)
+      if (current && change.project_id !== undefined) current.project_id = change.project_id
+      if (current && change.seen) current.new_badge_pending = false
+    }
     if (['session_organization_changed','session_created','session_discovered'].includes((evt as any).type)) { void refreshOrganization() }
     if (evt.type === 'session_organization_changed' && organizationReady.value && hasSearchQuery.value && !archivedView.value) {
       void loadSearch()
     }
     if (evt.type === 'error') {
+      const message = evt as any
+      const readError = !message.operation || ['get_session_meta', 'replay'].includes(message.operation)
+      if (readError && evt.session_id && /forbidden|not.found|access.denied|unauthori[sz]ed/i.test(message.code || message.error || '')) onDeleted(evt.session_id)
       lastError.value = evt.error || 'Unknown error'
       isLoadingPage.value = false
       requestingNextPage.value = false
@@ -917,8 +1074,9 @@ onMounted(() => {
     }
     if (evt.type === 'session_list') {
       const event = evt as any
-      if (hostId.value && event.daemon_id !== hostId.value) return
-      const list = Array.isArray(event.sessions) ? event.sessions : []
+      if (event.daemon_id && event.daemon_id !== hostId.value) return
+      if (!Array.isArray(event.sessions)) return
+      const list = event.sessions.filter(isPersonalRoot)
       const normalized = list.map((s: any) => ({
           session_id: s.session_id,
           status: s.status,
@@ -947,6 +1105,11 @@ onMounted(() => {
           is_subagent: s.is_subagent,
           children: s.children ?? [],
         }))
+      if (!event.daemon_id) {
+        allRoots.value = new Map(normalized.map((row: any) => [row.session_id, row]))
+        snapshotFresh.value = true
+        if (hostId.value) return
+      }
       if (hostId.value) {
         if (requestingNextPage.value) {
           sessions.value = mergeSessionPage(sessions.value, normalized)
@@ -995,9 +1158,8 @@ onMounted(() => {
         })
       }
     }
-    if (evt.type === 'session_status' && evt.session_id) {
-      const existing = sessions.value.find(s => s.session_id === evt.session_id)
-      if (existing) {
+    if (evt.type === 'session_status' && evt.session_id && evt.status && !evt.resync && !evt.payload?.resync) {
+      for (const existing of liveSessionCopies(evt.session_id)) {
         existing.status = evt.status
         if (evt.exit_reason) existing.exit_reason = evt.exit_reason
         if (evt.last_activity_at) existing.last_activity_at = new Date(evt.last_activity_at)
@@ -1005,52 +1167,39 @@ onMounted(() => {
     }
     if (evt.type === 'session_id_changed' && evt.session_id) {
       const old = (evt as any).old_session_id
-      const existing = sessions.value.find(s => s.session_id === old)
-      if (existing) existing.session_id = evt.session_id
-    }
-    if (evt.type === 'session_created' && evt.session_id) {
-      if ((!hostId.value || (evt as any).daemon_id === hostId.value) && !sessions.value.find(s => s.session_id === evt.session_id)) {
-        liveSessionIds.add(evt.session_id)
-        hasLoadedSessions.value = true
-        sessions.value.unshift({ session_id: evt.session_id, status: 'running', agent: (evt as any).agent_type || (evt as any).agent || 'claude-code', started_at: new Date(), title: evt.title || '', source: 'daemon', last_activity_at: new Date(), model: (evt as any).model || '' })
+      for (const row of liveSessionCopies(old)) row.session_id = evt.session_id
+      const root = allRoots.value?.get(old)
+      if (root) {
+        allRoots.value!.delete(old)
+        allRoots.value!.set(evt.session_id, root)
       }
     }
-    if (evt.type === 'session_discovered' && evt.session_id) {
-      if ((!hostId.value || (evt as any).daemon_id === hostId.value) && !sessions.value.find(s => s.session_id === evt.session_id)) {
-        const replayed = evt.resync === true
-        const sourceActivityAt = evt.last_activity_at ? new Date(evt.last_activity_at) : undefined
-        // Older daemons cannot provide a trustworthy timestamp for replayed
-        // discoveries. The authoritative session_list refresh will add those
-        // without manufacturing "now" in the browser.
-        if (replayed && (!sourceActivityAt || Number.isNaN(sourceActivityAt.getTime()))) return
+    if ((evt.type === 'session_created' || evt.type === 'session_discovered') && evt.session_id) {
+      const discovered = evt.type === 'session_discovered'
+      const replayed = discovered && evt.resync === true
+      const sourceTime = evt.last_activity_at ? new Date(evt.last_activity_at) : undefined
+      if (replayed && (!sourceTime || Number.isNaN(sourceTime.getTime()))) return
+      if (!isPersonalRoot(evt)) return
+      const at = sourceTime || new Date()
+      const row = { ...evt, status: evt.status || (discovered ? 'busy' : 'running'),
+        agent: (evt as any).agent_type || (evt as any).agent || 'claude-code', started_at: at,
+        last_activity_at: at, title: evt.title || (discovered ? 'Terminal Session' : ''), source: discovered ? 'terminal' : 'daemon' }
+      if (allRoots.value && !allRoots.value.has(evt.session_id)) {
+        allRoots.value.set(evt.session_id, row)
+        if (!replayed) send({ type: 'list_sessions' })
+      }
+      if ((!hostId.value || (evt as any).daemon_id === hostId.value) && !sessions.value.some(s => s.session_id === evt.session_id)) {
         if (!replayed) liveSessionIds.add(evt.session_id)
         hasLoadedSessions.value = true
-        const activityAt = sourceActivityAt || new Date()
-        const discovered = {
-          session_id: evt.session_id,
-          status: evt.status || 'busy',
-          agent: (evt as any).agent || 'claude-code',
-          started_at: activityAt,
-          title: evt.title || 'Terminal Session',
-          source: 'terminal',
-          cwd: evt.cwd,
-          last_activity_at: activityAt,
-          subagent_count: (evt as any).subagent_count || 0,
-          daemon_id: (evt as any).daemon_id || '',
-          hostname: (evt as any).hostname || '',
-          model: (evt as any).model || '',
-        }
-        if (replayed) sessions.value.push(discovered)
-        else sessions.value.unshift(discovered)
+        if (replayed) sessions.value.push(row)
+        else sessions.value.unshift(row)
       }
     }
-    if (evt.type === 'session_model_changed' && evt.session_id) {
-      const existing = sessions.value.find(s => s.session_id === evt.session_id)
-      if (existing) existing.model = (evt as any).model || existing.model
+    if (evt.type === 'session_model_changed' && evt.session_id && (evt as any).model) {
+      for (const row of liveSessionCopies(evt.session_id)) row.model = (evt as any).model
     }
-    if (evt.type === 'session_title_update' && evt.session_id) {
-      const existing = sessions.value.find(s => s.session_id === evt.session_id)
-      if (existing) existing.title = evt.title || existing.title
+    if (evt.type === 'session_title_update' && evt.session_id && evt.title) {
+      for (const row of liveSessionCopies(evt.session_id)) row.title = evt.title
     }
     if (evt.type === 'session_deleted' && evt.session_id) {
       onDeleted(evt.session_id)
@@ -1065,13 +1214,24 @@ onMounted(() => {
 onBeforeUnmount(() => { organizationGeneration++; clearTimeout(sessionRequestTimer); loadMoreObserver?.disconnect(); unsubscribeEvents?.(); if (searchTimer) clearTimeout(searchTimer); if (mobileToastTimer) clearTimeout(mobileToastTimer) })
 
 // SessionActions handlers (local optimistic updates; WS events above keep multi-client in sync)
+function liveSessionCopies(id: string) {
+  return new Set([allRoots.value?.get(id), sessions.value.find(row => row.session_id === id), organizedById.value.get(id)].filter(Boolean))
+}
 function onDeleted(sessionId: string) {
+  removedIds.value.add(sessionId)
+  removeSessionFromLists(sessionId)
+}
+function removeSessionFromLists(sessionId: string) {
+  allRoots.value?.delete(sessionId)
+  liveSessionIds.delete(sessionId)
   sessions.value = sessions.value.filter(s => s.session_id !== sessionId)
   for (const bucket in bucketSessions.value) bucketSessions.value[bucket] = bucketSessions.value[bucket].filter(s => s.session_id !== sessionId)
   archivedSessions.value = archivedSessions.value.filter(s => s.session_id !== sessionId)
   serverSearchResults.value = serverSearchResults.value.filter(s => s.session_id !== sessionId)
 }
 function onPinned(sessionId: string, pinned: boolean) {
+  const root = allRoots.value?.get(sessionId)
+  if (root) root.pinned = pinned
   const s = sessions.value.find(s => s.session_id === sessionId)
   if (s) s.pinned = pinned
   for (const row of [...Object.values(bucketSessions.value).flat(), ...serverSearchResults.value]) if (row.session_id === sessionId) row.pinned = pinned
@@ -1082,6 +1242,25 @@ function handleCreate(data: { agent: string; cwd: string; prompt: string }) {
   showNewSession.value = false
 }
 
+watch([stableScope, () => !!accessToken.value], () => {
+  organizationGeneration++
+  searchGeneration++
+  allRoots.value = null
+  snapshotFresh.value = false
+  sessions.value = []; bucketSessions.value = {}; archivedSessions.value = []; serverSearchResults.value = []
+  archivedCursor.value = null; bucketCursors.value = {}; mobileHostCursors.value = {}
+  daemons.value = []; projects.value = []; archivedCount.value = 0
+  hasLoadedSessions.value = false; organizationReady.value = false; archiveReady.value = false
+  for (const sheet of rowSheets) sheet.value = null
+  openTrayId.value = ''
+  removedIds.value.clear()
+  liveSessionIds.clear()
+  releaseInteraction()
+  if (accessToken.value && user?.value?.id) {
+    requestSessionPage()
+    void refreshOrganization()
+  }
+})
 function handleLogout() {
   logout()
   $router.push('/login')
@@ -1090,6 +1269,8 @@ function handleLogout() {
 
 <style scoped>
 .session-list { padding: 20px; max-width: 800px; margin: 0 auto; }
+.in-progress-heading { margin: 10px 6px 6px; color: var(--fg-secondary); font-size: 12px; font-weight: 600; }
+.progress-status { color: var(--fg-secondary); font-size: 11px; }
 .organization-section-label { display: flex; align-items: center; justify-content: space-between; margin: 14px 8px 7px; color: var(--fg-secondary); font-size: 11px; font-weight: 700; letter-spacing: .09em; }
 .organization-header { display: flex; align-items: center; gap: 10px; min-height: 43px; margin: 14px 0 6px; padding: 0 12px; border-radius: 9px; background: var(--surface); color: var(--fg-secondary); font-size: 13px; font-weight: 650; }
 .organization-header.ungrouped { background: transparent; border-top: 1px solid var(--border); border-radius: 0; }
@@ -1100,6 +1281,7 @@ function handleLogout() {
 .organization-archive-entry,.organization-back { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 43px; padding: 0 12px; border: 0; border-radius: 9px; background: transparent; color: var(--fg-secondary); cursor: pointer; text-align: left; }
 .organization-archive-entry span { margin-left: auto; }
 .organization-archive-entry:hover,.organization-back:hover { background: var(--surface-hover); }
+.organization-action.delete-project { color: var(--error); }
 .project-load-more { width: calc(100% - 13px); margin-left: 13px; color: var(--accent); font-size: 12px; }
 .session-new-badge { display: inline-flex; padding: 2px 5px; border-radius: 4px; color: var(--accent); background: var(--accent-muted); font-size: 9px; font-weight: 700; }
 .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }

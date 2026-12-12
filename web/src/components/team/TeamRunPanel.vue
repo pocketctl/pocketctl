@@ -5,8 +5,8 @@
     <div class="run-body">
       <template v-if="run">
         <section class="run-overview">
-          <TeamRunStatus :state="run.state" :stop-requested="run.stop_requested" />
-          <p v-if="run.stop_requested" class="notice warning"> {{ t('workspace.stop_reconciliation_hint') }} </p>
+          <TeamRunStatus :state="run.state" :stop-requested="stopping" />
+          <p v-if="stopping" class="notice warning"> {{ t('workspace.stop_reconciliation_hint') }} </p>
           <p v-else-if="reasonText" :class="['notice', run.state === 'blocked' || run.state === 'failed' ? 'danger' : '']">{{ reasonText }}</p>
         </section>
 
@@ -128,6 +128,7 @@ function startDiscussion(){const signature=JSON.stringify([selectedCoordinator.v
 const callableBindings = computed(() => props.session.agent_bindings.filter(binding => binding.state === 'active' && binding.availability === 'online'))
 const isCreator = computed(() => props.session.creator_user_id === props.currentUserId)
 const terminal = computed(() => Boolean(props.run && ['completed', 'failed', 'cancelled'].includes(props.run.state)))
+const stopping = computed(() => Boolean(props.run?.stop_requested && !terminal.value))
 const coordinator = computed(() => props.session.agent_bindings.find(binding => binding.offer_id === props.run?.coordinator_offer_id))
 const coordinatorLabel = computed(() => coordinator.value ? bindingLabel(coordinator.value) : `Agent ${props.run?.coordinator_offer_id ?? ''}`)
 const coordinatorAvailability = computed(() => coordinator.value ? teamAvailabilityLabel(coordinator.value.availability) : t('workspace.removed'))

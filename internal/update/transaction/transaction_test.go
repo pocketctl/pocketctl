@@ -21,7 +21,7 @@ import (
 func fixture(t *testing.T) (base string, r record) {
 	t.Helper()
 	base = t.TempDir()
-	r = record{ID: "7362417c-eaab-46b8-8997-a4612836e389", Phase: "switching", Detail: "waiting_for_idle_host", InitialToken: "original", Source: "0.1.0", Target: "v0.2.0", Mode: 0700, Deadline: time.Now().Add(time.Minute)}
+	r = record{Home: t.TempDir(), ID: "7362417c-eaab-46b8-8997-a4612836e389", Phase: "switching", Detail: "waiting_for_idle_host", InitialToken: "original", Source: "0.1.0", Target: "v0.2.0", Mode: 0700, Deadline: time.Now().Add(time.Minute)}
 	dir := r.dir(base)
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -458,5 +458,26 @@ func TestDirectCutoverRechecksInstallDirectoryControl(t *testing.T) {
 	}
 	if sha, err := digest(r.Executable); err != nil || sha != r.OldSHA {
 		t.Fatal("original image changed", sha, err)
+	}
+}
+
+func TestRemoteUpdateChecksCodexHandoffBeforeSwap(t *testing.T) {
+	base, r := fixture(t)
+	state := &daemon.CodexAppServerState{PID: os.Getpid(), Generation: 3}
+	if err := daemon.WriteCodexAppServerStateAt(filepath.Join(r.Home, ".pocketctl", "codex-app-server.state.draining.3"), state); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(filepath.Join(r.dir(base), "admission.json"), receipt{barrier{r.ID, r.InitialToken}, false}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ops := serviceOps{healthy: func(string, string, bool) (*daemon.DaemonState, error) { return &daemon.DaemonState{}, nil }, swap: func(string, bool) error { t.Fatal("incompatible image swapped"); return nil }, restart: func() error { t.Fatal("service restarted"); return nil }}
+	if err := r.stepWith(base, time.Now(), ops); err != nil {
+		t.Fatal(err)
+	}
+	if r.Phase != "failed" || r.Detail != "codex_handoff_incompatible" {
+		t.Fatalf("status %s / %s", r.Phase, r.Detail)
+	}
+	if got, err := digest(r.Executable); err != nil || got != r.OldSHA {
+		t.Fatalf("installation changed: %v", err)
 	}
 }

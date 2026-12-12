@@ -71,6 +71,10 @@ type ProcessState struct {
 	CodexNativePermission   *protocol.PermissionConfig // exact display metadata; native turn defaults remain authoritative
 	CodexHomeLabel          string
 	ClaudeChannelInstanceID string
+
+	nativeTitleNextAttempt time.Time
+	nativeTitleBackoff     time.Duration
+	nativeTitleQueued      bool
 }
 
 type PendingOpenCodePermission struct {

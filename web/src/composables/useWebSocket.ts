@@ -58,6 +58,7 @@ export interface DaemonEvent {
   classifier_version?: string
   retryable?: boolean
   resync?: boolean
+  payload?: Record<string, unknown>
   team_session_id?: string
   subscribed?: boolean
   protocol?: string
@@ -322,6 +323,7 @@ async function handleAuthRejected(): Promise<void> {
 }
 
 function send(data: Record<string, unknown>): boolean {
+  if (data.type === 'list_sessions' && !data.daemon_id) data = { ...data, watch_status: true }
   try {
     if (ws.value && ws.value.readyState === WebSocket.OPEN) {
       ws.value.send(JSON.stringify(data))

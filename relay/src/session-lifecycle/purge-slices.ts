@@ -6,6 +6,7 @@ import {deletePhysicalPage, drainArchiveChunkPage, stages, type Stage} from './p
 import {legacyUsagePage} from './legacy-usage-pages.js'
 import { recordSessionUsageRevocation, revokeOrDeferSessionUsage } from './usage-retention.js'
 import { LifecycleJobRepository, type LifecycleJob } from './repository.js'
+import { observeChunkPage, type ChunkPageTiming } from './purge-diagnostics.js'
 
 import {acquirePurgePage, purgeTransaction} from './purge-transaction.js'
 export {acquirePurgePage, purgeTransaction} from './purge-transaction.js'
@@ -16,6 +17,8 @@ interface AcceptedScope {
 }
 
 const PAGE_LIMIT = 100
+// Both event and document FKs run a check for every deleted chunk.
+const ARCHIVE_CHUNK_LIMIT = 25
 // Called under the already verified component/user/alias fences. Everything
 // needed after native authority starts returning 'deleted' is saved here.
 export async function sealPurge(db:pg.PoolClient,operation:LifecycleJob,scope:AcceptedScope,options:DeleteOptions){
@@ -51,15 +54,18 @@ export function purgeRetryDelay(failures:number):number{
   return base+Math.floor(Math.random()*base/10)
 }
 
-export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<'partial'>{
+// Only a committed bulk page can request an earlier wake. The durable job
+// remains partial until the external receipts are reconciled.
+export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<boolean>{
   let stage:Stage|undefined, pageSize=PAGE_LIMIT
   let archiveStep:'archive_chunks'|'archive_manifest'|undefined
+  let chunkTiming:ChunkPageTiming|undefined
   let atomicLegacyUsage=false
   let deferredThrough:string|undefined
   let lastInboxId:string|undefined
   let inboxCount=0
   try {
-    await purgeTransaction(pool,async db=>{
+    const more=await purgeTransaction(pool,async (db,remainingMs)=>{
       const jobs=new LifecycleJobRepository(db)
       if(!await acquirePurgePage(db)){
         await jobs.finish(lease,'partial',{reason:'purge_page_busy'},1_000);return
@@ -90,7 +96,8 @@ export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<
       }
       if(stage==='finish'){
         // Existing jobs already checkpointed at finish must take this path too.
-        const manifest=(await db.query(`SELECT manifest_id,state FROM session_archive_manifests
+        const manifest=(await db.query(`SELECT manifest_id,state,pg_backend_pid() AS backend_pid,
+          transaction_timestamp()::text AS tx_start FROM session_archive_manifests
           WHERE user_id=$1 AND session_id=ANY($2::text[]) ORDER BY manifest_id LIMIT 1 FOR UPDATE`,
           [lease.userId,[lease.sessionId,...scope.historical_ids]])).rows[0]
         if(manifest){
@@ -103,15 +110,24 @@ export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<
           // Keep in-flight uploads and their object journal atomic.
           if(manifest.state!=='uploading'){
             archiveStep='archive_chunks'
-            removed=await drainArchiveChunkPage(db,manifest.manifest_id,lease.sessionId,pageSize)
+            pageSize=Math.min(pageSize,ARCHIVE_CHUNK_LIMIT)
+            const finishTiming=observeChunkPage(pool,manifest.backend_pid,manifest.tx_start,remainingMs)
+            try{
+              removed=await drainArchiveChunkPage(db,manifest.manifest_id,lease.sessionId,pageSize)
+            }finally{
+              chunkTiming=finishTiming()
+            }
           }
           if(removed===0){
             archiveStep='archive_manifest'
+            chunkTiming=undefined
+            pageSize=scope.page_size
             await db.query('DELETE FROM session_archive_manifests WHERE manifest_id=$1',[manifest.manifest_id])
           }
           await db.query('UPDATE session_lifecycle_purge_progress SET consecutive_failures=0 WHERE operation_id=$1',args)
-          if(!await jobs.finish(lease,'partial',{reason:'purge_page_pending',stage:archiveStep},0))throw Error('expired purge lease')
-          return
+          if(!await jobs.finish(lease,'partial',{reason:'purge_page_pending',stage:archiveStep,
+            ...(chunkTiming && {page_size:pageSize,removed,...chunkTiming})},0))throw Error('expired purge lease')
+          return true
         }
         await deleteSessionInTransaction(db,lease.sessionId,{...scope.delete_options,completedPurgePages:{historicalIds:scope.historical_ids}})
         const journal=await db.query('UPDATE session_lifecycle_deletions SET operation_id=$2 WHERE session_id=$1 AND user_id=$3 RETURNING session_id',
@@ -153,7 +169,9 @@ export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<
       await db.query(`UPDATE session_lifecycle_purge_progress SET stage=$2,consecutive_failures=0,
         inbox_cursor=COALESCE($3::bigint,inbox_cursor) WHERE operation_id=$1`,[lease.operationId,next,lastInboxId])
       if(!await jobs.finish(lease,'partial',{reason:'purge_page_pending',stage:next},0))throw Error('expired purge lease')
+      return next==='events'||next==='finish'
     })
+    return more===true
   } catch(error){
     const sqlstate=(error as {code?:string}).code
     await purgeTransaction(pool,async db=>{
@@ -182,10 +200,11 @@ export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<
       const reduce=Boolean((archiveStep==='archive_chunks'||(stage&&stage!=='finish'))&&sqlstate==='57014'&&/statement timeout|deadline exceeded/i.test(String(error)))
       await db.query(`UPDATE session_lifecycle_purge_progress SET consecutive_failures=$2,
         legacy_usage=CASE WHEN $4 THEN '{}'::jsonb ELSE legacy_usage END,
-        page_size=CASE WHEN $3 AND NOT $4 THEN GREATEST(1,page_size/2) ELSE page_size END WHERE operation_id=$1`,[lease.operationId,failures,reduce,reduce&&atomicLegacyUsage])
+        page_size=CASE WHEN $3 AND NOT $4 THEN GREATEST(1,LEAST(page_size,$5::int)/2) ELSE page_size END
+        WHERE operation_id=$1`,[lease.operationId,failures,reduce,reduce&&atomicLegacyUsage,pageSize])
       if(!await new LifecycleJobRepository(db).finish(lease,'partial',{reason:'database_purge_failed',stage:archiveStep??stage,strategy:'checkpoint',
-        sqlstate,page_size:pageSize},purgeRetryDelay(failures)))throw Error('expired purge lease')
+        sqlstate,page_size:pageSize,...chunkTiming},purgeRetryDelay(failures)))throw Error('expired purge lease')
     })
   }
-  return 'partial'
+  return false
 }
