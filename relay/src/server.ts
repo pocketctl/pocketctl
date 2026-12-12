@@ -1112,6 +1112,12 @@ async function main() {
   router = new Router(pools, {
     teamSubscriptionAuthorizer: teamSessionService,
     onPrivateResolution: () => teamResolutions.wake(),
+    onClientConnected: (userId, socket) => {
+      realtimeOutboxConsumer.wakeOwner(userId)
+      if (userId !== null) {
+        void router.broadcastQuotaStatus(userId, socket).catch(error => console.error('[quota] initial refresh failed', error))
+      }
+    },
     teamDispatchBroker: {
       handleDaemonEvent: (daemonId, ownerUserId, message, generation, materializedEventId) => teamDispatchService?.handleDaemonEvent(daemonId, ownerUserId, message, generation, materializedEventId) ?? Promise.resolve(),
       handleDaemonDisconnected: daemonId => teamDispatchService?.handleDaemonDisconnected(daemonId) ?? Promise.resolve(),
@@ -1168,7 +1174,6 @@ async function main() {
       }),
     } : {}),
   });
-  router.startMessageQueue();
   teamDispatchService = new TeamDispatchService(pool, {
     ownsDaemon: (daemonId,ownerUserId) => router.ownsTeamDaemon(daemonId,ownerUserId),
     send: input => router.sendTeamCommand(input.daemonId, input.ownerUserId, input.capability, input.command),
@@ -1197,7 +1202,8 @@ async function main() {
       events: () => teamFanout.wake(),
       commands: () => teamCommands.wake(),
     }),
-    deliver: (delivery) => router.deliverDurableMaterializedEvent(delivery),
+    prepareBatch: rows => router.prepareDurableDeliveries(rows),
+    deliver: delivery => router.deliverMaterializedEvent(delivery),
   })
   const teamApprovalWrites=()=>teamConfig.collaboration==='on' && teamConfig.privateInteractions==='on' && attentionConfig.mode==='on'
   const attentionProjection = createAttentionProjectionWorker({
@@ -1272,7 +1278,7 @@ async function main() {
   const tPool = (typeof performance !== 'undefined' ? performance.now() : Date.now())
   // Listening is independent of readiness. Schema, accounting and required
   // workers must finish before business requests are admitted; failures are fatal.
-  prepareRelaySchema(pools.query,()=>initDB(pools.query),(process.env.RELAY_SCHEMA_STARTUP??'auto') as RelaySchemaStrategy)
+  const initializeDatabase = () => prepareRelaySchema(pools.query,()=>initDB(pools.query),(process.env.RELAY_SCHEMA_STARTUP??'auto') as RelaySchemaStrategy)
     .then(async schemaStrategy => {
       if(installConfiguredHistoryReader(pools.query, lifecycleConfig)){if(schemaStrategy==='verify')await assertSessionColdBodiesEnabled(pools.query);else await enableSessionColdBodies(pools.query)}
       const catalogReady = await initializeExtensionProviderCatalog(pools.query, extensionConfig.mode)
@@ -1311,6 +1317,7 @@ async function main() {
         }
       }
       if (!shuttingDown) {
+        router.startMessageQueue()
         await startRelayBackgroundWorkers({ welcome: welcomeEmailWorker, realtimeOutboxConsumer });
         await attentionRuntime.start();
         teamDeliveryProjector.start(); // Persisted attention drains even during a write rollback.
@@ -2817,6 +2824,11 @@ async function main() {
     console.log(`pocketctl relay listening on port ${PORT} [${NODE_ENV}]`)
     console.log(`[startup] pool=${(tPool - tStart).toFixed(0)}ms database=${databaseReady ? 'ready' : 'initializing'} listen=${(tListen - tInit).toFixed(0)}ms total=${(tListen - tStart).toFixed(0)}ms`)
   } catch (err) { console.error('failed to start:', err); process.exit(1) }
+
+  // Route registration and Fastify boot can occupy the event loop for longer
+  // than the pool's connection timeout. Start the first checkout only once
+  // the socket can make progress. Admission stays closed until markReady.
+  void initializeDatabase()
 
   // Terminate each WebSocket after notifying peers so an unacknowledged close
   // frame cannot delay Fastify shutdown. Bound the Fastify and grant-audit

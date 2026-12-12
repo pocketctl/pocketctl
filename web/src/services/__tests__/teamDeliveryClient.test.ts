@@ -62,3 +62,18 @@ test('step Inbox does not hide permission failures with a root retry',async()=>{
  const mock=vi.fn(async()=>new Response(JSON.stringify({error:{code:'permission_denied'}}),{status:403}));vi.stubGlobal('fetch',mock)
  await expect(listDeliveryInbox()).rejects.toMatchObject({status:403});expect(mock).toHaveBeenCalledTimes(1)
 })
+
+test('an invalidated inbox read cannot refresh credentials or fall back under a different authorization', async () => {
+  for (const status of [400, 401]) {
+    let current = true
+    const request = vi.fn(async () => {
+      current = false
+      return new Response(JSON.stringify({ error: { code: 'invalid_request' } }), { status })
+    })
+    vi.stubGlobal('fetch', request)
+    await expect(listDeliveryInbox({ userId: 1, origin: '', isCurrent: () => current }))
+      .rejects.toMatchObject({ code: 'request_identity_changed' })
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(refresh).not.toHaveBeenCalled()
+  }
+})

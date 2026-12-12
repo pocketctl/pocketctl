@@ -50,7 +50,9 @@ func TestSpoolRewriteShrinksAndReopens(t *testing.T) {
 	s.append(ev(3, "c").data)
 
 	// Ack 1 & 2 → only seq 3 remains durable.
-	s.rewrite([]bufferedEvent{ev(3, "c")})
+	if err := s.rewriteLocked([]bufferedEvent{ev(3, "c")}, false); err != nil {
+		t.Fatal(err)
+	}
 	got, _ := loadSpool(path)
 	if len(got) != 1 || got[0].seq != 3 {
 		t.Fatalf("after rewrite want [3], got %+v", got)

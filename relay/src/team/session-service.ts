@@ -265,7 +265,12 @@ export class TeamSessionService {
   }
 
   async getSession(sessionId: string, actorUserId: number): Promise<TeamSessionView> {
-    return this.view(this.pool, await this.sessionFor(this.pool, sessionId, actorUserId), actorUserId, true)
+    const session = await this.sessionFor(this.pool, sessionId, actorUserId)
+    const [participants, bindings] = await Promise.all([
+      this.participants(this.pool, [sessionId], session.team_id),
+      this.bindings(this.pool, [sessionId], true),
+    ])
+    return this.sessionView(session, actorUserId, session.actor_team_role, participants, bindings)
   }
 
   async sessionDefaults(teamId: string, actorUserId: number) {
@@ -283,7 +288,7 @@ export class TeamSessionService {
       title: input.title, task_id: input.taskId, offer_ids: [...new Set(input.offerIds)].sort(),
       ...((input.participantUserIds?.length ?? 0) ? { participant_user_ids: [...new Set(input.participantUserIds)].sort((a,b) => a-b) } : {}),
     }, async client => {
-      await this.requireMember(client, input.teamId, input.actorUserId, true)
+      const role = await this.requireMember(client, input.teamId, input.actorUserId, true)
       if (input.taskId) {
         const task = await client.query<{ state: string }>(
           `SELECT state FROM team_tasks WHERE task_id = $1 AND team_id = $2 AND state <> 'deleted' FOR UPDATE`,
@@ -331,7 +336,7 @@ export class TeamSessionService {
       }
       if (Object.keys(input.agentConfigs ?? {}).some(id => !input.offerIds.includes(id))) throw new TeamRepositoryError('team_not_found','configuration requires selected Agent')
       for (const offer of offers) await new TeamAgentConfigService(this.pool).initialize(client,sessionId,offer.offer_id,input.actorUserId,input.agentConfigs?.[offer.offer_id])
-      return this.view(client as unknown as pg.Pool, inserted.rows[0], input.actorUserId)
+      return this.mutationView(client, inserted.rows[0], input.actorUserId, role)
     })
   }
 
@@ -356,7 +361,7 @@ export class TeamSessionService {
            revision = revision + 1, updated_at = NOW() WHERE team_session_id = $1 RETURNING *`,
         [input.sessionId, input.title ?? null, nextState, input.roundBudget ?? null, input.autoReply ?? null],
       )
-      return this.view(client as unknown as pg.Pool, updated.rows[0], input.actorUserId)
+      return this.mutationView(client, updated.rows[0], input.actorUserId, session.actor_team_role)
     })
   }
 
@@ -430,7 +435,7 @@ export class TeamSessionService {
         `UPDATE collaboration_sessions SET revision = revision + 1, updated_at = NOW()
          WHERE team_session_id = $1 RETURNING *`, [input.sessionId],
       )
-      return this.view(client as unknown as pg.Pool, updated.rows[0], input.actorUserId)
+      return this.mutationView(client, updated.rows[0], input.actorUserId, session.actor_team_role)
     }, input.active ? undefined : () => this.notifier.revoked?.(input.sessionId, input.userId))
   }
 
@@ -493,7 +498,7 @@ export class TeamSessionService {
         `UPDATE collaboration_sessions SET revision = revision + 1, updated_at = NOW()
          WHERE team_session_id = $1 RETURNING *`, [input.sessionId],
       )
-      return this.view(client as unknown as pg.Pool, updated.rows[0], input.actorUserId)
+      return this.mutationView(client, updated.rows[0], input.actorUserId, session.actor_team_role)
     })
   }
 
@@ -795,20 +800,18 @@ export class TeamSessionService {
     )).rows
   }
 
-  private async view(db: Pick<pg.Pool, 'query'>, row: any, actorUserId: number, includeActiveCalls = false): Promise<TeamSessionView> {
+  private async mutationView(client: pg.PoolClient, row: pg.QueryResultRow, actorUserId: number, role: TeamRole): Promise<TeamSessionView> {
+    // requireMember/sessionFor already locked the membership. Read the
+    // transaction's own changes one query at a time on the same connection.
     const ids = [row.team_session_id]
-    const [participants, bindings, role] = await Promise.all([
-      this.participants(db, ids, row.team_id),
-      this.bindings(db, ids, includeActiveCalls),
-      row.actor_team_role ?? db.query<{role: TeamRole}>(`SELECT role FROM collaboration_team_memberships
-        WHERE team_id = $1 AND user_id = $2 AND state = 'active'`, [row.team_id, actorUserId]).then(result => result.rows[0]?.role),
-    ])
-    if (!role) throw new TeamRepositoryError('team_not_found', 'team not found')
+    const participants = await this.participants(client, ids, row.team_id)
+    const bindings = await this.bindings(client, ids, false)
     return this.sessionView(row, actorUserId, role, participants, bindings)
   }
 
   private sessionView(row: pg.QueryResultRow, actorUserId: number, role: TeamRole,
     participants: pg.QueryResultRow[], bindings: SessionBindingRow[]): TeamSessionView {
+    if (!role) throw new TeamRepositoryError('team_not_found', 'team not found')
     return {
       id: row.team_session_id,
       current_user_role: role,

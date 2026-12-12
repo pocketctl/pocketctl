@@ -44,6 +44,20 @@ function isReplay(history: readonly TeamEvent[], event: TeamEvent): boolean {
   return history[lo]?.id === event.id && sameTeamSnapshot(history[lo], event)
 }
 
+type HistoryPage = Awaited<ReturnType<typeof listTeamEvents>>
+function certifiedPage(page: HistoryPage, room: string, after: number): page is HistoryPage & {
+  shared_high_water: number; completed_through: number; retained_after_seq: number
+} {
+  const { shared_high_water: high, completed_through: through, retained_after_seq: floor, reset_required: reset } = page
+  if (high === undefined || through === undefined || floor === undefined ||
+      !Number.isSafeInteger(high) || !Number.isSafeInteger(through) || !Number.isSafeInteger(floor) ||
+      floor < 0 || through < floor || through > high || reset !== (after < floor || after > high)) return false
+  const start = reset ? floor : after
+  if (through < start || (page.next_cursor === null ? through !== high : through !== page.next_cursor || through <= start)) return false
+  return page.events.every(row => row.team_session_id === room && Number.isSafeInteger(row.event_seq)
+    && row.event_seq > start && row.event_seq <= through)
+}
+
 export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonly<Ref<string>>) {
   const { t } = useLocale()
   const {user}=useAuth()
@@ -57,8 +71,14 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   const recentHistory = new RecentTeamHistory()
   let confirmed: TeamHistoryWindow | undefined
   let historyScope = ''
-  let historyReady = false
-  let flushing=false
+  // A verified tail can receive and send while loading still protects the scroll anchor.
+  const deliveryReady = ref(false)
+  const outboxReady = ref(false)
+  let retainedAfter = 0
+  let sharedHighWater = 0
+  const tailIds = new Set<string>()
+  let flushing = false
+  let outboxRead = 0
   const scope = computed(() => ({ type: 'team' as const, teamId: teamID.value }))
   const { draft, clearDraft } = useScopedSessionDraft(scope, sessionID, accountScope)
   const session = ref<TeamSession | null>(null)
@@ -103,12 +123,15 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     if (!session.value) return '共享会话尚未加载'
     if (session.value.state === 'paused') return '共享会话已暂停'
     if (session.value.state !== 'active') return '共享会话为只读状态'
-    if (capabilities.value?.writes_enabled !== true) return '团队写入暂不可用'
+    if (!capabilities.value?.collaboration || capabilities.value.writes_enabled !== true) return '团队写入暂不可用'
     return ''
   })
-  const canSend = computed(() => !loading.value && !sending.value && !readOnlyReason.value)
+  const canSend = computed(() => deliveryReady.value && outboxReady.value && !sending.value && !readOnlyReason.value)
 
   function mergeEvents(nextEvents: TeamEvent[], advance = true): void {
+    // A stale socket delivery or append receipt cannot restore an expired row.
+    nextEvents = nextEvents.filter(event => (!event.team_session_id || event.team_session_id === sessionID.value)
+      && Number.isSafeInteger(event.event_seq) && event.event_seq > retainedAfter)
     if (!nextEvents.length) return
     const last = events.value.at(-1)?.event_seq ?? 0
     const append = nextEvents.every((event, i) => event.event_seq > (i ? nextEvents[i - 1].event_seq : last))
@@ -119,7 +142,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         if(pending){pendingMessages.value=pendingMessages.value.filter(p=>p.key!==pending.key);void teamOutbox.remove(pending.key).catch(()=>{})}
       }
     }
-    if (advance && historyReady && nextEvents.some(event => event.event_seq > last && (
+    if (advance && deliveryReady.value && nextEvents.some(event => event.event_seq > last && (
       event.call_id || event.kind === 'run' || (event.kind === 'member_message' && event.target_mode !== 'discussion')
     ))) wakeCalls()
     if (append) events.value = events.value.concat(nextEvents)
@@ -131,25 +154,30 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   }
 
   function hasHistoryGap(): boolean {
-    return (events.value.at(-1)?.event_seq ?? 0) > contiguousEventSeq.value
+    return Math.max(sharedHighWater, events.value.at(-1)?.event_seq ?? 0) > contiguousEventSeq.value
   }
 
-  async function catchUp(afterSequence = contiguousEventSeq.value, saved?: TeamHistoryWindow, latest = 0): Promise<void> {
+  async function catchUp(afterSequence = contiguousEventSeq.value, saved?: TeamHistoryWindow, latest = 0, onVerified?: () => void): Promise<void> {
     if (syncPromise) return syncPromise
     const beforeSync = contiguousEventSeq.value, fillingGap = hasHistoryGap()
     const currentGeneration = generation, room = sessionID.value
     const current = () => currentGeneration === generation && room === sessionID.value && !accessRevoked.value
     const run = async () => {
       let cursor: number | null = saved?.through ?? Math.min(afterSequence, confirmed?.through ?? afterSequence)
-      const tailIds = new Set<string>()
       if (!saved && cursor === 0 && latest > 100) {
         // Expose the recent conversation while its older pages load. A tail alone
         // cannot advance the contiguous read receipt or the saved history cursor.
         const tail = await listTeamEvents(room, latest - 40, 40)
         if (!current()) return
-        if (tail.shared_high_water !== undefined && !tail.reset_required) {
+        if (certifiedPage(tail, room, latest - 40) && !tail.reset_required) {
+          sharedHighWater = tail.shared_high_water
+          retainedAfter = tail.retained_after_seq
+          cursor = retainedAfter
+          continuous.reset(retainedAfter)
+          contiguousEventSeq.value = retainedAfter
           for (const event of tail.events) tailIds.add(event.id)
           mergeEvents(tail.events, false)
+          onVerified?.()
         }
       }
       do {
@@ -158,9 +186,11 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         if (!current()) return
         const floor = page.retained_after_seq ?? 0
         const through = page.completed_through
-        const certified = Number.isSafeInteger(page.shared_high_water) && Number.isSafeInteger(through) &&
-          Number.isSafeInteger(floor) && floor >= 0 && typeof page.reset_required === 'boolean' &&
-          through! >= floor && through! <= page.shared_high_water!
+        const certified = certifiedPage(page, room, cursor)
+        if (!certified && (page.shared_high_water !== undefined || through !== undefined ||
+            page.retained_after_seq !== undefined || page.reset_required !== undefined)) {
+          throw new Error('消息历史范围无效，请重试同步')
+        }
         if (saved) {
           const retained = saved.rows.filter(row => row.event_seq > floor)
           const valid = certified && !page.reset_required && through! >= saved.through && await matchesTeamHistory(retained, page.window_version)
@@ -178,8 +208,17 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
           }
           saved = undefined
         }
+        if (certified) {
+          retainedAfter = page.reset_required ? floor : Math.max(retainedAfter, floor)
+          sharedHighWater = page.reset_required && cursor > page.shared_high_water
+            ? page.shared_high_water : Math.max(sharedHighWater, page.shared_high_water)
+        }
         if (page.reset_required) {
-          events.value = []
+          // A retention change can race newer live rows. Keep only deliveries
+          // beyond this response's snapshot, unless the server rewound the room.
+          events.value = cursor < floor ? events.value.filter(row => row.event_seq > page.shared_high_water!) : []
+          tailIds.clear()
+          recentHistory.delete(historyScope)
           readPosition = newReadPosition()
           continuous.reset(floor)
           contiguousEventSeq.value = floor
@@ -189,7 +228,10 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
           events.value = events.value.filter(row => row.event_seq > floor)
         }
         for (const event of page.events) tailIds.delete(event.id)
-        if (page.next_cursor === null && tailIds.size) events.value = events.value.filter(row => !tailIds.has(row.id))
+        if (page.next_cursor === null && tailIds.size) {
+          events.value = events.value.filter(row => !tailIds.has(row.id))
+          tailIds.clear()
+        }
         // Catch-up can be the only source of a Run change after a gap.
         // Older history is already covered by the initial Run snapshot.
         const seenThrough = Math.max(latest, contiguousEventSeq.value)
@@ -210,6 +252,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
             if (confirmed.rows.length > 2000) confirmed = undefined
           }
         }
+        if (certified && !deliveryReady.value) onVerified?.()
         cursor = page.next_cursor
         if (cursor !== null && cursor <= before) throw new Error('消息历史未推进，请重试同步')
       } while (cursor !== null)
@@ -231,44 +274,72 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     }
   }
 
+  function resetHistory() {
+    confirmed = undefined
+    deliveryReady.value = outboxReady.value = false
+    flushing = sending.value = false
+    retainedAfter = sharedHighWater = 0
+    tailIds.clear()
+    readPosition = newReadPosition()
+    continuous.reset()
+    contiguousEventSeq.value = 0
+    syncPromise = undefined
+  }
+
   function revokeAccess() {
     recentHistory.delete(accountScope.value)
-    confirmed = undefined
-    historyReady = false
+    resetHistory()
     void teamDeliveryCache.purge(deliveryCacheScope(user.value?.id || 0, getRelayOrigin()), { session: sessionID.value }).catch(() => {})
     void teamOutbox.blockScope(accountScope.value).catch(() => {})
     generation++
     pendingMessages.value = []; calls.value = []; events.value = []; session.value = null; context.value = null
     capabilities.value = null; runs.value = []; runContext.value = null; task.value = null; draft.value = ''
-    readPosition = newReadPosition()
-    continuous.reset(); contiguousEventSeq.value = 0; syncPromise = undefined
     clearCallPoll(); clearSessionPoll(); resetRunRefresh()
     accessRevoked.value = true; subscribed.value = false; loading.value = false
     unsubscribeTeamSession(sessionID.value)
   }
   function authorityFailure(failure:unknown){if(failure instanceof TeamApiError && [401,403,404].includes(failure.status)){revokeAccess();return true}return false}
-  async function restoreOutbox(){
-    const scope=accountScope.value,g=generation
-    if(!user.value)return
-    const rows=await teamOutbox.list(scope)
-    if(scope!==accountScope.value||g!==generation)return
-    pendingMessages.value=rows.map(p=>p.state==='sending'?{...p,state:'unknown'}:p)
-    for(const row of pendingMessages.value)if(row.state==='unknown')await reconcileMessage(row.request_id)
+  async function restoreOutbox(reconcile = true){
+    const scope = accountScope.value, g = generation, read = ++outboxRead
+    if (!user.value) return
+    const previous = new Set(pendingMessages.value.map(row => row.key))
+    const rows = await teamOutbox.list(scope)
+    if (scope !== accountScope.value || g !== generation || read !== outboxRead) return
+    const added = pendingMessages.value.filter(row => !previous.has(row.key))
+    // The initial IndexedDB read can settle after a WS or history receipt.
+    const received = new Set(rows.length ? events.value.filter(event =>
+      event.author_user_id === user.value?.id && event.request_id).map(event => event.request_id) : [])
+    const pending = rows.filter(row => {
+      if (!received.has(row.request_id)) return !added.some(item => item.key === row.key)
+      void teamOutbox.remove(row.key).catch(() => {})
+      return false
+    })
+    pendingMessages.value = pending.map(row => row.state === 'sending' ? { ...row, state: 'unknown' } : row)
+    pendingMessages.value.push(...added)
+    outboxReady.value = true
+    if (reconcile && deliveryReady.value) await reconcileUnknown()
+  }
+  async function reconcileUnknown() {
+    for (const row of pendingMessages.value) if (row.state === 'unknown') await reconcileMessage(row.request_id)
   }
   async function reconcileMessage(request:string):Promise<boolean>{
     const row=pendingMessages.value.find(p=>p.request_id===request)
-    if(!row||row.scope!==accountScope.value||accessRevoked.value)return false
+    if(!row||row.scope!==accountScope.value||accessRevoked.value||!deliveryReady.value)return false
     const g=generation
     let authorized=false
     try{
-      await getTeamSession(row.session_id);authorized=true
+      const snapshot = await getTeamSession(row.session_id)
+      if (g !== generation || row.scope !== accountScope.value) return false
+      if (!authorizedRoom(snapshot)) { revokeAccess(); return false }
+      authorized = true
       const result=await findTeamMessage(row.session_id,row.request_id)
       if(g!==generation||row.scope!==accountScope.value)return false
       mergeEvents([result.event]);pendingMessages.value=pendingMessages.value.filter(p=>p.key!==row.key);await teamOutbox.remove(row.key);return true
     }catch(failure){
       if(g===generation){
         error.value=errorMessage(failure)
-        if(!authorized)authorityFailure(failure);
+        if (!authorized) authorityFailure(failure)
+        if (!pendingMessages.value.some(item => item.key === row.key)) return false
         if(authorized && failure instanceof TeamApiError && failure.status===404){row.state='failed';row.error='未找到原消息，可使用原请求重试';await teamOutbox.put({...row})}
       }
       return false
@@ -276,7 +347,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   }
   async function flushOutbox(){
     if (!pendingMessages.value.some(row => row.state === 'queued')) return
-    if(flushing||capabilities.value?.writes_enabled!==true||!connected.value||navigator.onLine===false||!user.value||accessRevoked.value||!session.value)return
+    if (flushing || !deliveryReady.value || readOnlyReason.value || !connected.value || navigator.onLine === false || !user.value) return
     flushing=true
     let madeProgress=false
     const g=generation,scope=accountScope.value
@@ -284,15 +355,24 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
       // Reauthorize after reconnect before even the first persisted send.
       let authorizedSession = await getTeamSession(sessionID.value)
       for(const row of [...pendingMessages.value]){
-        if(g!==generation||scope!==accountScope.value||accessRevoked.value||!connected.value)break
+        if (g !== generation || scope !== accountScope.value || readOnlyReason.value || !connected.value) break
+        if (!authorizedRoom(authorizedSession)) { revokeAccess(); break }
+        if (authorizedSession.state !== 'active' || authorizedSession.current_user_role === 'viewer') {
+          session.value = authorizedSession
+          break
+        }
         if (row.state === 'failed' && authorizedSession.round_budget !== undefined && authorizedSession.rounds_used === authorizedSession.round_budget) continue
         if(row.state!=='queued')break
         row.state='sending';await teamOutbox.put({...row})
+        if (g !== generation || scope !== accountScope.value || accessRevoked.value) break
+        if (!pendingMessages.value.some(p => p.key === row.key)) continue
         try{
           const result=await appendTeamMessage(row.session_id,{requestID:row.request_id,content:row.content,targetMode:row.target_mode,targetOfferIDs:row.target_offer_ids,referenceEventID:row.reference_event_id,...(row.target_mode === 'readonly_offer' ? {contextVersion:row.context_version} : {})})
           if(g!==generation||scope!==accountScope.value)break
           mergeEvents([result.event]);pendingMessages.value=pendingMessages.value.filter(p=>p.key!==row.key);await teamOutbox.remove(row.key);madeProgress=true
         }catch(failure){
+          if (g !== generation || scope !== accountScope.value) break
+          if (failure instanceof TeamApiError && [401,403].includes(failure.status)) { revokeAccess(); break }
           if(!pendingMessages.value.some(p=>p.key===row.key))continue
           row.state=failure instanceof TeamApiError && failure.status>=400 && failure.status<500 ? 'failed':'unknown'
           row.error=errorMessage(failure);await teamOutbox.put({...row})
@@ -304,7 +384,14 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
           break // preserve queue order until the preceding result is resolved
         }
       }
-    }catch(failure){if(g===generation){authorityFailure(failure);error.value=errorMessage(failure)}}finally{flushing=false;if(madeProgress&&pendingMessages.value[0]?.state==='queued'&&connected.value&&!accessRevoked.value)queueMicrotask(()=>void flushOutbox())}
+    } catch (failure) {
+      if (g === generation) { authorityFailure(failure); error.value = errorMessage(failure) }
+    } finally {
+      if (g === generation) {
+        flushing = false
+        if (madeProgress && pendingMessages.value[0]?.state === 'queued' && connected.value && !accessRevoked.value) queueMicrotask(() => void flushOutbox())
+      }
+    }
   }
   async function cancelFailedQuestion(request:string) {
     const row = pendingMessages.value.find(message => message.request_id === request)
@@ -329,7 +416,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   }
   async function markRead(): Promise<void> {
     const position = readPosition, room = sessionID.value, scope = accountScope.value
-    if (disposed || capabilities.value?.reads_enabled === undefined || accessRevoked.value ||
+    if (disposed || capabilities.value?.reads_enabled !== true || accessRevoked.value || contiguousEventSeq.value <= retainedAfter ||
         document.visibilityState !== 'visible' || contiguousEventSeq.value <= position.acknowledged) return
     // Capture only positions actually observed at the bottom, never the cursor
     // at the end of the delay (which may include unseen messages).
@@ -368,6 +455,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
       try {
         const nextSession = await getTeamSession(currentSessionID)
         if (disposed || accessRevoked.value || currentGeneration !== generation) return
+        if (!authorizedRoom(nextSession)) { revokeAccess(); return }
         // A sidebar mutation or another participant can change metadata without
         // appending a discussion event. Do not overwrite a newer local mutation.
         if (!session.value || (nextSession.revision >= session.value.revision && !sameTeamSnapshot(session.value, nextSession))) {
@@ -406,7 +494,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   }
 
   function wakeCalls(): void {
-    if (disposed || accessRevoked.value || !historyReady) return
+    if (disposed || accessRevoked.value || !deliveryReady.value) return
     if (callRefreshing) { callDirty = true; return }
     scheduleCalls(Math.max(0, nextCallAt - Date.now()))
   }
@@ -432,7 +520,9 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
       if (next.some(call => call.state !== 'pending' && previousStates.get(call.id) !== call.state &&
         session.value?.agent_bindings.some(binding => binding.offer_id === call.offer_id && !binding.native_session_id))) {
         const updated = await getTeamSession(room)
-        if (current() && (!session.value || updated.revision >= session.value.revision) &&
+        if (!current()) return
+        if (!authorizedRoom(updated)) { revokeAccess(); return }
+        if ((!session.value || updated.revision >= session.value.revision) &&
           !sameTeamSnapshot(session.value, updated)) session.value = updated
       }
     } catch (failure) {
@@ -533,31 +623,47 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     }
   }
 
+  function authorizedRoom(snapshot: TeamSession): boolean {
+    if (snapshot.id !== sessionID.value || snapshot.team_id !== teamID.value) return false
+    // Legacy snapshots can lack membership details. Never accept an explicit removal.
+    return !snapshot.participants.length || snapshot.participants.some(p => p.user_id === user.value?.id && p.state === 'active')
+  }
+
   function subscribeAuthorizedRoom(room: string): void {
-    if (capabilities.value?.collaboration && historyReady) subscribeTeamSession(room)
+    if (capabilities.value?.collaboration && deliveryReady.value) subscribeTeamSession(room)
   }
 
   async function load(): Promise<void> {
-    if (historyScope && historyReady && confirmed && !accessRevoked.value) recentHistory.put(historyScope, confirmed)
+    if (historyScope && deliveryReady.value && confirmed && !accessRevoked.value && !syncPromise && !hasHistoryGap()) recentHistory.put(historyScope, confirmed)
     const currentGeneration = ++generation, room = sessionID.value
     const current = () => generation === currentGeneration && sessionID.value === room
     const report = (failure: unknown) => { if (current()) { authorityFailure(failure); error.value = errorMessage(failure) } }
     historyScope = accountScope.value
-    confirmed = undefined
-    historyReady = false
+    resetHistory()
     loading.value = true
     error.value = ''; runError.value = ''; accessRevoked.value = false; subscribed.value = false
     session.value = null; context.value = null; capabilities.value = null
     events.value = []; calls.value = []; runs.value = []; runContext.value = null; task.value = null
-    readPosition = newReadPosition()
-    continuous.reset(); contiguousEventSeq.value = 0; syncPromise = undefined; pendingMessages.value = []
+    pendingMessages.value = []
     clearCallPoll(); clearSessionPoll(); resetRunRefresh()
     connect()
-    const outbox = restoreOutbox().catch(report)
+    const outbox = restoreOutbox(false).catch(report)
+    const activate = () => {
+      if (!current() || deliveryReady.value) return
+      deliveryReady.value = true
+      subscribeAuthorizedRoom(room)
+      scheduleSessionPoll()
+      void refreshCalls()
+      void outbox.then(async () => {
+        if (!current()) return
+        await reconcileUnknown()
+        if (current()) void flushOutbox()
+      }).catch(report)
+    }
     try {
       const nextSession = await getTeamSession(room)
       if (!current()) return
-      if (nextSession.id !== room || nextSession.team_id !== teamID.value) { revokeAccess(); return }
+      if (!authorizedRoom(nextSession)) { revokeAccess(); return }
       session.value = nextSession
       const member = participantVersion(nextSession, user.value?.id)
       const saved = recentHistory.get(historyScope)
@@ -571,20 +677,16 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
       void loadLinkedTask(nextSession, currentGeneration)
       void getTeamCapabilities().then(async caps => {
         if (!current()) return
+        if (caps.reads_enabled === false) { revokeAccess(); return }
         capabilities.value = caps
         subscribeAuthorizedRoom(room)
         await outbox
-        if (current() && historyReady) void flushOutbox()
+        if (current() && deliveryReady.value) void flushOutbox()
       }).catch(report)
-      await catchUp(0, member && saved?.member === member ? saved : undefined, nextSession.latest_event_seq)
-      if (!current()) return
-      historyReady = true
-      loading.value = false
-      subscribeAuthorizedRoom(room)
-      scheduleSessionPoll()
-      void refreshCalls()
-      await outbox
-      if (current()) void flushOutbox()
+      // Older Relays without participant versions or certified page ranges
+      // keep the original barrier. The tail never certifies the missing prefix.
+      await catchUp(0, member && saved?.member === member ? saved : undefined, nextSession.latest_event_seq, member ? activate : undefined)
+      activate()
     } catch (failure) {
       report(failure)
     } finally {
@@ -593,8 +695,8 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   }
 
   function recoverOnline(): void {
-    if (accessRevoked.value || loading.value || disposed) return
-    if (!historyReady || !session.value || !capabilities.value) { void load(); return }
+    if (accessRevoked.value || (loading.value && !deliveryReady.value) || disposed) return
+    if (!deliveryReady.value || !session.value || !capabilities.value) { void load(); return }
     void restoreOutbox().then(flushOutbox).catch(failure => { error.value = errorMessage(failure) })
   }
 
@@ -603,6 +705,8 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     try {
       const [next, snapshot] = await Promise.all([getTeamSession(room), getTeamContext(room)])
       if (generation !== g || room !== sessionID.value) return
+      if (!authorizedRoom(next)) { revokeAccess(); return }
+      if (session.value && next.revision < session.value.revision) return
       session.value = next
       context.value = snapshot
       await refreshRuns()
@@ -678,16 +782,21 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
 
   async function withdrawAgent(offerID: string): Promise<boolean> {
     if (!session.value || runBusy.value) return false
+    const g = generation
     runBusy.value = true
     runError.value = ''
     try {
-      session.value = await setTeamSessionAgentBinding(session.value, offerID, false)
+      const updated = await setTeamSessionAgentBinding(session.value, offerID, false)
+      if (g !== generation) return false
+      if (!authorizedRoom(updated)) { revokeAccess(); return false }
+      if (updated.revision >= session.value.revision) session.value = updated
       return true
     } catch (failure) {
+      if (g !== generation || authorityFailure(failure)) return false
       runError.value = errorMessage(failure)
       await reloadSession()
       return false
-    } finally { runBusy.value = false }
+    } finally { if (g === generation) runBusy.value = false }
   }
 
   async function sendMessage(input:{targetMode:TeamMessageTargetMode;targetOfferIDs?:string[];referenceEventID?:string|null}):Promise<boolean>{
@@ -696,37 +805,49 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     const question = input.targetMode === 'readonly_offer'
     if (question && (!input.targetOfferIDs?.length || input.targetOfferIDs.length > 16 || input.targetOfferIDs.some(id => !callableBindings.value.some(b => b.offer_id === id && b.read_only_question)))) return false
     sending.value=true;error.value=''
+    const g = generation
     try{
       const request=crypto.randomUUID(),scope=accountScope.value
       const row:TeamOutboxMessage={key:scope+':'+request,scope,session_id:sessionID.value,author_user_id:user.value.id,request_id:request,content,
         ...(question ? {context_version:session.value!.current_context_version} : {}),
         target_mode:input.targetMode,target_offer_ids:input.targetOfferIDs??[],reference_event_id:input.referenceEventID??null,created_at:new Date().toISOString(),state:'queued'}
       await teamOutbox.put(row)
-      if(scope!==accountScope.value)return false
+      if (g !== generation || scope !== accountScope.value || accessRevoked.value) return false
       pendingMessages.value.push(row);clearDraft();void flushOutbox();return true
-    }catch(failure){error.value=errorMessage(failure);return false}finally{sending.value=false}
+    } catch (failure) {
+      if (g === generation) error.value = errorMessage(failure)
+      return false
+    } finally { if (g === generation) sending.value = false }
   }
 
   function installSubscriptionHandlers(): void {
     disposers = [
       onEvent('team_collaboration_event', message => {
-        if (!historyReady || accessRevoked.value || message.team_session_id !== sessionID.value || !message.event) return
+        if (!deliveryReady.value || !capabilities.value?.collaboration || accessRevoked.value || message.team_session_id !== sessionID.value || !message.event) return
         const fillingGap = hasHistoryGap()
         mergeEvents([message.event])
-        if (!fillingGap && hasHistoryGap()) void catchUp().catch(f=>{error.value=errorMessage(f)})
+        if (!fillingGap && hasHistoryGap()) void catchUp().catch(() => {})
         if (changesRun(message.event)) requestRunRefresh()
       }),
       onEvent('team_collaboration_subscription', message => {
-        if(historyReady && message.team_session_id===sessionID.value){subscribed.value=message.subscribed===true;if(subscribed.value)void catchUp().catch(f=>{error.value=errorMessage(f)})}
+        if (!deliveryReady.value || message.team_session_id !== sessionID.value) return
+        subscribed.value = message.subscribed === true
+        if (!subscribed.value) return
+        // The ACK can race a pending HTTP snapshot even when no live frame
+        // reveals the intervening gap. Never advance read receipts from it.
+        const high = message.shared_high_water
+        if (high !== undefined && Number.isSafeInteger(high)) sharedHighWater = Math.max(sharedHighWater, high)
+        void catchUp().catch(() => {})
       }),
       onEvent('team_collaboration_subscription_error', message => {
         if (message.team_session_id !== sessionID.value) return
         const g=generation
         // Older Relays disable subscriptions together with writes. Confirm
         // HTTP read authority before treating their refusal as revocation.
-        void Promise.all([getTeamSession(sessionID.value),getTeamCapabilities()]).then(([,caps])=>{
+        void Promise.all([getTeamSession(sessionID.value),getTeamCapabilities()]).then(([snapshot,caps])=>{
           if(g!==generation)return
-          if(!caps.collaboration){capabilities.value=caps;subscribed.value=false;scheduleSessionPoll()}
+          if(!authorizedRoom(snapshot)){revokeAccess();return}
+          if(!caps.collaboration && caps.reads_enabled !== false){capabilities.value=caps;subscribed.value=false;scheduleSessionPoll()}
           else {revokeAccess();error.value='无法订阅此共享会话'}
         }).catch(failure=>{if(g===generation){authorityFailure(failure);error.value=errorMessage(failure)}})
       }),
@@ -736,12 +857,12 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         revokeAccess()
       }),
       onEvent('connection_restored', () => {
-        if (loading.value || accessRevoked.value) return
-        if (!historyReady || !session.value || !capabilities.value) { recoverOnline(); return }
+        if ((loading.value && !deliveryReady.value) || accessRevoked.value) return
+        if (!deliveryReady.value || !session.value || !capabilities.value) { recoverOnline(); return }
         if(capabilities.value?.collaboration)subscribeTeamSession(sessionID.value)
         wakeCalls()
         const latestSequence = contiguousEventSeq.value
-        void catchUp(latestSequence).catch(failure => { error.value = errorMessage(failure) })
+        void catchUp(latestSequence).catch(() => {})
         void restoreOutbox().then(flushOutbox).catch(f=>{error.value=errorMessage(f)})
         void refreshRuns()
       }),
@@ -758,15 +879,14 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
   watch(() => user.value?.id, () => {
     generation++
     clearCallPoll(); clearSessionPoll(); resetRunRefresh()
-    readPosition = newReadPosition()
     recentHistory.clear()
-    confirmed = undefined
-    historyReady = false
+    resetHistory()
     runs.value = []; runContext.value = null; pendingMessages.value = []; events.value = []; calls.value = []
-    session.value = null
+    session.value = null; context.value = null; task.value = null; capabilities.value = null
+    subscribed.value = false
     accessRevoked.value = true
     unsubscribeTeamSession(sessionID.value)
-  })
+  }, { flush: 'sync' })
   onMounted(() => {
     disposed = false
     installSubscriptionHandlers()

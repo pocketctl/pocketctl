@@ -120,6 +120,30 @@ describeWithDatabase('Team session acceptance boundaries (PostgreSQL)', () => {
     } finally { await app.close() }
   })
 
+  test('builds a mutation response without overlapping queries on the transaction client', async () => {
+    const f = await fixture()
+    let peak = 0
+    const observed = { connect: async () => {
+      const client = await pool.connect()
+      let active = 0
+      return {
+        release: () => client.release(),
+        query: async (sql: string, args?: unknown[]) => {
+          peak = Math.max(peak, ++active)
+          try { return await client.query(sql, args) } finally { active-- }
+        },
+      }
+    } } as unknown as pg.Pool
+    const updated = await new TeamSessionService(observed).updateSession({
+      sessionId: f.session.id, actorUserId: f.owner, expectedRevision: 1, requestId: 'rename', title: 'Renamed',
+    })
+    expect(peak).toBe(1)
+    expect(updated).toMatchObject({ title: 'Renamed', revision: 2, current_user_role: 'admin' })
+    expect(updated.participants).toHaveLength(2)
+    expect(updated.agent_bindings).toHaveLength(2)
+    expect((await f.service.getSession(updated.id, f.member)).current_user_role).toBe('member')
+  })
+
   test('creates a zero-Agent conversation, validates participants atomically and reauthorizes replay', async () => {
     const f = await fixture()
     const input = {teamId:f.team.id,actorUserId:f.owner,title:'human only',taskId:null,offerIds:[],participantUserIds:[f.member],requestId:'zero-agents'}

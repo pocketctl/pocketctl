@@ -2,10 +2,8 @@ package session
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/pocketctl/pocketctl/internal/memorycontext"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -16,6 +14,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
 	"github.com/pocketctl/pocketctl/internal/daemon"
+	"github.com/pocketctl/pocketctl/internal/memorycontext"
 	"github.com/pocketctl/pocketctl/internal/platform"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 	"github.com/pocketctl/pocketctl/internal/turn"
@@ -32,9 +31,9 @@ import (
 //     sessions over HTTP against the shared DB.
 //   - Discovery: poll GET /api/session to find terminal-started sessions (the DB
 //     is shared, so the daemon's serve sees them).
-//   - Sync: per tracked session, poll GET /session/{id}/message at 1s (same
-//     cadence as the claude/codex JSONL tailer) and forward incremental events
-//     via adapter.OpencodeSync.
+//   - Sync: poll one status map per runtime/directory, reading full message
+//     and Todo snapshots every second while active and less often when
+//     idle. Forward incremental events via adapter.OpencodeSync.
 //   - This unified polling replaces both the SSE demux (owned) and the file-based
 //     DirWatch (terminal) — one mechanism, equivalent to claude/codex.
 
@@ -70,6 +69,9 @@ type opencodeCoordinator struct {
 
 	trackMu               sync.Mutex
 	tracked               map[string]context.CancelFunc // sessionID → its sync loop's cancel
+	nativeUpdated         map[string]int64              // discovery hint only, never a message cursor
+	streamEpoch           uint64                        // SSE reconnects; protected by trackMu
+	statusPolls           opencodeStatusPolls
 	loadMu                sync.Mutex
 	loads                 map[string]*opencodeLoadCall
 	interactionMu         sync.Mutex
@@ -106,6 +108,7 @@ func newOpencodeCoordinator(sm *SessionManager) *opencodeCoordinator {
 	c := &opencodeCoordinator{
 		sm:                    sm,
 		tracked:               make(map[string]context.CancelFunc),
+		nativeUpdated:         make(map[string]int64),
 		loads:                 make(map[string]*opencodeLoadCall),
 		reconciled:            make(map[string]bool),
 		seenInteractionEvents: make(map[string]struct{}),
@@ -532,6 +535,7 @@ func (c *opencodeCoordinator) interactionLoop(ctx context.Context) {
 			time.Sleep(2 * time.Second)
 			continue
 		}
+		c.resetPollsOnReconnect()
 		c.reconcileInteractions(ctx)
 		for ev := range evCh {
 			c.handleInteractionEvent(ev)
@@ -979,7 +983,13 @@ func (c *opencodeCoordinator) discoverOnce(ctx context.Context) {
 		if s.ParentID != "" {
 			c.promoteDiscoveredFork(s.ID, s.ParentID, s.Directory())
 		}
-		if c.isTracked(s.ID) {
+		c.trackMu.Lock()
+		_, tracked := c.tracked[s.ID]
+		if tracked {
+			c.nativeUpdated[s.ID] = s.Time.Updated
+		}
+		c.trackMu.Unlock()
+		if tracked {
 			continue // owned, or already-discovered terminal session
 		}
 		// New, fresh, untracked → a terminal-started session.
@@ -1242,71 +1252,15 @@ func (c *opencodeCoordinator) startSync(sessionID string, emitUser bool) {
 }
 
 func (c *opencodeCoordinator) syncLoop(ctx context.Context, sessionID string, emitUser bool) {
-	sync := adapter.NewOpencodeSync(sessionID, emitUser)
-	acceptedDocuments := make(map[string]string)
+	poll := newOpencodePoll(sessionID, emitUser)
 	ticker := time.NewTicker(opencodeSyncInterval)
 	defer ticker.Stop()
-	lastTitle := ""
-	lastTodos := ""
-	lastTodoEventID := ""
-	tick := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			tick++
-			s := c.srv()
-			if s == nil {
-				continue // serve down (e.g. mid-restart); next tick retries
-			}
-			cwd, _ := c.sm.GetSessionCwd(sessionID)
-			var nativeStatus *adapter.OpencodeSessionStatus
-			if statuses, err := s.ListSessionStatuses(ctx, cwd); err == nil {
-				if status, ok := statuses[sessionID]; ok {
-					nativeStatus = &status
-				}
-			}
-			msgs, err := s.GetMessages(ctx, sessionID, cwd)
-			if err == nil {
-				c.sm.captureOpencodeDocuments(sessionID, msgs, nativeStatus, acceptedDocuments)
-				if evs := sync.DiffWithNativeStatus(msgs, nativeStatus); len(evs) > 0 {
-					for _, ev := range evs {
-						if ev.Type == "session_status" {
-							ev.Status = c.sm.applyOpencodeRuntimeStatus(sessionID, ev.Status)
-						}
-						c.sm.outputCh <- ev
-					}
-					c.sm.UpdateLastActivity(sessionID)
-				}
-			}
-			if todos, err := s.ListTodos(ctx, sessionID, cwd); err == nil {
-				encoded, _ := json.Marshal(todos)
-				key := string(encoded)
-				if key != lastTodos {
-					eventID := adapter.OpencodeTodoEventID(sessionID, todos)
-					c.sm.outputCh <- protocol.DaemonEvent{
-						Type: "agent_todo", SessionID: sessionID, PartID: "todo:" + sessionID,
-						EventID: eventID, PreviousEventID: lastTodoEventID,
-						Todos: append([]protocol.TodoItem(nil), todos...),
-					}
-					lastTodoEventID = eventID
-					c.sm.UpdateLastActivity(sessionID)
-				}
-				lastTodos = key
-			}
-			// Refresh the title periodically: opencode auto-generates a real title
-			// after the first exchange (replacing "New session - <ts>"). Pick it up
-			// and push a session_title_update.
-			if tick%3 == 0 {
-				if info, err := s.GetSession(ctx, sessionID); err == nil {
-					t := strings.TrimSpace(info.Title)
-					if t != "" && !strings.HasPrefix(t, "New session") && t != lastTitle {
-						lastTitle = t
-						c.sm.UpdateSessionTitle(sessionID, t)
-					}
-				}
-			}
+			c.pollSession(ctx, sessionID, poll)
 		}
 	}
 }
@@ -1323,6 +1277,7 @@ func (c *opencodeCoordinator) untrack(sessionID string) {
 	if cancel, ok := c.tracked[sessionID]; ok {
 		cancel()
 		delete(c.tracked, sessionID)
+		delete(c.nativeUpdated, sessionID)
 	}
 	c.trackMu.Unlock()
 }
@@ -1488,6 +1443,7 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 		}
 		if known {
 			go func() {
+				defer b.coord.sm.UpdateLastActivity(sessionID)
 				status, message := "success", ""
 				if err := b.coord.srv().ExecuteCommand(context.Background(), sessionID, cwd, name, arguments); err != nil {
 					status, message = "failed", err.Error()
@@ -1605,6 +1561,9 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 			context.Background(), sessionID, model, sourceMessageID, content,
 			memorycontext.BuildOpenCodeSystem(hidden),
 		)
+		// Wake an idle poll even when a blocking POST failed after accepting
+		// the user row. Its source must be bound before the failure grace ends.
+		b.coord.sm.UpdateLastActivity(sessionID)
 		if err != nil {
 			// The blocking request can fail after OpenCode has already persisted
 			// the user row. Recheck native history before declaring delivery
@@ -1733,6 +1692,9 @@ func (b *serverBackend) Interrupt(sessionID string) error {
 	// Abort accepted: the turn moves to interrupt_requested first; the poller's
 	// authoritative status (or the bounded inference fallback) terminalizes it.
 	sm := b.coord.sm
+	if sm != nil {
+		sm.UpdateLastActivity(sessionID)
+	}
 	if sm != nil && sm.turnEnabled() {
 		key := turn.ActorKey{SessionID: sessionID}
 		if rec, ok := sm.turns.Active(key); ok {

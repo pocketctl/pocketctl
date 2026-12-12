@@ -1,5 +1,5 @@
 import pg from 'pg'
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { initDB } from '../db.js'
 import {
   RealtimeOutboxConsumer,
@@ -43,6 +43,221 @@ describeWithDatabase('realtime outbox PostgreSQL integration', () => {
     await pool.query(
       'TRUNCATE realtime_outbox, event_inbox_receipt, event_inbox, daemon_ack_checkpoint RESTART IDENTITY CASCADE',
     )
+  })
+
+  async function seedReceipts(n: number) {
+    const users = await pool.query<{ id: number }>(
+      `INSERT INTO users (email, password_hash) VALUES
+        ('outbox-away@example.test',''), ('outbox-here@example.test','')
+       ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash
+       RETURNING id`,
+    )
+    const [away, here] = users.rows.map(user => user.id)
+    await pool.query(
+      `WITH inputs AS (
+         INSERT INTO event_inbox (user_id, daemon_id, daemon_generation, seq, dedup_key, session_id,
+           event_type, priority_class, payload, status, completed_at)
+         SELECT CASE WHEN i <= $1 THEN $2::int ELSE $3::int END, 'daemon', 1, i, 'delivery-'||i,
+           CASE WHEN i <= $1 THEN 'away' ELSE 'here' END,
+           CASE WHEN i <= $1 THEN 'interaction_result' ELSE 'agent_text' END, 0, '{}', 2, NOW()
+         FROM generate_series(1,$1::int+1) i RETURNING *
+       )
+       INSERT INTO realtime_outbox
+         (inbox_id,delivery_key,user_id,session_id,event_type,audience,request_id,payload)
+       SELECT inbox_id,dedup_key,user_id,session_id,event_type,
+         CASE WHEN seq <= $1 THEN 'interaction-origin' ELSE 'session' END,'r'||seq,
+         jsonb_build_object('type',event_type,'session_id',session_id,'request_id','r'||seq,
+           'operation',CASE WHEN seq%2=0 THEN 'interactive_response' ELSE 'approval_response' END)
+       FROM inputs ORDER BY seq`, [n, away, here],
+    )
+    return { away, here }
+  }
+
+  test.each([99, 100, 101, 1_000])('an offline prefix of %i cannot starve another user and is replayed in order', async n => {
+    const { away, here } = await seedReceipts(n)
+    const online = ws()
+    const returning = ws()
+    const router = new Router(pool, { onClientConnected: userId => consumer.wakeOwner(userId) })
+    const consumer = new RealtimeOutboxConsumer({
+      repository: new RealtimeOutboxRepository(pool),
+      deliver: delivery => router.deliverDurableMaterializedEvent(delivery),
+    })
+    try {
+      router.registerClient(online, here)
+      ;(router as any).clients.get(online).subscribedSessions.add('here')
+      await consumer.runOnce()
+      await consumer.runOnce()
+      expect(online._sent).toEqual([expect.objectContaining({ type: 'agent_text' })])
+      const pending = await pool.query(`SELECT COUNT(*)::int AS n FROM realtime_outbox WHERE delivered_at IS NULL`)
+      expect(pending.rows[0].n).toBe(n)
+      router.registerClient(returning, away)
+      for (let i = 0; i < n; i += 100) await consumer.runOnce()
+      expect(returning._sent.map((d: any) => d.request_id)).toEqual(Array.from({ length: n }, (_, i) => 'r' + (i + 1)))
+      expect(online._sent).toHaveLength(1)
+      expect((await pool.query('SELECT 1 FROM realtime_outbox WHERE delivered_at IS NULL')).rowCount).toBe(0)
+    } finally {
+      router.stop()
+    }
+  })
+
+  test('a concurrent consumer cannot overtake a locked owner but can deliver unrelated work', async () => {
+    await seedReceipts(101)
+    const repository = new RealtimeOutboxRepository(pool)
+    const first = await repository.claimUndelivered(100)
+    try {
+      const second = await repository.claimUndelivered(100)
+      try {
+        expect(second.rows.map(d => d.sessionId)).toEqual(['here'])
+      } finally {
+        await second.rollback()
+      }
+    } finally {
+      await first.rollback()
+    }
+    const replay = await repository.claimUndelivered(1)
+    try {
+      expect(replay.rows[0].requestId).toBe('r1')
+    } finally {
+      await replay.rollback()
+    }
+  })
+
+  test('a locked owner cannot starve another session and recovers in order on the same consumer', async () => {
+    await seedReceipts(1_000)
+    const repository = new RealtimeOutboxRepository(pool)
+    const first = await repository.claimUndelivered(100)
+    const sent: string[] = []
+    const consumer = new RealtimeOutboxConsumer({
+      repository,
+      deliver: delivery => { sent.push(delivery.requestId!) },
+    })
+    try {
+      await consumer.runOnce()
+      await consumer.runOnce()
+      expect(sent).toEqual(['r1001'])
+    } finally { await first.rollback() }
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.advanceTimersByTime(500)
+      await consumer.runOnce()
+      expect(sent.slice(1)).toEqual(Array.from({ length: 100 }, (_, i) => 'r' + (i + 1)))
+    } finally { vi.useRealTimers() }
+  })
+
+  test('an aborted batch does not put a missed receipt on cooldown', async () => {
+    await seedReceipts(1)
+    const sent: string[] = []
+    let crash = true
+    const consumer = new RealtimeOutboxConsumer({
+      repository: new RealtimeOutboxRepository(pool),
+      deliver: d => {
+        if (crash && d.audience === 'interaction-origin') return false
+        if (crash) throw new Error('interrupted')
+        sent.push(d.requestId!)
+      },
+    })
+    await expect(consumer.runOnce()).rejects.toThrow('interrupted')
+    crash = false
+    await consumer.runOnce()
+    expect(sent).toEqual(['r1', 'r2'])
+  })
+
+  test('a small claim does not lock owners beyond the batch when PostgreSQL sorts before limiting', async () => {
+    const { here } = await seedReceipts(1)
+    await pool.query(`UPDATE realtime_outbox SET audience='interaction-origin',
+      event_type='interaction_result', payload='{"operation":"approval_response"}'
+      WHERE user_id=$1`, [here])
+    // Exercise the sequential scan + sort plan even on an empty test database.
+    const sorted = new pg.Pool({
+      connectionString: databaseUrl,
+      options: '-c enable_indexscan=off -c enable_bitmapscan=off',
+    })
+    try {
+      const repository = new RealtimeOutboxRepository(sorted)
+      const first = await repository.claimUndelivered(1)
+      try {
+        const other = await repository.claimUndelivered(1)
+        try {
+          expect(other.rows.map(d => d.userId)).toEqual([here])
+        } finally { await other.rollback() }
+      } finally { await first.rollback() }
+    } finally { await sorted.end() }
+  })
+
+  test('cooldown skips only ordinary receipts and expires without an online hint', async () => {
+    await seedReceipts(3)
+    await pool.query(`UPDATE realtime_outbox SET payload = payload || '{"operation":"mcp_elicitation_response"}'
+      WHERE request_id='r3'`)
+    const ids: string[] = []
+    let available = false
+    const consumer = new RealtimeOutboxConsumer({
+      repository: new RealtimeOutboxRepository(pool),
+      batchSize: 1,
+      deliver: d => {
+        ids.push(d.requestId!)
+        return available || d.payload.operation === 'mcp_elicitation_response' || d.audience === 'session'
+      },
+    })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      await consumer.runOnce()
+      await consumer.runOnce()
+      await consumer.runOnce()
+      expect(ids).toEqual(['r1', 'r3', 'r4'])
+      available = true
+      vi.advanceTimersByTime(30_000)
+      await consumer.runOnce()
+      expect(ids).toEqual(['r1', 'r3', 'r4', 'r1'])
+    } finally { vi.useRealTimers() }
+  })
+
+  test('a text backlog does not require looking up every inbox row for one batch', async () => {
+    await pool.query(`WITH inputs AS (
+      INSERT INTO event_inbox (daemon_id, daemon_generation, seq, dedup_key, session_id,
+        event_type, priority_class, payload, status, completed_at)
+      SELECT 'd', 1, i, 'text-'||i, 'chat', 'agent_text', 1, '{}', 2, NOW()
+      FROM generate_series(1, 10000) i RETURNING inbox_id, dedup_key
+    ) INSERT INTO realtime_outbox (inbox_id, delivery_key, session_id, event_type, audience, payload)
+      SELECT inbox_id, dedup_key, 'chat', 'agent_text', 'session', '{}' FROM inputs`)
+    await pool.query('ANALYZE event_inbox; ANALYZE realtime_outbox; ANALYZE deleted_sessions')
+    const client = await pool.connect()
+    let blocks = 0
+    // Profile the actual parameterized claim inside its transaction. Include
+    // both hot and cold buffers, without requiring a specific plan or CPU.
+    const measured = new RealtimeOutboxRepository({
+      connect: async () => ({
+        query: async (sql: string, params?: unknown[]) => {
+          if (params) {
+            const result = await client.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql, params)
+            const plan = result.rows[0]['QUERY PLAN'][0].Plan
+            blocks = plan['Shared Hit Blocks'] + plan['Shared Read Blocks']
+          }
+          return client.query(sql, params)
+        },
+        release: () => client.release(),
+      }),
+    } as unknown as pg.Pool)
+    const claim = await measured.claimUndelivered(100)
+    try {
+      expect(claim.rows).toHaveLength(100)
+      expect(blocks).toBeGreaterThan(0)
+      expect(blocks).toBeLessThan(4_000)
+    } finally { await claim.rollback() }
+  })
+
+  test('deleted inbox and outbox sessions neither deliver nor block the next receipt', async () => {
+    await seedReceipts(3)
+    await pool.query(`INSERT INTO deleted_sessions(session_id) VALUES ('outbox-tombstone')`)
+    try {
+      await pool.query(`UPDATE event_inbox SET session_id='outbox-tombstone' WHERE seq=1`)
+      await pool.query(`UPDATE realtime_outbox SET session_id='outbox-tombstone' WHERE request_id='r2'`)
+      const claim = await new RealtimeOutboxRepository(pool).claimUndelivered(100)
+      try {
+        expect(claim.rows.map(d => d.requestId)).toEqual(['r3', 'r4'])
+      } finally { await claim.rollback() }
+    } finally {
+      await pool.query(`DELETE FROM deleted_sessions WHERE session_id='outbox-tombstone'`)
+    }
   })
 
   test('commits inbox completion and distinct deliveries atomically without synthetic event ids', async () => {

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -22,10 +23,10 @@ func computerUseObservation(item codexThreadItem) (string, bool) {
 	if len(item.Error) > 0 {
 		_ = json.Unmarshal(item.Error, &failure)
 	}
-	if len(item.Result) > 0 {
-		_ = json.Unmarshal(item.Result, &result)
+	if failure.Message == "" && len(item.Result) > 0 {
+		_ = json.Unmarshal(computerUseMetadata(item.Result), &result)
 	}
-	failed := item.Status == "failed" || item.Status == "error" || result.IsError || (len(item.Error) > 0 && string(item.Error) != "null")
+	failed := item.Status == "failed" || item.Status == "error" || result.IsError || item.hasError()
 	if failed {
 		msg := failure.Message
 		if msg == "" && len(result.Content) > 0 {
@@ -60,4 +61,40 @@ func computerUseObservation(item codexThreadItem) (string, bool) {
 		}
 	}
 	return "tool_ok", false
+}
+
+// computerUseMetadata is only used on a validated json.RawMessage for the
+// diagnostic decode. Omit large, unescaped "data" strings from this temporary
+// view. The original result remains authoritative for output and hashing.
+// Other layouts, escaped strings and error text go through encoding/json
+// unchanged, including fields that follow the image.
+func computerUseMetadata(result json.RawMessage) json.RawMessage {
+	const threshold = 32 << 10
+	const field = `"data":"`
+	var small []byte
+	keep := 0
+	for pos := 0; len(result)-pos >= threshold; {
+		at := bytes.Index(result[pos:], []byte(field))
+		if at < 0 {
+			break
+		}
+		key := pos + at
+		pos = key + len(field)
+		if key == 0 || (result[key-1] != '{' && result[key-1] != ',') {
+			continue
+		}
+		n := bytes.IndexByte(result[pos:], '"')
+		if n < 0 {
+			break
+		}
+		if n >= threshold && bytes.IndexByte(result[pos:pos+n], '\\') < 0 {
+			small = append(small, result[keep:pos]...)
+			keep = pos + n
+		}
+		pos += n + 1
+	}
+	if keep == 0 {
+		return result
+	}
+	return append(small, result[keep:]...)
 }

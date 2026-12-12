@@ -5,9 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
+	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 )
 
@@ -24,6 +28,7 @@ type cuRecovery struct {
 	sourceID string
 	backend  *CodexAppServerBackend
 	cwd      string
+	expires  time.Time
 }
 
 func (p *CodexRuntimeProvider) canRecoverComputerUse(c *codexCoordinator, cwd string) bool {
@@ -46,25 +51,110 @@ func (p *CodexRuntimeProvider) canRecoverComputerUse(c *codexCoordinator, cwd st
 	return available && os.IsNotExist(err)
 }
 
+// Bound all outstanding requests, including those waiting on the same runtime.
+// Keep this separate from read-only diagnostic slots and never block command
+// dispatch on a filesystem lookup, a plugin probe or an earlier recovery.
+const maxCURecoveries = 4
+
+type queuedCURecovery struct {
+	retry     protocol.ComputerUseRetry
+	backend   *CodexAppServerBackend
+	canonical func() string
+	done      chan struct{}
+}
+
+func (q *queuedCURecovery) conflictsWith(other *queuedCURecovery) bool {
+	if q.retry.SourceID == other.retry.SourceID || q.backend.coord == other.backend.coord {
+		return true
+	}
+	return q.backend.coord.codexHomeID == other.backend.coord.codexHomeID && q.canonical() == other.canonical()
+}
+
+// QueueComputerUseRecovery follows the durable personal-create claim. A request
+// owns exactly one completion, including on saturation. Snapshot preceding jobs
+// in arrival order under the short session lock. Canonicalization happens in
+// workers and is shared by waiters, including aliases of the same workspace.
+func (sm *SessionManager) QueueComputerUseRecovery(ctx context.Context, retry *protocol.ComputerUseRetry, expiresAt int64, finish func(string, error)) {
+	if retry == nil {
+		finish("", errCURecovery)
+		return
+	}
+	b, cwd, idle := sm.computerUseBackend(retry.SourceID)
+	if !idle || b == nil || strconv.FormatUint(b.generation, 10) != retry.Generation {
+		finish("", errCURecovery)
+		return
+	}
+	job := &queuedCURecovery{
+		retry: *retry, backend: b, done: make(chan struct{}),
+		canonical: sync.OnceValue(func() string {
+			path, err := filepath.EvalSymlinks(cwd)
+			if err != nil {
+				return ""
+			}
+			return path
+		}),
+	}
+	sm.mu.Lock()
+	if len(sm.cuRecoveries) >= maxCURecoveries {
+		sm.mu.Unlock()
+		finish("", errCURecovery)
+		return
+	}
+	previous := slices.Clone(sm.cuRecoveries)
+	sm.cuRecoveries = append(sm.cuRecoveries, job)
+	sm.mu.Unlock()
+
+	daemon.Go("computer-use-recovery", nil, func() {
+		defer func() {
+			sm.mu.Lock()
+			i := slices.Index(sm.cuRecoveries, job)
+			sm.cuRecoveries = slices.Delete(sm.cuRecoveries, i, i+1)
+			close(job.done)
+			sm.mu.Unlock()
+		}()
+		// If creation panics we cannot safely release the quota. Run this fallback
+		// before the supervisor logs the panic, but never retry the receipt itself.
+		id, err := "", errNativeSessionCreateUncertain
+		defer func() { finish(id, err) }()
+		for _, prior := range previous {
+			if !job.conflictsWith(prior) {
+				continue
+			}
+			select {
+			case <-prior.done:
+			case <-ctx.Done():
+				err = errCURecovery
+				return
+			}
+		}
+		id, err = sm.createComputerUseRecovery(ctx, &job.retry, job, time.UnixMilli(expiresAt))
+	})
+}
+
 // Called only after the normal quota grant. Never replay an input or restart
 // a shared coordinator. Re-check the actual failure, not a client diagnosis.
 func (sm *SessionManager) CreateComputerUseRecovery(ctx context.Context, retry *protocol.ComputerUseRetry) (string, error) {
-	if retry == nil || retry.SourceID == "" || retry.Generation == "" {
+	return sm.createComputerUseRecovery(ctx, retry, nil, time.Time{})
+}
+
+func (sm *SessionManager) createComputerUseRecovery(ctx context.Context, retry *protocol.ComputerUseRetry, job *queuedCURecovery, expires time.Time) (string, error) {
+	valid := func() bool { return ctx.Err() == nil && (expires.IsZero() || time.Now().Before(expires)) }
+	if !valid() || retry == nil || retry.SourceID == "" || retry.Generation == "" {
 		return "", errCURecovery
 	}
 	b, cwd, idle := sm.computerUseBackend(retry.SourceID)
 	if !idle || b == nil || strconv.FormatUint(b.generation, 10) != retry.Generation {
 		return "", errCURecovery
 	}
-	report := sm.ComputerUseReport(ctx, retry.SourceID)
-	if report == nil || !report.CanRetry || report.Generation != retry.Generation {
-		return "", errCURecovery
-	}
 	canonical, err := filepath.EvalSymlinks(cwd)
-	if err != nil {
+	if err != nil || job != nil && (b != job.backend || canonical != job.canonical()) {
 		return "", errCURecovery
 	}
-	ctx = context.WithValue(ctx, cuRecoveryKey{}, cuRecovery{retry.SourceID, b, canonical})
+	report := sm.ComputerUseReport(ctx, retry.SourceID)
+	if !valid() || report == nil || !report.CanRetry || report.Generation != retry.Generation {
+		return "", errCURecovery
+	}
+	ctx = context.WithValue(ctx, cuRecoveryKey{}, cuRecovery{sourceID: retry.SourceID, backend: b, cwd: canonical, expires: expires})
 	return sm.CreateSession(ctx, protocol.SessionConfig{Agent: adapter.AgentCodex, Cwd: canonical, CodexHomeID: b.coord.codexHomeID, Force: true})
 }
 
@@ -72,6 +162,9 @@ func (p *CodexRuntimeProvider) recoveryCoordinator(ctx context.Context, cwd, hom
 	ticket, ok := ctx.Value(cuRecoveryKey{}).(cuRecovery)
 	if !ok {
 		return p.projectCoordinatorForHome(cwd, homeID)
+	}
+	if ctx.Err() != nil || (!ticket.expires.IsZero() && !time.Now().Before(ticket.expires)) {
+		return nil, errCURecovery
 	}
 	source, original, idle := p.sm.computerUseBackend(ticket.sourceID)
 	canonical, err := filepath.EvalSymlinks(original)

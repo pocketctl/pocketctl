@@ -58,7 +58,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.34"
+var version = "0.5.35"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -1557,23 +1557,13 @@ func cmdDaemonStart(args []string) {
 	// reply then send generate_title_request to relay for LLM-based title generation.
 	sm.OnSessionIDResolved = func(realSessionID, cwd, agent string) {
 		daemon.Go("title-resolve", logger, func() {
+			var source titleFile
 			for i := 0; i < 30; i++ {
-				time.Sleep(1 * time.Second)
-				jsonlPath, err := adapter.ResolveJSONLPathFor(agent, realSessionID, cwd)
-				if err != nil {
-					continue
-				}
-				if _, err := os.Stat(jsonlPath); err != nil {
-					continue // file not created yet
-				}
-				// Read lines looking for both user and assistant messages
-				lines := readJSONLLines(jsonlPath, 500)
-				userMsg := adapter.ExtractFirstUserMessageFor(lines, 200, agent)
-				assistantMsg := adapter.ExtractFirstAssistantMessageFor(lines, 200, agent)
-				if userMsg != "" && assistantMsg != "" {
-					sm.GenerateTitle(realSessionID, userMsg, assistantMsg)
+				time.Sleep(time.Second)
+				if !sm.NeedsTitleMessages(realSessionID) {
 					return
 				}
+				source.collect(sm, agent, realSessionID, cwd)
 			}
 		})
 	}
@@ -3335,7 +3325,13 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						logger.Warn("codex subagent tailer start failed", "session", evt.Session.SessionID, "error", err)
 						return
 					}
-					tailer.Run(ctx, outputCh)
+					var writes <-chan struct{}
+					if notifications != nil {
+						var unsubscribe func()
+						writes, unsubscribe = notifications.subscribe(evt.Filepath)
+						defer unsubscribe()
+					}
+					tailer.RunWithNotifications(ctx, outputCh, writes)
 				})
 
 			case "discovered":
@@ -3538,6 +3534,7 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						writes, unsubscribe = notifications.subscribe(jsonlPath)
 						defer unsubscribe()
 					}
+					titleSource := titleFile{path: jsonlPath}
 					titlePending := false
 					hydrating := true
 					var lastNativeTitle watcher.CodexTitle
@@ -3555,6 +3552,10 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						}
 						events, rawLines, err := tailer.TailNewLines()
 						if err != nil {
+							// A moved rollout may have a live copy in another configured home.
+							if periodic && os.IsNotExist(err) && sm.NeedsTitleMessages(sessionSnapshot.SessionID) {
+								titleSource.collect(sm, parserAgent, sessionSnapshot.SessionID, sessionSnapshot.Cwd)
+							}
 							continue
 						}
 						initialHydration := hydrating && (len(events) > 0 || len(rawLines) > 0)
@@ -3615,21 +3616,8 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 								}
 							}
 						}
-						if titlePending && !hasNativeTitle {
-							// title 提取需 user+assistant 都有。增量 rawLines 常把两者拆到不同
-							// tick(codex discovered 早时 user_message 在一增量、agent_message 在另一
-							// 增量),ExtractFirst(当前增量)永远凑不齐 → 永不触发 GenerateTitle。
-							// 直接读全量 JSONL 提取首条 user+assistant 确保凑齐。本地 IO 不增 token
-							// (ExtractFirst 只取首条截断 200;GenerateTitle 有 MaxTitleAttempts + relay
-							// hasDefaultTitle 防重复调 DeepSeek)。
-							if jsonlPath, perr := adapter.ResolveJSONLPathFor(parserAgent, evt.Session.SessionID, evt.Session.Cwd); perr == nil {
-								allLines := readJSONLLines(jsonlPath, 500)
-								userMsg := adapter.ExtractFirstUserMessageFor(allLines, 200, parserAgent)
-								assistantMsg := adapter.ExtractFirstAssistantMessageFor(allLines, 200, parserAgent)
-								if userMsg != "" && assistantMsg != "" {
-									sm.GenerateTitle(sessionSnapshot.SessionID, userMsg, assistantMsg)
-								}
-							}
+						if titlePending && !hasNativeTitle && sm.NeedsTitleMessages(sessionSnapshot.SessionID) {
+							titleSource.collect(sm, parserAgent, sessionSnapshot.SessionID, sessionSnapshot.Cwd)
 						}
 						titlePending = false
 					}
@@ -4218,77 +4206,78 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				if config.Prompt != "" && (config.Agent == adapter.AgentClaude || config.Agent == adapter.AgentCodex || config.Agent == adapter.AgentOpencode || config.Agent == adapter.AgentZcodeManaged || config.Agent == adapter.AgentDSH) {
 					config.DeferInitialPrompt = true
 				}
-				var sessionID string
-				var err error
+				finish := func(sessionID string, err error) {
+					if err != nil {
+						logger.Error("create session failed", "error", err)
+						message := err.Error()
+						reason := classifyCreateError(message)
+						if cmd.Type == "computer_use_recovery_create" {
+							message = "Computer Use recovery unavailable"
+							reason = "computer_use_recheck_required"
+						}
+						if session.IsNativeSessionCreateUncertain(err) {
+							reason = "native_session_create_uncertain"
+						}
+						client.SendMsg(protocol.DaemonEvent{
+							Type: "session_create_failed", RequestID: cmd.RequestID,
+							ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: reason, Error: message,
+						})
+						return
+					}
+					stateDirty.Store(true)
+					logger.Info("session created", "session", sessionID)
+
+					// Notify relay that session was created so it can link the originating client.
+					// Carry the resolved model so the web client can show it (/model command).
+					model, _ := sm.GetSessionModel(sessionID)
+					evt := protocol.DaemonEvent{
+						Type:          "session_created",
+						SessionID:     sessionID,
+						Title:         config.Prompt,
+						Model:         model,
+						Effort:        sm.GetSessionEffort(sessionID),
+						RequestID:     cmd.RequestID,
+						ReservationID: quotaReservationID(cmd.QuotaGrant),
+					}
+					setSessionControlMetadata(&evt, sm, sessionID)
+					if permission, mutable, modes, ok := sm.GetPermissionMeta(sessionID); ok {
+						evt.Permission = permission
+						evt.PermissionMutable = mutable
+						evt.PermissionMutableModes = modes
+					}
+					// Scheme D: surface the worktree path/branch so clients can show it.
+					if wt, branch, ok := sm.GetWorktreeInfo(sessionID); ok {
+						evt.WorktreePath = wt
+						evt.WorktreeBranch = branch
+					}
+					// Scheme A: let the client know how many sessions now share this cwd.
+					if cwd, ok := sm.GetSessionCwd(sessionID); ok {
+						evt.Cwd = cwd
+						evt.CwdSessions = sm.CwdSessionCount(cwd)
+					}
+					if homeID, label, ok := sm.GetSessionCodexHome(sessionID); ok {
+						evt.CodexHomeID = homeID
+						evt.CodexHomeLabel = label
+					}
+					enrichRepositoryFacts(ctx, &evt)
+					client.SendMsg(evt)
+					sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
+					if prompt, deferred := sm.TakeDeferredInitialPrompt(sessionID); deferred {
+						// The command loop must remain free to receive and dispatch the
+						// registration ACK that this goroutine is waiting for.
+						daemon.Go("memory-context-initial-prompt", logger, func() {
+							if err := deliverDeferredInitialPrompt(ctx, memoryContextGrants, sessionID, prompt, cmd.RequestID,
+								func(input session.UserMessageInput) error { return sm.SendDeferredInitialPrompt(ctx, input) }); err != nil {
+								logger.Warn("managed initial prompt dispatch failed", "session", sessionID, "error", err)
+							}
+						})
+					}
+				}
 				if cmd.Type == "computer_use_recovery_create" {
 					config = protocol.SessionConfig{Agent: adapter.AgentCodex}
-					sessionID, err = sm.CreateComputerUseRecovery(ctx, cmd.ComputerUseRetry)
+					sm.QueueComputerUseRecovery(ctx, cmd.ComputerUseRetry, cmd.QuotaGrant.ExpiresAt, finish)
 				} else {
-					sessionID, err = sm.CreateSession(ctx, config)
-				}
-				if err != nil {
-					logger.Error("create session failed", "error", err)
-					message := err.Error()
-					reason := classifyCreateError(message)
-					if cmd.Type == "computer_use_recovery_create" {
-						message = "Computer Use recovery unavailable"
-						reason = "computer_use_recheck_required"
-					}
-					if session.IsNativeSessionCreateUncertain(err) {
-						reason = "native_session_create_uncertain"
-					}
-					client.SendMsg(protocol.DaemonEvent{
-						Type: "session_create_failed", RequestID: cmd.RequestID,
-						ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: reason, Error: message,
-					})
-					continue
-				}
-				logger.Info("session created", "session", sessionID)
-
-				// Notify relay that session was created so it can link the originating client.
-				// Carry the resolved model so the web client can show it (/model command).
-				model, _ := sm.GetSessionModel(sessionID)
-				evt := protocol.DaemonEvent{
-					Type:          "session_created",
-					SessionID:     sessionID,
-					Title:         config.Prompt,
-					Model:         model,
-					Effort:        sm.GetSessionEffort(sessionID),
-					RequestID:     cmd.RequestID,
-					ReservationID: quotaReservationID(cmd.QuotaGrant),
-				}
-				setSessionControlMetadata(&evt, sm, sessionID)
-				if permission, mutable, modes, ok := sm.GetPermissionMeta(sessionID); ok {
-					evt.Permission = permission
-					evt.PermissionMutable = mutable
-					evt.PermissionMutableModes = modes
-				}
-				// Scheme D: surface the worktree path/branch so clients can show it.
-				if wt, branch, ok := sm.GetWorktreeInfo(sessionID); ok {
-					evt.WorktreePath = wt
-					evt.WorktreeBranch = branch
-				}
-				// Scheme A: let the client know how many sessions now share this cwd.
-				if cwd, ok := sm.GetSessionCwd(sessionID); ok {
-					evt.Cwd = cwd
-					evt.CwdSessions = sm.CwdSessionCount(cwd)
-				}
-				if homeID, label, ok := sm.GetSessionCodexHome(sessionID); ok {
-					evt.CodexHomeID = homeID
-					evt.CodexHomeLabel = label
-				}
-				enrichRepositoryFacts(ctx, &evt)
-				client.SendMsg(evt)
-				sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
-				if prompt, deferred := sm.TakeDeferredInitialPrompt(sessionID); deferred {
-					// The command loop must remain free to receive and dispatch the
-					// registration ACK that this goroutine is waiting for.
-					daemon.Go("memory-context-initial-prompt", logger, func() {
-						if err := deliverDeferredInitialPrompt(ctx, memoryContextGrants, sessionID, prompt, cmd.RequestID,
-							func(input session.UserMessageInput) error { return sm.SendDeferredInitialPrompt(ctx, input) }); err != nil {
-							logger.Warn("managed initial prompt dispatch failed", "session", sessionID, "error", err)
-						}
-					})
+					finish(sm.CreateSession(ctx, config))
 				}
 
 			case "abort_create":
@@ -5157,22 +5146,6 @@ func classifyCreateError(msg string) string {
 		return "start_fail"
 	}
 	return "start_fail"
-}
-
-func readJSONLLines(path string, maxLines int) []string {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-
-	var lines []string
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for i := 0; i < maxLines && scanner.Scan(); i++ {
-		lines = append(lines, scanner.Text())
-	}
-	return lines
 }
 
 // ---------- daemon update ----------

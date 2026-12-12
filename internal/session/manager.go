@@ -118,6 +118,7 @@ var (
 )
 
 type SessionManager struct {
+	cuRecoveries []*queuedCURecovery // guarded by mu, includes waiting and running requests
 	// Configured before workers start.
 	UpdateBarrier           func() bool
 	updateAdmissions        atomic.Int64

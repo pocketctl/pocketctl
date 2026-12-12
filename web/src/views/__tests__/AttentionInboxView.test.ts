@@ -171,6 +171,9 @@ describe('AttentionInboxView', () => {
     await link.trigger('click');await flushPromises()
     expect(router.currentRoute.value.path).toBe('/teams')
     expect(router.currentRoute.value.query).toMatchObject({team:'team-1',tab:'tasks',task:'task-1'})
+    // A task cache purge can remove the selected item synchronously before
+    // its panel announces team revocation. Sibling reminders must also go.
+    deliveryItems.value = [{ ...deliveryItems.value[0], task_id: 'task-2', item_id: 'sibling' }]
     wrapper.findComponent({name:'TeamTaskDeliveryPanel'}).vm.$emit('revoked');await flushPromises()
     expect(wrapper.text()).not.toContain('Review this delivery');expect(wrapper.find('.delivery-inbox-detail').exists()).toBe(false)
     wrapper.unmount()

@@ -624,8 +624,12 @@ async function loadMoreHost(daemonId: string) {
   hostLimits.value[daemonId] = (hostLimits.value[daemonId] || 3) + 3
   if (hostLimits.value[daemonId] <= mobileMatchingSessions.value.filter(item => item.daemon_id === daemonId).length || !Object.values(mobileHostCursors.value[daemonId] || {}).some(Boolean)) return
   loadingHost.value = daemonId
+  const generation = organizationGeneration
   try {
-    for (const [bucket,cursor] of Object.entries(mobileHostCursors.value[daemonId] || {})) if (cursor) await loadMobileBucket(bucket,daemonId,cursor)
+    for (const [bucket,cursor] of Object.entries(mobileHostCursors.value[daemonId] || {})) {
+      if (generation !== organizationGeneration) return
+      if (cursor) await loadMobileBucket(bucket,daemonId,cursor,generation)
+    }
   } catch (error) { showMobileToast(String(error)) }
   finally { loadingHost.value = '' }
 }
@@ -642,7 +646,7 @@ async function handleMobileDrop(moving: any, target: HTMLElement) {
 async function loadBucket(bucket: string, cursor?: string, generation = organizationGeneration) {
     const page = await listOrganizedSessions({ bucket, daemonId:hostId.value || undefined, cursor, limit:bucket === 'ungrouped' ? 30 : 5 })
     if (generation !== organizationGeneration) return
-    const rows = page.sessions.filter(s => !s.archived_at).map(s => ({ ...s, agent: s.agent_type }))
+    const rows = page.sessions.filter(s => !s.archived_at && !removedIds.value.has(s.session_id)).map(s => ({ ...s, agent: s.agent_type }))
     bucketSessions.value[bucket] = cursor ? [...(bucketSessions.value[bucket] || []), ...rows.filter(s => !(bucketSessions.value[bucket] || []).some(old => old.session_id === s.session_id))] : rows
     bucketCursors.value[bucket] = page.next_cursor
 }
@@ -650,13 +654,38 @@ let organizationGeneration = 0
 async function loadMobileBucket(bucket: string, daemonId: string, cursor?: string, generation = organizationGeneration) {
   const page = await listOrganizedSessions({ bucket, daemonId, cursor, limit: Math.max(30, Math.min(100, (bucketSessions.value[bucket] || []).filter(item => item.daemon_id === daemonId).length)) })
   if (generation !== organizationGeneration) return
-  const rows = page.sessions.filter(item => !item.archived_at && item.daemon_id === daemonId).map(item => ({ ...item, agent: item.agent_type || item.agent }))
+  const rows = page.sessions.filter(item => !item.archived_at && item.daemon_id === daemonId && !removedIds.value.has(item.session_id)).map(item => ({ ...item, agent: item.agent_type || item.agent }))
   const previous = bucketSessions.value[bucket] || []
   bucketSessions.value[bucket] = [...new Map([...previous.filter(item => cursor || item.daemon_id !== daemonId), ...rows].map(item => [item.session_id,item])).values()]
   mobileHostCursors.value[daemonId] = { ...mobileHostCursors.value[daemonId], [bucket]: page.next_cursor }
 }
-async function refreshOrganization() {
+// A newer invalidation supersedes the pending snapshot. Run just one trailing
+// request, even if multiple deletion pages arrive before this request settles.
+let organizationRefresh: Promise<void> | undefined
+let archiveGeneration = 0
+function invalidateListRequests() {
+  if (deletionPage) {
+    removeFromLists(deletionPage)
+    deletionPage = undefined
+  }
+  organizationGeneration++
+  archiveGeneration++
+  searchGeneration++
+  organizationRefresh = undefined
+  if (searchTimer) clearTimeout(searchTimer)
+}
+function refreshOrganization(): Promise<void> {
   const generation = ++organizationGeneration
+  if (organizationRefresh) return organizationRefresh
+  const work: Promise<void> = readOrganization(generation).then(() => {
+    if (organizationRefresh !== work) return
+    organizationRefresh = undefined
+    if (generation !== organizationGeneration) return refreshOrganization()
+  })
+  organizationRefresh = work
+  return work
+}
+async function readOrganization(generation: number) {
   try {
     const snapshot = await listProjects(hostId.value || undefined)
     if (generation !== organizationGeneration) return
@@ -678,7 +707,10 @@ async function refreshOrganization() {
     if (generation !== organizationGeneration) return
     organizationReady.value = true
     if (archivedView.value) await openArchived()
-  } catch { /* Keep the existing session list available during API upgrades. */ }
+  } catch {
+    // The archived view can still load independently during a project API outage.
+    if (generation === organizationGeneration && archivedView.value && !archiveReady.value) await openArchived()
+  }
 }
 
 function toggleProject(id: string, daemonId?: string) {
@@ -690,16 +722,16 @@ function toggleProject(id: string, daemonId?: string) {
 }
 async function openArchived(cursor?: string) {
   archivedView.value = true
-  const archiveHost = hostId.value
-  const archiveScope = stableScope.value
+  const generation = ++archiveGeneration
   try {
     const page = await listOrganizedSessions({ view:'archived', daemonId:hostId.value || undefined, limit:100, cursor })
-    if (archiveHost !== hostId.value || archiveScope !== stableScope.value || !accessToken.value) return
-    archivedSessions.value = cursor ? [...archivedSessions.value,...page.sessions.filter(s => !archivedSessions.value.some(old => old.session_id === s.session_id))] : page.sessions
+    if (generation !== archiveGeneration || !accessToken.value) return
+    const rows = page.sessions.filter(row => !removedIds.value.has(row.session_id))
+    archivedSessions.value = cursor ? [...archivedSessions.value,...rows.filter(s => !archivedSessions.value.some(old => old.session_id === s.session_id))] : rows
     archivedCursor.value = page.next_cursor
     archiveReady.value = true
   }
-  catch (error) { lastError.value = error instanceof Error ? error.message : t('workspace.archive_read_failed') }
+  catch (error) { if (generation === archiveGeneration) lastError.value = error instanceof Error ? error.message : t('workspace.archive_read_failed') }
 }
 async function loadMoreOrganization(id: string) {
   if (id === 'archived') return openArchived(archivedCursor.value || undefined)
@@ -771,23 +803,30 @@ async function loadSearch(cursor?: string) {
   try {
     const page = await listOrganizedSessions({ view:'active', q:query, daemonId:hostId.value || undefined, limit:100, cursor })
     if (generation !== searchGeneration || searchQuery.value !== query || hostId.value !== searchHost) return
-    serverSearchResults.value = cursor ? [...serverSearchResults.value,...page.sessions.filter(s => !serverSearchResults.value.some(old => old.session_id === s.session_id))] : page.sessions
+    const rows = page.sessions.filter(row => !removedIds.value.has(row.session_id))
+    serverSearchResults.value = cursor ? [...serverSearchResults.value,...rows.filter(s => !serverSearchResults.value.some(old => old.session_id === s.session_id))] : rows
     serverSearchCursor.value = page.next_cursor
-  } catch (error) { lastError.value = String(error) }
+  } catch (error) { if (generation === searchGeneration) lastError.value = String(error) }
 }
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 watch(searchQuery, query => {
+  searchGeneration++
   if (searchTimer) clearTimeout(searchTimer)
   serverSearchResults.value = []; serverSearchCursor.value = null
   if (!query.trim()) return
   searchTimer = setTimeout(() => { void loadSearch() }, 250)
 })
 watch(hostId, () => {
+  invalidateListRequests()
   serverSearchResults.value = []; serverSearchCursor.value = null
   hasMoreRemoteSessions.value = false; nextSessionCursor.value = null; visibleCount.value = SESSION_RENDER_BATCH_SIZE
   requestSessionPage()
-  void refreshOrganization().then(() => { if (hasSearchQuery.value) void loadSearch() })
-})
+  void refreshOrganization()
+  if (hasSearchQuery.value) void loadSearch()
+}, { flush: 'sync' })
+watch(() => connected?.value, online => {
+  if (!online) invalidateListRequests()
+}, { flush: 'sync' })
 const selectedDaemon = computed(() => daemons.value.find(daemon => daemon.daemon_id === hostId.value))
 // 主机状态三态：daemon_list 未到(loading)不误报离线；无主机上下文或未知主机(unknown)隐藏状态行
 const hasLoadedDaemons = ref(false)
@@ -1037,7 +1076,7 @@ onMounted(() => {
   const token = accessToken.value
   if (!token) { $router.push('/login'); return }
   connect()
-  void refreshOrganization().then(() => { if (route.query.view === 'archived') return openArchived() })
+  void refreshOrganization()
 
   sessionRequestTimer = setTimeout(() => { requestSessionPage() }, 500)
   send({ type: 'list_daemons' })
@@ -1045,9 +1084,11 @@ onMounted(() => {
   unsubscribeEvents = onEvent((evt: DaemonEvent) => {
     if (!accessToken.value) return
     if (evt.type === 'connection_restored') {
+      invalidateListRequests()
       snapshotFresh.value = false
       requestSessionPage(undefined, true)
       void refreshOrganization()
+      if (hasSearchQuery.value) void loadSearch()
     }
     if (evt.type === 'session_organization_changed') {
       const change = evt as any
@@ -1167,6 +1208,8 @@ onMounted(() => {
     }
     if (evt.type === 'session_id_changed' && evt.session_id) {
       const old = (evt as any).old_session_id
+      if (removedIds.value.has(old)) return
+      if (removedIds.value.has(evt.session_id)) { removeSessionFromLists(old); return }
       for (const row of liveSessionCopies(old)) row.session_id = evt.session_id
       const root = allRoots.value?.get(old)
       if (root) {
@@ -1202,8 +1245,7 @@ onMounted(() => {
       for (const row of liveSessionCopies(evt.session_id)) row.title = evt.title
     }
     if (evt.type === 'session_deleted' && evt.session_id) {
-      onDeleted(evt.session_id)
-      void refreshOrganization()
+      queueDeletion(evt.session_id)
     }
     if (evt.type === 'session_pinned' && evt.session_id) {
       onPinned(evt.session_id, (evt as any).pinned)
@@ -1211,7 +1253,7 @@ onMounted(() => {
   })
 })
 
-onBeforeUnmount(() => { organizationGeneration++; clearTimeout(sessionRequestTimer); loadMoreObserver?.disconnect(); unsubscribeEvents?.(); if (searchTimer) clearTimeout(searchTimer); if (mobileToastTimer) clearTimeout(mobileToastTimer) })
+onBeforeUnmount(() => { invalidateListRequests(); clearTimeout(sessionRequestTimer); loadMoreObserver?.disconnect(); unsubscribeEvents?.(); if (searchTimer) clearTimeout(searchTimer); if (mobileToastTimer) clearTimeout(mobileToastTimer) })
 
 // SessionActions handlers (local optimistic updates; WS events above keep multi-client in sync)
 function liveSessionCopies(id: string) {
@@ -1221,13 +1263,33 @@ function onDeleted(sessionId: string) {
   removedIds.value.add(sessionId)
   removeSessionFromLists(sessionId)
 }
+// Reconciliation dispatches the whole page synchronously through the same
+// per-ID listeners as live deletes. Disable actions now, scan each list once.
+let deletionPage: Set<string> | undefined
+function queueDeletion(id: string) {
+  removedIds.value.add(id)
+  if (deletionPage) { deletionPage.add(id); return }
+  const page = deletionPage = new Set([id])
+  queueMicrotask(() => {
+    if (deletionPage !== page) return
+    deletionPage = undefined
+    removeFromLists(page)
+    void refreshOrganization()
+  })
+}
 function removeSessionFromLists(sessionId: string) {
-  allRoots.value?.delete(sessionId)
-  liveSessionIds.delete(sessionId)
-  sessions.value = sessions.value.filter(s => s.session_id !== sessionId)
-  for (const bucket in bucketSessions.value) bucketSessions.value[bucket] = bucketSessions.value[bucket].filter(s => s.session_id !== sessionId)
-  archivedSessions.value = archivedSessions.value.filter(s => s.session_id !== sessionId)
-  serverSearchResults.value = serverSearchResults.value.filter(s => s.session_id !== sessionId)
+  removeFromLists(new Set([sessionId]))
+}
+function removeFromLists(ids: Set<string>) {
+  for (const id of ids) {
+    allRoots.value?.delete(id)
+    liveSessionIds.delete(id)
+  }
+  const keep = (row: { session_id: string }) => !ids.has(row.session_id)
+  sessions.value = sessions.value.filter(keep)
+  for (const bucket in bucketSessions.value) bucketSessions.value[bucket] = bucketSessions.value[bucket].filter(keep)
+  archivedSessions.value = archivedSessions.value.filter(keep)
+  serverSearchResults.value = serverSearchResults.value.filter(keep)
 }
 function onPinned(sessionId: string, pinned: boolean) {
   const root = allRoots.value?.get(sessionId)
@@ -1243,8 +1305,7 @@ function handleCreate(data: { agent: string; cwd: string; prompt: string }) {
 }
 
 watch([stableScope, () => !!accessToken.value], () => {
-  organizationGeneration++
-  searchGeneration++
+  invalidateListRequests()
   allRoots.value = null
   snapshotFresh.value = false
   sessions.value = []; bucketSessions.value = {}; archivedSessions.value = []; serverSearchResults.value = []
@@ -1260,7 +1321,7 @@ watch([stableScope, () => !!accessToken.value], () => {
     requestSessionPage()
     void refreshOrganization()
   }
-})
+}, { flush: 'sync' })
 function handleLogout() {
   logout()
   $router.push('/login')

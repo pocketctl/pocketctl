@@ -225,10 +225,11 @@ describe('Router active-session quota', () => {
     const router = new Router(value)
     const daemon = ws()
     const client = ws()
+    // Daemon registration refreshes the visible quota only for online clients.
+    router.registerClient(client, 7)
     await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, started_at: 100 }, 7)
     await vi.waitFor(() => expect(getQuotaSnapshot).toHaveBeenCalled())
     vi.mocked(getQuotaSnapshot).mockClear()
-    router.registerClient(client, 7)
     await router.handleClientMessage(client, {
       type: 'session_create', daemon_id: 'd1', request_id: 'request-ordered', agent: 'codex', cwd: '/repo',
     })
@@ -539,10 +540,10 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     const router = new Router(value)
     const daemon = ws()
     const client = ws()
+    router.registerClient(client, 7)
     await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, started_at: 100 }, 7)
     await vi.waitFor(() => expect(getQuotaSnapshot).toHaveBeenCalled())
     vi.mocked(getQuotaSnapshot).mockClear()
-    router.registerClient(client, 7)
     await router.handleClientMessage(client, {
       type: 'session_create', daemon_id: 'd1', request_id: 'request-ok', agent: 'codex', cwd: '/repo',
     })

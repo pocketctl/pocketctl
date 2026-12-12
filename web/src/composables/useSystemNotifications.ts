@@ -1,8 +1,7 @@
 import { ref } from 'vue'
 import { AttentionInboxApiError, getSystemNotification, listSystemNotifications, markSystemNotificationRead } from '../services/attentionInboxClient'
 import type { AttentionInboxScope, SystemNotification } from '../types/attentionInbox'
-import { useWebSocket } from './useWebSocket'
-import { deliverReconciledSessionDeletion } from './useWebSocket'
+import { deliverReconciledSessionDeletion, useWebSocket } from './useWebSocket'
 import { getRelayOrigin } from './useEnv'
 import { useAuth } from './useAuth'
 
@@ -108,22 +107,45 @@ export function createSystemNotificationStore(api: { list: typeof listSystemNoti
 }
 let globalStore:ReturnType<typeof createSystemNotificationStore>|undefined
 export function useSystemNotifications(){return globalStore??=createSystemNotificationStore()}
-let reconcileSerial=0
-export function cancelDeletionReconciliation(){reconcileSerial++}
-export async function reconcileSessionDeletions(){
-  const serial=++reconcileSerial,{accessToken}=useAuth(),token=accessToken.value
-  if(!token)return
-  let cursor:string|null=null
-  do{
-    const endpoint=new URL(getRelayOrigin()+'/api/session-lifecycle/deletions',window.location.origin)
-    if(cursor)endpoint.searchParams.set('cursor',cursor)
-    const response=await fetch(endpoint,{headers:{Authorization:`Bearer ${token}`},cache:'no-store',signal:AbortSignal.timeout(15000)})
-    if(!response.ok)throw new Error('deletion reconciliation unavailable')
-    const page=await response.json() as {session_ids:string[];next_cursor:string|null}
-    if(serial!==reconcileSerial||accessToken.value!==token)return
-    if(!Array.isArray(page.session_ids)||page.session_ids.some(id=>typeof id!=='string'||id.length>128))throw new Error('invalid deletion page')
-    for(const id of page.session_ids)deliverReconciledSessionDeletion(id)
-    if(page.next_cursor===cursor&&cursor!==null)throw new Error('deletion cursor did not advance')
-    cursor=page.next_cursor
-  }while(cursor)
+let reconcileSerial = 0
+export function cancelDeletionReconciliation() { reconcileSerial++ }
+
+export async function reconcileSessionDeletions() {
+  const serial = ++reconcileSerial
+  const { accessToken, user, doRefreshToken } = useAuth()
+  const { ws, connected } = useWebSocket()
+  const account = user.value?.id, relay = getRelayOrigin(), socket = ws.value
+  // Token rotation alone keeps the current authenticated socket and scan.
+  const current = () => serial === reconcileSerial && !!account && account === user.value?.id &&
+    !!accessToken.value && socket === ws.value && connected.value && relay === getRelayOrigin()
+  const visited = new Set<string>()
+  let cursor: string | null = null
+  while (current()) {
+    const endpoint = new URL(relay + '/api/session-lifecycle/deletions', window.location.origin)
+    if (cursor) endpoint.searchParams.set('cursor', cursor)
+    const read = (token: string) => fetch(endpoint, {
+      headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', signal: AbortSignal.timeout(15000),
+    })
+    const token = accessToken.value
+    let response = await read(token)
+    if (!current()) return
+    if (response.status === 401) {
+      if (token === accessToken.value && !await doRefreshToken()) return
+      if (!current()) return
+      response = await read(accessToken.value)
+      if (!current()) return
+    }
+    if (!response.ok) throw new Error('deletion reconciliation unavailable')
+    const page = await response.json() as { session_ids: string[]; next_cursor: string | null }
+    if (!current()) return
+    if (!Array.isArray(page.session_ids) || page.session_ids.some(id => typeof id !== 'string' || !id || id.length > 128)) {
+      throw new Error('invalid deletion page')
+    }
+    for (const id of new Set(page.session_ids)) deliverReconciledSessionDeletion(id)
+    // The Relay cursor is a page boundary, never a persistent time watermark.
+    cursor = page.next_cursor
+    if (cursor === null) return
+    if (typeof cursor !== 'string' || !cursor || cursor.length > 128 || visited.has(cursor)) throw new Error('deletion cursor did not advance')
+    visited.add(cursor)
+  }
 }

@@ -74,14 +74,14 @@ func SubAgentJSONLPath(parentJSONLPath string, agentID string) string {
 }
 
 // JSONLTailer tracks and reads new lines from an agent's JSONL session file.
-// The file handle and scanner buffer are reused across calls to minimize
-// allocations. The parser is agent-specific (Claude vs Codex schema).
+// Reuse the file handle and agent-specific parser. Idle tailers hold no read buffer.
 type JSONLTailer struct {
 	mu              sync.Mutex
 	filePath        string
 	offset          int64
 	file            *os.File
-	scanBuf         []byte              // reusable 1MB scanner buffer
+	codexChild      bool
+	childRotated    bool
 	paused          atomic.Bool         // D2: paused during sendToIdleTerminal to avoid double-forward
 	parser          adapter.JSONLParser // agent-specific stateful parser
 	stableEventIDs  bool
@@ -171,7 +171,6 @@ func NewJSONLTailer(filePath, agentType string) (*JSONLTailer, error) {
 		eventSourceID:   CodexReplaySourceID(filePath),
 		offset:          info.Size(), // Start from end
 		file:            f,
-		scanBuf:         make([]byte, 1024*1024),
 		parser:          parser,
 	}, nil
 }
@@ -264,7 +263,6 @@ func newJSONLTailerFromLine(filePath, agentType string, stableEventIDs bool, sta
 		localInputStart: info.Size(),
 		offset:          offset,
 		file:            f,
-		scanBuf:         make([]byte, 1024*1024),
 		parser:          parser,
 		stableEventIDs:  stableEventIDs,
 		eventSourceID:   CodexReplaySourceID(filePath),
@@ -310,12 +308,12 @@ func (t *JSONLTailer) Close() {
 
 // reopenFile reopens the file handle. Must be called with mu held.
 func (t *JSONLTailer) reopenFile() error {
-	if t.file != nil {
-		t.file.Close()
-	}
 	f, err := os.Open(t.filePath)
 	if err != nil {
 		return err
+	}
+	if t.file != nil {
+		t.file.Close()
 	}
 	t.file = f
 	return nil
@@ -361,9 +359,10 @@ func (t *JSONLTailer) TailNewLines() ([]protocol.DaemonEvent, []string, error) {
 
 	var allEvents []protocol.DaemonEvent
 	var rawLines []string
-	// Reuse the pre-allocated 1MB buffer instead of allocating a new one each call
+	buffer := jsonlScanBuffers.Get().(*[64 << 10]byte)
+	defer jsonlScanBuffers.Put(buffer)
 	scanner := bufio.NewScanner(t.file)
-	scanner.Buffer(t.scanBuf, cap(t.scanBuf))
+	scanner.Buffer(buffer[:], 1<<20)
 	// The scanner reads ahead. Count actual consumed bytes (including CRLF)
 	// to retain the physical position of records lacking native identifiers.
 	nextOffset, recordStart := t.offset, t.offset
@@ -448,22 +447,30 @@ func codexRecordBefore(line string, cutoff time.Time) bool {
 	return err == nil && recordedAt.Before(cutoff)
 }
 
+var jsonlScanBuffers = sync.Pool{New: func() any { return new([64 << 10]byte) }}
+var jsonlReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, 64*1024) }}
+
 func (t *JSONLTailer) tailCompleteRecordsLocked(info os.FileInfo) ([]protocol.DaemonEvent, []string, error) {
 	pathInfo, err := os.Stat(t.filePath)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !os.SameFile(info, pathInfo) {
+	rotated := !os.SameFile(info, pathInfo)
+	if rotated {
 		if err := t.reopenFile(); err != nil {
 			return nil, nil, err
 		}
 		info = pathInfo
-		t.offset = 0
-		t.lineIndex = 0
 	}
-	if info.Size() < t.offset {
+	if rotated || info.Size() < t.offset {
 		t.offset = 0
 		t.lineIndex = 0
+		if t.codexChild {
+			t.childRotated = true
+			t.replayUntil, t.localInputStart = 0, 0
+			t.parser = adapter.NewJSONLParser(adapter.AgentCodex)
+			seedCodexTailerSession(t.parser, adapter.AgentCodex, t.filePath)
+		}
 	}
 	if info.Size() == t.offset {
 		return nil, nil, nil
@@ -472,7 +479,12 @@ func (t *JSONLTailer) tailCompleteRecordsLocked(info os.FileInfo) ([]protocol.Da
 		return nil, nil, err
 	}
 
-	reader := bufio.NewReaderSize(t.file, 64*1024)
+	reader := jsonlReaders.Get().(*bufio.Reader)
+	reader.Reset(t.file)
+	defer func() {
+		reader.Reset(nil)
+		jsonlReaders.Put(reader)
+	}()
 	recordStart := t.offset
 	var allEvents []protocol.DaemonEvent
 	var rawLines []string
@@ -523,6 +535,10 @@ func (t *JSONLTailer) tailCompleteRecordsLocked(info os.FileInfo) ([]protocol.Da
 
 		line := strings.TrimSuffix(string(record), "\n")
 		line = strings.TrimSuffix(line, "\r")
+		if !t.notBefore.IsZero() && codexRecordBefore(line, t.notBefore) {
+			recordStart = t.offset
+			continue
+		}
 		rawLines = append(rawLines, line)
 		events, parseErr := t.parser.Parse(line)
 		if parseErr != nil {
@@ -552,6 +568,15 @@ func (t *JSONLTailer) tailCompleteRecordsLocked(info os.FileInfo) ([]protocol.Da
 			for i := range events {
 				if events[i].EventID == "" {
 					events[i].EventID = fmt.Sprintf("jsonl:%s:%d:%d", t.eventSourceID, t.lineIndex-1, i)
+					if t.childRotated {
+						// Reused line numbers must not suppress new content at the
+						// relay. Preserve the source/line prefix consumed by ACKs.
+						hash := sha256.Sum256(record)
+						events[i].EventID += fmt.Sprintf(":r%x", hash[:8])
+					}
+				}
+				if recordStart < t.replayUntil {
+					events[i].Resync = true
 				}
 			}
 		}
@@ -695,6 +720,10 @@ func NewSubAgentTailerForAgent(filePath string, agentID string, parentSessionID 
 	if err != nil {
 		return nil, fmt.Errorf("create sub-agent tailer: %w", err)
 	}
+	if parserAgent == adapter.AgentCodex {
+		tailer.codexChild = true
+		tailer.maxRecordBytes = 8 << 20
+	}
 	return &SubAgentTailer{
 		tailer: tailer, agentID: agentID, parentSessionID: parentSessionID,
 		agentType: agentType, dropChildStatus: parserAgent == adapter.AgentCodex,
@@ -713,6 +742,8 @@ func NewCodexReplaySubAgentTailer(filePath, agentID, parentSessionID, agentType 
 		tailer.Close()
 		return nil, fmt.Errorf("stat Codex replay file: %w", err)
 	}
+	tailer.codexChild = true
+	tailer.maxRecordBytes = 8 << 20
 	tailer.notBefore = notBefore
 	tailer.replayUntil = info.Size()
 	return &SubAgentTailer{
@@ -763,59 +794,76 @@ func (t *SubAgentTailer) TailNewLines() ([]protocol.DaemonEvent, error) {
 // On the first user_text event, a generate_subagent_title_request is emitted once.
 // Closes the inner tailer on exit.
 func (t *SubAgentTailer) Run(ctx context.Context, outputCh chan<- protocol.DaemonEvent) {
+	t.RunWithNotifications(ctx, outputCh, nil)
+}
+
+// File notifications wake idle Codex children immediately. Keep polling for
+// late writes and replacements even if a watch is lost. An idle return would
+// cause the daemon supervisor to restart and replay this same child.
+func (t *SubAgentTailer) RunWithNotifications(ctx context.Context, outputCh chan<- protocol.DaemonEvent, writes <-chan struct{}) {
 	defer t.tailer.Close()
-
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	interval := time.Second
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			events, err := t.TailNewLines()
-			if err != nil {
+		case _, ok := <-writes:
+			if !ok {
+				writes = nil
 				continue
 			}
-			for _, evt := range events {
-				outputCh <- evt // original event (already stamped with AgentID)
-				// Sub-agent output with usage: emit extra subagent_usage for relay token accumulation.
-				if evt.Usage != nil && evt.AgentID != "" {
-					usageEventID := ""
-					if evt.EventID != "" {
-						usageEventID = evt.EventID + ":usage"
-					}
-					outputCh <- protocol.DaemonEvent{
-						Type:            "subagent_usage",
-						EventID:         usageEventID,
-						Resync:          evt.Resync,
-						SessionID:       t.parentSessionID,
-						AgentID:         evt.AgentID,
-						ParentSessionID: t.parentSessionID,
-						RootSessionID:   t.parentSessionID,
-						IsSubagent:      true,
-						Usage:           evt.Usage,
-					}
+		case <-timer.C:
+		}
+		events, err := t.TailNewLines()
+		if t.tailer.codexChild && len(events) == 0 {
+			interval = min(15*time.Second, interval*2)
+		} else {
+			interval = time.Second
+		}
+		timer.Reset(interval)
+		if err != nil {
+			continue
+		}
+		for _, evt := range events {
+			outputCh <- evt // original event (already stamped with AgentID)
+			// Sub-agent output with usage: emit extra subagent_usage for relay token accumulation.
+			if evt.Usage != nil && evt.AgentID != "" {
+				usageEventID := ""
+				if evt.EventID != "" {
+					usageEventID = evt.EventID + ":usage"
 				}
-				// First user_text → generate_subagent_title_request (once).
-				if !t.titleSent && evt.Type == "user_text" && evt.Text != "" {
-					t.titleSent = true
-					titleEventID := ""
-					if evt.EventID != "" {
-						titleEventID = evt.EventID + ":title"
-					}
-					outputCh <- protocol.DaemonEvent{
-						Type:            "generate_subagent_title_request",
-						EventID:         titleEventID,
-						Resync:          evt.Resync,
-						SessionID:       t.parentSessionID,
-						AgentID:         t.agentID,
-						ParentSessionID: t.parentSessionID,
-						RootSessionID:   t.parentSessionID,
-						IsSubagent:      true,
-						SubAgentType:    t.agentType,
-						UserMessage:     evt.Text,
-					}
+				outputCh <- protocol.DaemonEvent{
+					Type:            "subagent_usage",
+					EventID:         usageEventID,
+					Resync:          evt.Resync,
+					SessionID:       t.parentSessionID,
+					AgentID:         evt.AgentID,
+					ParentSessionID: t.parentSessionID,
+					RootSessionID:   t.parentSessionID,
+					IsSubagent:      true,
+					Usage:           evt.Usage,
+				}
+			}
+			// First user_text → generate_subagent_title_request (once).
+			if !t.titleSent && evt.Type == "user_text" && evt.Text != "" {
+				t.titleSent = true
+				titleEventID := ""
+				if evt.EventID != "" {
+					titleEventID = evt.EventID + ":title"
+				}
+				outputCh <- protocol.DaemonEvent{
+					Type:            "generate_subagent_title_request",
+					EventID:         titleEventID,
+					Resync:          evt.Resync,
+					SessionID:       t.parentSessionID,
+					AgentID:         t.agentID,
+					ParentSessionID: t.parentSessionID,
+					RootSessionID:   t.parentSessionID,
+					IsSubagent:      true,
+					SubAgentType:    t.agentType,
+					UserMessage:     evt.Text,
 				}
 			}
 		}

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, test } from 'vitest'
-import { projectTurns } from '../turnProjection'
+import { projectTurns, TurnSegmentCollapseRegistry, TurnSegmentIdentityRegistry } from '../turnProjection'
 
 describe('projectTurns', () => {
   test('keeps legacy rows in place while grouping same-turn main and auxiliary messages', () => {
@@ -102,5 +102,49 @@ describe('projectTurns', () => {
 
     expect(projectTurns([missing])[0]).toMatchObject({ main: [missing], auxiliary: [] })
     expect(projectTurns([unknown])[0]).toMatchObject({ main: [unknown], auxiliary: [] })
+  })
+})
+
+describe('turn presentation identity', () => {
+  const room = { sessionId: 'room' }
+  const turn = (id: string | number, turnId = 'A') => ({ id, turnId, flowScope: 'auxiliary' })
+
+  test('preserves the largest overlapping segment, collapse state and chronology through a split, prepend and merge', () => {
+    const ids = new TurnSegmentIdentityRegistry()
+    const collapse = new TurnSegmentCollapseRegistry()
+    const first = ids.reconcile(projectTurns([turn(1), turn(2), turn(3)]), room)[0].id
+    collapse.toggle(first, room)
+    const split = ids.reconcile(projectTurns([turn(1), { id: 'separator' }, turn(2), turn(3), turn(4, 'B'), turn(5)]), room)
+    expect(split.map(row => row.kind === 'turn' ? row.messages.map(message => message.id) : row.message.id))
+      .toEqual([[1], 'separator', [2, 3], [4], [5]])
+    expect(split[2].id).toBe(first)
+    expect(new Set(split.map(row => row.id)).size).toBe(split.length)
+    const merged = ids.reconcile(projectTurns([turn(0), turn(1), turn(2), turn(3), turn(4, 'B'), turn(5)]), room)
+    expect(merged.map(row => row.id)).toEqual([first, split[3].id, split[4].id])
+    collapse.reconcile(new Set(merged.map(row => row.id)), room)
+    expect(collapse.isCollapsed(merged[0].id, room)).toBe(true)
+    expect(collapse.isCollapsed(merged[2].id, room)).toBe(false)
+    expect(collapse.isCollapsed(first, { ...room, focusedAgentId: 'child' })).toBe(false)
+  })
+
+  test('resolves equal splits by current order, equal merges by retained ID, and keeps the candidate fallback for missing IDs', () => {
+    const ids = new TurnSegmentIdentityRegistry()
+    const initial = ids.reconcile(projectTurns([turn(1), turn('1')]), room)[0].id
+    const split = ids.reconcile(projectTurns([turn('1'), turn(2, 'B'), turn(1)]), room)
+    expect(split[0].id).toBe(initial)
+    expect(split[2].id).not.toBe(initial)
+    const merged = ids.reconcile(projectTurns([turn('1'), turn(1)]), room)
+    expect(merged[0].id).toBe([initial, split[2].id].sort((a, b) => a.localeCompare(b))[0])
+    const noIDs = projectTurns([{ turnId: 'A' }, { turnId: 'B' }, { turnId: 'A' }])
+    expect(ids.reconcile(noIDs, room).map(row => row.id)).toEqual(noIDs.map(row => row.id))
+  })
+
+  test('keeps the surviving anchor on a tie even if its previous boundary was moved', () => {
+    const ids = new TurnSegmentIdentityRegistry()
+    const split = ids.reconcile(projectTurns([turn(1), { id: 'gap' }, turn(2)]), room)
+    const merged = ids.reconcile(projectTurns([turn(1), turn(2)]), room)
+    expect(merged[0].id).toBe(split[0].id)
+    const different = ids.reconcile(projectTurns([turn(1, 'B'), turn(2, 'B')]), room)
+    expect(different[0].id).toBe('turn:B:tail')
   })
 })

@@ -119,7 +119,17 @@ interface SessionListWatch {
   pending?: Map<string, SessionListStatus>
 }
 
-interface ClientConnection { listWatch?: SessionListWatch; ws: WebSocket; subscribedSessions: Set<string>; subscribedTeamSessions: Set<string>; userId: number | null; locale: string }
+interface ClientConnection {
+  // Queue dispatch borrows client routing but cannot acknowledge a user's receipt.
+  queueDispatch: boolean;
+  lastQuotaRevision?: number;
+  listWatch?: SessionListWatch;
+  ws: WebSocket;
+  subscribedSessions: Set<string>;
+  subscribedTeamSessions: Set<string>;
+  userId: number | null;
+  locale: string;
+}
 interface OpenCodeRuntimeTelemetry { fallbackReasons: Record<string, number>; healthOK: number; healthFailed: number }
 interface DaemonMetrics { cpuPct: number; memPct: number; diskPct: number; updatedAt: number; openCodeRuntime?: OpenCodeRuntimeTelemetry }
 
@@ -215,6 +225,7 @@ interface DaemonRevocationGateState {
 export interface RouterOptions {
   teamSubscriptionAuthorizer?: TeamSubscriptionAuthorizer;
   onPrivateResolution?: () => void;
+  onClientConnected?: (userId: number | null, socket: WebSocket) => void;
   teamDispatchBroker?: {
     handleDaemonEvent(daemonId: string, ownerUserId: number, message: Record<string, unknown>, daemonGeneration?: number, materializedEventId?: number | null): Promise<void>;
     handleDaemonDisconnected(daemonId: string): Promise<void>;
@@ -315,6 +326,7 @@ export class Router {
   private sessionHistoryReadBroker?: SessionHistoryReadBroker;
   private teamSubscriptionAuthorizer?: TeamSubscriptionAuthorizer;
   private readonly onPrivateResolution?: () => void;
+  private readonly onClientConnected?: RouterOptions['onClientConnected'];
   private teamDispatchBroker?: RouterOptions['teamDispatchBroker'];
   private messageQueue?: MessageQueueService;
   startMessageQueue(): void {
@@ -340,7 +352,7 @@ export class Router {
           },
           close: () => {},
         } as unknown as WebSocket;
-        this.registerClient(virtual, userId);
+        this.registerClient(virtual, userId, 'queue');
         try {
           await this.routeUserMessage(virtual, {
             type: 'user_message', session_id: sessionId, content: item.content,
@@ -358,6 +370,7 @@ export class Router {
     this.messageQueue.start();
   }
   private clients = new Map<WebSocket, ClientConnection>();
+  private quotaRevision = 0;
   // Only in-flight immutable reads are shared. Owner and full cursor/scope are
   // part of every key; completed results are never a cross-navigation cache.
   private replayReads = new Map<string, Promise<any>>();
@@ -505,6 +518,7 @@ export class Router {
     this.sessionHistoryReadBroker = options.sessionHistoryReadBroker;
     this.teamSubscriptionAuthorizer = options.teamSubscriptionAuthorizer;
     this.onPrivateResolution = options.onPrivateResolution;
+    this.onClientConnected = options.onClientConnected;
     this.teamDispatchBroker = options.teamDispatchBroker;
     this.ingestPool = normalized.ingest;
     this.queryPool = normalized.query;
@@ -835,19 +849,26 @@ export class Router {
     }
   }
 
-  async deliverDurableMaterializedEvent(delivery: MaterializedDelivery): Promise<boolean> {
-    if (delivery.inboxId && delivery.userId !== null
-      && ['session_created', 'session_create_failed', 'session_discovered', 'session_status', 'user_message_receipt'].includes(delivery.type)) {
-      // Standalone workers have no websocket maps. Recreate the Task 8
-      // user-visible quota refresh at the Relay delivery boundary. This await
-      // is part of the outbox disposition: a transient quota failure rolls the
-      // claim back and retries without rerunning the completed business effect.
-      await this.broadcastQuotaStatus(delivery.userId);
+  async prepareDurableDeliveries(deliveries: readonly MaterializedDelivery[]): Promise<void> {
+    // The worker has already settled each business effect. Only the display
+    // snapshot is shared, and only within this claim. Failure still rolls back.
+    const owners = new Set<number>();
+    for (const delivery of deliveries) {
+      if (delivery.inboxId && delivery.userId !== null
+        && ['session_created', 'session_create_failed', 'session_discovered', 'session_status', 'user_message_receipt'].includes(delivery.type)) {
+        owners.add(delivery.userId);
+      }
     }
+    for (const owner of owners) await this.broadcastQuotaStatus(owner);
+  }
+
+  async deliverDurableMaterializedEvent(delivery: MaterializedDelivery): Promise<boolean> {
+    await this.prepareDurableDeliveries([delivery]);
     return this.deliverMaterializedEvent(delivery)
   }
 
   deliverMaterializedEvent(delivery: MaterializedDelivery): boolean {
+    if (delivery.sessionId) this.messageQueue?.notifyEvent(delivery.sessionId, delivery.type)
     this.applyRuntimeMutation(delivery);
     if (delivery.type === 'approval_resolved' || delivery.type === 'question_resolved') {
       this.onPrivateResolution?.();
@@ -859,25 +880,20 @@ export class Router {
         operation === 'mcp_elicitation_response' && typeof delivery.payload.interaction_attempt_id === 'string'
           ? delivery.payload.interaction_attempt_id : undefined,
       );
-      if (operation === 'mcp_elicitation_response') {
-        // A private attempt result must not resolve another device's pending
-        // card. The durable resolution is replayed separately to the session.
-        const target = origin && this.clients.get(origin)
-        if (origin?.readyState === 1 && target && this.sameUser(target.userId, delivery.userId)) {
-          this.send(origin, delivery.payload)
-        }
-        return true
-      }
-      if (origin?.readyState === 1) {
+      const target = origin && this.clients.get(origin);
+      if (origin?.readyState === 1 && target && !target.queueDispatch && this.sameUser(target.userId, delivery.userId)) {
         this.send(origin, delivery.payload);
         return true;
       }
+      // A private attempt result must not resolve another device's pending
+      // card. The durable resolution is replayed separately to the session.
+      if (operation === 'mcp_elicitation_response') return true;
       // The origin map is intentionally process-local. After a Relay restart,
       // recover to exactly one connected client belonging to the durable owner;
       // never acknowledge the outbox row merely because the original socket is
       // absent, and never cross the existing sameUser isolation boundary.
       for (const [clientWs, client] of this.clients) {
-        if (clientWs.readyState !== 1 || !this.sameUser(client.userId, delivery.userId)) continue;
+        if (client.queueDispatch || clientWs.readyState !== 1 || !this.sameUser(client.userId, delivery.userId)) continue;
         this.send(clientWs, delivery.payload);
         return true;
       }
@@ -1015,10 +1031,23 @@ export class Router {
     ), pending);
   }
 
-  async broadcastQuotaStatus(userId: number): Promise<void> {
+  async broadcastQuotaStatus(userId: number, only?: WebSocket): Promise<void> {
+    const recipients: ClientConnection[] = [];
+    for (const client of this.clients.values()) {
+      if (client.userId === userId && !client.queueDispatch && client.ws.readyState === 1
+        && (!only || only === client.ws)) recipients.push(client);
+    }
+    if (!recipients.length) return;
+    const revision = ++this.quotaRevision;
     const { plan, whitelist } = await db.getUserPlanAndWhitelist(this.pool, userId);
     const quota = await getQuotaSnapshot(this.pool, userId, resolveEntitlements(plan, whitelist));
-    this.broadcastToUser(userId, { type: 'quota_status', plan, ...quota });
+    for (const client of recipients) {
+      // A slow initial snapshot must not overwrite a newer live update or
+      // follow a socket that has changed identity while the reads were in flight.
+      if (this.clients.get(client.ws) !== client || (client.lastQuotaRevision ?? 0) > revision) continue;
+      client.lastQuotaRevision = revision;
+      this.send(client.ws, { type: 'quota_status', plan, ...quota });
+    }
   }
 
   /** Mark the relay as shutting down so offline pushes are suppressed. */
@@ -1765,17 +1794,19 @@ export class Router {
     if (added) console.log(`[router] rebuilt routes for daemon ${daemonId}: +${added} sessions`);
   }
 
-  registerClient(ws: WebSocket, userId: number | null): void {
+  registerClient(ws: WebSocket, userId: number | null, source: 'socket' | 'queue' = 'socket'): void {
     // server.ts registers the socket at authentication and on every frame.
     // The pending session-list snapshot checks the connection by identity.
     if (this.clients.get(ws)?.userId === userId) return;
     this.clients.set(ws, {
       ws,
+      queueDispatch: source === 'queue',
       subscribedSessions: new Set(),
       subscribedTeamSessions: new Set(),
       userId,
       locale: 'zh',
     });
+    if (source === 'socket') this.onClientConnected?.(userId, ws);
   }
   unregisterClient(ws: WebSocket): void {
     this.clients.delete(ws);

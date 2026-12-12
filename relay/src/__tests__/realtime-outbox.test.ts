@@ -105,33 +105,196 @@ describe('realtime outbox consumer', () => {
     ])
   })
 
-  test('notification preempts the fallback poll timer', async () => {
-    let wake: (() => void) | undefined
-    const timers: Array<() => void> = []
-    const clearTimer = vi.fn()
-    const repository = {
-      claimUndelivered: vi.fn().mockResolvedValue(claim([])),
-      subscribe: vi.fn(async (callback: () => void) => {
-        wake = callback
-        return vi.fn()
-      }),
-    }
+  test('drains full successful batches without a poll interval and yields between claims', async () => {
+    vi.useFakeTimers()
+    const rows = Array.from({ length: 301 }, (_, i) => row({ outboxId: i + 1 }))
+    const sent: number[] = []
     const consumer = new RealtimeOutboxConsumer({
-      repository,
-      deliver: vi.fn(),
-      setTimer: (callback) => {
-        timers.push(callback)
-        return { unref: vi.fn() } as any
-      },
-      clearTimer,
+      repository: { claimUndelivered: async limit => claim(rows.splice(0, limit)) },
+      deliver: delivery => { sent.push(delivery.outboxId) },
     })
+    try {
+      await consumer.start()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sent).toHaveLength(100)
+      await vi.advanceTimersByTimeAsync(20)
+      expect(sent).toEqual(Array.from({ length: 301 }, (_, i) => i + 1))
+    } finally {
+      await consumer.stop()
+      vi.useRealTimers()
+    }
+  })
 
-    await consumer.start()
-    expect(timers).toHaveLength(1)
-    wake?.()
+  test('coalesces notifications received while a claim is active and consumes the new row immediately', async () => {
+    vi.useFakeTimers()
+    const released = deferred<void>()
+    const sent: number[] = []
+    const waiting = [row()]
+    let notify!: () => void
+    const consumer = new RealtimeOutboxConsumer({
+      repository: {
+        subscribe: async wake => { notify = wake; return async () => {} },
+        claimUndelivered: async () => claim(waiting.splice(0)),
+      },
+      deliver: async delivery => {
+        sent.push(delivery.outboxId)
+        if (delivery.outboxId === 11) await released.promise
+      },
+    })
+    try {
+      await consumer.start()
+      await vi.advanceTimersByTimeAsync(0)
+      waiting.push(row({ outboxId: 12 }))
+      notify()
+      notify()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(sent).toEqual([11])
+      released.resolve()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(sent).toEqual([11, 12])
+    } finally {
+      released.resolve()
+      await consumer.stop()
+      vi.useRealTimers()
+    }
+  })
 
-    expect(clearTimer).toHaveBeenCalledOnce()
-    expect(timers).toHaveLength(2)
+  test('no progress waits for the fallback poll and stopping cancels continuation', async () => {
+    vi.useFakeTimers()
+    let attempts = 0
+    const consumer = new RealtimeOutboxConsumer({
+      batchSize: 1,
+      pollIntervalMs: 1_000,
+      repository: { claimUndelivered: async () => claim([row()]) },
+      deliver: () => {
+        attempts++
+        return false
+      },
+    })
+    try {
+      await consumer.start()
+      await vi.advanceTimersByTimeAsync(999)
+      expect(attempts).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(attempts).toBe(2)
+      await consumer.stop()
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(attempts).toBe(2)
+    } finally {
+      await consumer.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  test('a locked owner backs off independently and recovers without a notification or a full poll interval', async () => {
+    vi.useFakeTimers({ now: 0 })
+    let locked = true
+    const probes: number[] = []
+    const delivered: number[] = []
+    let offlineAttempts = 0
+    let claims = 0
+    const consumer = new RealtimeOutboxConsumer({
+      repository: {
+        claimUndelivered: async (_, deferredOwners) => {
+          claims++
+          const batch = claim([])
+          if (!deferredOwners.includes(8)) batch.rows.push(row({ userId: 8, audience: 'interaction-origin' }))
+          if (!deferredOwners.includes(9) && !delivered.length) {
+            probes.push(Date.now())
+            if (locked) batch.blockedOwners = new Set([9])
+            else batch.rows.push(row({ userId: 9, audience: 'interaction-origin' }))
+          }
+          return batch
+        },
+      },
+      deliver: d => {
+        if (d.userId === 8) { offlineAttempts++; return false }
+        delivered.push(d.userId!)
+      },
+    })
+    try {
+      await consumer.start()
+      await vi.advanceTimersByTimeAsync(1_300)
+      expect(probes).toEqual([0, 100, 300, 700, 1_100])
+      expect(claims).toBeLessThanOrEqual(10)
+      expect(delivered).toEqual([])
+      locked = false
+      await vi.advanceTimersByTimeAsync(500)
+      expect(delivered).toEqual([9])
+      expect(offlineAttempts).toBe(1)
+    } finally {
+      await consumer.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  test('an owner reconnecting during a failed delivery gets the oldest receipt before newer ones', async () => {
+    vi.useFakeTimers()
+    const ready = deferred<boolean>()
+    let waiting = [
+      row({ audience: 'interaction-origin' }),
+      row({ audience: 'interaction-origin', outboxId: 12 }),
+    ]
+    const sent: number[] = []
+    let first = true
+    const consumer = new RealtimeOutboxConsumer({
+      repository: {
+        claimUndelivered: async () => ({
+          ...claim([...waiting]),
+          markDelivered: async ids => { waiting = waiting.filter(r => !ids.includes(r.outboxId)) },
+        }),
+      },
+      deliver: async d => {
+        if (first) {
+          first = false
+          return ready.promise
+        }
+        sent.push(d.outboxId)
+      },
+    })
+    try {
+      await consumer.start()
+      await vi.advanceTimersByTimeAsync(0)
+      consumer.wakeOwner(9)
+      ready.resolve(false)
+      await vi.advanceTimersByTimeAsync(20)
+      expect(sent).toEqual([11, 12])
+    } finally {
+      ready.resolve(false)
+      await consumer.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  test('notification bursts preempt the fallback poll once without postponing a scheduled drain', async () => {
+    vi.useFakeTimers()
+    let wake!: () => void
+    const delays: number[] = []
+    const waiting: RealtimeOutboxRow[] = []
+    const sent: number[] = []
+    const consumer = new RealtimeOutboxConsumer({
+      repository: {
+        claimUndelivered: async () => claim(waiting.splice(0)),
+        subscribe: async callback => { wake = callback; return async () => {} },
+      },
+      deliver: d => { sent.push(d.outboxId) },
+      setTimer: (callback, delay) => {
+        delays.push(delay)
+        return setTimeout(callback, delay)
+      },
+    })
+    try {
+      await consumer.start()
+      await vi.advanceTimersByTimeAsync(0)
+      waiting.push(row())
+      for (let i = 0; i < 100; i++) wake()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(sent).toEqual([11])
+      expect(delays.filter(delay => delay === 0)).toHaveLength(2)
+    } finally {
+      await consumer.stop()
+      vi.useRealTimers()
+    }
   })
 
   test('stop unsubscribes even when the active delivery batch fails', async () => {

@@ -42,6 +42,63 @@ suite('personal message queue PostgreSQL', () => {
     await pool.query("UPDATE sessions SET agent_type='codex',capabilities='[]'")
     await expect(enqueue('a')).rejects.toThrow('queue_unavailable')
   })
+  test('unchanged busy queues, repeated reads and duplicate commands do not write or broadcast', async () => {
+    const changed = vi.fn()
+    service = new MessageQueueService(pool, () => online, async () => undefined, changed)
+    await pool.query("UPDATE sessions SET status='running'")
+    const state = await enqueue('once')
+    const snapshot = async () => (await pool.query('SELECT xmin::text, updated_at, state FROM session_message_queues')).rows
+    const before = await snapshot()
+    expect(changed).toHaveBeenCalledOnce()
+    await event('agent_text', { text: 'irrelevant' })
+    await service.tick()
+    expect(await command('read')).toEqual(state)
+    expect(await enqueue('once')).toEqual(state)
+    expect(await snapshot()).toEqual(before)
+    expect(changed).toHaveBeenCalledOnce()
+  })
+
+  test('more than 100 stable busy queues cannot hide a ready tail, and a new head is revisited', async () => {
+    await pool.query("UPDATE sessions SET status='running'")
+    await enqueue('head')
+    await pool.query(`INSERT INTO sessions(session_id,daemon_id,agent_type,cwd,source,status,user_id,control_mode,capabilities)
+      SELECT 'q-'||n,'queue-daemon','codex','/repo','daemon','running',$1,'managed','["message_queue_v1"]'
+      FROM generate_series(1,110) n`, [userId])
+    await pool.query(`INSERT INTO session_message_queues(session_id,user_id,state)
+      SELECT 'q-'||n,user_id,state FROM session_message_queues CROSS JOIN generate_series(1,110) n
+      WHERE session_id='queue-session'`)
+    await pool.query("UPDATE sessions SET status='idle' WHERE session_id='queue-session'")
+    await service.tick()
+    await service.tick()
+    expect(sent).toHaveLength(1)
+    await pool.query("UPDATE sessions SET status='idle' WHERE session_id='q-1'")
+    await service.tick()
+    await service.tick()
+    expect(sent).toHaveLength(2)
+    expect(new Set(sent.map(item => item.request_id)).size).toBe(2)
+  })
+
+  test('an expired dispatch becomes unknown even offline and only a matching receipt can resume it', async () => {
+    await enqueue('a'); await enqueue('b')
+    await service.tick()
+    expect(sent).toHaveLength(1)
+    online = false
+    await pool.query(`UPDATE session_message_queues SET state=jsonb_set(state,'{items,0,started_at}','1')`)
+    await service.tick()
+    const state = await command('read')
+    expect(state.blocked).toBe('execution_unresolved')
+    expect(state.items[0].state).toBe('unknown')
+    online = true
+    await event('turn_status', { turn_id: 'turn-a', turn_status: 'running' })
+    await event('turn_status', { turn_id: 'turn-a', turn_status: 'completed' })
+    await event('queue_dispatch_started', { request_id: 'unrelated' })
+    await service.tick()
+    expect(sent).toHaveLength(1)
+    await event('queue_dispatch_started', { request_id: sent[0].request_id })
+    await service.tick()
+    expect(sent.map(item => item.id)).toEqual(['a', 'b'])
+  })
+
   test('restarts preserve order and require persisted execution evidence before next dispatch', async () => {
     await enqueue('a'); await enqueue('b')
     await service.tick()

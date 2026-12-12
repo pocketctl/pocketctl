@@ -1980,6 +1980,60 @@ describe('SessionDetail processEvent integration', () => {
     expect(textMessages[0]).toMatchObject({ content: 'AB', streaming: false })
   })
 
+  test.each(['agent_text', 'agent_reasoning'])('updates only the last matching %s after a prepend, interleaving and an older replay prefix', type => {
+    const wrapper = shallowMount(SessionDetail)
+    const vm = wrapper.vm as any
+    const stream = (generation: number, id = 'item') => 'codex:' + generation + ':stream:' + type + ':thread:turn:' + id
+    const emit = (stream_id: string, text: string, seq = 0) => vm.processEvent({
+      type, stream_id, text, chunk_seq: seq, byte_offset: seq, final: seq === 1, streaming: true,
+    })
+    emit(stream(2), 'A')
+    const current = vm.messages.at(-1)
+    vm.messages.unshift({ ...current, id: 'old', content: 'earlier', streaming: false })
+    emit(stream(2, 'other'), 'X')
+    emit(stream(2), 'B', 1)
+    emit(stream(1), 'A')
+    expect(vm.messages.filter((row: any) => row.type === type).map((row: any) => row.content)).toEqual(['earlier', 'AB', 'X'])
+    expect(current.streaming).toBe(false)
+    wrapper.unmount()
+  })
+
+  test.each(['agent_text', 'agent_reasoning'])('a linked older page with a replayed %s prefix preserves the live row and source order', type => {
+    const wrapper = shallowMount(SessionDetail)
+    const vm = wrapper.vm as any
+    const stream = (generation: number, session_id: string, text: string, final: boolean) => ({
+      type, session_id, text, final, streaming: true, chunk_seq: 0, byte_offset: 0,
+      stream_id: 'codex:' + generation + ':stream:' + type + ':thread:turn:part',
+    })
+    vm.processEvent(stream(2, 'ses_1', 'finished', true))
+    const live = vm.messages[0]
+    vm.processEvent({ type: 'agent_text', session_id: 'ses_1', text: 'after' })
+    vm.isLoadingBackward = true
+    websocketMock.handlers.get('replay_batch')!({
+      type: 'replay_batch', session_id: 'ses_1', direction: 'backward', events: [
+        stream(1, 'historical', 'fin', false),
+        { type: 'user_text', text: 'between', session_id: 'historical' },
+        { type: 'session_id_changed', session_id: 'ses_1', old_session_id: 'historical' },
+      ],
+    })
+    websocketMock.handlers.get('replay_end')!({ type: 'replay_end', session_id: 'ses_1', direction: 'backward' })
+    expect(vm.messages.map((row: any) => row.content)).toEqual(['finished', 'between', 'after'])
+    expect(vm.messages[0]).toBe(live)
+    expect(live.streaming).toBe(false)
+    vm.processEvent({ ...stream(1, 'ses_1', 'ished', false), chunk_seq: 1, byte_offset: 3 })
+    expect(live.streaming).toBe(false)
+    // Equal content alone is not an identity. Preserve a different stream,
+    // and allow an explicit replacement to reopen the original one.
+    vm.processEvent({ ...stream(2, 'ses_1', 'finished', true), stream_id: 'another' })
+    expect(vm.messages.filter((row: any) => row.content === 'finished')).toHaveLength(2)
+    vm.processEvent({ ...stream(3, 'ses_1', 'finished', false), replace: true })
+    expect(live.streaming).toBe(true)
+    vm.processEvent({ ...stream(3, 'ses_1', '!', true), chunk_seq: 1, byte_offset: 8 })
+    expect(live).toMatchObject({ content: 'finished!', streaming: false })
+    expect(vm.messages.at(-1).content).toBe('finished')
+    wrapper.unmount()
+  })
+
   test('completes agent text from an empty final marker without duplicating content', () => {
     const wrapper = shallowMount(SessionDetail)
     const vm = wrapper.vm as any

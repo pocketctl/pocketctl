@@ -936,7 +936,7 @@ import { isReadOnlyObserverAgent } from '../utils/observerSession'
 import { resolveAgentTarget } from './classifyByAgent'
 import { formatToolInput } from '../utils/toolDisplay'
 import { isDiffTool } from '../utils/diffRender'
-import { groupReasoning, prependReasoningHistory, reasoningDisclosure } from '../utils/reasoningGrouping'
+import { groupReasoning, prependStreamHistory, reasoningDisclosure } from '../utils/reasoningGrouping'
 import { buildToolCallGrouping } from '../utils/toolGrouping'
 import { formatTokenCount } from '../utils/tokenFormat'
 import { agentDisplayName } from '../utils/agentDisplay'
@@ -951,7 +951,7 @@ import { useSessionHeader } from '../composables/useSessionHeader'
 import { normalizeRequestId, scrollToRequest } from '../utils/requestDeepLink'
 import { resolveInteractionReadiness, type InteractionConnectivity } from '../composables/useInteractionReadiness'
 import { sessionComposerAccess, takeComposerSelection } from '../utils/sessionComposerPolicy'
-import { ContentStreamAssembler, contentStreamDisplayId, replacedCodexToolStreamId } from '../utils/contentStream'
+import { ContentStreamAssembler, contentStreamDisplayId, findStreamMessage, isReplayPrefix, replacedCodexToolStreamId } from '../utils/contentStream'
 import { createLiveSessionEventBatcher } from '../utils/liveSessionEventBatcher'
 import { ReplaySessionTrustBuffer, type ReplaySessionTrustContext } from '../utils/replaySessionTrust'
 import CodexQuota from '../components/session/CodexQuota.vue'
@@ -3221,12 +3221,12 @@ function prependOlderReplayEvents(events: any[]) {
   if (tempMsgs.length) {
     const existingPartKeys = new Set(messages.value.map((message: any) => message.partKey).filter(Boolean))
     const uniqueTemp = withoutExistingUserMessages(tempMsgs, messages.value).filter((message: any) => !message.partKey || !existingPartKeys.has(message.partKey))
-    messages.value = prependReasoningHistory(uniqueTemp, messages.value)
+    messages.value = prependStreamHistory(uniqueTemp, messages.value)
   }
   for (const [agentId, bucket] of Object.entries(tempSubagent)) {
     if (!subagentMessages.value[agentId]) subagentMessages.value[agentId] = []
     const current = subagentMessages.value[agentId]
-    subagentMessages.value[agentId] = prependReasoningHistory(withoutExistingUserMessages(bucket, current), current)
+    subagentMessages.value[agentId] = prependStreamHistory(withoutExistingUserMessages(bucket, current), current)
   }
   const readingAnchor = olderReadingAnchor
   nextTick(() => {
@@ -4893,8 +4893,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     // pill picks it up, instead of dropping the event.
     if (!content) {
       if (streamId && streamCompleted) {
-        const last = [...target].reverse().find((message: any) =>
-          message.type === 'agent_text' && message.streamId === displayId)
+        const last = findStreamMessage(target, 'agent_text', displayId)
         if (last) {
           last.streaming = false
           if (usage) last.usage = usage
@@ -4928,11 +4927,9 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     })
     if (merged !== 'legacy') return
     if (streamId) {
-      const existing = [...target].reverse().find((message: any) =>
-        message.type === 'agent_text' && message.streamId === displayId)
+      const existing = findStreamMessage(target, 'agent_text', displayId)
       if (existing) {
-        // A shorter replay prefix must not regress an already assembled message.
-        if (displayId !== streamId && existing.content.length > content.length && existing.content.startsWith(content)) return
+        if (displayId !== streamId && isReplayPrefix(existing, content, streamCompleted, evt.replace ?? evt.payload?.replace)) return
         existing.content = content
         existing.streaming = streaming
         if (usage) existing.usage = usage
@@ -4973,11 +4970,9 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       })
       if (!update || (!update.changed && !update.transitionedToComplete)) return
       content = update.content
-      const existing = [...target].reverse().find((message: any) =>
-        message.type === 'agent_reasoning' && message.streamId === displayId)
+      const existing = findStreamMessage(target, 'agent_reasoning', displayId)
       if (existing) {
-        // A shorter replay prefix must not regress an already assembled message.
-        if (displayId !== streamId && existing.content.length > content.length && existing.content.startsWith(content)) return
+        if (displayId !== streamId && isReplayPrefix(existing, content, update.completed, evt.replace ?? evt.payload?.replace)) return
         existing.content = content
         existing.streaming = !update.completed
         preserveTurnMetadata(existing, evt)

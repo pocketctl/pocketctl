@@ -57,7 +57,7 @@
         <section v-if="!isMobile && !selectedEntry" class="detail-placeholder queue-detail">
           <span>⌁</span><strong>{{ t('attention.select_item') }}</strong><small>{{ t('attention.select_item_copy') }}</small>
         </section>
-        <section v-else-if="selectedDelivery" class="delivery-inbox-detail"><button v-if="isMobile" class="btn" @click="selectedKey=''">返回提醒</button><h2>{{ selectedDelivery.title }}</h2><RouterLink :to="{path:'/teams',query:{team:selectedDelivery.team_id,tab:'tasks',task:selectedDelivery.task_id}}">打开团队任务 ›</RouterLink><TeamTaskDeliveryPanel :key="selectedDelivery.item_id" :task-id="selectedDelivery.task_id" :attempt-id="selectedDelivery.attempt_id || undefined" :current-user-id="user?.id||0" @changed="deliveryInbox.refresh()" @revoked="revokeDelivery" /></section>
+        <section v-else-if="selectedDelivery" class="delivery-inbox-detail"><button v-if="isMobile" class="btn" @click="selectedKey=''">返回提醒</button><h2>{{ selectedDelivery.title }}</h2><RouterLink :to="{path:'/teams',query:{team:selectedDelivery.team_id,tab:'tasks',task:selectedDelivery.task_id}}">打开团队任务 ›</RouterLink><TeamTaskDeliveryPanel :key="selectedDelivery.item_id" :task-id="selectedDelivery.task_id" :attempt-id="selectedDelivery.attempt_id || undefined" :current-user-id="user?.id||0" :onRevoked="revokeDelivery(selectedDelivery.team_id)" /></section>
         <AttentionInboxDetail v-else-if="selectedItem" :item="selectedItem" :actions="store.allowedActions(selectedItem)"
           :read-only="store.capabilities.value.mode === 'observe'" :mobile="isMobile" :busy="busy"
           @submit="submit" @snooze="snooze" @restore="restore" @open-session="openSession" @close="selectedKey = ''" />
@@ -162,7 +162,11 @@ const selectedInvitation = computed(() => selectedKey.value.startsWith('invitati
   ? teamInvitations.value.find(invitation => invitation.id === selectedKey.value.slice(11)) : undefined)
 const selectedNotification = computed(() => selectedKey.value.startsWith('notification:') ? notifications.items.value.find(item => item.notification_id === selectedKey.value.slice(13)) : undefined)
 const selectedDelivery=computed(()=>selectedKey.value.startsWith('delivery:')?deliveryInbox.items.value.find(i=>i.item_id===selectedKey.value.slice(9)):undefined)
-function revokeDelivery(){const team=selectedDelivery.value?.team_id;selectedKey.value='';if(team)deliveryInbox.revokeTeam(team)}
+// The detail panel purges its task before emitting revoked. Bind the team
+// while rendering, before the purge removes the selected reminder.
+function revokeDelivery(team: string) {
+  return () => { selectedKey.value = ''; deliveryInbox.revokeTeam(team) }
+}
 async function selectDelivery(item:DeliveryReminder){selectedKey.value=`delivery:${item.item_id}`;try{await markDeliverySeen(item.item_id)}catch{await deliveryInbox.refresh()}}
 const selectedEntry = computed(() => selectedItem.value ?? selectedRecovery.value ?? selectedInvitation.value ?? selectedNotification.value ?? selectedDelivery.value)
 const totalAttentionCount = computed(() => store.attentionCount(scope.value) + (scope.value.type === 'global' ? teamInvitations.value.length + deliveryInbox.items.value.length : 0))

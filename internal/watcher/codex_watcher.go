@@ -6,10 +6,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/platform"
 )
@@ -29,6 +31,9 @@ const (
 	codexScanInterval          = 5 * time.Second
 	codexFreshWindow           = 5 * time.Minute
 	defaultCodexReplayLookback = 24 * time.Hour
+	codexHistoryDirsPerScan    = 4
+	codexHistoryEntriesPerScan = 256
+	codexMaxWatches            = 256
 )
 
 type terminalRollout struct {
@@ -38,17 +43,23 @@ type terminalRollout struct {
 
 type CodexSessionWatcher struct {
 	// Recovery considers previously active native sessions even outside the freshness window.
-	PriorTerminalStates map[string]string
-	HasExitedTerminal   func(string) bool
-	terminalPaths       map[string]terminalRollout
-	sessionsDirs        []string
-	eventsCh            chan SessionEvent
-	seen                map[string]bool // rollout path → already processed
-	seenSubagentIDs     map[string]bool // subagent session id → discovery emitted (dedupes mirrored homes)
-	replayCursor        *CodexReplayCursorStore
-	replayNotBefore     time.Time
-	readMetadata        func(string) (adapter.CodexRolloutMetadata, bool)
-	listProcesses       func() ([]platform.ProcessSnapshot, error)
+	PriorTerminalStates     map[string]string
+	HasExitedTerminal       func(string) bool
+	terminalPaths           map[string]terminalRollout
+	activePaths             map[string]bool // partial files and recently active native terminals
+	historyDirs             []string
+	historyDir              *os.File
+	sweepStart, sweepCutoff time.Time
+	notify                  *fsnotify.Watcher
+	watches                 map[string]bool
+	sessionsDirs            []string
+	eventsCh                chan SessionEvent
+	seen                    map[string]bool // rollout path → already processed
+	seenSubagentIDs         map[string]bool // subagent session id → discovery emitted (dedupes mirrored homes)
+	replayCursor            *CodexReplayCursorStore
+	replayNotBefore         time.Time
+	readMetadata            func(string) (adapter.CodexRolloutMetadata, bool)
+	listProcesses           func() ([]platform.ProcessSnapshot, error)
 }
 
 // NewCodexSessionWatcher creates a watcher over the CODEX_HOME-aware sessions
@@ -82,6 +93,11 @@ func (cw *CodexSessionWatcher) Start(ctx context.Context) error {
 		return fmt.Errorf("codex sessions dir not resolved")
 	}
 	go func() {
+		if fs, err := fsnotify.NewBufferedWatcher(128); err == nil {
+			cw.notify = fs
+			cw.watches = make(map[string]bool)
+			defer fs.Close()
+		}
 		cw.scanHistoricalSubagents()
 		cw.scan(time.Now())
 		cw.PriorTerminalStates = nil
@@ -93,19 +109,53 @@ func (cw *CodexSessionWatcher) Start(ctx context.Context) error {
 func (cw *CodexSessionWatcher) loop(ctx context.Context) {
 	ticker := time.NewTicker(codexScanInterval)
 	defer ticker.Stop()
+	defer cw.closeHistoryDir()
+	var events <-chan fsnotify.Event
+	var errs <-chan error
+	if cw.notify != nil {
+		events, errs = cw.notify.Events, cw.notify.Errors
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			cw.scan(time.Now())
+		case event, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+			if event.Has(fsnotify.Remove | fsnotify.Rename) {
+				delete(cw.watches, event.Name)
+			}
+			if event.Has(fsnotify.Create|fsnotify.Write) && rolloutName(filepath.Base(event.Name)) {
+				cw.checkRollout(event.Name, time.Now().Add(-codexFreshWindow))
+			}
+		case _, ok := <-errs:
+			// Periodic discovery is authoritative even after queue overflow.
+			if !ok {
+				errs = nil
+			}
 		}
 	}
 }
 
-// scan traverses all valid YYYY/MM/DD leaves. The directory date records when
-// Codex created a rollout, not whether it is still active, so freshness comes
-// exclusively from the rollout file's mtime.
+// kqueue opens a descriptor per child for directory watches. On those hosts
+// watch only individual active files. The polling budget is independent of
+// watch availability and still covers every home.
+func (cw *CodexSessionWatcher) watch(path string, directory bool) {
+	if cw.notify == nil || cw.watches[path] || len(cw.watches) >= codexMaxWatches {
+		return
+	}
+	if directory != (runtime.GOOS == "linux" || runtime.GOOS == "windows") {
+		return
+	}
+	if cw.notify.Add(path) == nil {
+		cw.watches[path] = true
+	}
+}
+
 func (cw *CodexSessionWatcher) scan(now time.Time) {
 	// Share one process census across all rollouts discovered in this pass.
 	list := cw.listProcesses
@@ -114,29 +164,134 @@ func (cw *CodexSessionWatcher) scan(now time.Time) {
 		defer func() { cw.listProcesses = list }()
 	}
 	cutoff := now.Add(-codexFreshWindow)
-	cw.forEachRollout(func(path string) {
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
-			return
+	if cw.sweepStart.IsZero() {
+		// Bootstrap once while PriorTerminalStates is still available.
+		cw.sweepStart = now
+		for _, root := range cw.sessionsDirs {
+			cw.watch(filepath.Join(root, now.Format("2006/01/02")), true)
 		}
-		if info.ModTime().Before(cutoff) && !cw.recoverRollout(info.Name()) {
-			return
+		cw.forEachDateDir(func(dir string) { cw.scanDay(dir, cutoff) })
+		return
+	}
+	for path := range cw.activePaths {
+		cw.checkRollout(path, cutoff)
+	}
+	today := now.Format("2006/01/02")
+	for _, root := range cw.sessionsDirs {
+		cw.scanDay(filepath.Join(root, today), cutoff)
+	}
+
+	// Walk a bounded portion of older dates. Reading a directory in chunks
+	// also bounds the work when one old day contains thousands of rollouts.
+	if cw.historyDir == nil && len(cw.historyDirs) == 0 {
+		cw.sweepCutoff = cw.sweepStart
+		// A large sweep can exceed five minutes. Include writes since the
+		// preceding sweep began, even when a file notification was dropped.
+		cw.sweepStart = now
+		cw.forEachDateDir(func(dir string) {
+			if !strings.HasSuffix(filepath.ToSlash(dir), "/"+today) {
+				cw.historyDirs = append(cw.historyDirs, dir)
+			}
+		})
+	}
+	if cw.sweepCutoff.Before(cutoff) {
+		cutoff = cw.sweepCutoff
+	}
+	remaining := codexHistoryEntriesPerScan
+	for i := 0; i < codexHistoryDirsPerScan && remaining > 0; i++ {
+		if cw.historyDir == nil {
+			if len(cw.historyDirs) == 0 {
+				break
+			}
+			dir := cw.historyDirs[0]
+			cw.historyDirs = cw.historyDirs[1:]
+			file, err := os.Open(dir)
+			if err != nil {
+				continue
+			}
+			cw.historyDir = file
+			cw.watch(dir, true)
 		}
-		if previous, ok := cw.terminalPaths[path]; ok && info.ModTime().After(previous.modified) {
-			previous.modified = info.ModTime()
-			cw.terminalPaths[path] = previous
-			if cw.HasExitedTerminal != nil && cw.HasExitedTerminal(previous.id) {
-				meta, ok := cw.readMetadata(path)
-				if ok && meta.ID == previous.id {
-					resumed := cw.projectSession(path, meta)
-					if resumed.Pid > 0 {
-						cw.eventsCh <- SessionEvent{Action: "discovered", Session: resumed, Filepath: path}
-					}
+		entries, err := cw.historyDir.ReadDir(remaining)
+		cw.scanEntries(cw.historyDir.Name(), entries, cutoff)
+		remaining -= len(entries)
+		if err != nil || remaining > 0 {
+			cw.closeHistoryDir()
+		}
+	}
+}
+
+func (cw *CodexSessionWatcher) closeHistoryDir() {
+	if cw.historyDir != nil {
+		cw.historyDir.Close()
+		cw.historyDir = nil
+	}
+}
+
+func (cw *CodexSessionWatcher) scanDay(dir string, cutoff time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cw.watch(dir, true)
+	cw.scanEntries(dir, entries, cutoff)
+}
+
+func rolloutName(name string) bool {
+	return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
+}
+
+func (cw *CodexSessionWatcher) scanEntries(dir string, entries []os.DirEntry, cutoff time.Time) {
+	for _, entry := range entries {
+		if !entry.IsDir() && rolloutName(entry.Name()) {
+			path := filepath.Join(dir, entry.Name())
+			if !cw.activePaths[path] {
+				cw.checkRollout(path, cutoff)
+			}
+		}
+	}
+}
+
+func (cw *CodexSessionWatcher) forgetActive(path string) {
+	delete(cw.activePaths, path)
+	if cw.watches[path] {
+		_ = cw.notify.Remove(path)
+		delete(cw.watches, path)
+	}
+}
+
+func (cw *CodexSessionWatcher) checkRollout(path string, cutoff time.Time) {
+	if _, terminal := cw.terminalPaths[path]; cw.seen[path] && !terminal {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || (info.ModTime().Before(cutoff) && !cw.recoverRollout(info.Name())) {
+		cw.forgetActive(path)
+		return
+	}
+	if previous, ok := cw.terminalPaths[path]; ok && info.ModTime().After(previous.modified) {
+		previous.modified = info.ModTime()
+		cw.terminalPaths[path] = previous
+		if cw.HasExitedTerminal != nil && cw.HasExitedTerminal(previous.id) {
+			meta, ok := cw.readMetadata(path)
+			if ok && meta.ID == previous.id {
+				resumed := cw.projectSession(path, meta)
+				if resumed.Pid > 0 {
+					cw.eventsCh <- SessionEvent{Action: "discovered", Session: resumed, Filepath: path}
 				}
 			}
 		}
-		cw.inspectRollout(path, true)
-	})
+	}
+	cw.inspectRollout(path, true)
+	if _, terminal := cw.terminalPaths[path]; !cw.seen[path] || terminal {
+		if cw.activePaths == nil {
+			cw.activePaths = make(map[string]bool)
+		}
+		cw.activePaths[path] = true
+		cw.watch(path, false)
+	} else {
+		cw.forgetActive(path)
+	}
 }
 
 func (cw *CodexSessionWatcher) recoverRollout(name string) bool {
@@ -149,17 +304,17 @@ func (cw *CodexSessionWatcher) recoverRollout(name string) bool {
 	return ok
 }
 
-// forEachRollout enumerates only valid Codex date leaves across every watched
+// forEachDateDir enumerates only valid Codex date leaves across every watched
 // home. It intentionally does not use a session index: a fresh rollout can
 // remain under an older directory after midnight or after its original
 // creation date.
-func (cw *CodexSessionWatcher) forEachRollout(fn func(string)) {
+func (cw *CodexSessionWatcher) forEachDateDir(fn func(string)) {
 	for _, sessionsDir := range cw.sessionsDirs {
-		cw.forEachRolloutIn(sessionsDir, fn)
+		cw.forEachDateDirIn(sessionsDir, fn)
 	}
 }
 
-func (cw *CodexSessionWatcher) forEachRolloutIn(sessionsDir string, fn func(string)) {
+func (cw *CodexSessionWatcher) forEachDateDirIn(sessionsDir string, fn func(string)) {
 	years, err := os.ReadDir(sessionsDir)
 	if err != nil {
 		return
@@ -187,17 +342,7 @@ func (cw *CodexSessionWatcher) forEachRolloutIn(sessionsDir string, fn func(stri
 				if _, err := time.Parse("2006/01/02", year.Name()+"/"+month.Name()+"/"+day.Name()); err != nil {
 					continue
 				}
-				dir := filepath.Join(sessionsDir, year.Name(), month.Name(), day.Name())
-				entries, err := os.ReadDir(dir)
-				if err != nil {
-					continue
-				}
-				for _, entry := range entries {
-					if entry.IsDir() || !strings.HasPrefix(entry.Name(), "rollout-") || !strings.HasSuffix(entry.Name(), ".jsonl") {
-						continue
-					}
-					fn(filepath.Join(dir, entry.Name()))
-				}
+				fn(filepath.Join(sessionsDir, year.Name(), month.Name(), day.Name()))
 			}
 		}
 	}

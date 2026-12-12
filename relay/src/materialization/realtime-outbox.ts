@@ -4,6 +4,10 @@ import type { MaterializedAudience, MaterializedDelivery } from './types.js'
 
 const DEFAULT_BATCH_SIZE = 100
 const DEFAULT_POLL_INTERVAL_MS = 1_000
+// Fallback for a lost connection hint, local to the Relay that saw no recipient.
+const OWNER_RETRY_MS = 5_000
+const INITIAL_LOCK_RETRY_MS = 100
+const MAX_LOCK_RETRY_MS = 400
 
 export interface RealtimeOutboxRow {
   outboxId: number;
@@ -31,13 +35,17 @@ type DurableDelivery = MaterializedDelivery & { inboxId: number }
 
 export interface RealtimeOutboxClaim {
   rows: RealtimeOutboxRow[];
+  /** Includes receipts withheld for ordering that occupied a batch slot. */
+  claimedCount?: number;
+  /** Ordinary receipts withheld behind an earlier claim by another consumer. */
+  blockedOwners?: ReadonlySet<number | null>;
   markDelivered(outboxIds: number[]): Promise<void>;
   commit(): Promise<void>;
   rollback(): Promise<void>;
 }
 
 interface RealtimeOutboxRepositoryLike {
-  claimUndelivered(limit: number): Promise<RealtimeOutboxClaim>;
+  claimUndelivered(limit: number, deferredOwners: Array<number | null>): Promise<RealtimeOutboxClaim>;
   subscribe?(wake: () => void): Promise<() => Promise<void>>;
 }
 
@@ -191,6 +199,17 @@ export class RealtimeOutboxWriter {
 
 }
 
+// Look up one live inbox row per ordered outbox candidate. The lateral
+// limit keeps PostgreSQL from joining and sorting the entire backlog before
+// applying the claim limit. Both session identities must survive deletion.
+const liveInboxJoin = `JOIN LATERAL (
+             SELECT i.daemon_id FROM event_inbox i
+             WHERE i.inbox_id = o.inbox_id
+               AND NOT EXISTS (SELECT 1 FROM deleted_sessions t
+                 WHERE t.session_id = o.session_id OR t.session_id = i.session_id)
+             LIMIT 1
+           ) i ON true`
+
 export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
   // Share the existing listener connection. No payload or authorization
   // decision travels through these hints.
@@ -199,7 +218,10 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
     commands(): void
   }) {}
 
-  async claimUndelivered(limit = DEFAULT_BATCH_SIZE): Promise<RealtimeOutboxClaim> {
+  async claimUndelivered(
+    limit = DEFAULT_BATCH_SIZE,
+    deferredOwners: Array<number | null> = [],
+  ): Promise<RealtimeOutboxClaim> {
     const client = await this.pool.connect()
     let closed = false
     const close = (action: 'COMMIT' | 'ROLLBACK') => async (): Promise<void> => {
@@ -213,22 +235,58 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
     }
     try {
       await client.query('BEGIN')
+      // Keep the lock set bounded by LIMIT. A pending earlier receipt visible
+      // in this snapshot but absent from the claim was skipped by SKIP LOCKED.
+      // Hold back just that owner's later receipts until the gap is resolved.
       const result = await client.query(
-        `SELECT o.outbox_id, o.inbox_id, i.daemon_id, o.event_id, o.user_id,
-                o.session_id, o.event_type, o.audience, o.request_id,
-                o.delivery_key, o.payload
-         FROM realtime_outbox o
-         JOIN event_inbox i ON i.inbox_id = o.inbox_id
-         WHERE o.delivered_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM deleted_sessions t
-             WHERE t.session_id=o.session_id OR t.session_id=i.session_id)
-         ORDER BY o.created_at, o.outbox_id
-         FOR UPDATE OF o SKIP LOCKED
-         LIMIT $1`,
-        [Math.max(1, Math.trunc(limit))],
+        `WITH claimed AS MATERIALIZED (
+           SELECT o.outbox_id, o.inbox_id, i.daemon_id, o.event_id, o.user_id,
+                  o.session_id, o.event_type, o.audience, o.request_id,
+                  o.delivery_key, o.payload, o.created_at
+           FROM realtime_outbox o
+           ${liveInboxJoin}
+           WHERE o.delivered_at IS NULL
+             AND (o.audience <> 'interaction-origin'
+               OR CASE WHEN o.user_id IS NULL THEN NOT $3::boolean
+                       ELSE o.user_id NOT IN (SELECT unnest($2::int[])) END
+               OR o.payload->>'operation' = 'mcp_elicitation_response')
+           ORDER BY o.created_at, o.outbox_id
+           FOR UPDATE OF o SKIP LOCKED
+           LIMIT $1
+         ), receipts AS (
+           SELECT outbox_id, created_at, user_id FROM claimed
+           WHERE audience = 'interaction-origin'
+             AND payload->>'operation' IS DISTINCT FROM 'mcp_elicitation_response'
+         ), gaps AS MATERIALIZED (
+           SELECT DISTINCT ON (o.user_id) o.user_id, o.created_at, o.outbox_id
+           FROM realtime_outbox o
+           ${liveInboxJoin}
+           WHERE o.delivered_at IS NULL AND o.audience = 'interaction-origin'
+             AND (o.created_at,o.outbox_id) < (
+               SELECT created_at,outbox_id FROM receipts ORDER BY created_at DESC,outbox_id DESC LIMIT 1)
+             AND (o.user_id IN (SELECT user_id FROM receipts)
+               OR (o.user_id IS NULL AND EXISTS (SELECT 1 FROM receipts WHERE user_id IS NULL)))
+             AND o.outbox_id NOT IN (SELECT outbox_id FROM receipts)
+             AND o.payload->>'operation' IS DISTINCT FROM 'mcp_elicitation_response'
+           ORDER BY o.user_id, o.created_at, o.outbox_id
+         )
+         SELECT c.*, EXISTS (
+           SELECT 1 FROM receipts r JOIN gaps g ON g.user_id IS NOT DISTINCT FROM r.user_id
+           WHERE r.outbox_id=c.outbox_id AND (g.created_at,g.outbox_id) < (r.created_at,r.outbox_id)
+         ) AS blocked
+         FROM claimed c ORDER BY c.created_at, c.outbox_id`,
+        [Math.max(1, Math.trunc(limit)), deferredOwners.filter(id => id !== null), deferredOwners.includes(null)],
       )
+      const blockedOwners = new Set<number | null>()
+      const rows: RealtimeOutboxRow[] = []
+      for (const row of result.rows) {
+        if (row.blocked) blockedOwners.add(row.user_id)
+        else rows.push(toOutboxRow(row))
+      }
       return {
-        rows: result.rows.map(toOutboxRow),
+        rows,
+        claimedCount: result.rows.length,
+        blockedOwners,
         markDelivered: async (outboxIds) => {
           if (!outboxIds.length) return
           const marked = await client.query(
@@ -292,6 +350,8 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
 
 export interface RealtimeOutboxConsumerOptions {
   repository: RealtimeOutboxRepositoryLike;
+  /** Complete fallible batch work before sending the first business payload. */
+  prepareBatch?(rows: readonly RealtimeOutboxRow[]): Promise<void>;
   /** `false` means no eligible recipient exists yet; keep the row pending. */
   deliver(delivery: RealtimeOutboxRow): boolean | void | Promise<boolean | void>;
   batchSize?: number;
@@ -305,8 +365,12 @@ export class RealtimeOutboxConsumer {
   private readonly pollIntervalMs: number
   private readonly setTimer: NonNullable<RealtimeOutboxConsumerOptions['setTimer']>
   private readonly clearTimer: NonNullable<RealtimeOutboxConsumerOptions['clearTimer']>
-  private activeRun?: Promise<void>
-  private timer?: ReturnType<typeof setTimeout>
+  private activeRun?: Promise<boolean>
+  private polling = false
+  private wakePending = false
+  private readonly retryAfter = new Map<number | null, { until: number; lockDelayMs?: number }>()
+  private readonly reconnected = new Set<number | null>()
+  private timer?: { handle: ReturnType<typeof setTimeout>; immediate: boolean }
   private activeSubscription?: { generation: number; unsubscribe?: () => Promise<void> }
   private readonly pendingStarts = new Map<number, Promise<void>>()
   private generation = 0
@@ -321,48 +385,133 @@ export class RealtimeOutboxConsumer {
 
   private schedule(delayMs: number): void {
     if (this.stopped || this.timer) return
-    this.timer = this.setTimer(() => {
+    const generation = this.generation
+    const handle = this.setTimer(() => {
+      if (generation !== this.generation) return
       this.timer = undefined
-      void this.runOnce()
-        .catch((error) => console.error('[realtime-outbox] delivery failed', {
-          errorName: error instanceof Error ? error.name : typeof error,
-        }))
-        .finally(() => this.schedule(this.pollIntervalMs))
+      void this.poll(generation)
     }, delayMs)
-    this.timer.unref?.()
+    this.timer = { handle, immediate: delayMs === 0 }
+    handle.unref?.()
+  }
+
+  private async poll(generation: number): Promise<void> {
+    this.polling = true
+    this.wakePending = false
+    let delay = this.pollIntervalMs
+    try {
+      const more = await this.runBatch()
+      // One transaction per timer turn. A full, advancing batch need not
+      // wait for another NOTIFY, but still yields to other socket work.
+      if (more || this.wakePending) {
+        delay = 0
+      } else {
+        // Releasing a row lock sends no NOTIFY. Use the existing single timer
+        // to revisit the earliest lock without waiting for the fallback poll.
+        const now = Date.now()
+        for (const retry of this.retryAfter.values()) {
+          if (retry.lockDelayMs !== undefined) delay = Math.min(delay, Math.max(0, retry.until - now))
+        }
+      }
+    } catch (error) {
+      console.error('[realtime-outbox] delivery failed', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      })
+    } finally {
+      if (generation === this.generation) {
+        this.polling = false
+        this.schedule(delay)
+      }
+    }
   }
 
   private wake(generation: number): void {
     if (this.stopped || this.activeSubscription?.generation !== generation) return
+    if (this.polling) {
+      this.wakePending = true
+      return
+    }
+    if (this.timer?.immediate) return
     if (this.timer) {
-      this.clearTimer(this.timer)
+      this.clearTimer(this.timer.handle)
       this.timer = undefined
     }
     this.schedule(0)
   }
 
+  /** Authenticated connection hint only. The Router still checks each recipient. */
+  wakeOwner(userId: number | null): void {
+    if (this.activeRun) this.reconnected.add(userId)
+    if (this.retryAfter.delete(userId)) this.wake(this.generation)
+  }
+
   async runOnce(): Promise<void> {
+    await this.runBatch()
+  }
+
+  private async runBatch(): Promise<boolean> {
     if (this.activeRun) return this.activeRun
-    const run = (async () => {
-      const claim = await this.options.repository.claimUndelivered(this.batchSize)
-      try {
-        const delivered: number[] = []
-        for (const delivery of claim.rows) {
-          if (await this.options.deliver(delivery) !== false) delivered.push(delivery.outboxId)
-        }
-        if (delivered.length) await claim.markDelivered(delivered)
-        await claim.commit()
-      } catch (error) {
-        await claim.rollback()
-        throw error
-      }
-    })()
+    const run = this.consume()
     this.activeRun = run
     try {
-      await run
+      return await run
     } finally {
-      if (this.activeRun === run) this.activeRun = undefined
+      this.activeRun = undefined
+      this.reconnected.clear()
     }
+  }
+
+  private async consume(): Promise<boolean> {
+    const now = Date.now()
+    const deferredOwners: Array<number | null> = []
+    for (const [owner, retry] of this.retryAfter) {
+      if (retry.until > now) deferredOwners.push(owner)
+    }
+    const claim = await this.options.repository.claimUndelivered(this.batchSize, deferredOwners)
+    const unavailable = new Map<number | null, 'offline' | 'locked'>()
+    const delivered: number[] = []
+    try {
+      if (claim.rows.length && this.options.prepareBatch) await this.options.prepareBatch(claim.rows)
+      for (const delivery of claim.rows) {
+        const receipt = delivery.audience === 'interaction-origin'
+          && delivery.payload.operation !== 'mcp_elicitation_response'
+        // A reconnect in the middle of a batch must replay the first missed
+        // receipt before any later receipt for this owner.
+        if (receipt && unavailable.has(delivery.userId)) continue
+        if (await this.options.deliver(delivery) !== false) delivered.push(delivery.outboxId)
+        else if (receipt) unavailable.set(delivery.userId, 'offline')
+      }
+      if (delivered.length) await claim.markDelivered(delivered)
+      await claim.commit()
+    } catch (error) {
+      await claim.rollback()
+      throw error
+    }
+
+    // A missed send is stronger evidence than a later gap for the same owner.
+    for (const owner of claim.blockedOwners ?? []) {
+      if (!unavailable.has(owner)) unavailable.set(owner, 'locked')
+    }
+    const committedAt = Date.now()
+    let retryNow = false
+    for (const [owner, reason] of unavailable) {
+      if (this.reconnected.has(owner)) {
+        retryNow = true
+      } else if (reason === 'offline') {
+        this.retryAfter.set(owner, { until: committedAt + OWNER_RETRY_MS })
+      } else {
+        const previous = this.retryAfter.get(owner)?.lockDelayMs
+        const lockDelayMs = previous ? Math.min(previous * 2, MAX_LOCK_RETRY_MS) : INITIAL_LOCK_RETRY_MS
+        this.retryAfter.set(owner, { until: committedAt + lockDelayMs, lockDelayMs })
+      }
+    }
+    // Only drop expired entries after a successful claim. An unrelated wake
+    // before a lock's deadline must preserve both its deadline and backoff.
+    for (const [owner, retry] of this.retryAfter) {
+      if (retry.until <= now) this.retryAfter.delete(owner)
+    }
+    const full = (claim.claimedCount ?? claim.rows.length) === this.batchSize
+    return retryNow || (full && (delivered.length > 0 || unavailable.size > 0))
   }
 
   start(): Promise<void> {
@@ -395,8 +544,9 @@ export class RealtimeOutboxConsumer {
   async stop(): Promise<void> {
     ++this.generation
     this.stopped = true
+    this.polling = false
     if (this.timer) {
-      this.clearTimer(this.timer)
+      this.clearTimer(this.timer.handle)
       this.timer = undefined
     }
     const activeSubscription = this.activeSubscription

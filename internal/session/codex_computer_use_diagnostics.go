@@ -184,7 +184,7 @@ type computerUseMonitor struct {
 // failures remain visible in the transcript, but never authorize a new process.
 func (m *computerUseMonitor) observe(generation uint64, events []protocol.DaemonEvent, at time.Time) {
 	for _, e := range events {
-		if e.Type != "tool_result" || e.Tool != "cua_repl/js" || e.ComputerUse == "" || e.SessionID == "" {
+		if e.Resync || e.Type != "tool_result" || e.Tool != "cua_repl/js" || e.ComputerUse == "" || e.SessionID == "" {
 			continue
 		}
 		m.mu.Lock()

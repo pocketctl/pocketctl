@@ -9,14 +9,14 @@ const api = vi.hoisted(() => ({
   markTeamRead: vi.fn(), listTeamCalls: vi.fn(), listTeamRuns: vi.fn(), setTeamSessionAgentBinding: vi.fn(), supplementTeamRun: vi.fn(),
 }))
 const outboxFixture=vi.hoisted(()=>({data:new Map<string,any>()}))
-const ws = vi.hoisted(() => ({ handlers: new Map<string, (message: any) => void>() }))
+const ws = vi.hoisted(() => ({ subscribe: vi.fn(), unsubscribe: vi.fn(), handlers: new Map<string, (message: any) => void>() }))
 
 vi.mock('../../services/teamClient', async () => ({ ...await vi.importActual<any>('../../services/teamClient'), ...api }))
 vi.mock('../useAuth',()=>({useAuth:()=>({user:{value:{id:7}}})}))
 vi.mock('../../services/teamOutbox',async()=>{const actual=await vi.importActual<any>('../../services/teamOutbox');const data=outboxFixture.data;return {...actual,teamOutbox:{list:async(scope:string)=>[...data.values()].filter((p:any)=>p.scope===scope),put:async(p:any)=>{data.set(p.key,JSON.parse(JSON.stringify(p)))},remove:async(k:string)=>{data.delete(k)},blockScope:async(scope:string)=>{for(const row of data.values())if(row.scope===scope&&row.state==='queued')row.state='failed'}}}})
 vi.mock('../useWebSocket', () => ({
   useWebSocket: () => ({
-    connect: vi.fn(), connected: { value: true }, subscribeTeamSession: vi.fn(), unsubscribeTeamSession: vi.fn(),
+    connect: vi.fn(), connected: { value: true }, subscribeTeamSession: ws.subscribe, unsubscribeTeamSession: ws.unsubscribe,
     onEvent: (type: string, handler: (message: any) => void) => { ws.handlers.set(type, handler); return () => ws.handlers.delete(type) },
   }),
 }))
@@ -45,6 +45,236 @@ function run(id: string, sessionID: string, revision: number, state: 'running' |
 }
 
 describe('useTeamSession run recovery', () => {
+  const roomID = 'css_1'
+  const member = () => ({ ...session(roomID), latest_event_seq: 5000, current_user_role: 'owner',
+    participants: [{ id: 'm1', user_id: 7, state: 'active', revision: 1 }] })
+  const event = (seq: number) => ({
+    id: 'e' + seq, team_session_id: roomID, event_seq: seq, kind: 'member_message', target_mode: 'discussion',
+    content: 'message ' + seq, history_token: String(seq).padStart(32, '0'),
+  })
+  const page = (after: number, count: number, high = 5000, floor = 0) => {
+    const through = Math.min(after + count, high)
+    return {
+      events: Array.from({ length: through - after }, (_, i) => event(after + i + 1)),
+      next_cursor: through < high ? through : null, completed_through: through,
+      shared_high_water: high, retained_after_seq: floor, reset_required: false,
+    }
+  }
+  function mountBackfill() {
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({ setup() { state = useTeamSession(ref('ctm_1'), ref(roomID)); return () => h('div') } }))
+    return { state, wrapper }
+  }
+
+  test('subscribes and sends at the verified tail, then reconciles WS, HTTP and a higher subscription watermark without skipping gaps', async () => {
+    api.getTeamSession.mockResolvedValue(member())
+    api.getTeamCapabilities.mockResolvedValue({ reads_enabled: true, collaboration: true, writes_enabled: true })
+    api.listTeamRuns.mockResolvedValue([])
+    let release!: () => void
+    const prefix = new Promise<void>(resolve => { release = resolve })
+    let receipt!: (result: unknown) => void
+    api.appendTeamMessage.mockImplementation(() => new Promise(resolve => { receipt = resolve }))
+    api.listTeamEvents.mockImplementation(async (_room, after, limit) => {
+      if (after === 0) await prefix
+      return page(after, limit, after >= 5000 ? 5002 : 5000)
+    })
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      expect(api.listTeamEvents.mock.calls).toEqual([[roomID, 4960, 40], [roomID, 0, 100]])
+      expect(state.events.value).toHaveLength(40)
+      expect(state.loading.value).toBe(true)
+      expect(state.canSend.value).toBe(true)
+      expect(ws.subscribe.mock.calls).toEqual([[roomID]])
+      state.draft.value = 'early message'
+      expect(await state.sendMessage({ targetMode: 'discussion' })).toBe(true)
+      await flushPromises()
+      expect(state.pendingMessages.value[0].state).toBe('sending')
+      const own = { ...event(5001), request_id: state.pendingMessages.value[0].request_id, author_user_id: 7 }
+      const deliver = ws.handlers.get('team_collaboration_event')!
+      deliver({ team_session_id: roomID, event: own })
+      deliver({ team_session_id: roomID, event: event(4999) })
+      receipt({ event: own })
+      ws.handlers.get('team_collaboration_subscription')!({ team_session_id: roomID, subscribed: true, shared_high_water: 5002 })
+      await flushPromises()
+      expect(state.events.value).toHaveLength(41)
+      expect(state.pendingMessages.value).toEqual([])
+      expect(outboxFixture.data.size).toBe(0)
+      expect(state.contiguousEventSeq.value).toBe(0)
+      await state.markRead()
+      expect(api.markTeamRead).not.toHaveBeenCalled()
+      release()
+      await flushPromises()
+      expect(state.events.value.map(row => row.event_seq)).toEqual(Array.from({ length: 5002 }, (_, i) => i + 1))
+      expect(api.listTeamEvents).toHaveBeenLastCalledWith(roomID, 5001, 100)
+      expect(api.listTeamEvents).toHaveBeenCalledTimes(52)
+      expect(state.contiguousEventSeq.value).toBe(5002)
+      expect(state.loading.value).toBe(false)
+      expect(api.appendTeamMessage).toHaveBeenCalledTimes(1)
+      expect(ws.subscribe).toHaveBeenCalledTimes(1)
+      await state.markRead()
+      expect(api.markTeamRead).toHaveBeenCalledWith(roomID, 5002)
+    } finally { wrapper.unmount() }
+  })
+
+  test.each(['foreign room', 'expired rows', 'missing floor', 'reset', 'inactive member'])('rejects early delivery for %s', async mismatch => {
+    const snapshot = member()
+    if (mismatch === 'inactive member') snapshot.participants[0].state = 'removed'
+    api.getTeamSession.mockResolvedValue(snapshot)
+    api.listTeamRuns.mockResolvedValue([])
+    const tail = page(4960, 40)
+    if (mismatch === 'foreign room') tail.events[0].team_session_id = 'other'
+    if (mismatch === 'expired rows') tail.retained_after_seq = 4980
+    if (mismatch === 'missing floor') Reflect.deleteProperty(tail, 'retained_after_seq')
+    if (mismatch === 'reset') tail.reset_required = true
+    api.listTeamEvents.mockResolvedValueOnce(tail).mockImplementation(() => new Promise(() => {}))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      expect(ws.subscribe).not.toHaveBeenCalled()
+      expect(state.canSend.value).toBe(false)
+      expect(state.contiguousEventSeq.value).toBe(0)
+      expect(state.events.value).toEqual([])
+    } finally { wrapper.unmount() }
+  })
+
+  test.each(['viewer', 'paused', 'writes disabled'])('keeps %s outbox read-only while catching up', async mode => {
+    const snapshot = member()
+    if (mode === 'viewer') snapshot.current_user_role = 'viewer'
+    if (mode === 'paused') snapshot.state = 'paused'
+    api.getTeamSession.mockResolvedValue(snapshot)
+    api.getTeamCapabilities.mockResolvedValue({ collaboration: true, writes_enabled: mode !== 'writes disabled' })
+    api.listTeamRuns.mockResolvedValue([])
+    api.listTeamEvents.mockResolvedValueOnce(page(4960, 40)).mockImplementation(() => new Promise(() => {}))
+    const scope = JSON.stringify([getRelayOrigin(), 7, 'ctm_1', roomID])
+    outboxFixture.data.set('queued', { key: 'queued', scope, request_id: 'saved', session_id: roomID, state: 'queued' })
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      expect(state.pendingMessages.value[0].request_id).toBe('saved')
+      expect(state.canSend.value).toBe(false)
+      expect(api.appendTeamMessage).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  test('respects the tail retention floor, ignores expired replays and clears the room on a revocation during backfill', async () => {
+    api.getTeamSession.mockResolvedValue(member())
+    api.listTeamRuns.mockResolvedValue([])
+    let release!: (body: unknown) => void
+    api.listTeamEvents.mockResolvedValueOnce(page(4960, 40, 5000, 4500)).mockImplementation(() => new Promise(resolve => { release = resolve }))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      expect(api.listTeamEvents).toHaveBeenLastCalledWith(roomID, 4500, 100)
+      expect(state.contiguousEventSeq.value).toBe(4500)
+      const deliver = ws.handlers.get('team_collaboration_event')!
+      deliver({ team_session_id: roomID, event: event(4499) })
+      expect(state.events.value[0].event_seq).toBe(4961)
+      expect(state.canSend.value).toBe(true)
+      ws.handlers.get('team_collaboration_access_revoked')!({ team_session_id: roomID })
+      release(page(4500, 100, 5000, 4500))
+      deliver({ team_session_id: roomID, event: event(5001) })
+      await flushPromises()
+      expect(state.canSend.value).toBe(false)
+      expect(state.session.value).toBeNull()
+      expect(state.events.value).toEqual([])
+      expect(state.contiguousEventSeq.value).toBe(0)
+      expect(ws.unsubscribe).toHaveBeenCalledWith(roomID)
+    } finally { wrapper.unmount() }
+  })
+
+  test('an explicit membership removal during a metadata reload blocks the active tail and late prefix', async () => {
+    api.getTeamSession.mockResolvedValue(member())
+    api.getTeamCapabilities.mockResolvedValue({ reads_enabled: true, collaboration: true, writes_enabled: true })
+    api.listTeamRuns.mockResolvedValue([])
+    let finish!: (value: unknown) => void
+    api.listTeamEvents.mockResolvedValueOnce(page(4960, 40)).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      expect(state.canSend.value).toBe(true)
+      expect(state.events.value).toHaveLength(40)
+      const removed = member()
+      removed.participants[0].state = 'removed'
+      api.getTeamSession.mockResolvedValueOnce({ ...removed, revision: 2 })
+      await state.reloadSession()
+      expect(state.canSend.value).toBe(false)
+      expect(state.events.value).toEqual([])
+      expect(ws.unsubscribe).toHaveBeenCalledWith(roomID)
+      finish(page(0, 100))
+      await flushPromises()
+      expect(state.events.value).toEqual([])
+      expect(state.contiguousEventSeq.value).toBe(0)
+      expect(api.listTeamEvents).toHaveBeenCalledTimes(2)
+    } finally { wrapper.unmount() }
+  })
+
+  test('an agent binding response started at the tail cannot restore the session after revocation', async () => {
+    api.getTeamSession.mockResolvedValue(member())
+    api.getTeamCapabilities.mockResolvedValue({ reads_enabled: true, collaboration: true, writes_enabled: true })
+    api.listTeamRuns.mockResolvedValue([])
+    api.listTeamEvents.mockResolvedValueOnce(page(4960, 40)).mockImplementationOnce(() => new Promise(() => {}))
+    let finish!: (value: unknown) => void
+    api.setTeamSessionAgentBinding.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      const update = state.withdrawAgent('offer')
+      ws.handlers.get('team_collaboration_access_revoked')!({ team_session_id: roomID })
+      finish({ ...member(), revision: 2 })
+      expect(await update).toBe(false)
+      expect(state.session.value).toBeNull()
+      expect(state.events.value).toEqual([])
+      expect(state.canSend.value).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  test('a late IndexedDB snapshot cannot resend a request already acknowledged by the verified tail', async () => {
+    const scope = JSON.stringify([getRelayOrigin(), 7, 'ctm_1', roomID])
+    const queued = { key: 'seen', scope, request_id: 'known', session_id: roomID, author_user_id: 7, state: 'queued' }
+    outboxFixture.data.set(queued.key, queued)
+    let finish!: (rows: any[]) => void
+    const list = vi.spyOn(teamOutbox, 'list').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const tail = page(4960, 40)
+    Object.assign(tail.events[0], { author_user_id: 7, request_id: queued.request_id })
+    api.getTeamSession.mockResolvedValue(member())
+    api.listTeamRuns.mockResolvedValue([])
+    api.listTeamEvents.mockResolvedValueOnce(tail).mockImplementation(() => new Promise(() => {}))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      expect(ws.subscribe).toHaveBeenCalledWith(roomID)
+      expect(state.canSend.value).toBe(false)
+      finish([queued])
+      await flushPromises()
+      expect(state.canSend.value).toBe(true)
+      expect(state.pendingMessages.value).toEqual([])
+      expect(outboxFixture.data.size).toBe(0)
+      expect(api.appendTeamMessage).not.toHaveBeenCalled()
+    } finally { list.mockRestore(); wrapper.unmount() }
+  })
+
+  test('a retention reset during catch-up preserves later live events exactly once and never restores expired content', async () => {
+    api.getTeamSession.mockResolvedValue(member())
+    api.listTeamRuns.mockResolvedValue([])
+    let release!: (value: unknown) => void
+    api.listTeamEvents.mockResolvedValueOnce(page(4960, 40))
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+      .mockResolvedValueOnce(page(4950, 100, 5001, 4850))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      const deliver = ws.handlers.get('team_collaboration_event')!
+      deliver({ team_session_id: roomID, event: event(5001) })
+      release({ ...page(4850, 100, 5000, 4850), reset_required: true })
+      await flushPromises()
+      deliver({ team_session_id: roomID, event: event(4850) })
+      expect(state.contiguousEventSeq.value).toBe(5001)
+      expect(state.events.value.map(row => row.event_seq)).toEqual(Array.from({ length: 151 }, (_, i) => 4851 + i))
+      expect(ws.subscribe).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
   test('reads discussion while Context is stalled and resumes a previously authorized room at the shared cursor', async () => {
     const room=ref('css_1')
     let finishContext!: (value:any)=>void
@@ -180,7 +410,7 @@ describe('useTeamSession run recovery', () => {
     }))
     api.getTeamSession.mockImplementation(async (id: string) => session(id))
     api.listTeamCalls.mockResolvedValue([])
-    api.listTeamEvents.mockResolvedValue({ events: [], next_cursor: null })
+    api.listTeamEvents.mockReset().mockResolvedValue({ events: [], next_cursor: null })
   })
 
   afterEach(() => {
