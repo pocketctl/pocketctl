@@ -7,8 +7,9 @@
       <template v-else>
       <div class="session-panel-header">
         <div class="session-panel-heading-copy">
-          <h3>{{ uniqueHosts.length > 1 ? t('nav.sessions') : daemonName }}</h3>
-          <span>{{ t('session.count_summary', { total: hostScopedSessions.length, running: runningSessionCount }) }}</span>
+          <h3>{{ uniqueHosts.length === 1 && !hasNoSessions ? daemonName : t('nav.sessions') }}</h3>
+          <span v-if="waitingForSessions" role="status">{{ t('session.loading_list') }}</span>
+          <span v-else>{{ t('session.count_summary', { total: hostScopedSessions.length, running: runningSessionCount }) }}</span>
         </div>
         <button class="btn-icon session-new-button" :title="t('session.new_session')" @click="emitNewSession">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>
@@ -31,7 +32,7 @@
               :aria-pressed="selectedHostId === host.daemon_id" @click="selectHostFilter(host.daemon_id)">
               <span :class="['status-dot', { online: host.online }]" aria-hidden="true"></span>
               <span class="host-filter-copy"><span>{{ host.name }}</span><small>{{ host.daemon_id ? `${navigationFresh ? (host.online ? t('dashboard.online') : t('dashboard.offline')) : t('session.cache_status_unknown')} · ${host.daemon_id}` : t('session.host_filter_all_hint') }}</small></span>
-              <span class="agent-filter-count">{{ host.count }}</span>
+              <span v-if="!waitingForSessions" class="agent-filter-count">{{ host.count }}</span>
               <span class="host-filter-check" aria-hidden="true">{{ selectedHostId === host.daemon_id ? '✓' : '' }}</span>
             </button>
             <p v-if="!filteredHostOptions.length" class="host-filter-empty">{{ t('session.host_filter_no_match') }}</p>
@@ -89,7 +90,7 @@
             <button type="button" class="project-toggle" :aria-expanded="!collapsedProjects[s.id]" @click="toggleProject(s.id)">
               <svg v-if="collapsedProjects[s.id]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
               <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M3 10V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2M4 10h17l-3 10H2z"/></svg>
-              <span>{{ s.name }}</span><small>{{ s.count }}</small>
+              <span>{{ s.name }}</span><small v-if="!waitingForSessions">{{ s.count }}</small>
             </button>
             <button type="button" v-if="!s.__cached" class="project-menu-button" :title="t('workspace.project_actions')" @click="projectMenuId = projectMenuId === s.id ? null : s.id">···</button>
             <div v-if="projectMenuId === s.id" class="project-menu">
@@ -100,7 +101,7 @@
               <button v-if="s.can_delete" class="danger" @click="confirmProjectDeletion(s.id)">{{ t('workspace.delete_project') }}</button>
             </div>
           </div>
-          <div v-else-if="s.kind === 'ungrouped'" class="project-heading ungrouped-heading" :data-list-entry="sidebarEntryKey(s)" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small>{{ s.count }}</small></div>
+          <div v-else-if="s.kind === 'ungrouped'" class="project-heading ungrouped-heading" :data-list-entry="sidebarEntryKey(s)" @dragover.prevent @drop.prevent="dropOnProject(null)"> {{ t('workspace.ungrouped') }} <small v-if="!waitingForSessions">{{ s.count }}</small></div>
           <button v-else-if="s.kind === 'loadMore'" type="button" :class="['archive-back', { 'project-load-more': s.id !== 'ungrouped' }]" :data-list-entry="sidebarEntryKey(s)" :data-project-load-more="s.id" @click="loadMoreSidebar(s.id)"> {{ t('attention.load_more') }} </button>
           <div v-else :class="['session-list-item', { active: s.session_id === sessionId, 'pending-delete': s.__pendingDelete, 'has-children': s.children?.length, 'in-project': s.project_id && !s.__inProgress }]"
             :data-session-row="s.session_id" :data-list-entry="sidebarEntryKey(s)" role="link" tabindex="0"
@@ -132,8 +133,8 @@
             </div>
           </div>
         </template>
-        <button v-if="!archivedView" class="archived-entry" type="button" @click="openArchived()"> {{ t('team.task_filter.archived') }} <span>{{ archivedCount }}</span></button>
-        <div v-if="!hasNoSessions && !visibleSessions.length" class="host-filter-empty" role="status">
+        <button v-if="!archivedView" class="archived-entry" type="button" @click="openArchived()"> {{ t('team.task_filter.archived') }} <span v-if="!waitingForSessions">{{ archivedCount }}</span></button>
+        <div v-if="!waitingForSessions && !hasNoSessions && !visibleSessions.length" class="host-filter-empty" role="status">
           <p>{{ t('session.host_filter_empty') }}</p>
           <button type="button" @click="selectedHostId = ''; selectedAgentType = 'all'; sessionSearch = ''">{{ t('session.host_filter_reset') }}</button>
         </div>
@@ -144,9 +145,19 @@
     <!-- Chat Main Area -->
     <div class="chat-area session-reading-pane">
       <a v-if="teamReturnRoute" class="team-return-banner" :href="router.resolve(teamReturnRoute).href" @click.prevent="returnToTeamSession">{{ t('workspace.return_shared_session') }}</a>
+      <div v-if="waitingForSessions && hasNoSessions && !accessDenied && !historyReadFailed"
+        class="session-history-loading" role="status" data-testid="session-list-loading">
+        <span class="session-history-spinner" aria-hidden="true"></span>
+        <div class="session-history-loading-title">{{ t('session.loading_list') }}</div>
+        <template v-if="sessionListSlow">
+          <div class="session-history-loading-slow">{{ t('session.loading_slow') }}</div>
+          <button type="button" class="session-history-retry" data-testid="session-list-retry"
+            @click="retrySessionList">{{ t('common.retry') }}</button>
+        </template>
+      </div>
       <!-- The session list can arrive after the replay request on a direct URL. -->
       <div
-        v-if="hasNoSessions && isLoading"
+        v-else-if="hasNoSessions && isLoading"
         class="session-history-loading"
         data-testid="session-history-loading"
         role="status"
@@ -936,7 +947,7 @@ import { isReadOnlyObserverAgent } from '../utils/observerSession'
 import { resolveAgentTarget } from './classifyByAgent'
 import { formatToolInput } from '../utils/toolDisplay'
 import { isDiffTool } from '../utils/diffRender'
-import { groupReasoning, prependReasoningHistory, reasoningDisclosure } from '../utils/reasoningGrouping'
+import { groupReasoning, prependStreamHistory, reasoningDisclosure } from '../utils/reasoningGrouping'
 import { buildToolCallGrouping } from '../utils/toolGrouping'
 import { formatTokenCount } from '../utils/tokenFormat'
 import { agentDisplayName } from '../utils/agentDisplay'
@@ -951,7 +962,7 @@ import { useSessionHeader } from '../composables/useSessionHeader'
 import { normalizeRequestId, scrollToRequest } from '../utils/requestDeepLink'
 import { resolveInteractionReadiness, type InteractionConnectivity } from '../composables/useInteractionReadiness'
 import { sessionComposerAccess, takeComposerSelection } from '../utils/sessionComposerPolicy'
-import { ContentStreamAssembler, contentStreamDisplayId, replacedCodexToolStreamId } from '../utils/contentStream'
+import { ContentStreamAssembler, contentStreamDisplayId, findStreamMessage, isReplayPrefix, replacedCodexToolStreamId } from '../utils/contentStream'
 import { createLiveSessionEventBatcher } from '../utils/liveSessionEventBatcher'
 import { ReplaySessionTrustBuffer, type ReplaySessionTrustContext } from '../utils/replaySessionTrust'
 import CodexQuota from '../components/session/CodexQuota.vue'
@@ -2500,17 +2511,35 @@ function interactionDisabledReason(message: any): string {
   })
   return readiness.reasonKey ? t(readiness.reasonKey) : ''
 }
+// Only a complete personal snapshot confirms an empty account. A host-specific
+// response and the completion of the independent project request do not.
+const waitingForSessions = computed(() => !navigationFresh.value && listedSessions.value.length === 0)
+const sessionListSlow = ref(false)
+const listAttempt = ref(0)
+watch([waitingForSessions, listAttempt], ([waiting], _, cleanup) => {
+  sessionListSlow.value = false
+  if (!waiting) return
+  const timer = setTimeout(() => { sessionListSlow.value = true }, 10_000)
+  cleanup(() => clearTimeout(timer))
+}, { immediate: true })
+function retrySessionList() {
+  listAttempt.value++
+  send({ type: 'list_sessions' })
+}
+
 // True when there are zero sessions at all — the whole chat area should show
 // a welcoming empty state instead of "unknown host" / error messages.
 const hasNoSessions = computed(() => sessionId.value === 'default' && listedSessions.value.length === 0 && !cachedHistory.value.length)
 
 // Empty state copy — adapts to whether a host is connected and sessions exist.
 const chatEmptyTitle = computed(() => {
+  if (waitingForSessions.value) return t('session.loading_list')
   if (!isDaemonOnline.value && allSessions.value.length === 0) return t('session.empty_no_host_title')
   if (allSessions.value.length === 0) return t('session.empty_no_session_title')
   return t('session.empty_select_title')
 })
 const chatEmptyDesc = computed(() => {
+  if (waitingForSessions.value) return ''
   if (!isDaemonOnline.value && allSessions.value.length === 0) return t('session.empty_no_host_desc')
   if (allSessions.value.length === 0) return t('session.empty_no_session_desc')
   return t('session.empty_select_desc')
@@ -3221,12 +3250,12 @@ function prependOlderReplayEvents(events: any[]) {
   if (tempMsgs.length) {
     const existingPartKeys = new Set(messages.value.map((message: any) => message.partKey).filter(Boolean))
     const uniqueTemp = withoutExistingUserMessages(tempMsgs, messages.value).filter((message: any) => !message.partKey || !existingPartKeys.has(message.partKey))
-    messages.value = prependReasoningHistory(uniqueTemp, messages.value)
+    messages.value = prependStreamHistory(uniqueTemp, messages.value)
   }
   for (const [agentId, bucket] of Object.entries(tempSubagent)) {
     if (!subagentMessages.value[agentId]) subagentMessages.value[agentId] = []
     const current = subagentMessages.value[agentId]
-    subagentMessages.value[agentId] = prependReasoningHistory(withoutExistingUserMessages(bucket, current), current)
+    subagentMessages.value[agentId] = prependStreamHistory(withoutExistingUserMessages(bucket, current), current)
   }
   const readingAnchor = olderReadingAnchor
   nextTick(() => {
@@ -4893,8 +4922,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     // pill picks it up, instead of dropping the event.
     if (!content) {
       if (streamId && streamCompleted) {
-        const last = [...target].reverse().find((message: any) =>
-          message.type === 'agent_text' && message.streamId === displayId)
+        const last = findStreamMessage(target, 'agent_text', displayId)
         if (last) {
           last.streaming = false
           if (usage) last.usage = usage
@@ -4928,11 +4956,9 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     })
     if (merged !== 'legacy') return
     if (streamId) {
-      const existing = [...target].reverse().find((message: any) =>
-        message.type === 'agent_text' && message.streamId === displayId)
+      const existing = findStreamMessage(target, 'agent_text', displayId)
       if (existing) {
-        // A shorter replay prefix must not regress an already assembled message.
-        if (displayId !== streamId && existing.content.length > content.length && existing.content.startsWith(content)) return
+        if (displayId !== streamId && isReplayPrefix(existing, content, streamCompleted, evt.replace ?? evt.payload?.replace)) return
         existing.content = content
         existing.streaming = streaming
         if (usage) existing.usage = usage
@@ -4973,11 +4999,9 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       })
       if (!update || (!update.changed && !update.transitionedToComplete)) return
       content = update.content
-      const existing = [...target].reverse().find((message: any) =>
-        message.type === 'agent_reasoning' && message.streamId === displayId)
+      const existing = findStreamMessage(target, 'agent_reasoning', displayId)
       if (existing) {
-        // A shorter replay prefix must not regress an already assembled message.
-        if (displayId !== streamId && existing.content.length > content.length && existing.content.startsWith(content)) return
+        if (displayId !== streamId && isReplayPrefix(existing, content, update.completed, evt.replace ?? evt.payload?.replace)) return
         existing.content = content
         existing.streaming = !update.completed
         preserveTurnMetadata(existing, evt)

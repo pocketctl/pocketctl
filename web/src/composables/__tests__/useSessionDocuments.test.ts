@@ -27,6 +27,17 @@ describe('useSessionDocuments', () => {
     })
   })
 
+  test('does not request documents for the default route while waiting for a real session', async () => {
+    const id = ref('default')
+    const state = useSessionDocuments(id, { accessToken: ref('token') })
+    await state.refresh()
+    expect(listSessionDocuments).not.toHaveBeenCalled()
+    id.value = 'session-1'
+    await state.refresh()
+    expect(listSessionDocuments).toHaveBeenCalledWith('session-1')
+    state.dispose()
+  })
+
   test('loads metadata first and fetches a body only when opened', async () => {
     const state = useSessionDocuments(ref('session-1'), { accessToken: ref('token') })
     await state.refresh()

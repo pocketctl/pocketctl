@@ -166,12 +166,24 @@ export class TurnSegmentIdentityRegistry {
       memberMessageIDs: new Set(row.messages.map(messageIdentity).filter(Boolean)),
     }] : [])
     const candidates: Array<{ overlap: number; current: number; retained: number }> = []
-    current.forEach((segment, currentIndex) => this.retained.forEach((retained, retainedIndex) => {
-      if (segment.turnId !== retained.turnId) return
-      let overlap = 0
-      for (const id of segment.memberMessageIDs) if (retained.memberMessageIDs.has(id)) overlap++
-      if (overlap > 0) candidates.push({ overlap, current: currentIndex, retained: retainedIndex })
-    }))
+    // One turn can have several disjoint segments. Keep all of them, in
+    // encounter order, so splits and merges use the same overlap tie-breaks.
+    const byTurn = new Map<string, number[]>()
+    this.retained.forEach(({ turnId }, index) => {
+      const indices = byTurn.get(turnId)
+      if (indices) indices.push(index)
+      else byTurn.set(turnId, [index])
+    })
+    current.forEach((segment, currentIndex) => {
+      const indices = byTurn.get(segment.turnId)
+      if (!indices) return
+      for (const retainedIndex of indices) {
+        const retained = this.retained[retainedIndex]
+        let overlap = 0
+        for (const id of segment.memberMessageIDs) if (retained.memberMessageIDs.has(id)) overlap++
+        if (overlap > 0) candidates.push({ overlap, current: currentIndex, retained: retainedIndex })
+      }
+    })
     candidates.sort((lhs, rhs) => rhs.overlap - lhs.overlap
       || current[lhs.current].rowIndex - current[rhs.current].rowIndex
       || this.retained[lhs.retained].id.localeCompare(this.retained[rhs.retained].id))

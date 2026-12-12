@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import SubAgentFoldGroup from '../components/messages/SubAgentFoldGroup.vue'
-import { groupReasoning, prependReasoningHistory, reasoningDisclosure } from './reasoningGrouping'
+import { groupReasoning, prependStreamHistory, reasoningDisclosure } from './reasoningGrouping'
 import { historyPreview } from '../services/sessionCacheProjection'
 
 const part = (id: string, metadata = {}) => ({ id, role: 'agent', type: 'agent_reasoning', content: id, ...metadata })
@@ -24,7 +24,7 @@ describe('reasoning disclosure', () => {
   it('keeps one revised part when backward pages overlap across a tool', () => {
     const old = part('old', { partId: 'stable' }), current = { ...old, id: 'live', content: 'latest' }
     const tool = { ...part('tool'), type: 'tool_call' }
-    const history = prependReasoningHistory([part('first'), old, tool], [current, part('after')])
+    const history = prependStreamHistory([part('first'), old, tool], [current, part('after')])
     expect(history.map(row => row.id)).toEqual(['first', 'live', 'tool', 'after'])
     expect(history[1]).toBe(current)
   })

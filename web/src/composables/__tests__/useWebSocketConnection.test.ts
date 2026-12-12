@@ -72,6 +72,35 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+test('a throwing listener cannot block revocation or deletion, replay a dispatch, or expose payloads', async () => {
+  mockAccessToken.value = makeToken({ exp: Math.floor(Date.now() / 1000) + 3600 })
+  vi.resetModules()
+  const { useWebSocket, deliverReconciledSessionDeletion } = await import('../useWebSocket')
+  const socket = useWebSocket()
+  await socket.connect()
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const failed = vi.fn(() => { throw new Error('private message') })
+  const received = vi.fn()
+  const revoked = vi.fn()
+  socket.onEvent(failed)
+  socket.onEvent(received)
+  socket.onEvent('team_collaboration_access_revoked', revoked)
+  const messages = [
+    { type: 'auth_ok' },
+    { type: 'team_collaboration_subscription', team_session_id: 'room', subscribed: true },
+    { type: 'team_collaboration_access_revoked', team_session_id: 'room' },
+    { type: 'session_deleted', session_id: 'live' },
+  ]
+  for (const message of messages) lastWs.onmessage({ data: JSON.stringify(message) })
+  deliverReconciledSessionDeletion('reconciled')
+  expect(received.mock.calls.map(([message]) => message)).toEqual([
+    ...messages, { type: 'session_deleted', session_id: 'reconciled', reason: 'deletion_reconciliation' },
+  ])
+  expect(revoked).toHaveBeenCalledTimes(1)
+  expect(failed).toHaveBeenCalledTimes(5)
+  expect(warn.mock.calls).toEqual([['A session notification listener failed']])
+})
+
 test('retries a temporary ticket failure during reconnect until the Relay returns', async () => {
   vi.useFakeTimers()
   mockAccessToken.value = makeToken({ exp: Math.floor(Date.now() / 1000) + 3600 })

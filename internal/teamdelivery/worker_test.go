@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/protocol"
@@ -212,5 +214,82 @@ func TestWorkerChangesOwnerNamespaceAndResetsPagination(t *testing.T) {
 	}
 	if api.cursors[2] != "" {
 		t.Fatal("new identity skipped first page")
+	}
+}
+
+type deniedJobs struct {
+	*workerFixture
+	mu         sync.Mutex
+	credential [32]byte
+	status     int
+	attempts   []time.Time
+}
+
+func (a *deniedJobs) credentialStamp() [32]byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.credential
+}
+
+func (a *deniedJobs) renew() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.status = 0
+	a.credential[0]++
+}
+
+func (a *deniedJobs) attemptTimes() []time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]time.Time(nil), a.attempts...)
+}
+
+func (a *deniedJobs) Jobs(ctx context.Context, id, cursor string) (JobPage, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.attempts = append(a.attempts, time.Now())
+	if a.status != 0 {
+		return JobPage{}, fmt.Errorf("request: %w", &HTTPError{Status: a.status, Code: "denied"})
+	}
+	return JobPage{OwnerUserID: 1, Jobs: []protocol.TeamDeliveryJob{}}, nil
+}
+
+func TestDeliveryDeniedPollingRecoversOnCredentialChange(t *testing.T) {
+	for _, status := range []int{401, 403} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			root := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				api := &deniedJobs{workerFixture: &workerFixture{publicationFixture: newPublicationFixture()}, status: status}
+				w, err := NewWorker(api, root, "relay", "daemon", func(protocol.TeamDeliveryJob) (string, error) { return "", fmt.Errorf("unused") }, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go w.Run(ctx)
+				synctest.Wait()
+				for i, d := range []time.Duration{30, 60, 120, 240, 300, 300} {
+					time.Sleep(d * time.Second)
+					synctest.Wait()
+					attempts := api.attemptTimes()
+					if len(attempts) != i+2 || attempts[i+1].Sub(attempts[i]) != d*time.Second {
+						t.Fatalf("denied interval %ds, attempts %d", d, len(attempts))
+					}
+				}
+				api.renew()
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				if attempts := api.attemptTimes(); len(attempts) != 8 {
+					t.Fatalf("credential refresh failed to wake polling: %d", len(attempts))
+				}
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				if len(api.attemptTimes()) != 9 {
+					t.Fatal("success did not restore normal polling")
+				}
+				cancel()
+				synctest.Wait()
+			})
+		})
 	}
 }

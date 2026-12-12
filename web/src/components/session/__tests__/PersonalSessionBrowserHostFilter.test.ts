@@ -60,6 +60,19 @@ async function selectHost(id: string) {
   await flushPromises()
 }
 
+test('does not publish a zero count while the first personal snapshot is pending', async () => {
+  wrapper = shallowMount(PersonalSessionBrowser)
+  expect(wrapper.get('header small').text()).not.toMatch(/^0 个会话/)
+  expect(wrapper.find('.archive span').exists()).toBe(false)
+  mocks.handlers.get('session_list')!({daemon_id:'mac', sessions: []})
+  await flushPromises()
+  expect(wrapper.get('header small').text()).not.toMatch(/^0 个会话/)
+  mocks.handlers.get('session_list')!({sessions: []})
+  await flushPromises()
+  expect(wrapper.get('.archive span').text()).toBe('0')
+  expect(wrapper.get('header small').text()).toMatch(/^0 个会话/)
+})
+
 test('retains the personal host selector with one host and reports full counts beyond the first page', async () => {
   await openPage(sessions.filter(s => s.daemon_id === 'mac'))
   expect(wrapper.get('header small').text()).toContain('34')

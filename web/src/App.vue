@@ -187,6 +187,7 @@ onMounted(()=>{
 onBeforeUnmount(()=>{window.removeEventListener('focus',refreshPreferences);disposeNotifications?.()})
 const { connected, reconnecting, onEvent, send, daemons: sidebarDaemons } = useWebSocket()
 const sidebarOnlineHosts = computed(() => [...(sidebarDaemons?.value?.values() ?? [])].filter(host => host.online).length)
+watch([connected, () => user.value?.id], cancelDeletionReconciliation, { flush: 'sync' })
 watch([connected, isLoggedIn], ([online, authenticated]) => {
   if (online && authenticated) send?.({ type: 'list_daemons' })
 }, { immediate: true })

@@ -556,7 +556,9 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 	// thread/turns/list returns item snapshots, not lifecycle notifications.
 	// An in-flight MCP snapshot is evidence of a running call only. A
 	// completed snapshot can legitimately be the first record we see.
-	if params.Item.Type == "mcpToolCall" && params.Item.Server == "cua_repl" && params.Item.Tool == "js" {
+	computerUse := params.Item.Type == "mcpToolCall" && params.Item.Server == "cua_repl" && params.Item.Tool == "js"
+	var outputHash string
+	if computerUse {
 		if historical && params.Item.Status == "inProgress" {
 			method = "item/started"
 		}
@@ -568,20 +570,28 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 		} else if params.Item.Status != "inProgress" {
 			// Ignore a replay of the same result with different envelope
 			// timestamps. Preserve corrections to the result itself.
-			if !p.mark(key + ":" + params.Item.Status + ":" + digest(params.Item.Result) + ":" + digest(params.Item.Error)) {
+			resultHash, errorHash := digest(params.Item.Result), digest(params.Item.Error)
+			if !p.mark(key + ":" + params.Item.Status + ":" + resultHash + ":" + errorHash) {
 				return nil
 			}
 			p.mark(key)
+			// RawMessage contains exactly the JSON value without surrounding
+			// whitespace. Reuse its digest for the output, event and stream IDs.
+			outputHash = resultHash
+			if params.Item.hasError() {
+				outputHash = errorHash
+			}
 		}
 	}
-	key := p.key(method, params.ThreadID, params.TurnID, params.Item.ID, digest(raw))
-	if !p.mark(key) {
+	// Completed CUA calls already have the stronger timestamp-independent
+	// deduplication key above. Keep raw deduplication for all other items.
+	if outputHash == "" && !p.mark(p.key(method, params.ThreadID, params.TurnID, params.Item.ID, digest(raw))) {
 		return nil
 	}
 	events := p.synthesizeActiveTurn(params.ThreadID, params.TurnID, historical)
-	event, ok := p.convertItem(method, params.ThreadID, params.TurnID, params.Item)
+	event, ok := p.convertItem(method, params.ThreadID, params.TurnID, params.Item, outputHash)
 	if ok {
-		if event.Type == "tool_result" && params.Item.Type == "mcpToolCall" && params.Item.Server == "cua_repl" && params.Item.Tool == "js" {
+		if event.Type == "tool_result" && computerUse {
 			var failed bool
 			event.ComputerUse, failed = computerUseObservation(params.Item)
 			_, started := p.seen[p.key("cua-call", params.ThreadID, params.TurnID, params.Item.ID)+":started"]
@@ -609,7 +619,7 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 				if params.Item.Status == "completed" {
 					outcome = "success"
 				}
-				if event.Status == "failed" || params.Item.Status == "error" || (params.Item.ExitCode != nil && *params.Item.ExitCode != 0) || (len(params.Item.Error) > 0 && string(params.Item.Error) != "null") {
+				if event.Status == "failed" || params.Item.Status == "error" || (params.Item.ExitCode != nil && *params.Item.ExitCode != 0) || params.Item.hasError() {
 					outcome = "failure"
 				}
 			}
@@ -629,7 +639,11 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 	return events
 }
 
-func (p *codexProjection) convertItem(method, threadID, turnID string, item codexThreadItem) (protocol.DaemonEvent, bool) {
+func (item *codexThreadItem) hasError() bool {
+	return len(item.Error) > 0 && string(item.Error) != "null"
+}
+
+func (p *codexProjection) convertItem(method, threadID, turnID string, item codexThreadItem, outputHash string) (protocol.DaemonEvent, bool) {
 	switch item.Type {
 	case "contextCompaction":
 		if method != "item/completed" {
@@ -701,10 +715,7 @@ func (p *codexProjection) convertItem(method, threadID, turnID string, item code
 		if item.AggregatedOutput != nil {
 			output = *item.AggregatedOutput
 		}
-		event := p.finalToolResult(
-			threadID, turnID, item.ID, "commandExecution", output, item.Status,
-			p.key("command", threadID, turnID, item.ID, item.Status, digest([]byte(output))),
-		)
+		event := p.finalToolResult(threadID, turnID, item, "command", "commandExecution", output, "")
 		event.PartID = item.ID
 		return event, true
 
@@ -723,10 +734,7 @@ func (p *codexProjection) convertItem(method, threadID, turnID string, item code
 				output.WriteString(change.Diff)
 			}
 		}
-		event := p.finalToolResult(
-			threadID, turnID, item.ID, "fileChange", output.String(), item.Status,
-			p.key("file", threadID, turnID, item.ID, item.Status, digest([]byte(output.String()))),
-		)
+		event := p.finalToolResult(threadID, turnID, item, "file", "fileChange", output.String(), "")
 		event.PartID = item.ID
 		event.Files = files
 		return event, true
@@ -743,14 +751,11 @@ func (p *codexProjection) convertItem(method, threadID, turnID string, item code
 				EventID: p.key("tool", threadID, turnID, item.ID, item.Status),
 			}, true
 		}
-		output := strings.TrimSpace(string(item.Result))
-		if len(item.Error) > 0 && string(item.Error) != "null" {
-			output = strings.TrimSpace(string(item.Error))
+		output := item.Result
+		if item.hasError() {
+			output = item.Error
 		}
-		event := p.finalToolResult(
-			threadID, turnID, item.ID, tool, output, item.Status,
-			p.key("tool", threadID, turnID, item.ID, item.Status, digest([]byte(output))),
-		)
+		event := p.finalToolResult(threadID, turnID, item, "tool", tool, string(output), outputHash)
 		event.PartID = item.ID
 		return event, true
 	}
@@ -782,8 +787,13 @@ func (p *codexProjection) finalText(threadID, turnID, itemID, eventType, text st
 }
 
 func (p *codexProjection) finalToolResult(
-	threadID, turnID, itemID, tool, output, status, eventID string,
+	threadID, turnID string, item codexThreadItem, kind, tool, output, outputHash string,
 ) protocol.DaemonEvent {
+	itemID, status := item.ID, item.Status
+	if outputHash == "" {
+		outputHash = digest([]byte(output))
+	}
+	eventID := p.key(kind, threadID, turnID, itemID, status, outputHash)
 	partKey := p.partKey(threadID, turnID, itemID, "tool_result")
 	state := p.parts[partKey]
 	if state.streamID == "" {
@@ -791,7 +801,7 @@ func (p *codexProjection) finalToolResult(
 	}
 	if !strings.HasPrefix(output, state.text) && state.text != "" {
 		state.streamID = p.contentStreamID(
-			"tool_result-correction", threadID, turnID, itemID, digest([]byte(output)),
+			"tool_result-correction", threadID, turnID, itemID, outputHash,
 		)
 	}
 	previousEventID := state.eventID
@@ -801,7 +811,7 @@ func (p *codexProjection) finalToolResult(
 		Type: "tool_result", SessionID: threadID, CallID: itemID,
 		Tool: tool, Output: output, Status: status,
 		StreamID: state.streamID, Streaming: true, Final: true,
-		TotalBytes: len([]byte(output)), ContentHash: digest([]byte(output)),
+		TotalBytes: len(output), ContentHash: outputHash,
 		EventID: eventID, PreviousEventID: previousEventID,
 	}
 }

@@ -221,3 +221,30 @@ func TestCodexProbeHonorsTimeout(t *testing.T) {
 		t.Fatalf("timeout took %v", elapsed)
 	}
 }
+
+func TestCodexProbeColdSchemaBudgetAndParentDeadline(t *testing.T) {
+	for _, bounded := range []bool{false, true} {
+		ctx := context.Background()
+		if bounded {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+		}
+		probe := CodexProbe{
+			Run: func(context.Context, string, ...string) ([]byte, error) {
+				return []byte("--remote --listen unix://"), nil
+			},
+			GenerateSchema: func(child context.Context, _ string) ([]byte, error) {
+				end, ok := child.Deadline()
+				parent, _ := ctx.Deadline()
+				if !ok || bounded && end.After(parent) || !bounded && (time.Until(end) < 10*time.Second || time.Until(end) > 20*time.Second) {
+					t.Errorf("schema budget %v (parent bounded %v)", time.Until(end), bounded)
+				}
+				return []byte(completeCodexSchema), nil
+			},
+		}
+		if _, err := probe.Probe(ctx, "codex", "0.177.3"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

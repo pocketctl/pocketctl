@@ -3,10 +3,12 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCodexQuotaReadUsesActualBackendWithoutSkillsOrTurns(t *testing.T) {
@@ -194,5 +196,44 @@ func TestCodexQuotaCLIRemainingNotice(t *testing.T) {
 				t.Fatalf("wrong notice: %+v", got.UsageNotice)
 			}
 		})
+	}
+}
+
+func TestQuotaUpdatesSkipIdleSessionsAndKeepActiveReaders(t *testing.T) {
+	sm, c, rpc, _ := invocationFixture(t)
+	output := make(chan protocol.DaemonEvent, 1024)
+	sm.outputCh = output
+	c.codexHomeID = "home"
+	for i := 1; i < 36; i++ {
+		id := fmt.Sprintf("idle-%d", i)
+		sm.sessions[id] = &ProcessState{SessionID: id, Agent: "codex", Backend: newCodexAppServerBackend(sm, c, nil, 1)}
+	}
+	for i := 0; i < 25; i++ {
+		c.invalidateQuota(false)
+	}
+	if len(output) != 25 {
+		t.Fatalf("25 profile updates with 36 idle sessions produced %d notices", len(output))
+	}
+	for len(output) > 0 {
+		if ev := <-output; ev.CodexHomeID != "home" || ev.SessionID != "" {
+			t.Fatalf("unexpected session notification: %+v", ev)
+		}
+	}
+	rpc.results["account/rateLimits/read"] = json.RawMessage(`{"rateLimits":{"primary":{"usedPercent":37}}}`)
+	if _, err := sm.ReadCodexRateLimits(context.Background(), "s"); err != nil {
+		t.Fatal(err)
+	}
+	c.invalidateQuota(false)
+	if len(output) != 2 || (<-output).CodexHomeID != "home" || (<-output).SessionID != "s" {
+		t.Fatal("missing profile or active reader notice")
+	}
+	sm.sessions["s"].codexQuotaReadUntil = time.Time{}
+	c.invalidateQuota(false)
+	if len(output) != 1 || (<-output).CodexHomeID != "home" {
+		t.Fatal("expired reader still receiving notifications")
+	}
+	c.invalidateQuota(true)
+	if len(output) != 37 {
+		t.Fatal("account switch must invalidate every attached session")
 	}
 }

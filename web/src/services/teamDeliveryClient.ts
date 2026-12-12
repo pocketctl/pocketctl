@@ -6,10 +6,11 @@ export const getDeliveryCapabilities = (team: string) => teamRequest<{ writes_en
 export const decideTaskDelivery = (id: string, input: DeliveryDecision, identity?:TeamRequestIdentity, attempt?:string) => teamRequest<{ decision_id: string; revision: number }>(`${base(id,attempt)}/decisions`, { method: 'POST', body: { ...input }, timeoutMs: 30000, identity })
 export const getDeliveryReceipt = (id: string, key: string, identity?:TeamRequestIdentity, attempt?:string) => teamRequest<unknown>(`${base(id,attempt)}/receipt-lookup/${encodeURIComponent(key)}`,{identity,timeoutMs:15000})
 export const getDeliveryHistory = (id: string, attempt?:string) => teamRequest<{ executions: DeliveryExecution[]; has_more: boolean }>(`${base(id,attempt)}/executions`)
-export async function listDeliveryInbox():Promise<{items:DeliveryReminder[]}> {
-  try { return await teamRequest('/api/team/delivery-inbox?include_steps=true') }
+export async function listDeliveryInbox(identity?: TeamRequestIdentity, allowRefresh = true): Promise<{ items: DeliveryReminder[] }> {
+  const options = { identity, timeoutMs: 15_000 }
+  try { return await teamRequest('/api/team/delivery-inbox?include_steps=true', options, allowRefresh) }
   catch(error) {
-    if(error instanceof TeamApiError && error.status===400 && error.code==='invalid_request') return teamRequest('/api/team/delivery-inbox')
+    if(error instanceof TeamApiError && error.status===400 && error.code==='invalid_request') return teamRequest('/api/team/delivery-inbox', options, allowRefresh)
     throw error
   }
 }

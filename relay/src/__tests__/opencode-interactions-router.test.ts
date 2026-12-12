@@ -216,6 +216,135 @@ describe('OpenCode interaction router', () => {
     expect(otherOwner._sent).toHaveLength(0)
   })
 
+  test('a stale origin cannot receive or acknowledge another owner’s pending receipt', () => {
+    const router = new Router(pool())
+    const stale = ws()
+    router.registerClient(stale, 7)
+    ;(router as any).trackInteractionClient('ses_1', 'per_1', 'approval_response', stale)
+    router.unregisterClient(stale)
+    router.registerClient(stale, 8)
+    try {
+      expect(router.deliverMaterializedEvent({
+        inboxId: 13, daemonId: 'd1', eventId: null, userId: 7,
+        audience: 'interaction-origin', sessionId: 'ses_1', requestId: 'per_1',
+        ordinal: 0, deliveryKey: 'inbox:13:interaction-origin:per_1:0',
+        type: 'interaction_result',
+        payload: { type: 'interaction_result', operation: 'approval_response' },
+      })).toBe(false)
+      expect(stale._sent).toEqual([])
+    } finally { router.stop() }
+  })
+
+  test('internal queue dispatch is not an online recipient or a reconnect', async () => {
+    const connected: Array<number | null> = []
+    const router = new Router(pool(), { onClientConnected: userId => connected.push(userId) })
+    const receipt = {
+      inboxId: 12, daemonId: 'd1', eventId: null, userId: 7,
+      audience: 'interaction-origin' as const, sessionId: 'ses_1', requestId: 'per_1',
+      ordinal: 0, deliveryKey: 'inbox:12:interaction-origin:per_1:0',
+      type: 'interaction_result',
+      payload: { type: 'interaction_result', operation: 'approval_response' },
+    }
+    router.startMessageQueue()
+    const dispatch = (router as any).messageQueue.dispatch(7, 'ses_1', { content: 'test', request_id: 'queue-1' })
+    try {
+      expect(router.deliverMaterializedEvent(receipt)).toBe(false)
+      expect(connected).toEqual([])
+      const client = ws()
+      router.registerClient(client, 7)
+      router.registerClient(client, 7)
+      expect(connected).toEqual([7])
+      expect(router.deliverMaterializedEvent(receipt)).toBe(true)
+      expect(client._sent).toEqual([receipt.payload])
+    } finally {
+      await dispatch
+      router.stop()
+    }
+  })
+
+  test('skips quota reads for offline owners, closed sockets and internal queue dispatch', async () => {
+    const db = pool()
+    const router = new Router(db)
+    const offline = ws(), virtual = ws(), other = ws()
+    offline.readyState = 3
+    router.registerClient(offline, 7)
+    router.registerClient(virtual, 7, 'queue')
+    router.registerClient(other, 8)
+    try {
+      const before = db._calls.length
+      await router.broadcastQuotaStatus(7)
+      expect(db._calls.length).toBe(before)
+      expect([...offline._sent, ...virtual._sent, ...other._sent]).toEqual([])
+    } finally { router.stop() }
+  })
+
+  test('an initial quota refresh targets one connection and cannot overwrite a newer snapshot or cross accounts', async () => {
+    const db = pool()
+    const router = new Router(db)
+    const first = ws(), second = ws()
+    router.registerClient(first, 7)
+    router.registerClient(second, 7)
+    const slowRefresh = () => {
+      let release!: () => void
+      const pending = new Promise<void>(resolve => { release = resolve })
+      db.query.mockImplementationOnce(async () => {
+        await pending
+        return { rows: [{ plan: 'pro', whitelist: false }] }
+      })
+      const result = router.broadcastQuotaStatus(7, first)
+      return async () => { release(); await result }
+    }
+    try {
+      await router.broadcastQuotaStatus(7, second)
+      expect(first._sent).toHaveLength(0)
+      expect(second._sent).toHaveLength(1)
+      const finish = slowRefresh()
+      await router.broadcastQuotaStatus(7)
+      await finish()
+      expect(first._sent).toHaveLength(1)
+      expect(second._sent).toHaveLength(2)
+      const afterSwitch = slowRefresh()
+      router.unregisterClient(first)
+      router.registerClient(first, 8)
+      await afterSwitch()
+      expect(first._sent).toHaveLength(1)
+    } finally { router.stop() }
+  })
+
+  test('refreshes each connected quota once per claim and sends every subscribed payload', async () => {
+    const db = pool()
+    const router = new Router(db)
+    const owner = ws(), second = ws(), other = ws(), virtual = ws()
+    router.registerClient(owner, 7)
+    router.registerClient(second, 7)
+    router.registerClient(other, 8)
+    router.registerClient(virtual, 7, 'queue')
+    ;(router as any).clients.get(owner).subscribedSessions.add('s7')
+    const rows = Array.from({ length: 100 }, (_, i): RealtimeOutboxRow => ({
+      outboxId: i + 1, inboxId: i + 1, daemonId: 'd1', eventId: i + 1,
+      userId: i < 98 ? 7 : i === 98 ? 8 : 9, audience: 'session', sessionId: i < 98 ? 's7' : 'other',
+      requestId: null, ordinal: 0, deliveryKey: 'event:' + i, type: 'session_status',
+      payload: { type: 'session_status', status: 'running', seq: i },
+    }))
+    const consumer = new RealtimeOutboxConsumer({
+      repository: { claimUndelivered: async () => ({ rows, markDelivered: vi.fn(), commit: vi.fn(), rollback: vi.fn() }) },
+      prepareBatch: batch => router.prepareDurableDeliveries(batch),
+      deliver: row => router.deliverMaterializedEvent(row),
+    })
+    try {
+      await consumer.runOnce()
+      expect(owner._sent.filter((m: any) => m.type === 'session_status').map((m: any) => m.seq))
+        .toEqual(Array.from({ length: 98 }, (_, i) => i))
+      await consumer.runOnce()
+      for (const client of [owner, second, other]) {
+        expect(client._sent.filter((m: any) => m.type === 'quota_status')).toHaveLength(2)
+      }
+      expect(virtual._sent).toHaveLength(0)
+      expect(db._calls.filter((q: any) => q.sql.includes('SELECT plan, whitelist')).map((q: any) => q.params[0]))
+        .toEqual([7, 8, 7, 8])
+    } finally { router.stop() }
+  })
+
   test('retries durable quota refresh before marking delivery and does not duplicate business payload', async () => {
     const router = new Router(pool())
     const owner = ws()
@@ -255,7 +384,8 @@ describe('OpenCode interaction router', () => {
     }
     const consumer = new RealtimeOutboxConsumer({
       repository,
-      deliver: (row) => router.deliverDurableMaterializedEvent(row),
+      prepareBatch: rows => router.prepareDurableDeliveries(rows),
+      deliver: row => router.deliverMaterializedEvent(row),
     })
 
     await expect(consumer.runOnce()).rejects.toThrow('quota database unavailable')

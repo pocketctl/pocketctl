@@ -17,6 +17,8 @@ enableAutoUnmount(afterEach)
 const sendMessage = vi.hoisted(() => vi.fn())
 const extraEvents: any[] = []
 const activeCalls = new Map<string, {id: string; accepted_at: string | null; waiting_owner: boolean}>()
+const accessRevoked = ref(false)
+const idlePolling = ref(false)
 const sessionLoading = ref(false)
 const calls = ref<any[]>([])
 const teamCapabilities = ref({ writes_enabled: true, private_interactions_v2: true })
@@ -42,6 +44,7 @@ vi.mock('../../composables/useAuth', async () => {
 vi.mock('../../composables/useTeamSession', () => ({ useTeamSession: () => {
   const session = ref<any>({ ...teamSession, agent_bindings: teamSession.agent_bindings.map(item => ({ ...item, active_call: activeCalls.get(item.offer_id) })) })
   return {
+    accessRevoked, idlePolling,
     pendingMessages:ref([]),retryMessage:vi.fn(),reconcileMessage:vi.fn(),markRead:vi.fn(async()=>{}),
     session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), loading: sessionLoading, sending: ref(false), error: ref(''),
     readOnlyReason: computed(() => ''), canSend: computed(() => true), sendMessage,
@@ -70,7 +73,9 @@ async function render(attachTo?: HTMLElement, query = '') {
 }
 
 beforeEach(() => {
+  accessRevoked.value = false
   useLocale().setLocale('zh')
+  idlePolling.value = false
   activeCalls.clear()
   extraEvents.length = 0; calls.value = []; sessionLoading.value = false
   useAuth().accessToken.value = 'token'
@@ -86,6 +91,60 @@ beforeEach(() => {
 afterEach(() => { document.body.innerHTML = ''; vi.useRealTimers() })
 
 describe('team session detail', () => {
+  test('replaces the conversation, identifiers and composer on loss of room access', async () => {
+    const { wrapper } = await render()
+    const main = () => wrapper.get('main')
+    expect(main().text()).toContain('Review')
+    accessRevoked.value = true
+    await flushPromises()
+    expect(main().text()).toContain('你已无权访问此共享会话')
+    expect(main().text()).not.toContain('Review')
+    expect(main().text()).not.toContain('Alpha')
+    expect(main().find('.session-id-box').exists()).toBe(false)
+    expect(main().find('.session-filter-notice').exists()).toBe(false)
+    expect(main().find('[data-testid="team-session-send"]').exists()).toBe(false)
+    expect(main().get('a').text()).toContain('返回会话列表')
+  })
+
+  test('leaving idle mode does not restart a revoked delivery poll', async () => {
+    vi.useFakeTimers()
+    useWebSocket().connected.value = true
+    const {getSessionDeliveryCards} = await import('../../services/teamDeliveryClient')
+    idlePolling.value = true
+    const {wrapper} = await render()
+    try {
+      await vi.advanceTimersByTimeAsync(1)
+      expect(getSessionDeliveryCards).toHaveBeenCalled()
+      window.dispatchEvent(new CustomEvent('team-delivery-cache-revoked', {detail:{}}))
+      vi.mocked(getSessionDeliveryCards).mockClear()
+      idlePolling.value = false
+      await vi.advanceTimersByTimeAsync(16_000)
+      expect(getSessionDeliveryCards).not.toHaveBeenCalled()
+    } finally { wrapper.unmount(); vi.useRealTimers() }
+  })
+
+  test('backs off idle empty deltas, list, presence and delivery cards, then wakes for work', async () => {
+    vi.useFakeTimers()
+    useWebSocket().connected.value = true
+    const {getSessionDeliveryCards} = await import('../../services/teamDeliveryClient')
+    api.listTeamInteractions.mockResolvedValue({items:[],sync_cursor:'live',shared_approvals:[]})
+    idlePolling.value = true
+    const {wrapper} = await render()
+    try {
+      await vi.advanceTimersByTimeAsync(1)
+      vi.clearAllMocks()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(api.listTeamInteractions.mock.calls.length).toBe(6)
+      expect(api.listTeamAgentOffers.mock.calls.length).toBe(4)
+      expect(api.listTeamSessions.mock.calls.length).toBe(4)
+      expect(vi.mocked(getSessionDeliveryCards).mock.calls.length).toBe(4)
+      idlePolling.value = false
+      await vi.advanceTimersByTimeAsync(2_100)
+      expect(api.listTeamInteractions.mock.calls.length).toBeGreaterThanOrEqual(8)
+      expect(vi.mocked(getSessionDeliveryCards).mock.calls.length).toBeGreaterThan(4)
+    } finally { wrapper.unmount() }
+  })
+
   test('shows separate current activities and restores each accepted call’s wall clock', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
     vi.setSystemTime(new Date('2026-09-25T00:02:10Z'))
@@ -255,6 +314,35 @@ describe('team session detail', () => {
   const ownerItem = { item_id: 'mine', event_id: 'e1', call_id: 'call-1', revision: 1, provider: 'codex',
     state: 'open', title: 'Owner approval', context: { command: 'private owner command' }, allowed_actions: [{ id: 'once' }] }
   const sharedItem = { event_id: 'e2', call_id: 'call-2', provider: 'claude-code', state: 'pending' }
+
+  test.each(['owner','member'])('the %s running strip clears only the matching settled wait, even with a stale call snapshot', async role => {
+    activeCalls.set('offer-1', {id:'call-1', accepted_at:'2026-09-25T00:01:02Z', waiting_owner:true})
+    activeCalls.set('offer-2', {id:'call-2', accepted_at:null, waiting_owner:true})
+    extraEvents.push({...events[1], id:'wait', call_id:'call-1', event_seq:3, kind:'status', content:'waiting_owner'})
+    const outcome = {event_id:'wait', call_id:'call-1', provider:'claude-code', state:'allowed', shared_state:'allowed'}
+    api.listTeamInteractions.mockResolvedValue({approval_groups_v1:true,
+      items:role==='owner' ? [{...ownerItem,...outcome}] : [],
+      shared_approvals:role==='owner' ? [] : [outcome]})
+    const {wrapper} = await render()
+    const rows = wrapper.findAll('.running-agent')
+    expect(rows[0].text()).toContain('执行中')
+    expect(rows[0].find('time').exists()).toBe(true)
+    expect(rows[1].text()).toContain('等待 Agent 所有者确认')
+  })
+
+  test.each(['pending','unknown','submitting','newer wait','other call'])(
+    'a %s cannot be hidden by an earlier or unrelated receipt', async state => {
+      activeCalls.set('offer-1', {id:'call-1', accepted_at:null, waiting_owner:false})
+      extraEvents.push(...['earlier','latest'].map((id,i) => ({...events[1],id,call_id:'call-1',event_seq:3+i,kind:'status',content:'waiting_owner'})))
+      const latest = {...sharedItem,event_id:'latest',call_id:'call-1',state:'allowed'}
+      const cards = state==='newer wait' ? [{...latest,event_id:'earlier'}]
+        : state==='other call' ? [{...latest,call_id:'call-2'}]
+        : [latest,{...latest,event_id:'earlier',state}]
+      api.listTeamInteractions.mockResolvedValue({items:[],approval_groups_v1:true,shared_approvals:cards})
+      const {wrapper} = await render()
+      expect(wrapper.get('.running-agent').text()).toContain('等待 Agent 所有者确认')
+    })
+
 
   test('pages older approvals once and applies subsequent changes against the live cursor', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })

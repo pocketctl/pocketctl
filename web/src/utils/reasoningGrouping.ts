@@ -50,18 +50,23 @@ function identity(message: ReasoningMessage): string {
   return replayIdentity(message) ?? 'row:' + message.id
 }
 
+function historyIdentity(message: ReasoningMessage): string | undefined {
+  if (message.type === 'agent_reasoning') return replayIdentity(message)
+  if (message.type === 'agent_text' && message.streamId) return 'text:' + message.streamId
+}
+
 // A part can span two backward pages. Keep its current row and latest text
 // at the earliest known position, including when a tool follows that position.
-export function prependReasoningHistory<T extends ReasoningMessage>(older: T[], current: T[]): T[] {
-  if (!older.some(message => message.type === 'agent_reasoning')) return older.concat(current)
+export function prependStreamHistory<T extends ReasoningMessage>(older: T[], current: T[]): T[] {
+  if (!older.some(historyIdentity)) return older.concat(current)
   const currentParts = new Map<string, T>()
   for (const message of current) {
-    const key = message.type === 'agent_reasoning' && replayIdentity(message)
+    const key = historyIdentity(message)
     if (key) currentParts.set(key, message)
   }
   const moved = new Set<T>()
   const prefix = older.map(message => {
-    const key = message.type === 'agent_reasoning' && replayIdentity(message)
+    const key = historyIdentity(message)
     const existing = key && currentParts.get(key)
     if (!existing) return message
     moved.add(existing)

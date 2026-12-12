@@ -1506,6 +1506,7 @@ func (c *Client) trimOutboundLocked(uptoSeq int64) []string {
 		c.ackedSeq = uptoSeq
 		ackAdvanced = true
 	}
+	before := c.outBytes
 	i := 0
 	for i < len(c.outBuf) && c.outBuf[i].seq <= uptoSeq {
 		c.outBytes -= len(c.outBuf[i].data)
@@ -1513,8 +1514,14 @@ func (c *Client) trimOutboundLocked(uptoSeq int64) []string {
 	}
 	eventIDs := stableEventIDs(c.outBuf[:i])
 	if i > 0 {
-		c.outBuf = append(c.outBuf[:0], c.outBuf[i:]...)
-		c.spool.rewrite(c.outBuf) // shrink the durable mirror to the remaining unacked set
+		clear(c.outBuf[:i])
+		if i == len(c.outBuf) {
+			c.outBuf = c.outBuf[:0]
+		} else {
+			c.outBuf = c.outBuf[i:]
+		}
+		// Disk records include a newline that is absent from outBytes.
+		c.spool.trim(before-c.outBytes+i, c.outBytes+len(c.outBuf), c.outBuf)
 	}
 	if i > 0 || ackAdvanced {
 		c.outCond.Broadcast()

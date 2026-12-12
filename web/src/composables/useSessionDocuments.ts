@@ -67,7 +67,7 @@ export function useSessionDocuments(sessionId: Readonly<Ref<string>>, options: S
   }
 
   async function refresh(): Promise<void> {
-    if (!sessionId.value || sessionId.value.startsWith('pending-') || !token.value) {
+    if (!sessionId.value || sessionId.value === 'default' || sessionId.value.startsWith('pending-') || !token.value) {
       clear()
       return
     }

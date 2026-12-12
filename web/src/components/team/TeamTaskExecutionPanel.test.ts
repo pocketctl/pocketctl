@@ -48,10 +48,14 @@ test.each(['request_failed','team_not_found'])('lookup 404 %s retains the intent
  expect(button(w,'重试原修订或执行')).toBeUndefined();expect((await saved()).some(v=>v.operation.input.request_id===original.request_id)).toBe(true)
  expect(api.executeDeliveryTask).toHaveBeenCalledTimes(1)
 })
-test('spec revision needs confirmation and never dispatches automatically',async()=>{
+test('spec revision needs confirmation and never dispatches automatically',async({onTestFinished})=>{
+  const changed = vi.fn()
+  window.addEventListener('team-delivery-changed', changed)
+  onTestFinished(() => window.removeEventListener('team-delivery-changed', changed))
  const w=await render();await button(w,'修订验收要求').trigger('click');await w.get('[aria-label="修订验收标准"]').setValue('连续三次重连不重复');await w.get('form').trigger('submit')
  expect(api.reviseDeliverySpec).not.toHaveBeenCalled();await w.get('form').trigger('submit');await idle(w)
  expect(api.reviseDeliverySpec).toHaveBeenCalledWith('task',expect.objectContaining({expected_revision:5,acceptance:'连续三次重连不重复',policy:{reviewer_user_id:2,primary_offer_id:'primary',required_checks:['unit']}}),{userId:1,origin:''});expect(api.executeDeliveryTask).not.toHaveBeenCalled();expect(w.emitted('changed')).toHaveLength(1)
+  expect(changed).toHaveBeenCalledTimes(1)
 })
 test('execution freezes selected session context and includes the primary Agent',async()=>{
  const w=await render();await button(w,'重新执行').trigger('click');expect(w.get('input[value="primary"]').attributes('disabled')).toBeDefined();await w.get('input[value="contributor"]').setValue(true)

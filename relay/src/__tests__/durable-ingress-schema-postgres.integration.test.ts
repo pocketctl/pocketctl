@@ -486,10 +486,8 @@ describeWithDatabase('durable ingress PostgreSQL schema', () => {
     )).rejects.toMatchObject({ code: '23503' })
 
     const user = await pool.query<{ id: number }>(
-      `INSERT INTO users (id, email, password_hash)
-       SELECT GREATEST(COALESCE((SELECT MAX(id) FROM users),0),
-                       COALESCE((SELECT MAX(actor_user_id) FROM team_actor_identities),0))+1,
-              'durable-schema-cascade@example.test', 'hash'
+      `INSERT INTO users (email, password_hash)
+       VALUES ('durable-schema-cascade@example.test', 'hash')
        RETURNING id`,
     )
     const materialized = await pool.query<{ id: string }>(
@@ -561,10 +559,8 @@ describeWithDatabase('durable ingress PostgreSQL schema', () => {
     expect(eventCascade.rows[0]).toEqual({ inbox: 1, outbox: 0 })
 
     const outboxUser = await pool.query<{ id: number }>(
-      `INSERT INTO users (id, email, password_hash)
-       SELECT GREATEST(COALESCE((SELECT MAX(id) FROM users),0),
-                       COALESCE((SELECT MAX(actor_user_id) FROM team_actor_identities),0))+1,
-              'durable-schema-outbox-user@example.test', 'hash'
+      `INSERT INTO users (email, password_hash)
+       VALUES ('durable-schema-outbox-user@example.test', 'hash')
        RETURNING id`,
     )
     const directDeleteEvent = await pool.query<{ id: string }>(
@@ -605,6 +601,14 @@ describeWithDatabase('durable ingress PostgreSQL schema', () => {
         (SELECT COUNT(*)::int FROM events WHERE id = $2) AS events
     `, [selfHostedInbox.rows[0].inbox_id, directDeleteEvent.rows[0].id])
     expect(inboxCascade.rows[0]).toEqual({ receipts: 0, outbox: 0, events: 1 })
+
+    // Retired Team identities survive user deletion. The next normal signup
+    // must not reuse either ID when another suite shares this database.
+    const next = await pool.query<{ id: number }>(
+      `INSERT INTO users (email, password_hash) VALUES ('durable-schema-next@example.test', 'hash') RETURNING id`,
+    )
+    expect([user.rows[0].id, outboxUser.rows[0].id]).not.toContain(next.rows[0].id)
+    await pool.query('DELETE FROM users WHERE id = $1', [next.rows[0].id])
   })
 
   test('deduplicates self-hosted canonical rows while retaining independent transport receipts', async () => {

@@ -12,8 +12,10 @@ export class ReplayConflictError extends Error {
   }
 }
 
+type ReplaySession = {agent_type?: unknown; source?: unknown; control_mode?: unknown}
+
 /** Match the registered producer contract in memoryEventProducer. */
-export function replayMemoryProducer(session: {agent_type?: unknown; source?: unknown; control_mode?: unknown} | null): string | undefined {
+export function replayMemoryProducer(session: ReplaySession | null): string | undefined {
   if (!session) return undefined
   if (session.agent_type === 'codex-desktop') return session.source === 'observer' && session.control_mode === 'legacy_read_only' ? 'codex' : undefined
   if (session.agent_type === 'claude-code' || session.agent_type === 'claude') return 'claude'
@@ -41,11 +43,11 @@ function replaysCodexTuiInput(saved: Record<string, unknown>, incoming: Record<s
     && !root.skill_invocation_id && !root.parent_invocation_id
 }
 
-/** Producer metadata never upgrades an existing event's provenance. The only
- * asymmetric migrations accepted are an absent proof or an exact historical
- * producer=unknown placeholder followed by an explicitly unknown, incomplete,
- * identity-bound envelope from the registered producer. Canonical proof stays. */
-export function assertReplayCompatible(canonical: Record<string, unknown>, raw: Record<string, unknown>, producer?: string): void {
+/* Replay always retains the original evidence. A producer name alone cannot
+ * authorize compatibility rules that depend on the registered session mode. */
+export function assertReplayCompatible(canonical: Record<string, unknown>, raw: Record<string, unknown>,
+  registration?: string | ReplaySession | null): void {
+  const producer = typeof registration === 'string' ? registration : replayMemoryProducer(registration ?? null)
   const incoming = sanitizeJSONBPayload(raw)
   const stable = typeof canonical.event_id === 'string' && canonical.event_id.length > 0
     || typeof canonical.request_id === 'string' && canonical.request_id.length > 0
@@ -77,13 +79,21 @@ export function assertReplayCompatible(canonical: Record<string, unknown>, raw: 
   const coreFields = (p: Record<string, unknown>) => Object.fromEntries(Object.entries(p).filter(([key]) =>
     !['source_path','source_gap_reason','accepted_input_event_id'].includes(key)))
   const saved = canonical.memory_source
+  // Desktop can repeat a completed turn during live observation. Older
+  // observers emitted the same incomplete proof without these two diagnostics.
+  // Require an exact match to that old shape, then apply all proof checks below.
+  const desktopCompletion = typeof registration === 'object' && registration?.agent_type === 'codex-desktop'
+    && producer === 'codex' && canonical.type === 'turn_status' && canonical.turn_status === 'completed'
+    && (incoming.resync === undefined || incoming.resync === false)
+    && proof?.source_path === 'readonly_observation' && proof.source_gap_reason === 'native_metadata_unavailable'
+    && proof.turn_id === canonical.turn_id && isDeepStrictEqual(saved, coreFields({...proof}))
   const comparable = historical && parseMemorySourceProvenance(saved)
     ? coreFields(saved as Record<string,unknown>) : saved
   const originalShape = historical && proof ? coreFields({...proof}) : proof
   const legacyPlaceholder = originalShape && (isDeepStrictEqual(comparable, {...originalShape,producer:'unknown'})
     || historical && isDeepStrictEqual(comparable, originalShape))
   const observedTui = replayedTui && historical && proof?.source_path === 'historical_resync' && !proof.accepted_input_event_id
-  if ((canonical.memory_source !== undefined && !legacyPlaceholder && !observedTui) || !proof
+  if ((canonical.memory_source !== undefined && !legacyPlaceholder && !observedTui && !desktopCompletion) || !proof
     || !isDeepStrictEqual(proof, incoming.memory_source)
     || proof.sequence !== '1' || proof.invocation_id !== proof.turn_id
     || proof.skill_state !== 'unknown' || proof.lineage_complete !== false
@@ -126,7 +136,7 @@ export async function loadReplayCanonicalEvent(pool: Pick<pg.Pool, 'query'>, eve
   const comparable = incoming && rebaseAdmissionSession && row.payload_session_current === true
     && incoming.session_id === logicalSession && typeof payload.session_id === 'string'
     ? {...incoming,session_id:payload.session_id} : incoming
-  if (comparable) assertReplayCompatible(payload, comparable, replayMemoryProducer(row.replay_session))
+  if (comparable) assertReplayCompatible(payload, comparable, row.replay_session)
   return {payload,logicalSession:row.logical_source_session_id}
 }
 

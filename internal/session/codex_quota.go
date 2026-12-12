@@ -73,13 +73,18 @@ type codexQuotaCaller interface {
 
 // Reads the actual session runtime, without resuming a thread or starting a turn.
 func (sm *SessionManager) ReadCodexRateLimits(ctx context.Context, id string) (*CodexQuotaSnapshot, error) {
-	sm.mu.RLock()
+	sm.mu.Lock()
 	ps := sm.sessions[id]
 	var b *CodexAppServerBackend
 	if ps != nil && ps.Agent == adapter.AgentCodex {
 		b, _ = ps.Backend.(*CodexAppServerBackend)
+		// Both clients renew visible quota panels every minute. Cover a missed
+		// refresh, including notifications arriving during the initial read.
+		if b != nil {
+			ps.codexQuotaReadUntil = time.Now().Add(2 * time.Minute)
+		}
 	}
-	sm.mu.RUnlock()
+	sm.mu.Unlock()
 	if b == nil {
 		return nil, ErrCodexInvocationsUnsupported
 	}
@@ -292,9 +297,13 @@ func (c *codexCoordinator) invalidateQuota(accountChanged bool) {
 	case c.sm.outputCh <- protocol.DaemonEvent{Type: "codex_rate_limits_changed", CodexHomeID: c.codexHomeID, Resync: accountChanged}:
 	default:
 	}
+	// Keep the per-session wire format for older readers. Ordinary quota
+	// updates only need to wake recent readers. An identity change must
+	// clear even a suspended client's cached account immediately.
+	now := time.Now()
 	ids := []string{}
 	for id, ps := range c.sm.sessions {
-		if b, ok := ps.Backend.(*CodexAppServerBackend); ok && b.coord == c {
+		if b, ok := ps.Backend.(*CodexAppServerBackend); ok && b.coord == c && (accountChanged || now.Before(ps.codexQuotaReadUntil)) {
 			ids = append(ids, id)
 		}
 	}

@@ -50,6 +50,13 @@ describe('Team collaboration configuration', () => {
       teamCapabilitySnapshot(resolveTeamCollaborationConfig(values), { memoryExtensionAvailable: false }).private_interactions_v2
     expect(enabled(env)).toBe(true)
     expect(enabled({...env, TEAM_PRIVATE_INTERACTIONS_V2:'off'})).toBe(false)
+    const override = { TEAM_COLLABORATION: 'on', TEAM_PRIVATE_INTERACTIONS_V2: 'on' }
+    expect(enabled(override)).toBe(false)
+    expect(enabled({...override, ATTENTION_INBOX_V1:'off'})).toBe(false)
+    // An explicitly enabled observe deployment can read, but still cannot approve.
+    expect(enabled({...override, ATTENTION_INBOX_V1:'observe'})).toBe(true)
+    expect(enabled({...override, ATTENTION_INBOX_V1:'on'})).toBe(true)
+    expect(() => enabled({...override, TEAM_PRIVATE_INTERACTIONS_V2:'invalid'})).toThrow()
     expect(enabled({...env, ATTENTION_INBOX_V1:'observe'})).toBeFalsy()
     expect(enabled({...env, TEAM_COLLABORATION:'off'})).toBeFalsy()
   })

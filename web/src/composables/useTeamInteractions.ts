@@ -21,7 +21,7 @@ function mergeRows<T>(current: T[], incoming: T[], removed: string[], key: (row:
   return Array.from(rows.values())
 }
 
-export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Readonly<Ref<boolean>>) {
+export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Readonly<Ref<boolean>>, idlePolling?: Readonly<Ref<boolean>>) {
   const { user, accessToken } = useAuth()
   const { t } = useLocale()
   const { connected, onEvent } = useWebSocket()
@@ -76,7 +76,11 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
 
   function schedule() {
     clearTimeout(timer)
-    if (mounted && canLoad.value) timer = setTimeout(refresh, 2000)
+    // Never extend the refresh interval of visible private data, pending
+    // decisions, failed reads, or a legacy source without an incremental cursor.
+    const idle = idlePolling?.value && liveCursor && !stale.value && !busy.value &&
+      !items.value.length && !policies.value.length && !sharedApprovals.value.some(row => row.state === 'pending')
+    if (mounted && canLoad.value) timer = setTimeout(refresh, idle ? 10_000 : 2_000)
   }
 
   function mergeHistory(result: TeamInteractionList, older: boolean) {
@@ -160,6 +164,9 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
     return enqueueRead(false)
   }
 
+  if (idlePolling) watch(idlePolling, idle => {
+    if (!idle && mounted && canLoad.value) void refresh()
+  })
   watch([session, enabled, () => user.value?.id, () => !!accessToken.value], () => {
     clear()
     void refresh()

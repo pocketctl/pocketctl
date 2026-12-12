@@ -1,6 +1,25 @@
+// A history prepend or interleaved stream can put the current message anywhere.
+// Look from the tail without copying the entire reactive timeline for every chunk.
+export function findStreamMessage<T extends { type: string; streamId?: string }>(
+  messages: readonly T[], type: 'agent_text' | 'agent_reasoning', displayId: string | undefined,
+): T | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.type === type && message.streamId === displayId) return message
+  }
+}
+
 // Runtime generations scope transport chunks, not the native message displayed.
 export function contentStreamDisplayId(streamId: string): string {
   return streamId.replace(/^codex:[0-9]+:stream:(agent_text|agent_reasoning):([^:]+):([^:]+):(.+)$/, 'codex:stream:$1:$2:$3:$4')
+}
+
+// A previous runtime can replay the entire text before its empty final
+// marker arrives. Neither the prefix nor that equal snapshot may reopen a row.
+export function isReplayPrefix(existing: { content: string; streaming?: boolean }, content: string, complete: boolean, replace?: boolean): boolean {
+  if (replace === true) return false
+  if (existing.content.length > content.length) return existing.content.startsWith(content)
+  return existing.streaming === false && !complete && existing.content === content
 }
 
 // Codex finalToolResult starts a fresh stream when the final output differs

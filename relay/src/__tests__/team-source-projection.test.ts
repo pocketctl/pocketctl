@@ -1,3 +1,4 @@
+import { observeTransactionQueries } from './fixtures/observed-client.js'
 import { createHash } from 'node:crypto'
 import pg from 'pg'
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
@@ -185,7 +186,17 @@ describeWithDatabase('Team Memory source projection (PostgreSQL)', () => {
       call_id: 'ccl_source', content: 'completed', created_at: '2026-09-26T01:00:03.000Z',
     }
     const projector = new TeamMemorySourceProjector(true)
-    expect(await projector.projectCompletedCall(pool, 'ccl_source', outcome)).toBe(3)
+    const observed = observeTransactionQueries(pool)
+    const client = await observed.pool.connect()
+    try {
+      await client.query('BEGIN')
+      expect(await projector.projectCompletedCall(client, 'ccl_source', outcome)).toBe(3)
+      expect(observed.peak).toBe(1)
+      await client.query('COMMIT')
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    } finally { client.release() }
     expect(await projector.projectCompletedCall(pool, 'ccl_source', outcome)).toBe(0)
     const rows = await pool.query<{ source_id: string; payload: Record<string, unknown> }>(`
       SELECT source_id, payload FROM extension_source_outbox ORDER BY source_id

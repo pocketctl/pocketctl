@@ -8,7 +8,7 @@ import { RealtimeOutboxWriter } from '../materialization/realtime-outbox.js'
 import { installPostgresHistoryBodyReader } from '../session-history/postgres-reader.js'
 import { MemoryArchiveStorage, encodeArchiveChunk, archiveObjectKey } from '@pocketctl/session-source'
 import { enableSessionColdBodies } from '../session-lifecycle/cold-schema.js'
-import { beforeAll, beforeEach, afterAll, describe, test, expect, vi } from 'vitest'
+import { beforeAll, beforeEach, afterAll, onTestFinished, describe, test, expect, vi } from 'vitest'
 import { Router } from '../router.js'
 import type WebSocket from 'ws'
 import {ensurePlatformStatisticsSchema} from '../platform-statistics/schema.js'
@@ -251,12 +251,27 @@ suite('canonical replay compatibility', () => {
     if(kind==='alias') await pool.query("INSERT INTO session_aliases(old_session_id,next_session_id,original_daemon_id,owner_user_id,request_daemon_id,blocked) VALUES('replay-session','missing','replay-daemon',$1,'replay-daemon',true)",[owner])
     await expect(materializer().materialize(input({...body(),seq:9}))).rejects.toThrow()
   })
-  test.each([true,false])('cold replay authenticates archived content with existing headers=%s and pool size one',async(existingHeaders)=>{
+  test.each([
+    {existingHeaders:true, reader:'single'}, {existingHeaders:false, reader:'single'},
+    {existingHeaders:true, reader:'query'}, {existingHeaders:false, reader:'query'},
+    {existingHeaders:true, reader:'ingest'},
+  ])('cold replay authenticates archived content on single-connection pools %j',async({existingHeaders,reader})=>{
+    const ingest = reader === 'single' ? pool : new pg.Pool({ connectionString:url, max:1, connectionTimeoutMillis:2000 })
+    // Relay constructs its Router before the query pool receives the archive config.
+    const router = new Router({ query:pool, ingest, control:pool, worker:pool }, {
+      extensionJournalSink:createPostgresExtensionJournalSink({sharedHeaders:true}),
+    })
+    onTestFinished(async () => {
+      router.stop()
+      if (ingest !== pool) await ingest.end()
+    })
+    const replayMaterializer = reader === 'single' ? materializer() : router['materializer']
+    const replayEvent = (payload:Record<string,unknown>) => replayMaterializer.materialize(input(payload))
     const original=body();const first=await materializer(existingHeaders).materialize(input(original))
     await enableSessionColdBodies(pool)
     const storage=Object.assign(new MemoryArchiveStorage(),{namespace:'replay-isolated'})
     const limits={maxRawBytes:1048576,maxCompressedBytes:1048576,maxRecords:32}
-    installPostgresHistoryBodyReader(pool,storage,limits)
+    installPostgresHistoryBodyReader(reader === 'ingest' ? ingest : pool,storage,limits)
     const manifestId=randomUUID(),epoch=(await pool.query("SELECT activity_epoch::text AS epoch FROM sessions WHERE session_id='replay-session'")).rows[0].epoch
     const encoded=await encodeArchiveChunk({userId:owner,sessionId:'replay-session',activityEpoch:epoch,manifestId,ordinal:0},[{id:String(first.eventId),eventType:'tool_call',payload:original}],limits)
     const key=archiveObjectKey(manifestId,0),m=encoded.manifest;await storage.put(key,encoded.bytes)
@@ -265,15 +280,21 @@ suite('canonical replay compatibility', () => {
     await pool.query("UPDATE events SET body_storage='cold',payload=NULL,body_manifest_id=$1,body_chunk_ordinal=0,body_owner_user_id=$2,body_session_id='replay-session',body_activity_epoch=$3",[manifestId,owner,epoch])
     if (!existingHeaders) {
       await storage.put(key,Buffer.from('corrupt before header creation'))
-      await expect(materializer().materialize(input({...original,seq:98,resync:true}))).rejects.toThrow()
+      await expect(replayEvent({...original,seq:98,resync:true})).rejects.toThrow()
       expect((await pool.query('SELECT source_header_version FROM events')).rows[0].source_header_version).toBeNull()
       await storage.put(key,encoded.bytes)
     }
-    const replay=await materializer().materialize(input({...original,seq:99,resync:true}))
+    const replay=await replayEvent({...original,seq:99,resync:true})
     expect(replay.deliveries[0].payload.input).toEqual(original.input)
     expect((await pool.query('SELECT payload,source_header_version FROM events')).rows[0]).toEqual({payload:null,source_header_version:1})
+    expect(replay.eventId).toBe(first.eventId)
+    expect(replay.inserted).toBe(false)
+    await expect(replayEvent({...original,seq:100,input:{file:'different'}})).rejects.toThrow('replay_payload_conflict')
     await storage.put(key,Buffer.from('corrupt'))
-    await expect(materializer().materialize(input({...original,seq:100}))).rejects.toThrow()
+    await expect(replayEvent({...original,seq:100})).rejects.toThrow()
+    await storage.delete(key)
+    await expect(replayEvent({...original,seq:101})).rejects.toThrow()
+    expect((await pool.query('SELECT body_storage,payload FROM events')).rows).toEqual([{body_storage:'cold',payload:null}])
   })
   async function enqueue(payloads:Record<string,unknown>[]) {
     const repository=new InboxRepository(pool)
@@ -337,6 +358,26 @@ suite('canonical replay compatibility', () => {
     await pool.query("INSERT INTO deleted_sessions(session_id) VALUES('replay-session')")
     await expect(applyReplayRecovery(pool,manifest,manifest.digest,true)).rejects.toThrow()
     expect((await pool.query('SELECT status FROM event_inbox ORDER BY seq')).rows.map(r=>r.status)).toEqual([3,3])
+  })
+  test('a registered Desktop observer can repeat a legacy completed turn with diagnostic-only unknown provenance',async()=>{
+    await pool.query("UPDATE sessions SET agent_type='codex-desktop',source='observer',control_mode='legacy_read_only' WHERE session_id='replay-session'")
+    const original = {type:'turn_status',session_id:'replay-session',event_id:'event-1',turn_id:'turn-1',
+      seq:1,turn_status:'completed',memory_source:{...proof(),source_role:'system'}}
+    const incoming = {...original,seq:10,memory_source:{...original.memory_source,
+      source_path:'readonly_observation',source_gap_reason:'native_metadata_unavailable'}}
+    const m = materializer()
+    const first = await m.materialize({...input(original),eventType:original.type})
+    const before = await pool.query('SELECT payload,canonical_payload_hash,source_classification,effect_status,effect_step FROM events')
+    const repository = await enqueue([incoming,{...incoming,seq:11,memory_source:{...incoming.memory_source,sequence:'2'}}])
+    const worker = createInboxWorker({repository,materializer:m,outboxWriter:new RealtimeOutboxWriter(pool),
+      workerId:'desktop-replay',shardCount:1,shardIndex:0})
+    await worker.runOnce()
+    await worker.runOnce()
+    expect((await pool.query('SELECT status,last_error,materialized_event_id::int AS id FROM event_inbox ORDER BY seq')).rows).toEqual([
+      {status:2,last_error:null,id:first.eventId}, {status:3,last_error:'replay_provenance_conflict',id:null},
+    ])
+    expect((await pool.query('SELECT payload,canonical_payload_hash,source_classification,effect_status,effect_step FROM events')).rows).toEqual(before.rows)
+    expect(before.rows[0].payload).toEqual(original)
   })
   test('known provenance remains unchanged on old-producer replay and rejects altered proof',async()=>{
     const canonical={...body(),memory_source:{...proof(),skill_state:'non_skill',lineage_complete:true}}

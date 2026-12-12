@@ -332,6 +332,17 @@ function reclassifyAsDesktopObserver(
 describe('Codex Desktop observer Relay boundary', () => {
   beforeEach(() => vi.clearAllMocks())
 
+  test.each([['runtime_not_attached','runtime_not_attached'],['busy','busy'],['sensitive internal path','unavailable']])(
+    'only explicitly safe diagnostic reasons reach a managed session owner (%s)', async (reason,expected) => {
+      const {router,daemon,client,pool} = routerFixture({agentType:'codex', controlMode:'managed', source:'daemon', status:'idle'})
+      const id = pool.state.sessionId
+      await router.handleClientMessage(client, {type:'computer_use_check',session_id:id,request_id:'check'})
+      const command = daemon._sent.at(-1)
+      expect(command.type).toBe('computer_use_check')
+      router.handleDaemonMessage('d1',{type:'computer_use_report',session_id:id,request_id:command.request_id,reason})
+      expect(client._sent).toEqual([{type:'computer_use_report',request_id:'check',session_id:id,reason:expected}])
+    })
+
   test('computer use diagnostics stay with the requesting owner and never replay raw plugin metadata', async () => {
     const {router,daemon,client,pool} = routerFixture({agentType:'codex', controlMode:'managed', source:'terminal', status:'idle'})
     const second = socket()

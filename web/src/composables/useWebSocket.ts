@@ -61,6 +61,7 @@ export interface DaemonEvent {
   payload?: Record<string, unknown>
   team_session_id?: string
   subscribed?: boolean
+  shared_high_water?: number
   protocol?: string
   event?: TeamEvent
 }
@@ -248,7 +249,9 @@ async function connect(url?: string) {
           }
         }
         if (data.type === 'quota_status') applyQuotaPayload(data)
-        handlers.forEach(h => h(data))
+        if (data.type === 'session_deleted' || data.type === 'auth_ok' || data.type?.startsWith('team_collaboration_')) {
+          notifySessionListeners(data)
+        } else handlers.forEach(h => h(data))
       } catch {}
     }
     ws.value.onclose = (ev: CloseEvent) => {
@@ -385,6 +388,20 @@ function onEvent(typeOrHandler: string | EventHandler, maybeHandler?: EventHandl
   throw new Error('onEvent requires a handler function or (type, handler)')
 }
 
+// A broken notification listener must not block another listener's deletion
+// or revocation. Report once per listener without logging payloads or errors.
+const warnedListeners = new WeakSet<EventHandler>()
+function notifySessionListeners(event: DaemonEvent) {
+  for (const handler of handlers) {
+    try { handler(event) } catch {
+      if (!warnedListeners.has(handler)) {
+        warnedListeners.add(handler)
+        console.warn('A session notification listener failed')
+      }
+    }
+  }
+}
+
 export function useWebSocket() {
   return { ws, connected, reconnecting, daemons, isDaemonOnline, effectiveStatus, connect, send, sendUserMessage, subscribeTeamSession, unsubscribeTeamSession, onEvent, reportLocale }
 }
@@ -392,5 +409,5 @@ export function useWebSocket() {
  * invalidation path as live delivery; it is never persisted or sent upstream. */
 export function deliverReconciledSessionDeletion(sessionId:string){
   const event={type:'session_deleted',session_id:sessionId,reason:'deletion_reconciliation'}
-  for(const handler of handlers)handler(event)
+  notifySessionListeners(event)
 }

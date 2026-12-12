@@ -357,6 +357,7 @@ type DaemonEvent struct {
 	Title                  string                     `json:"title,omitempty"`
 	TitleSource            string                     `json:"title_source,omitempty"`
 	TitleUpdatedAt         string                     `json:"title_updated_at,omitempty"`
+	NativeTitleAttempt     string                     `json:"title_attempt,omitempty"`
 	NativeTitleRecheck     bool                       `json:"-"` // local maintenance hint, resolved before sequencing
 	Cwd                    string                     `json:"cwd,omitempty"`
 	Source                 string                     `json:"source,omitempty"`

@@ -1,3 +1,4 @@
+import { observedTool } from './fixtures/observed-tool.js'
 import pg from 'pg';
 import * as platformActivity from '../platform-statistics/facts.js'
 import { ensurePlatformStatisticsSchema } from '../platform-statistics/schema.js'
@@ -79,7 +80,8 @@ suite('contiguous worker batching', () => {
   function worker(repository: InboxRepository, materializer = new EventMaterializer({ pool: measured, extensionJournalSink: createPostgresExtensionJournalSink() })) {
     return createInboxWorker({ repository, materializer, outboxWriter: new RealtimeOutboxWriter(measured), workerId: 'batch-worker', shardCount: 1, shardIndex: 0, maxDrainPasses: 300 });
   }
-  async function liveFixture(count: number, builtin = false, sharedHeaders = false) {
+  async function liveFixture(count: number, builtin = false, sharedHeaders = false,
+    makeTool?: (seq: number) => ReturnType<typeof observedTool>) {
     const repository = new InboxRepository(measured)
     const teamEventProjector = vi.fn(builtin
       ? createTeamEventProjector(new TeamDispatchService(measured, { send: () => false }))
@@ -97,7 +99,7 @@ suite('contiguous worker batching', () => {
       shardCount: 1, shardIndex: 0, maxDrainPasses: 1 })
     const ack = await repository.persistBatch(Array.from({ length: count }, (_, index) => {
       const seq = index + 1
-      const payload = { type: 'agent_text', session_id: 'replay-session', seq, event_id: 'live:' + seq,
+      const payload = makeTool ? makeTool(seq) : { type: 'agent_text', session_id: 'replay-session', seq, event_id: 'live:' + seq,
         previous_event_id: 'live:' + index, text: '猫', streaming: true, chunk_seq: index,
         byte_offset: index * 3, turn_id: 'turn', stream_id: 'stream', revision: seq,
         memory_source: { version: 1, producer: 'codex', session_id: 'replay-session', turn_id: 'turn',
@@ -112,6 +114,77 @@ suite('contiguous worker batching', () => {
     expect([...ack.values()][0].ackSeq).toBe(count)
     return { repository, materializer, outbox, projected, acquired, historical, worker, teamEventProjector, preview, handoff }
   }
+  async function toolFixture(count: number) {
+    await pool.query(`UPDATE sessions SET agent_type='codex-desktop',source='observer',control_mode='legacy_read_only',
+      activity_epoch=0,activity_verified=false,last_activity_at=NULL WHERE session_id='replay-session'`)
+    return liveFixture(count, true, true, observedTool)
+  }
+
+  test('Desktop tool bursts use one commit for eight observations with identical durable results', async () => {
+    for (const sql of RELAY_SOURCE_HEADER_SQL.slice(1,-1)) await pool.query(sql)
+    await installCaptureFixture()
+    async function run(mode: 'on' | 'off') {
+      vi.stubEnv('RELAY_LIVE_TEXT_BATCH', mode)
+      await pool.query('TRUNCATE live_capture_test.memory_source_work')
+      const f = await toolFixture(8)
+      await seedTeamCall('unrelated-session', 'accepted')
+      queryCount = commits = 0
+      countQueries = true
+      const started = performance.now()
+      try {
+        for (let i = 0; i < 8; i++) {
+          await f.worker.runOnce()
+          if (!(await pool.query('SELECT 1 FROM event_inbox WHERE status<>2 LIMIT 1')).rowCount) break
+        }
+      } finally { countQueries = false }
+      const cost = { commits, sql:queryCount, ms:Math.round(performance.now() - started) }
+      const rows = (await pool.query(`SELECT i.seq::int,i.status,i.attempts,r.seq::int receipt,
+          e.id,e.event_type,e.payload,e.event_hash,e.effect_status,e.effect_step,e.source_sequence,
+          e.source_classification,e.canonical_payload_hash,o.delivery_key,o.payload delivered,j.payload published
+        FROM event_inbox i JOIN event_inbox_receipt r USING(inbox_id) JOIN events e ON e.id=i.materialized_event_id
+        JOIN realtime_outbox o USING(inbox_id) JOIN extension_source_outbox j ON j.source_id='event:'||e.id
+        ORDER BY o.outbox_id`)).rows
+      expect(rows.map(r => r.payload)).toEqual(Array.from({length:8},(_,i) => observedTool(i+1)))
+      expect(rows.every(r => r.receipt===r.seq && r.status===2 && r.attempts===1 && r.effect_status==='completed'
+        && r.effect_step===1 && r.canonical_payload_hash && r.source_sequence)).toBe(true)
+      const capture = (await pool.query(`SELECT revision::int,event_append_revision::int FROM live_capture_test.memory_source_work
+        WHERE source_kind='relay_event' AND root_key=$1`,[userId + ':replay-session'])).rows
+      expect(capture).toEqual([{revision:8,event_append_revision:8}])
+      const session = (await pool.query('SELECT last_activity_at,last_business_activity_at,activity_verified,activity_epoch FROM sessions')).rows
+      return { cost, rows, session }
+    }
+    try {
+      const single = await run('off')
+      await resetFixture()
+      const batch = await run('on')
+      console.info('Desktop tool observations', {single:single.cost, batch:batch.cost})
+      expect(batch.rows).toEqual(single.rows)
+      expect(batch.session).toEqual(single.session)
+      expect(batch.cost.commits).toBe(1)
+      expect(batch.cost.sql).toBeLessThan(single.cost.sql)
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  test.each(['managed','team','duplicate','usage','other child','delayed'])(
+    'Desktop tool bursts stop at a %s boundary and preserve the untouched suffix', async boundary => {
+      for (const sql of RELAY_SOURCE_HEADER_SQL.slice(1,-1)) await pool.query(sql)
+      const f = await toolFixture(5)
+      if (boundary==='managed') await pool.query("UPDATE sessions SET agent_type='codex',source='daemon',control_mode='managed'")
+      if (boundary==='team') await seedTeamCall('replay-session', 'accepted')
+      if (boundary==='duplicate') await pool.query("UPDATE event_inbox SET payload=jsonb_set((SELECT payload FROM event_inbox WHERE seq=1),'{seq}','3') WHERE seq=3")
+      if (boundary==='usage') await pool.query(`UPDATE event_inbox SET payload=payload||'{"usage":{"input_tokens":10}}' WHERE seq=3`)
+      if (boundary==='other child') await pool.query(`UPDATE event_inbox SET payload=payload||'{"agent_id":"sibling"}' WHERE seq=3`)
+      if (boundary==='delayed') await pool.query("UPDATE event_inbox SET available_at=now()+interval '1 hour' WHERE seq=3")
+      await f.worker.runOnce()
+      const prefix = ['managed','team','duplicate'].includes(boundary) ? 1 : 2
+      const rows = (await pool.query('SELECT status,attempts FROM event_inbox ORDER BY seq')).rows
+      expect(rows).toEqual(Array.from({length:5},(_,i) => i < prefix ? {status:2,attempts:1} : {status:0,attempts:0}))
+      expect((await pool.query('SELECT payload FROM events ORDER BY id')).rows.map(r => r.payload))
+        .toEqual(Array.from({length:prefix},(_,i) => observedTool(i+1)))
+      expect((await pool.query('SELECT count(*)::int n FROM realtime_outbox')).rows[0].n).toBe(prefix)
+      if (boundary==='team') expect(f.teamEventProjector).toHaveBeenCalledTimes(1)
+    })
+
   test('a normal first chunk and eight live continuations each retain their event, journal and outbox identity', async () => {
     const f = await liveFixture(10)
     await pool.query("UPDATE sessions SET activity_epoch=0,activity_verified=false,last_activity_at=NULL WHERE session_id='replay-session'")
@@ -456,8 +529,8 @@ suite('contiguous worker batching', () => {
   test('a lost bulk commit acknowledgment never reruns completed members', async () => {
     const f = await liveFixture(5, true)
     await f.worker.runOnce()
-    const batch = f.materializer.materializeLiveTextBatch.bind(f.materializer)
-    vi.spyOn(f.materializer, 'materializeLiveTextBatch').mockImplementationOnce(async (...args) => {
+    const batch = f.materializer.materializeLiveBatch.bind(f.materializer)
+    vi.spyOn(f.materializer, 'materializeLiveBatch').mockImplementationOnce(async (...args) => {
       await batch(...args)
       throw Object.assign(Error('lost commit acknowledgment'), {code:'08006'})
     })

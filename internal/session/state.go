@@ -34,6 +34,16 @@ func (sm *SessionManager) UpdateSessionTitle(sessionID, title string) {
 // another message; the relay skips generation once a title has been saved.
 const MaxTitleAttempts = 5
 
+// NeedsTitleMessages lets external tailers skip extraction once the first
+// pair or a native name is known. GenerateTitle repeats this check under the
+// write lock, since a rename can arrive while a tailer is reading.
+func (sm *SessionManager) NeedsTitleMessages(sessionID string) bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	ps := sm.sessions[sessionID]
+	return ps != nil && ps.NativeTitle == nil && ps.TitleUser == ""
+}
+
 // GenerateTitle queues a bounded retry task. A task label does not imply that
 // the conversation completed successfully. Native titles get a grace period.
 func (sm *SessionManager) GenerateTitle(sessionID, userMessage, assistantMessage string) {
@@ -443,6 +453,7 @@ func (sm *SessionManager) remapSessionID(oldID, newID string) (cwd, agent string
 	ps.SessionID = newID
 	if ps.NativeTitle != nil {
 		ps.NativeTitle.SessionID = newID
+		ps.nativeTitleAttempt, ps.nativeTitleDenials = "", 0
 		ps.nativeTitleQueued = false
 		ps.nativeTitleNextAttempt, ps.nativeTitleBackoff = time.Time{}, 0
 	}

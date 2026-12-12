@@ -188,13 +188,7 @@ func newCodexRuntimeProvider(sm *SessionManager) *CodexRuntimeProvider {
 		sm:            sm,
 		resolve:       agentcontrol.ResolveConfiguredCodex,
 		adoptionProbe: (agentcontrol.CodexProbe{Timeout: 20 * time.Second}).Probe,
-		probe: func(ctx context.Context, binary, version string) (agentcontrol.CodexCapabilities, error) {
-			probe := agentcontrol.CodexProbe{}
-			if strings.HasPrefix(binary, releaseStoreDir()+string(filepath.Separator)) {
-				probe.Timeout = 15 * time.Second
-			}
-			return probe.Probe(ctx, binary, version)
-		},
+		probe:         (agentcontrol.CodexProbe{}).Probe,
 	}
 	p.coordinatorFactory = func(profile adapter.CodexHomeProfile) *codexCoordinator {
 		coord := newCodexCoordinator(sm)

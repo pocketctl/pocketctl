@@ -7,7 +7,8 @@ enableAutoUnmount(afterEach)
 afterEach(() => vi.useRealTimers())
 
 const api = vi.hoisted(() => ({ getTeamSessionDefaults: vi.fn(), updateTeamSession:vi.fn(),getTeamSession:vi.fn(),getTeamContext:vi.fn(async()=>null),createTeamContext:vi.fn(async()=>({})),listTeamTasks:vi.fn(async()=>[]),listTeamMembers:vi.fn(async()=>[]),listTeamAgentCandidates: vi.fn(), listTeams: vi.fn(), listTeamAgentOffers: vi.fn(), listTeamSessions: vi.fn(), createTeamSession: vi.fn() }))
-vi.mock('../../services/teamClient', () => api)
+vi.mock('../../services/teamClient', async original => ({ ...await original<typeof import('../../services/teamClient')>(), ...api }))
+import { TeamApiError } from '../../services/teamClient'
 
 vi.mock('../../composables/useAuth', async()=>{const {ref}=await import('vue');return {useAuth:()=>({user:ref({id:7}),accessToken:ref('token')})}})
 let writesEnabled = true
@@ -61,6 +62,62 @@ beforeEach(() => {
 })
 
 describe('team session list', () => {
+  test('revalidates team membership before polling again when a visible room is revoked', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await render()
+    expect(wrapper.text()).toContain('Joint review')
+    api.listTeams.mockResolvedValue([{id:'ctm_2',name:'Beta'}])
+    vi.clearAllMocks()
+    events.get('team_collaboration_access_revoked')?.({team_session_id:'css_1'})
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Joint review')
+    expect(wrapper.text()).not.toContain('Alpha')
+    expect(wrapper.get('[data-testid="team-session-browser"] .new-button').attributes('disabled')).toBeDefined()
+    await vi.advanceTimersByTimeAsync(31_000)
+    expect(api.listTeamSessions).not.toHaveBeenCalled()
+    expect(api.listTeamAgentOffers).not.toHaveBeenCalled()
+    expect(api.listTeamAgentCandidates).not.toHaveBeenCalled()
+    api.listTeams.mockResolvedValue([{id:'ctm_1',name:'Alpha'}])
+    await wrapper.get('[data-testid="team-session-browser"] [role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Joint review')
+  })
+
+  test('keeps other sessions when only one room was revoked, ignoring a stale result', async () => {
+    vi.useFakeTimers()
+    const other = {...session,id:'css_2',title:'Still authorized'}
+    api.listTeamSessions.mockResolvedValue([session,other])
+    const { wrapper } = await render()
+    let receive!: (value:unknown[]) => void
+    api.listTeamSessions.mockImplementationOnce(() => new Promise(resolve => { receive=resolve }))
+    changed()
+    await vi.advanceTimersByTimeAsync(100)
+    api.listTeamSessions.mockResolvedValue([other])
+    events.get('team_collaboration_access_revoked')?.({team_session_id:'css_1'})
+    await flushPromises()
+    receive([session,other])
+    await flushPromises()
+    expect(wrapper.text()).toContain('Still authorized')
+    expect(wrapper.text()).not.toContain('Joint review')
+    vi.clearAllMocks()
+    await vi.advanceTimersByTimeAsync(5_100)
+    expect(api.listTeamSessions).toHaveBeenCalledOnce()
+    expect(api.listTeamAgentOffers).toHaveBeenCalledOnce()
+  })
+
+  test.each(['listTeamAgentOffers','listTeamSessions'] as const)('stops both timers after %s denies access without a socket event', async endpoint => {
+    vi.useFakeTimers()
+    const { wrapper } = await render()
+    api[endpoint].mockRejectedValueOnce(new TeamApiError(404,{error:{code:'team_not_found'}}))
+    await vi.advanceTimersByTimeAsync(5_500)
+    expect(wrapper.text()).not.toContain('Joint review')
+    vi.clearAllMocks()
+    changed()
+    await vi.advanceTimersByTimeAsync(31_000)
+    expect(api.listTeamSessions).not.toHaveBeenCalled()
+    expect(api.listTeamAgentOffers).not.toHaveBeenCalled()
+  })
+
   test('bounds list loads during sustained streaming, refreshes the tail and cancels on unmount', async () => {
     vi.useFakeTimers()
     const { wrapper } = await render()

@@ -1,13 +1,23 @@
 import type pg from 'pg'
 import { getSessionRuntimePolicy, isSessionDeleted, type SessionRuntimePolicy } from '../db.js'
 import { isCollaborationManagedSession } from '../session-message-admissions.js'
-import { claimQueue, claimSteer, releaseEmptyHold, emptyQueue, mutateQueue, reduceQueueEvent, type QueueState, type QueueItem } from './state.js'
+import { claimQueue, claimSteer, DISPATCH_TIMEOUT_MS, releaseEmptyHold, emptyQueue, mutateQueue, reduceQueueEvent, type QueueState, type QueueItem } from './state.js'
 
 type LockedOperation = (client: pg.PoolClient, state: QueueState, policy: SessionRuntimePolicy) => Promise<void>
 
+const PAGE_SIZE = 100
+const POLL_MS = 1_000
+const WAKE_DELAY_MS = 25
+const QUEUE_EVENTS = ['turn_status', 'session_status', 'session_discovered', 'queue_dispatch_started', 'user_message_receipt', 'error']
+
 export class MessageQueueService {
   private timer?: NodeJS.Timeout
+  private started = false
   private ticking = false
+  private wakePending = false
+  private afterSession: string | null = null
+  private nextDeadline = Infinity
+  private readonly activeSessions = new Set<string>()
 
   constructor(
     private pool: pg.Pool,
@@ -17,14 +27,42 @@ export class MessageQueueService {
   ) {}
 
   start(): void {
-    if (this.timer) return
-    this.timer = setInterval(() => void this.tick(), 1000)
-    this.timer.unref()
+    if (this.started) return
+    this.started = true
+    this.schedule(POLL_MS)
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer)
+    this.started = false
+    if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
+    this.activeSessions.clear()
+    this.afterSession = null
+    this.wakePending = false
+  }
+
+  private schedule(delay: number): void {
+    if (!this.started || this.timer) return
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      void this.tick()
+    }, delay)
+    this.timer.unref()
+  }
+
+  // Hints only. Polling still covers another Relay's writes, missing delivery
+  // notifications, daemon reconnects and dispatches that time out silently.
+  notifyEvent(sessionId: string, eventType: string): void {
+    if (this.activeSessions.has(sessionId) && QUEUE_EVENTS.includes(eventType)) this.wake()
+  }
+
+  private wake(): void {
+    if (!this.started || this.wakePending) return
+    this.wakePending = true
+    if (this.ticking || this.afterSession !== null) return
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = undefined
+    this.schedule(WAKE_DELAY_MS)
   }
 
   private async authorize(client: pg.PoolClient, userId: number, sessionId: string, requireCapability = true): Promise<SessionRuntimePolicy> {
@@ -56,6 +94,7 @@ export class MessageQueueService {
         else mutateQueue(state, command)
       }
     })
+    if (!claimed && (command.action === 'enqueue' || command.action === 'resume')) this.wake()
     return claimed ? this.routeClaim(userId, sessionId, claimed) : result
   }
 
@@ -63,7 +102,7 @@ export class MessageQueueService {
     const found = await this.pool.query('SELECT 1 FROM session_message_queues WHERE session_id=$1 AND user_id=$2', [sessionId, userId])
     if (!found.rows.length) return
     await this.lock(userId, sessionId, async (_client, state) => {
-      if (!state.items.length) return
+      if (!state.items.length || state.blocked === 'stopped') return
       state.blocked = 'stopped'
       state.version++
     }, false)
@@ -72,11 +111,13 @@ export class MessageQueueService {
   private async lock(userId: number, sessionId: string, fn: LockedOperation, requireCapability = true): Promise<QueueState> {
     const client = await this.pool.connect()
     let result: QueueState
+    let changed = false
     try {
       await client.query('BEGIN')
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 742))', [sessionId])
       const policy = await this.authorize(client, userId, sessionId, requireCapability)
       const rows = await client.query('SELECT state FROM session_message_queues WHERE session_id=$1 AND user_id=$2 FOR UPDATE', [sessionId, userId])
+      const previousVersion = rows.rows[0]?.state.version ?? 0
       if (rows.rows.length) {
         result = rows.rows[0].state
         releaseEmptyHold(result)
@@ -90,8 +131,8 @@ export class MessageQueueService {
       let more = true
       while (more) {
         const events = await client.query(`SELECT id::text AS id,event_type,payload FROM events
-          WHERE session_id=$1 AND id>$2 AND event_type IN ('turn_status','session_status','session_discovered','queue_dispatch_started','user_message_receipt','error')
-          ORDER BY events.id LIMIT 500`, [sessionId, result.cursor])
+          WHERE session_id=$1 AND id>$2 AND event_type = ANY($3::text[])
+          ORDER BY events.id LIMIT 500`, [sessionId, result.cursor, QUEUE_EVENTS])
         for (const event of events.rows) {
           reduceQueueEvent(result, event)
           result.cursor = event.id
@@ -112,8 +153,13 @@ export class MessageQueueService {
       }
       await fn(client, result, policy)
       if (result.items.length === 0 && rows.rows.length) releaseEmptyHold(result)
-      await client.query(`INSERT INTO session_message_queues(session_id,user_id,state) VALUES($1,$2,$3)
-        ON CONFLICT(session_id) DO UPDATE SET state=EXCLUDED.state,updated_at=NOW()`, [sessionId, userId, JSON.stringify(result)])
+      // The first read establishes a ledger cursor. Subsequent reads and
+      // successful routing of an already committed claim need no rewrite.
+      changed = result.version !== previousVersion
+      if (!rows.rows.length || changed) {
+        await client.query(`INSERT INTO session_message_queues(session_id,user_id,state) VALUES($1,$2,$3)
+          ON CONFLICT(session_id) DO UPDATE SET state=EXCLUDED.state,updated_at=NOW()`, [sessionId, userId, JSON.stringify(result)])
+      }
       await client.query('COMMIT')
     } catch (error) {
       await client.query('ROLLBACK')
@@ -121,8 +167,8 @@ export class MessageQueueService {
     } finally {
       client.release()
     }
-    this.changed(userId, sessionId, result!)
-    return result!
+    if (changed) this.changed(userId, sessionId, result)
+    return result
   }
 
   private routeClaim(userId: number, sessionId: string, claimed: QueueItem): Promise<QueueState> {
@@ -160,11 +206,45 @@ export class MessageQueueService {
   async tick(): Promise<void> {
     if (this.ticking) return
     this.ticking = true
+    let more = false
+    if (this.afterSession === null) {
+      this.wakePending = false
+      this.nextDeadline = Infinity
+    }
     try {
-      const rows = await this.pool.query(`SELECT session_id,user_id FROM session_message_queues
-        WHERE jsonb_array_length(state->'items')>0 ORDER BY updated_at LIMIT 100`)
-      for (const row of rows.rows) {
+      // Rotate by immutable key within a scan, never by writing updated_at.
+      // These are scheduling hints only. The locked path rechecks ownership,
+      // runtime capability, the entire event tail and the dispatch claim.
+      const { rows } = await this.pool.query(`WITH page AS MATERIALIZED (
+          SELECT session_id,user_id,state FROM session_message_queues
+          WHERE ($1::varchar IS NULL OR session_id > $1) AND jsonb_array_length(state->'items') > 0
+          ORDER BY session_id LIMIT $2
+        )
+        SELECT q.session_id,q.user_id,s.daemon_id,items.oldest_dispatch,
+          (((q.state->>'busy')::boolean AND s.status IN ('idle','completed','exited')
+            AND (q.state->>'busy_turn_id' IS NULL OR q.state->>'idle_after_turn' = q.state->>'busy_turn_id'))
+           OR EXISTS (SELECT 1 FROM events e WHERE e.session_id=q.session_id
+             AND e.id > (q.state->>'cursor')::bigint AND e.event_type = ANY($3::text[]))) AS reconcile,
+          (items.pending AND NOT (q.state->>'busy')::boolean AND q.state->>'blocked'='') AS ready
+        FROM page q JOIN sessions s ON s.session_id=q.session_id
+        CROSS JOIN LATERAL (
+          SELECT bool_and(item->>'state'='pending') AS pending,
+            min((item->>'started_at')::bigint) FILTER (WHERE item->>'state'='dispatching') AS oldest_dispatch
+          FROM jsonb_array_elements(q.state->'items') item
+        ) items
+        ORDER BY q.session_id`, [this.afterSession, PAGE_SIZE + 1, QUEUE_EVENTS])
+      if (this.afterSession === null) this.activeSessions.clear()
+      more = rows.length > PAGE_SIZE
+      this.afterSession = more ? rows[PAGE_SIZE - 1].session_id : null
+      for (const row of rows.slice(0, PAGE_SIZE)) {
+        if (this.started) this.activeSessions.add(row.session_id)
         try {
+          // claimQueue expires strictly after the timeout. Keep the nearest
+          // future deadline across pages, including when the daemon is offline.
+          const deadline = row.oldest_dispatch == null ? Infinity : Number(row.oldest_dispatch) + DISPATCH_TIMEOUT_MS + 1
+          const expired = deadline <= Date.now()
+          if (!expired) this.nextDeadline = Math.min(this.nextDeadline, deadline)
+          if (!expired && !row.reconcile && !(row.ready && this.online(row.daemon_id, row.user_id))) continue
           let claimed: QueueItem | undefined
           await this.lock(row.user_id, row.session_id, async (_client, state, policy) => {
             claimed = claimQueue(state, this.online(policy.daemonId!, row.user_id))
@@ -177,9 +257,12 @@ export class MessageQueueService {
         }
       }
     } catch (error) {
+      this.afterSession = null
       console.error('[message-queue] tick failed', error instanceof Error ? error.message : 'unknown')
     } finally {
       this.ticking = false
+      const delay = Math.min(this.wakePending ? WAKE_DELAY_MS : POLL_MS, Math.max(0, this.nextDeadline - Date.now()))
+      this.schedule(more ? 0 : delay)
     }
   }
 }

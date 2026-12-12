@@ -16,6 +16,19 @@ export function settled(card: ApprovalCard) {
   return ['allowed', 'rejected', 'timed_out', 'expired', 'resolved'].includes(approvalState(card))
 }
 
+// A shared status is immutable and can outlive its request. Only an exact
+// receipt clears it, and a second unresolved request keeps the same call waiting.
+export function ownerWaitSettled(cards: ApprovalCard[], callID: string, eventID: string): boolean {
+  let matched = false
+  for (const card of cards) {
+    const item = card.owner ?? card.shared
+    if (item.call_id !== callID) continue
+    if (!settled(card)) return false
+    if (item.event_id === eventID) matched = true
+  }
+  return matched
+}
+
 export function approvalGroups(cards: ApprovalCard[]) {
   const groups: { id: string; first: ApprovalCard; history: boolean; cards: ApprovalCard[]; call?: string | null }[] = []
   for (const card of cards) {

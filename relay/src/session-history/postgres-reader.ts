@@ -15,8 +15,10 @@ const readers = new WeakMap<Queryable, SessionHistoryBodyReader>()
 const readerConfigs = new WeakMap<Queryable, {storage: ArchiveStorage; limits: ArchiveLimits}>()
 /** Bind archive authorization/manifest queries to the caller's fence client.
  * Reusing the pool-backed reader would deadlock a one-connection pool. */
-export function inheritPostgresHistoryBodyReader(source: Queryable, target: Queryable): void {
-  const config = readerConfigs.get(source)
+export function inheritPostgresHistoryBodyReader(source: Queryable, target: Queryable, fallback?: Queryable): void {
+  // An explicit ingest configuration takes precedence. Only inherit the
+  // query pool's storage and limits if the source has no reader of its own.
+  const config = readerConfigs.get(source) ?? (fallback && readerConfigs.get(fallback))
   if (config) installPostgresHistoryBodyReader(target, config.storage, config.limits)
 }
 export function invalidatePostgresHistoryBodies(db:Queryable,userId:number,sessionId:string):void{

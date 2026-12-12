@@ -99,9 +99,17 @@ describe('auth route integration', () => {
     expect(loginRoute).not.toContain('signRefreshToken')
   })
 
-  test('worker starts after database initialization unless shutdown already began', () => {
-    expect(source.indexOf('startRelayBackgroundWorkers({')).toBeGreaterThan(source.indexOf('.then(async () =>'))
-    expect(source).toMatch(/if \(!shuttingDown\) \{\s*await startRelayBackgroundWorkers\(/)
+  test('first database checkout follows listener startup, and workers wait for database initialization', () => {
+    const initialize = source.indexOf('const initializeDatabase = () => prepareRelaySchema(')
+    const listen = source.indexOf('await app.listen(')
+    expect(initialize).toBeGreaterThan(-1)
+    expect(listen).toBeGreaterThan(initialize)
+    expect(source.indexOf('void initializeDatabase()')).toBeGreaterThan(listen)
+
+    const accounting = source.indexOf('await assertTokenUsageWriteContinuity(', initialize)
+    expect(accounting).toBeGreaterThan(initialize)
+    expect(source.indexOf('router.startMessageQueue()')).toBeGreaterThan(accounting)
+    expect(source).toMatch(/if \(!shuttingDown\) \{\s*router\.startMessageQueue\(\)\s*await startRelayBackgroundWorkers\(/)
   })
 
   test('shutdown awaits worker drain before closing the pool', () => {

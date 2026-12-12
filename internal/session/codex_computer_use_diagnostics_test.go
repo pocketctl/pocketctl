@@ -242,3 +242,27 @@ func TestComputerUseRecoveryRespectsInteractionDecision(t *testing.T) {
 		}
 	}
 }
+
+func TestComputerUseUnattachedDoesNotStartRuntime(t *testing.T) {
+	sm := NewSessionManager(make(chan protocol.DaemonEvent, 4))
+	defer sm.ShutdownCodex()
+	for _, tc := range []struct{ id, reason string }{
+		{"absent", "runtime_not_attached"},
+		{"idle", "runtime_not_attached"},
+		{"observer", "unavailable"},
+	} {
+		if tc.id != "absent" {
+			sm.sessions[tc.id] = &ProcessState{SessionID: tc.id, Source: "daemon", Status: "idle", Agent: adapter.AgentCodex, ControlMode: protocol.ControlManaged}
+			if tc.id == "observer" {
+				sm.sessions[tc.id].ControlMode = protocol.ControlLegacyReadOnly
+			}
+		}
+		report, reason := sm.CheckComputerUse(context.Background(), tc.id)
+		if report != nil || reason != tc.reason {
+			t.Fatalf("%s: %v %s", tc.id, report, reason)
+		}
+	}
+	if len(sm.sessions) != 2 || sm.sessions["idle"].Backend != nil {
+		t.Fatal("read-only check changed runtime")
+	}
+}

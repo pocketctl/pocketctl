@@ -176,9 +176,11 @@ export function reduceQueueEvent(state: QueueState, event: any): void {
   }
 }
 
+export const DISPATCH_TIMEOUT_MS = 30_000
+
 export function claimQueue(state: QueueState, online: boolean, now = Date.now()): QueueItem | undefined {
   for (const item of state.items) {
-    if (item.state === 'dispatching' && now - (item.started_at ?? now) > 30000) {
+    if (item.state === 'dispatching' && now - (item.started_at ?? now) > DISPATCH_TIMEOUT_MS) {
       item.state = 'unknown'
       state.blocked = 'execution_unresolved'
       state.version++

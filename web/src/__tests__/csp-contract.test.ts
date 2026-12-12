@@ -11,7 +11,12 @@ const distIndex = resolve(webRoot, 'dist/index.html')
 const distBootstrap = resolve(webRoot, 'dist/bootstrap.js')
 
 beforeAll(() => {
-  execSync('npm run build', { cwd: webRoot, stdio: 'pipe', timeout: 240_000 })
+  // Vite preserves Vitest's NODE_ENV=test. Check the same optimized assets
+  // shipped by the standalone production build.
+  execSync('npm run build', {
+    cwd: webRoot, stdio: 'pipe', timeout: 240_000,
+    env: { ...process.env, NODE_ENV: 'production' },
+  })
 }, 300_000)
 
 describe('built artifact CSP contract (M-8)', () => {

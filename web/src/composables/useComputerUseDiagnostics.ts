@@ -85,7 +85,10 @@ export function useComputerUseDiagnostics(options: {
     } else if (event.session_id === active.source && ['computer_use_report', 'error'].includes(event.type)) {
       reset()
       state.report = event.type === 'computer_use_report' ? parseReport(event.computer_use_report) : null
-      if (!state.report) state.notice = 'error'
+      if (!state.report) {
+        state.notice = event.reason === 'runtime_not_attached' ? 'detached'
+          : event.reason === 'daemon_offline' ? 'offline' : event.reason === 'busy' ? 'busy' : 'error'
+      }
       // Keep the latest known failure across a timed-out check or creation.
       else state.desktopBlocked = state.report.desktop === 'unavailable'
         || ['desktop_pipe_failed', 'denied', 'blocked'].includes(state.report.last)

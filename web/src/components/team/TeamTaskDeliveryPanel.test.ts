@@ -123,7 +123,10 @@ describe('Task delivery authority UI',()=>{
   testUser.value={id:2};await w.setProps({currentUserId:2});await flushPromises();const d=data();d.latest_submission_id='other';api.getTaskDelivery.mockResolvedValue(d)
   await button(w,'刷新').trigger('click');await flushPromises();expect(w.text()).toContain('历史提交或贡献版本');expect(button(w,'验收通过')).toBeUndefined()
  })
- test('unknown result survives remount and retry uses the original request ID and immutable payload',async()=>{
+ test('unknown result survives remount and retry uses the original request ID and immutable payload',async({onTestFinished})=>{
+  const changed = vi.fn()
+  window.addEventListener('team-delivery-changed', changed)
+  onTestFinished(() => window.removeEventListener('team-delivery-changed', changed))
   api.decideTaskDelivery.mockRejectedValue(new TeamApiError(0,{error:{code:'network_error'}}))
   const w=await render();await button(w,'要求修改').trigger('click');await w.get('textarea').setValue('补充证据');await button(w,'确认提交').trigger('click');await idle(w)
   const original=api.decideTaskDelivery.mock.calls[0][1];expect(w.text()).toContain('结果尚未确认');w.unmount()
@@ -131,6 +134,7 @@ describe('Task delivery authority UI',()=>{
   api.getDeliveryReceipt.mockResolvedValue({task_id:'task',request_id:original.request_id,found:false,receipt:null});await button(restored,'查询原操作').trigger('click');await flushPromises()
   api.decideTaskDelivery.mockResolvedValue({decision_id:'d',revision:original.expected_revision+1,submission_id:original.submission_id,decision:original.decision});await button(restored,'重试原操作').trigger('click');await button(restored,'确认重试原操作').trigger('click');await idle(restored)
   expect(api.decideTaskDelivery.mock.calls[1][1]).toEqual(original);expect(sessionStorage.length).toBe(0)
+  expect(changed).toHaveBeenCalledTimes(1)
  })
  test('409 forces fresh authority and 403 removes cached protected content',async()=>{
   const w=await render();await w.get('input[type=checkbox]').setValue(true);await button(w,'验收通过').trigger('click')

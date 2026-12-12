@@ -72,6 +72,9 @@ type ProcessState struct {
 	CodexHomeLabel          string
 	ClaudeChannelInstanceID string
 
+	codexQuotaReadUntil    time.Time
+	nativeTitleAttempt     string
+	nativeTitleDenials     int
 	nativeTitleNextAttempt time.Time
 	nativeTitleBackoff     time.Duration
 	nativeTitleQueued      bool
@@ -118,6 +121,7 @@ var (
 )
 
 type SessionManager struct {
+	cuRecoveries []*queuedCURecovery // guarded by mu, includes waiting and running requests
 	// Configured before workers start.
 	UpdateBarrier           func() bool
 	updateAdmissions        atomic.Int64
