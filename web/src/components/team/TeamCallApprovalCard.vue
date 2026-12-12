@@ -26,12 +26,12 @@
     <dialog ref="dialog" @close="mode=null" @click.self="dialog?.close()">
       <form v-if="mode==='review'" @submit.prevent="submitBatch">
         <strong>{{ t('workspace.approval_review') }}</strong>
-        <div v-for="item in snapshot" :key="item.item_id" class="review-row">
-          <label><input type="checkbox" v-model="selected" :value="item.item_id" :disabled="!available(item)" />
-            {{ summary(item) }} <small v-if="!available(item)">{{ t('workspace.approval_changed') }}</small>
+        <div v-for="entry in reviewRows" :key="entry.id" class="review-row">
+          <label><input type="checkbox" v-model="selected" :value="entry.id" :disabled="!entry.available" />
+            {{ entry.current ? summary(entry.current) : '' }} <small v-if="!entry.available">{{ t('workspace.approval_changed') }}</small>
           </label>
-          <details><summary>{{ t('workspace.approval_details') }}</summary>
-            <TeamPrivateApprovalCard :item="itemsNow.get(item.item_id) ?? item" :native-route="item.session?.id ? nativeRoute(item.session.id) : null" :stale="stale" :connected="connected" :busy="false" :locked="locked || !available(item)" @act="emit('act',item,$event)" />
+          <details v-if="entry.current"><summary>{{ t('workspace.approval_details') }}</summary>
+            <TeamPrivateApprovalCard :item="entry.current" :native-route="entry.current.session?.id ? nativeRoute(entry.current.session.id) : null" :stale="stale" :connected="connected" :busy="false" :locked="locked || !entry.available" @act="entry.current && emit('act',entry.current,$event)" />
           </details>
         </div>
         <div class="actions"><button type="button" @click="dialog?.close()">{{ t('common.cancel') }}</button>
@@ -58,7 +58,7 @@ const props=defineProps<{cards:ApprovalCard[];policy?:TeamApprovalPolicy;connect
 const emit=defineEmits<{act:[TeamPrivateInteraction,'once'|'reject'];batch:[TeamPrivateInteraction[]];policy:[TeamApprovalPolicy,TeamApprovalPolicy['mode']]}>()
 const {t}=useLocale()
 const dialog=ref<HTMLDialogElement>(),mode=ref<'all'|'search'|'review'|null>(null)
-const snapshot=ref<TeamPrivateInteraction[]>([]), selected=ref<string[]>([])
+const snapshot=ref<Array<Pick<TeamPrivateInteraction,'item_id'|'revision'>>>([]), selected=ref<string[]>([])
 const captured=ref<TeamApprovalPolicy>()
 const locked=computed(()=>!!props.busy || props.stale || !props.connected)
 const pending=computed(()=>props.cards.filter(c=>approvalState(c)==='pending'))
@@ -66,7 +66,7 @@ const approved=computed(()=>props.cards.filter(c=>approvalState(c)==='allowed'))
 const exceptions=computed(()=>props.cards.filter(c=>!['pending','allowed'].includes(approvalState(c)) || approvalState(c)==='pending' && c.owner?.auto_state==='failed'))
 const ownedPending=computed(()=>pending.value.flatMap(c=>c.owner ? [c.owner] : []))
 const actionable=computed(()=>ownedPending.value.filter(i=>i.allowed_actions.some(a=>a.id==='once')))
-const itemsNow=computed(()=>new Map(actionable.value.map(i=>[i.item_id,i])))
+const itemsNow=computed(()=>new Map(ownedPending.value.map(i=>[i.item_id,i])))
 const searchCount=computed(()=>actionable.value.filter(i=>i.context.tool==='WebSearch').length)
 const counts=computed(()=>{
   const counts=new Map<string,number>()
@@ -83,9 +83,18 @@ function summary(item:TeamPrivateInteraction){
   const detail=[fields.query,fields.url,item.context.command,fields.command,fields.file_path,decisionReason(item)].find(v=>typeof v==='string' && v && v!==item.context.tool)
   return [item.context.tool || item.title,detail].filter(Boolean).join(' · ')
 }
-function available(i:TeamPrivateInteraction){return itemsNow.value.get(i.item_id)?.revision===i.revision}
-const selection=computed(()=>snapshot.value.filter(i=>available(i) && selected.value.includes(i.item_id)))
-function review(search:boolean){snapshot.value=search ? actionable.value.filter(i=>i.context.tool==='WebSearch') : [...ownedPending.value];selected.value=search?snapshot.value.map(i=>i.item_id):[];mode.value='review';dialog.value?.showModal()}
+const reviewRows=computed(()=>snapshot.value.map(({item_id,revision})=>{
+  const current=itemsNow.value.get(item_id)
+  return {id:item_id,current,available:current?.revision===revision && current.allowed_actions.some(a=>a.id==='once')}
+}))
+const selection=computed(()=>reviewRows.value.flatMap(row=>row.available && row.current && selected.value.includes(row.id) ? [row.current] : []))
+function review(search:boolean){
+  const rows=search ? actionable.value.filter(i=>i.context.tool==='WebSearch') : ownedPending.value
+  snapshot.value=rows.map(({item_id,revision})=>({item_id,revision}))
+  selected.value=search?snapshot.value.map(i=>i.item_id):[]
+  mode.value='review'
+  dialog.value?.showModal()
+}
 function confirmPolicy(value:'all'|'search'){captured.value=props.policy;mode.value=value;dialog.value?.showModal()}
 function submitPolicy(){if(captured.value && (mode.value==='all'||mode.value==='search'))emit('policy',captured.value,mode.value);dialog.value?.close()}
 function submitBatch(){emit('batch',selection.value);dialog.value?.close()}

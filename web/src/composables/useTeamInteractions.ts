@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
 import { actTeamInteraction, setTeamApprovalPolicy, listTeamInteractions, TeamApiError } from '../services/teamClient'
-import type { TeamPrivateInteraction, TeamSharedApproval, TeamApprovalPolicy } from '../types/team'
+import type { TeamPrivateInteraction, TeamSharedApproval, TeamApprovalPolicy, TeamInteractionList } from '../types/team'
 import { useAuth } from './useAuth'
 import { getRelayOrigin } from './useEnv'
 import { useLocale } from './useLocale'
@@ -9,6 +9,15 @@ import { useWebSocket } from './useWebSocket'
 function lostAccess(failure: unknown): boolean {
   return failure instanceof TeamApiError && ([401, 403, 404].includes(failure.status) ||
     ['team_feature_disabled', 'request_identity_changed'].includes(failure.code))
+}
+
+function mergeRows<T>(current: T[], incoming: T[], removed: string[], key: (row: T) => string, older: boolean) {
+  const rows = new Map(current.map(row => [key(row), row]))
+  for (const id of removed) rows.delete(id)
+  for (const row of incoming) {
+    if (!older || !rows.has(key(row))) rows.set(key(row), row)
+  }
+  return Array.from(rows.values())
 }
 
 export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Readonly<Ref<boolean>>) {
@@ -21,8 +30,9 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
   const policies = ref<TeamApprovalPolicy[]>([])
   const more = ref(false)
   const loadingMore = ref(false)
-  let loadedLimit = 100
-  let limit = 100
+  let legacyLimit = 100
+  let liveCursor: string | undefined
+  let olderCursor: string | undefined
   const feedback = ref('')
   const stale = ref(false)
   const error = ref('')
@@ -30,28 +40,34 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
   const keys = new Map<string, string>()
   const canLoad = computed(() => !!(enabled.value && session.value && user.value?.id && accessToken.value))
   let scopeGeneration = 0
-  let readGeneration = 0
-  let awaitingReceiptRead = false
+  let origin = getRelayOrigin()
+  let reads = Promise.resolve()
   let timer: ReturnType<typeof setTimeout> | undefined
   let mounted = false
   let detach: (() => void) | undefined
 
   function identity() {
     const scope = scopeGeneration
-    return { userId: user.value!.id, origin: getRelayOrigin(), isCurrent: () => scope === scopeGeneration }
+    return { userId: user.value!.id, origin, isCurrent: () => scope === scopeGeneration }
+  }
+
+  function clearHistory() {
+    liveCursor = olderCursor = undefined
+    legacyLimit = 100
+    policies.value = []; grouped.value = false; more.value = false
+    items.value = []
+    sharedApprovals.value = []
   }
 
   function clear() {
-    loadedLimit = 100
-    loadingMore.value = false
+    clearHistory()
     ++scopeGeneration
-    ++readGeneration
+    origin = getRelayOrigin()
+    reads = Promise.resolve()
     clearTimeout(timer)
-    policies.value = []; grouped.value = false; more.value = false; limit = 100; feedback.value = ''
-    items.value = []
-    sharedApprovals.value = []
+    loadingMore.value = false
+    feedback.value = ''
     stale.value = false
-    awaitingReceiptRead = false
     busy.value = ''
     error.value = ''
     keys.clear()
@@ -62,22 +78,64 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
     if (mounted && canLoad.value) timer = setTimeout(refresh, 2000)
   }
 
-  async function refresh() {
+  function mergeHistory(result: TeamInteractionList, older: boolean) {
+    const incoming = result.items ?? []
+    const shared = result.shared_approvals ?? []
+    if (!incoming.length && !shared.length && !result.removed_item_ids?.length && !result.removed_event_ids?.length) return
+    // A live event can change visibility without an explicit private item deletion.
+    // An older page, on the other hand, may only fill gaps in the current view.
+    const replaced = new Set(result.removed_event_ids)
+    for (const row of shared) replaced.add(row.event_id)
+    for (const item of incoming) if (item.event_id) replaced.add(item.event_id)
+    const occupied = new Set(older ? sharedApprovals.value.map(row => row.event_id) : [])
+    if (older) for (const item of items.value) if (item.event_id) occupied.add(item.event_id)
+    const retained = older ? items.value : items.value.filter(item => !item.event_id || !replaced.has(item.event_id))
+    const additions = older ? incoming.filter(item => !item.event_id || !occupied.has(item.event_id)) : incoming
+    items.value = mergeRows(retained, additions, result.removed_item_ids ?? [], item => item.item_id, older)
+    const privateEvents = new Set(items.value.map(item => item.event_id))
+    sharedApprovals.value = mergeRows(sharedApprovals.value, shared, result.removed_event_ids ?? [], row => row.event_id, older)
+      .filter(row => !privateEvents.has(row.event_id))
+  }
+
+  async function read(older: boolean, scope: number) {
+    if (!mounted || !canLoad.value || scope !== scopeGeneration || (older && !more.value)) return
     clearTimeout(timer)
-    const read = ++readGeneration
-    if (!mounted || !canLoad.value) return
     try {
-      const result = await listTeamInteractions(session.value, identity(), limit)
-      if (read !== readGeneration) return
-      loadedLimit = limit
-      grouped.value = !!result.approval_groups_v1
-      policies.value = result.approval_calls ?? []
-      more.value = !!result.more_approvals && limit < 5000
-      items.value = result.items
-      sharedApprovals.value = result.shared_approvals ?? []
-      stale.value = false
+      const limit = liveCursor ? 100 : Math.min(5000, legacyLimit + (older ? 100 : 0))
+      const cursor = older && olderCursor ? { before: olderCursor } : liveCursor ? { after: liveCursor } : undefined
+      let result = await listTeamInteractions(session.value, identity(), limit, cursor)
+      if (scope !== scopeGeneration) return
+      if (result.reset_required) {
+        // Discard the invalidated view before retrying, even if that read fails.
+        clearHistory()
+        stale.value = true
+        result = await listTeamInteractions(session.value, identity(), 100)
+        if (scope !== scopeGeneration) return
+        if (result.reset_required) throw new Error('Approval history reset pending')
+      }
+      if (!result.sync_cursor || !liveCursor) {
+        legacyLimit = result.sync_cursor ? 100 : limit
+        liveCursor = result.sync_cursor
+        olderCursor = result.next_before || undefined
+        grouped.value = !!result.approval_groups_v1
+        policies.value = result.approval_calls ?? []
+        items.value = result.items
+        sharedApprovals.value = result.shared_approvals ?? []
+        more.value = liveCursor ? !!olderCursor : !!result.more_approvals && legacyLimit < 5000
+        stale.value = false
+      } else {
+        mergeHistory(result, older)
+        if (older) {
+          olderCursor = result.next_before || undefined
+          more.value = !!olderCursor
+        } else {
+          liveCursor = result.sync_cursor
+          if (result.approval_calls) policies.value = result.approval_calls
+          stale.value = false
+        }
+      }
     } catch (failure) {
-      if (read !== readGeneration) return
+      if (scope !== scopeGeneration) return
       if (lostAccess(failure)) {
         clear()
         schedule()
@@ -85,15 +143,20 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
       }
       stale.value = true
     } finally {
-      if (read === readGeneration) {
-        loadingMore.value = false
-        if (awaitingReceiptRead) {
-          awaitingReceiptRead = false
-          busy.value = ''
-        }
-        schedule()
-      }
+      if (scope === scopeGeneration) schedule()
     }
+  }
+
+  function enqueueRead(older: boolean) {
+    clearTimeout(timer)
+    const scope = scopeGeneration
+    // Serialize page reads with live deltas; a page must never advance the live cursor.
+    reads = reads.then(() => read(older, scope))
+    return reads
+  }
+
+  function refresh() {
+    return enqueueRead(false)
   }
 
   watch([session, enabled, () => user.value?.id, () => !!accessToken.value], () => {
@@ -134,8 +197,8 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
       error.value = failure instanceof Error ? failure.message : t('attention.state_unknown')
     } finally {
       if (scope === scopeGeneration) {
-        awaitingReceiptRead = true
         await refresh()
+        if (scope === scopeGeneration) busy.value = ''
       }
     }
   }
@@ -182,8 +245,9 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
   async function loadMore() {
     if (!more.value || loadingMore.value || !canLoad.value) return
     loadingMore.value = true
-    limit = Math.min(5000, loadedLimit + 100)
-    await refresh()
+    const scope = scopeGeneration
+    try { await enqueueRead(true) }
+    finally { if (scope === scopeGeneration) loadingMore.value = false }
   }
   return { items, sharedApprovals, stale, error, busy, connected, act, grouped, policies, setPolicy, batch, feedback, more, loadingMore, loadMore }
 }

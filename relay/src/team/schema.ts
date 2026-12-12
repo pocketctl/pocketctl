@@ -1,3 +1,4 @@
+import { initApprovalHistorySchema } from './approval-history-schema.js'
 import { initTeamNativeCallHistory } from './native-call-history-schema.js'
 import {initGroupAssignmentSchema} from './group-assignment-schema.js'
 import { initTeamTaskReadinessSchema } from './task-readiness-schema.js'
@@ -590,4 +591,5 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
   await initTeamEvidenceSchema(db)
   await initTeamTaskReadinessSchema(db)
   await initGitProjectSchema(db)
+  await initApprovalHistorySchema(db)
 }

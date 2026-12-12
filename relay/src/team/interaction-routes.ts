@@ -14,8 +14,14 @@ export function registerTeamInteractionRoutes(app:FastifyInstance,deps:{service:
   const params=req.params as {sessionId:string;itemId?:string;callId?:string}
   try{
    if(operation==='list') {
-    const limit=Number((req.query as {limit?:string}).limit ?? 100)
+    const query=req.query as {limit?:string;sync?:string;after?:string;before?:string}
+    const limit=Number(query.limit ?? 100)
     if(!Number.isSafeInteger(limit)||limit<1||limit>5000)return reply.code(400).send({error:{code:'invalid_request'}})
+    if (query.sync!==undefined || query.before!==undefined || query.after!==undefined) {
+     if (query.sync!=='1' || limit>100 || (query.before!==undefined && query.after!==undefined)
+       || [query.before,query.after].some(v=>v!==undefined && typeof v!=='string')) return reply.code(400).send({error:{code:'invalid_request'}})
+     return await deps.service.sync(params.sessionId,actor.userId,limit,query)
+    }
     return await deps.service.list(params.sessionId,actor.userId,limit)
    }
    if(operation==='policy') {

@@ -316,6 +316,11 @@ export interface TeamApprovalPolicy {
   approved: number
 }
 export interface TeamInteractionList {
+  sync_cursor?: string
+  next_before?: string | null
+  reset_required?: boolean
+  removed_item_ids?: string[]
+  removed_event_ids?: string[]
   approval_groups_v1?: boolean
   approval_calls?: TeamApprovalPolicy[]
   more_approvals?: boolean

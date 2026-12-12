@@ -1212,6 +1212,7 @@ async function main() {
     loadItem: async (userId, itemId, revision) => {
       if (!attentionConfig.enabled) return null
       const item = await attentionRepository.getItem(userId, itemId, revision)
+      teamInteractions.policies.onInboxChange(item)
       return item ? serializeAttentionItem(item) : null
     },
     loadRecovery: async (userId, itemId, revision) => {
@@ -1303,7 +1304,10 @@ async function main() {
         {
           // Durable history and original Inbox recovery continue during a write rollback.
           teamFanout ??= new TeamEventFanout(pool,process.env.TEAM_RELAY_NODE_ID || teamRelayHostname(),
-            (sessionId,participants,event) => router.broadcastTeamEvent(sessionId,participants,event),
+            (sessionId,participants,event) => {
+              teamInteractions.policies.onTeamEvent(event)
+              return router.broadcastTeamEvent(sessionId,participants,event)
+            },
             async () => {await router.revalidateTeamSubscriptions();await router.drainTeamPrivateCommands();await recoverTeamPrivateResolutions(pool,attentionRepository)})
           teamFanout.start()
           if (teamApprovalWrites()) teamInteractions.policies.start()
