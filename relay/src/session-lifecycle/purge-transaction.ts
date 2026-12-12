@@ -7,7 +7,7 @@ class PurgeBudgetExpired extends Error {
 
 // PG13 statement_timeout restarts on every statement. Derive each cap from
 // one monotonic transaction deadline so even a long series of short statements yields.
-export async function purgeTransaction<T>(pool:pg.Pool,work:(db:pg.PoolClient)=>Promise<T>):Promise<T>{
+export async function purgeTransaction<T>(pool:pg.Pool,work:(db:pg.PoolClient,remainingMs:()=>number)=>Promise<T>):Promise<T>{
   const client=await pool.connect()
   let broken=false
   try{
@@ -26,7 +26,7 @@ export async function purgeTransaction<T>(pool:pg.Pool,work:(db:pg.PoolClient)=>
       }
       return client.query(sql,params)
     }) as typeof db.query
-    const result=await work(db)
+    const result=await work(db,remaining)
     const commitMs=Math.min(1_000,remaining())
     if(commitMs<1)throw new PurgeBudgetExpired()
     await client.query("SELECT set_config('statement_timeout',$1,true)",[String(commitMs)])

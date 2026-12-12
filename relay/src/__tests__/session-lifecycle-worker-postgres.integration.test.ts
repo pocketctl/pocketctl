@@ -14,6 +14,7 @@ import type { ArchiveStorage } from '../session-archive/storage.js'
 
 import { PurgePressure } from '../session-lifecycle/purge-pressure.js'
 import { runAcceptedPurge } from '../session-lifecycle/purge-slices.js'
+import { acceptOwnedSessionDeletion } from '../session-lifecycle/manual-purge.js'
 import { SessionLifecycleExecutor } from '../session-lifecycle/executor.js'
 import { AttentionNotificationRepository } from '../attention-inbox/notification-repository.js'
 
@@ -174,6 +175,37 @@ suite('bounded lifecycle backlog scheduling and durable scan progress PostgreSQL
       await vi.waitFor(() => expect(instance.report()).toMatchObject({ scanned: 1, scanComplete: true }), { timeout: 5000 })
       expect(instance.report().nextDelayMs).toBe(60_000)
     } finally { await instance.stop() }
+  })
+  test('accepted bulk pages resume promptly but recheck the shared pause between transactions', async () => {
+    await seed(1)
+    await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status)
+      SELECT $1,'scan-1','agent_text','{}','completed' FROM generate_series(1,201)`,[userId])
+    const manifest=(await pool.query(`INSERT INTO session_archive_manifests
+      (manifest_id,user_id,session_id,activity_epoch,schema_version,codec,state,event_high_water,storage_namespace,published_at)
+      VALUES(gen_random_uuid(),$1,'scan-1',0,1,'gzip','published',1,'fixture',now()) RETURNING manifest_id`,[userId])).rows[0].manifest_id
+    await pool.query(`INSERT INTO session_archive_chunks
+      SELECT $1,i,$1::uuid::text||'/'||i,i,i,1,1,1,repeat('a',64),repeat('b',64) FROM generate_series(1,51) i`,[manifest])
+    expect(await acceptOwnedSessionDeletion(pool,userId,'scan-1',{})).toBe(true)
+    await pool.query(`UPDATE session_lifecycle_purge_progress SET stage='events';
+      UPDATE session_usage_revocations SET next_attempt_at=NULL;
+      UPDATE session_lifecycle_purge_control SET paused=false,next_page_at='-infinity',foreground_busy_until='-infinity'`)
+    vi.spyOn(PurgePressure.prototype,'allows').mockReturnValue(true)
+    // Exercise recovery alone. Allow the initial idle tick to yield to startup queries.
+    const instance=worker({mode:'off',continuationDelayMs:2500,scanIntervalMs:30_000})
+    const left=async()=> (await pool.query(`SELECT
+      (SELECT count(*)::int FROM events WHERE session_id='scan-1') AS events,
+      (SELECT count(*)::int FROM session_archive_chunks WHERE manifest_id=$1) AS chunks`,[manifest])).rows[0]
+    try {
+      instance.start()
+      await vi.waitFor(async()=>expect(await left()).toEqual({events:101,chunks:51}),{timeout:5000})
+      await vi.waitFor(async()=>expect(await left()).toEqual({events:0,chunks:26}),{timeout:4500})
+      await pool.query('UPDATE session_lifecycle_purge_control SET paused=true')
+      await new Promise(resolve=>setTimeout(resolve,1100))
+      expect(await left()).toEqual({events:0,chunks:26})
+    }finally{
+      await instance.stop()
+      await pool.query("UPDATE session_lifecycle_purge_control SET paused=false,next_page_at='-infinity'")
+    }
   })
   test('observe remains read-only with no durable checkpoint', async () => {
     await seed(21)
