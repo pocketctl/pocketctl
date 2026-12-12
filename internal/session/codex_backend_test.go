@@ -1070,3 +1070,19 @@ func TestStockCodexTeamContextKeepsProtocolFieldsAndUTF8Bytes(t *testing.T) {
 		t.Fatal("non-Team Memory handoff changed")
 	}
 }
+
+func TestExplicitSteerNeverStartsNewTurn(t *testing.T) {
+	for _, withContext := range []bool{false, true} {
+		b, rpc := nativeMemoryCodexBackend(t)
+		ctx := withUserMessageCorrelation(context.Background(), userMessageCorrelation{InputMode: protocol.InputModeSteer})
+		var err error
+		if withContext {
+			err = b.SendWithContext(ctx, "thread", "late steer", nil)
+		} else {
+			err = b.Send(ctx, "thread", "late steer")
+		}
+		if !errors.Is(err, ErrQueuedSessionBusy) || len(rpc.calls) != 0 {
+			t.Fatalf("explicit steer fell through to start: %v calls=%v", err, rpc.calls)
+		}
+	}
+}

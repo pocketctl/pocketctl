@@ -613,7 +613,26 @@
           <span role="status">{{ t(personalTeamBinding.state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active') }}</span>
         </div>
         <template v-else-if="isComposerVisible">
-          <div class="chat-input-container" :class="{ focused: isInputFocused, 'composer-pending': composerAccess === 'pending' }" @transitionend.self="handleComposerTransitionEnd">
+          <div v-if="queueEnabled && (queueItems.length || queueError || queuePending)" class="followup-queue">
+            <div v-if="queueError" role="status">{{ t(queueError) }}
+              <button type="button" @click="refreshQueue">{{ t('session.queue.refresh') }}</button>
+            </div>
+            <span v-else-if="queuePending" role="status">{{ t('session.queue.checking') }}</span>
+            <div v-if="queueBlocked && queueItems.length" class="queue-line">
+              <span>{{ t(queueBlocked === 'execution_unresolved' ? 'session.queue.unknown' : 'session.queue.held') }}</span>
+              <button type="button" :disabled="!queueCanResume" @click="submitQueue('resume')">{{ t('session.queue.resume') }}</button>
+            </div>
+            <div v-for="(item,index) in queueItems" :key="item.id" class="queue-line">
+              <span class="queue-content" :title="item.content">{{ t(item.state === 'pending' ? 'session.queue.pending' : item.state === 'failed' ? 'session.queue.not_started' : 'session.queue.checking') }} · {{ item.content }}</span>
+              <template v-if="item.state === 'pending'">
+                <button v-if="supportsSteer" type="button" :disabled="!canSteerNow" @click="submitQueue('steer',{item_id:item.id})">{{ t('session.queue.now') }}</button>
+                <button v-if="queueItems.slice(0,index).some(i => i.state === 'pending')" type="button" :disabled="!queueReady" :aria-label="t('session.queue.up')" @click="moveQueuedItem(item.id,-1)">↑</button>
+                <button v-if="queueItems.slice(index+1).some(i => i.state === 'pending')" type="button" :disabled="!queueReady" :aria-label="t('session.queue.down')" @click="moveQueuedItem(item.id,1)">↓</button>
+              </template>
+              <button v-if="['pending','failed'].includes(item.state)" type="button" class="queue-cancel" :disabled="!queueReady" :aria-label="t('session.queue.remove')" @click="submitQueue('cancel',{item_id:item.id})">×</button>
+            </div>
+          </div>
+          <div class="chat-input-container" :class="{ focused: isInputFocused, 'has-steer': queueDraft && supportsSteer, 'composer-pending': composerAccess === 'pending' }" @transitionend.self="handleComposerTransitionEnd">
             <!-- Slash command popover -->
             <CommandPopover
               v-if="showPopover"
@@ -646,7 +665,7 @@
               :aria-autocomplete="showSkillMentionPopover ? 'list' : undefined"
               :aria-activedescendant="showSkillMentionPopover && skillMentionIndex >= 0 ? 'codex-skill-mention-' + skillMentionIndex : undefined"
               :style="{ height: composerTextareaHeight + 'px' }"
-              :placeholder="composerAccess === 'pending' ? '' : isPendingSession ? t('session.input_creating') : (isDaemonSession && isTerminalStatus ? t('session.input_resume') : t(isMobile ? 'session.input_send_mobile' : 'session.input_send'))"
+              :placeholder="composerAccess === 'pending' ? '' : isPendingSession ? t('session.input_creating') : queueWorking ? t('session.queue.placeholder') : (isDaemonSession && isTerminalStatus ? t('session.input_resume') : t(isMobile ? 'session.input_send_mobile' : 'session.input_send'))"
               @keydown="onInputKeydown"
               @input="updateSkillCaret"
               @select="updateSkillCaret"
@@ -720,14 +739,16 @@
               </div>
 
               <div class="input-actions">
-                <!-- Send button (idle) -->
-                <button v-if="!composerState.sendEnabled || !composerTurnActive || (isManagedOpenCode && messageInput.trim())" class="action-btn send-btn"
+                <button v-if="queueDraft && supportsSteer" type="button" class="steer-btn"
+                  :disabled="!canSteerNow" @pointerdown="preserveComposerFocus" @click="submitFollowup(true)">{{ t('session.queue.now') }}</button>
+                <button v-if="!composerState.sendEnabled || !composerTurnActive || queueDraft || (isManagedOpenCode && messageInput.trim())" class="action-btn send-btn"
                   @pointerdown="preserveComposerFocus"
                   @click="sendMessage"
-                  :aria-label="t(isMobile ? 'session.send_mobile' : 'session.send_enter')"
-                  :disabled="!composerState.sendEnabled || isPendingSession || !messageInput.trim()"
-                  :title="t(isMobile ? 'session.send_mobile' : 'session.send_enter')">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+                  :aria-label="t(queueLabel)"
+                  :disabled="!composerState.sendEnabled || isPendingSession || !messageInput.trim() || !!queuePending?.content || (queueDraft && !queueReady)"
+                  :title="t(queueLabel)">
+                  <svg v-if="queueDraft" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 5h16M4 11h10M4 17h6M18 14v8M14 18h8"/></svg>
+                  <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
                 </button>
 
                 <!-- Stop button (executing). 1st click = graceful Ctrl+C;
@@ -851,6 +872,7 @@ import InvocationDialog from '../components/InvocationDialog.vue'
 import { searchInvocationItems, searchInvocations, completeInvocation } from '../utils/invocations'
 import { skillMentionAtCaret, skillMentionItems, skillMentionNames, type SkillMentionItem } from '../utils/skillMentions'
 import SessionAdoptionNotice from '../components/session/SessionAdoptionNotice.vue'
+import { useSessionMessageQueue } from '../composables/useSessionMessageQueue'
 import { useSessionAdoption } from '../composables/useSessionAdoption'
 import SessionFullscreenToggle from '../components/session/SessionFullscreenToggle.vue'
 import type { ComputedRef } from 'vue'
@@ -3851,6 +3873,28 @@ function onChoiceRespond(msg: any, choice: string) {
   }
 }
 
+const queueEnabled = computed(() => isComposerVisible.value && !personalTeamBinding.value && !focusedSubAgentId.value
+  && !isSubagent.value && !isReadOnlyObserverSession.value && !archivedView.value
+  && ['claude-code', 'codex', 'opencode', 'dsh'].includes(currentSessionAgent.value)
+  && currentSessionCapabilities.value.includes('message_queue_v1'))
+const { visible: queueItems, blocked: queueBlocked, ready: queueReady, canResume: queueCanResume,
+  canSteer: queueCanSteer, error: queueError, pending: queuePending, receive: receiveQueue,
+  submit: submitQueue, move: moveQueuedItem, refresh: refreshQueue } = useSessionMessageQueue(
+  sessionId, receiptScope, queueEnabled, computed(() => composerState.value.sendEnabled), messageInput, send)
+const queueWorking = computed(() => queueEnabled.value && (composerTurnActive.value || awaitingStart.value))
+const queueDraft = computed(() => queueWorking.value && !!messageInput.value.trim() && !messageInput.value.trimStart().startsWith('/'))
+const supportsSteer = computed(() => queueEnabled.value && currentSessionAgent.value === 'codex'
+  && currentSession.value?.control_mode === 'managed' && ['running', 'busy'].includes(status.value)
+  && currentSessionCapabilities.value.includes('message_steer_v1'))
+const canSteerNow = computed(() => supportsSteer.value && queueCanSteer.value)
+const queueLabel = computed(() => queueDraft.value ? 'session.queue.add' : isMobile.value ? 'session.send_mobile' : 'session.send_enter')
+
+function submitFollowup(immediate = false) {
+  if (!queueDraft.value || isPendingSession.value || skillMentionComposing.value) return
+  if (immediate && (!canSteerNow.value || resolveDraftSkillMention() !== undefined)) return
+  submitQueue(immediate ? 'steer' : 'enqueue', {content: messageInput.value})
+}
+
 function sendMessage() {
   if (isReadOnlyObserverSession.value || skillMentionComposing.value) return
   const text = messageInput.value.trim()
@@ -3886,6 +3930,11 @@ function sendMessage() {
     const resolved = resolveDraftSkillMention()
     if (resolved === false) return
     skill = resolved
+  }
+  if (queuePending.value?.content) return
+  if (queueDraft.value && !skill) {
+    submitFollowup()
+    return
   }
   if (sendPromptText(skill ? messageInput.value : text, skill?.id, undefined, skill)) {
     messageInput.value = ''
@@ -5559,6 +5608,7 @@ onMounted(() => {
     if (msg.session_id !== sessionId.value) return // discard stale responses from other sessions
     if(!invocationEnabled.value) commandsCache.value = msg.commands || []
   }))
+  cleanups.push(onEvent('message_queue_state', receiveQueue))
   cleanups.push(onEvent('session_agent_list', (msg: any) => {
     if (msg.session_id !== sessionId.value) return
     sessionAgents.value = normalizeSessionAgents(msg.agents)
@@ -6768,6 +6818,11 @@ onMounted(() => {
     box-shadow: none;
     transition: grid-template-columns 250ms ease-out;
   }
+  .chat-input-container.has-steer { grid-template-columns: 12% minmax(0, 1fr) max-content 12%; }
+  .chat-input-container.has-steer.focused { grid-template-columns: 12px minmax(0, 1fr) max-content 12px; }
+  .chat-input-container.has-steer .input-actions { display: flex; }
+  .chat-input-container.has-steer .steer-btn { min-height: 44px; }
+  .chat-input-area .followup-queue { margin-inline: 12px; }
   .chat-input-container::before {
     content: '';
     grid-column: 2 / 4;
@@ -6933,6 +6988,19 @@ onMounted(() => {
 </style>
 
 <style scoped>
+.followup-queue {
+  pointer-events:auto; max-height: 9rem; overflow-y: auto; padding: 4px 10px; margin-bottom: 5px;
+  background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 14px; font-size: 13px;
+}
+.queue-line { display:flex; align-items:center; gap:6px; min-height:34px }
+.queue-content { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.followup-queue button, .steer-btn {
+  font:inherit; font-size:13px; border:none; background:none; color:var(--accent);
+  min-width:32px; min-height:32px; padding:4px; cursor:pointer; white-space:nowrap;
+}
+.followup-queue button:disabled, .steer-btn:disabled { opacity:.5; cursor:default }
+.followup-queue .queue-cancel { font-size:18px; color:var(--fg-secondary) }
+
 .team-bound-notice { pointer-events: auto; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border: 1px solid var(--border); border-radius: 12px; color: var(--fg); background: var(--surface); }
 .message-delivery { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; text-align: end; }
 

@@ -250,3 +250,26 @@ done:
 		t.Fatalf("registry = %+v", rec)
 	}
 }
+
+func TestManagedQueueSteerStaysOnExpectedTurn(t *testing.T) {
+	sm := NewSessionManager(make(chan protocol.DaemonEvent, 32))
+	coord := newVerifiedTestCodexCoordinator(sm)
+	rpc := newFakeCodexRuntimeClient()
+	rpc.results["turn/start"] = json.RawMessage(`{"turn":{"id":"one","status":"inProgress","items":[]}}`)
+	b := newCodexAppServerBackend(sm, coord, rpc, 1)
+	sm.sessions["thread"] = &ProcessState{SessionID: "thread", Agent: "codex", Source: "daemon", Backend: b, ControlMode: protocol.ControlManaged, Status: protocol.StatusRunning}
+	ctx := context.Background()
+	if err := b.Send(ctx, "thread", "start"); err != nil {
+		t.Fatal(err)
+	}
+	in := UserMessageInput{SessionID: "thread", RequestID: "req", MsgID: "msg", Content: "urgent", QueueDispatch: true, InputMode: protocol.InputModeSteer, QueueTurnID: logicalCodexTurnID("thread", "one")}
+	if err := sm.SendMessageWithInput(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	rpc.lastCall(t, "turn/steer")
+	before := len(rpc.calls)
+	coord.setActiveTurn("thread", "two")
+	if err := sm.SendMessageWithInput(ctx, in); !errors.Is(err, ErrQueuedSessionBusy) || len(rpc.calls) != before {
+		t.Fatalf("steered a different native turn: %v", err)
+	}
+}

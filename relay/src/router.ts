@@ -338,9 +338,10 @@ export class Router {
         } as unknown as WebSocket;
         this.registerClient(virtual, userId);
         try {
-          await this.handleClientMessage(virtual, {
+          await this.routeUserMessage(virtual, {
             type: 'user_message', session_id: sessionId, content: item.content,
             msg_id: item.request_id, request_id: item.request_id, queue_dispatch: true,
+            ...(item.steer ? { queue_steer: true, queue_turn_id: item.expected_turn_id } : {}),
           });
         } finally { this.clients.delete(virtual); }
         return rejection;
@@ -2703,10 +2704,20 @@ export class Router {
 
   async handleClientMessage(clientWs: WebSocket, msg: any): Promise<void> {
     if (msg?.type === 'user_message') {
-      return this.messageRequestLog.run(clientWs, this.clients.get(clientWs)?.userId ?? null, msg,
-        () => this.handleClientMessageLogged(clientWs, msg));
+      // Dispatch flags are set only after the queue has made a durable claim.
+      if ('queue_dispatch' in msg || 'queue_steer' in msg || 'queue_turn_id' in msg) {
+        this.send(clientWs, { type: 'user_message_nack', session_id: msg.session_id,
+          msg_id: msg.msg_id, request_id: msg.request_id ?? msg.msg_id, reason: 'invalid_request' });
+        return;
+      }
+      return this.routeUserMessage(clientWs, msg);
     }
     return this.handleClientMessageLogged(clientWs, msg);
+  }
+
+  private async routeUserMessage(clientWs: WebSocket, msg: any): Promise<void> {
+    return this.messageRequestLog.run(clientWs, this.clients.get(clientWs)?.userId ?? null, msg,
+      () => this.handleClientMessageLogged(clientWs, msg));
   }
 
   private async handleClientMessageLogged(clientWs: WebSocket, msg: any): Promise<void> {

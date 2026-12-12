@@ -386,6 +386,9 @@ func (b *CodexAppServerBackend) sendWithContextResult(ctx context.Context, sessi
 		// Steering stays addendum-only: no pack, no injection.
 		return false, current.send(ctx, sessionID, content)
 	}
+	if correlation.InputMode == protocol.InputModeSteer {
+		return false, ErrQueuedSessionBusy
+	}
 	return current.startTurnWithContextResult(ctx, sessionID, content, current.followupConfig(sessionID), hidden)
 }
 
@@ -441,6 +444,9 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 			usesCodexSkillMention(content, codexInvocationFrom(ctx)) {
 			return ErrQueuedSessionBusy
 		}
+		if expected := userMessageCorrelationFrom(ctx).QueueTurnID; expected != "" && logicalCodexTurnID(sessionID, turnID) != expected {
+			return ErrQueuedSessionBusy
+		}
 		params := map[string]any{"threadId": sessionID, "expectedTurnId": turnID, "input": input}
 		correlation := userMessageCorrelationFrom(ctx)
 		if correlation.MsgID != "" {
@@ -466,6 +472,9 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 			_, _ = b.sm.turns.Addendum(turn.ActorKey{SessionID: sessionID}, "")
 		}
 		return nil
+	}
+	if userMessageCorrelationFrom(ctx).InputMode == protocol.InputModeSteer {
+		return ErrQueuedSessionBusy
 	}
 	return b.startTurn(ctx, sessionID, content, b.followupConfig(sessionID))
 }

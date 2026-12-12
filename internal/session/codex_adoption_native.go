@@ -18,6 +18,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/agentcontrol"
 	"github.com/pocketctl/pocketctl/internal/codexapp"
 	"github.com/pocketctl/pocketctl/internal/protocol"
+	"github.com/pocketctl/pocketctl/internal/turn"
 )
 
 type codexAdoptionSource struct {
@@ -439,7 +440,10 @@ func (sm *SessionManager) adoptNativeCodex(parent context.Context, op adoptionOp
 	}
 	var result struct {
 		Cwd    string
-		Thread struct{ ID, Path string }
+		Thread struct {
+			ID, Path string
+			Status   struct{ Type string }
+		}
 		codexNativeConfigFields
 	}
 	// Ask Codex for the effective provider in this original working directory.
@@ -558,13 +562,33 @@ func (sm *SessionManager) adoptNativeCodex(parent context.Context, op adoptionOp
 	if result.Model != "" {
 		ps.Model = result.Model
 	}
-	if ps.Status == protocol.StatusDisconnected || ps.Status == protocol.StatusKilled || ps.Status == protocol.StatusExited || ps.Status == protocol.StatusCompleted {
-		ps.Status = protocol.StatusIdle
+	// A watcher may still be showing the last process's work. The resumed
+	// native thread is authoritative, including when a new turn is active.
+	nativeStatusKnown := true
+	switch result.Thread.Status.Type {
+	case "idle", "active", "systemError", "notLoaded":
+		ps.Status = mapCodexThreadStatus(result.Thread.Status.Type)
+	default:
+		nativeStatusKnown = false
+		if ps.Status == protocol.StatusDisconnected || ps.Status == protocol.StatusKilled || ps.Status == protocol.StatusExited || ps.Status == protocol.StatusCompleted {
+			ps.Status = protocol.StatusIdle
+		}
 	}
 	event := protocol.DaemonEvent{Type: "session_discovered", SessionID: id, Agent: ps.Agent, Source: ps.Source, Status: ps.Status, Cwd: ps.Cwd, Model: ps.Model, Resync: true}
 	sm.mu.Unlock()
 	c.mu.Unlock()
 	committed = true
+	// Finish the previous owner's stale record before releasing buffered
+	// notifications. A recovery marker is not proof of successful execution.
+	if result.Thread.Status.Type == "idle" {
+		c.setActiveTurn(id, "")
+		if sm.turnEnabled() {
+			key := turn.ActorKey{SessionID: id}
+			if rec, ok := sm.turns.Active(key); ok {
+				sm.terminalizeObservedTurn(key, rec, protocol.TurnStateAbandoned, "codex_adopted_idle", protocol.TurnConfidenceInferred, true)
+			}
+		}
+	}
 	keepFence = false
 	c.adopting.CompareAndDelete(id, fence)
 	fence.release()
@@ -575,6 +599,19 @@ func (sm *SessionManager) adoptNativeCodex(parent context.Context, op adoptionOp
 	event = sm.codexSessionMetadata(event)
 	select {
 	case sm.outputCh <- event:
+		// Discovery is a resync and cannot update an already open composer.
+		// Deliver the verified native status through the normal live channel.
+		if nativeStatusKnown {
+			sm.mu.RLock()
+			current := sm.sessions[id] == ps && ps.Backend == b && ps.Status == event.Status
+			sm.mu.RUnlock()
+			if current {
+				select {
+				case sm.outputCh <- protocol.DaemonEvent{Type: "session_status", SessionID: id, Status: event.Status, Agent: event.Agent}:
+				case <-ctx.Done():
+				}
+			}
+		}
 	case <-ctx.Done(): // Registry remains committed. Ordinary session resync republishes metadata.
 	}
 	if !sm.codexAdoptionBound(id, src.homeID) {

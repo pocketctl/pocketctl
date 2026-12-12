@@ -110,6 +110,8 @@ type ClientMessage struct {
 	WaitMS            int64                       `json:"wait_ms,omitempty"`
 	Unarchive         bool                        `json:"unarchive,omitempty"`
 	TerminalSubmit    bool                        `json:"terminal_submit,omitempty"`
+	QueueSteer        bool                        `json:"queue_steer,omitempty"`
+	QueueTurnID       string                      `json:"queue_turn_id,omitempty"`
 	QueueDispatch     bool                        `json:"queue_dispatch,omitempty"`
 	MemoryContextHint *MemoryContextHint          `json:"memory_context_hint,omitempty"`
 	RetryOfTurnID     string                      `json:"retry_of_turn_id,omitempty"`

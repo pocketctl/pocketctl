@@ -3825,6 +3825,10 @@ func deliverUserMessage(
 	agent, exists := sm.GetSessionAgent(cmd.SessionID)
 	emitsReceipt := exists && agent != "" && cmd.MsgID != ""
 	defersReceipt := agent == adapter.AgentOpencode && sm.SessionControlMode(cmd.SessionID) == protocol.ControlManaged
+	mode := protocol.InputModeAuto
+	if cmd.QueueDispatch && cmd.QueueSteer {
+		mode = protocol.InputModeSteer
+	}
 	err := sm.SendMessageWithInput(ctx, session.UserMessageInput{
 		TerminalSubmit:    cmd.TerminalSubmit,
 		QueueDispatch:     cmd.QueueDispatch,
@@ -3835,7 +3839,8 @@ func deliverUserMessage(
 		Content:           cmd.Content,
 		RequestID:         cmd.RequestID,
 		MsgID:             cmd.MsgID,
-		InputMode:         protocol.InputModeAuto,
+		InputMode:         mode,
+		QueueTurnID:       cmd.QueueTurnID,
 	})
 	if err == nil && cmd.QueueDispatch {
 		send(protocol.DaemonEvent{Type: "queue_dispatch_started", SessionID: cmd.SessionID, RequestID: cmd.RequestID, MsgID: cmd.MsgID})

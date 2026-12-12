@@ -1,7 +1,7 @@
 import type pg from 'pg'
 import { getSessionRuntimePolicy, isSessionDeleted, type SessionRuntimePolicy } from '../db.js'
 import { isCollaborationManagedSession } from '../session-message-admissions.js'
-import { claimQueue, emptyQueue, mutateQueue, reduceQueueEvent, type QueueState, type QueueItem } from './state.js'
+import { claimQueue, claimSteer, releaseEmptyHold, emptyQueue, mutateQueue, reduceQueueEvent, type QueueState, type QueueItem } from './state.js'
 
 type LockedOperation = (client: pg.PoolClient, state: QueueState, policy: SessionRuntimePolicy) => Promise<void>
 
@@ -42,19 +42,28 @@ export class MessageQueueService {
     return policy
   }
 
+  private canSteer(policy: SessionRuntimePolicy): boolean {
+    return policy.agentType === 'codex' && policy.controlMode === 'managed'
+      && policy.capabilities.includes('message_steer_v1') && ['running', 'busy'].includes(policy.status ?? '')
+  }
+
   async command(userId: number, sessionId: string, command: any): Promise<QueueState> {
-    return this.lock(userId, sessionId, async (_client, state, policy) => {
+    let claimed: QueueItem | undefined
+    const result = await this.lock(userId, sessionId, async (_client, state, policy) => {
       if (command.action !== 'read') {
         if (!this.online(policy.daemonId!, userId)) throw Error('daemon_offline')
-        mutateQueue(state, command)
+        if (command.action === 'steer') claimed = claimSteer(state, command, this.canSteer(policy))
+        else mutateQueue(state, command)
       }
     })
+    return claimed ? this.routeClaim(userId, sessionId, claimed) : result
   }
 
   async hold(userId: number, sessionId: string): Promise<void> {
     const found = await this.pool.query('SELECT 1 FROM session_message_queues WHERE session_id=$1 AND user_id=$2', [sessionId, userId])
     if (!found.rows.length) return
     await this.lock(userId, sessionId, async (_client, state) => {
+      if (!state.items.length) return
       state.blocked = 'stopped'
       state.version++
     }, false)
@@ -68,8 +77,10 @@ export class MessageQueueService {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 742))', [sessionId])
       const policy = await this.authorize(client, userId, sessionId, requireCapability)
       const rows = await client.query('SELECT state FROM session_message_queues WHERE session_id=$1 AND user_id=$2 FOR UPDATE', [sessionId, userId])
-      if (rows.rows.length) result = rows.rows[0].state
-      else {
+      if (rows.rows.length) {
+        result = rows.rows[0].state
+        releaseEmptyHold(result)
+      } else {
         const max = await client.query('SELECT COALESCE(MAX(id),0)::text AS id FROM events WHERE session_id=$1', [sessionId])
         result = emptyQueue(!['idle', 'completed', 'exited', 'error', 'killed'].includes(policy.status ?? ''), max.rows[0].id)
         if (['error', 'killed'].includes(policy.status ?? '')) result.blocked = policy.status!
@@ -78,9 +89,9 @@ export class MessageQueueService {
       // page boundary must not mistake an intermediate terminal for current idle.
       let more = true
       while (more) {
-        const events = await client.query(`SELECT id::text,event_type,payload FROM events
-          WHERE session_id=$1 AND id>$2 AND event_type IN ('turn_status','queue_dispatch_started','user_message_receipt','error')
-          ORDER BY id LIMIT 500`, [sessionId, result.cursor])
+        const events = await client.query(`SELECT id::text AS id,event_type,payload FROM events
+          WHERE session_id=$1 AND id>$2 AND event_type IN ('turn_status','session_status','session_discovered','queue_dispatch_started','user_message_receipt','error')
+          ORDER BY events.id LIMIT 500`, [sessionId, result.cursor])
         for (const event of events.rows) {
           reduceQueueEvent(result, event)
           result.cursor = event.id
@@ -88,7 +99,19 @@ export class MessageQueueService {
         }
         more = events.rows.length === 500
       }
+      // At first read the cursor may already cover turn/completed while
+      // sessions.status still reflects running. For a named turn, require
+      // a newer root idle AND the current DB status. This never removes
+      // a running/uncertain item or fabricates its dispatch/terminal proof.
+      const idle = ['idle', 'completed', 'exited'].includes(policy.status ?? '')
+      if (idle && result.busy && (!result.busy_turn_id || result.idle_after_turn === result.busy_turn_id)) {
+        result.busy = false
+        delete result.busy_turn_id
+        delete result.idle_after_turn
+        result.version++
+      }
       await fn(client, result, policy)
+      if (result.items.length === 0 && rows.rows.length) releaseEmptyHold(result)
       await client.query(`INSERT INTO session_message_queues(session_id,user_id,state) VALUES($1,$2,$3)
         ON CONFLICT(session_id) DO UPDATE SET state=EXCLUDED.state,updated_at=NOW()`, [sessionId, userId, JSON.stringify(result)])
       await client.query('COMMIT')
@@ -100,6 +123,38 @@ export class MessageQueueService {
     }
     this.changed(userId, sessionId, result!)
     return result!
+  }
+
+  private routeClaim(userId: number, sessionId: string, claimed: QueueItem): Promise<QueueState> {
+    return this.lock(userId, sessionId, async (_client, state, policy) => {
+      const item = state.items.find(i => i.request_id === claimed.request_id)
+      if (!item || item.state !== 'dispatching') return
+      const online = this.online(policy.daemonId!, userId)
+      if (item.steer) {
+        if (state.blocked || !online || !this.canSteer(policy)
+          || (item.expected_turn_id && item.expected_turn_id !== state.busy_turn_id)) {
+          item.state = 'failed'
+          state.blocked ||= 'steer_unavailable'
+          state.version++
+          return
+        }
+      } else if (state.blocked || state.busy || !online) {
+        item.state = 'pending'
+        delete item.request_id
+        delete item.started_at
+        delete item.turn_id
+        delete item.terminal
+        state.version++
+        return
+      }
+      // Keep the queue lock through routing to order stop/cancel against dispatch.
+      const error = await this.dispatch(userId, sessionId, claimed)
+      if (error) {
+        item.state = 'failed'
+        state.blocked = error
+        state.version++
+      }
+    })
   }
 
   async tick(): Promise<void> {
@@ -116,25 +171,7 @@ export class MessageQueueService {
           })
           // Commit the dispatch claim first. Crashes/timeouts after this point
           // become unknown; another worker must never resend the same item.
-          if (claimed) await this.lock(row.user_id, row.session_id, async (_client, state, policy) => {
-            const item = state.items.find(i => i.request_id === claimed!.request_id)
-            if (!item || item.state !== 'dispatching') return
-            if (state.blocked || !this.online(policy.daemonId!, row.user_id)) {
-              item.state = 'pending'
-              delete item.request_id
-              delete item.started_at
-              state.version++
-              return
-            }
-            // Keep the queue lock through routing so stop/cancel is ordered
-            // before or after dispatch, never acknowledged while racing it.
-            const error = await this.dispatch(row.user_id, row.session_id, claimed!)
-            if (error) {
-              item.state = 'failed'
-              state.blocked = error
-              state.version++
-            }
-          })
+          if (claimed) await this.routeClaim(row.user_id, row.session_id, claimed)
         } catch (error) {
           console.error('[message-queue] session reconciliation failed', error instanceof Error ? error.message : 'unknown')
         }
