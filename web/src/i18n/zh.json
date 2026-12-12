@@ -1030,7 +1030,7 @@
   "session.tool_group_completed": "已完成",
   "session.tool_group_attention": "需要关注",
   "session.tool_group_failed": "执行失败",
-  "session.tool_group_footer_completed": "完成态自动折叠，仅保留任务摘要",
+  "session.tool_group_footer_completed": "全部工具调用已完成",
   "session.tool_view_detail": "查看",
   "session.tool_close_detail": "收起工具详情",
   "session.tool_detail_tabs": "工具调用详情",

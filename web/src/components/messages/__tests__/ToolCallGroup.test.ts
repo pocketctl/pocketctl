@@ -76,24 +76,65 @@ describe('ToolCallGroup', () => {
     expect(rows[1].attributes('aria-expanded')).toBe('true')
   })
 
-  test('keeps a running group expanded and exposes its live status', () => {
-    const running = { ...completed('Bash', 'bash-1', 'npm test', ''), status: 'running' }
-    const wrapper = mount(ToolCallGroup, { props: { messages: [running] } })
-
-    expect(wrapper.get('.tool-group-trigger').attributes('aria-expanded')).toBe('true')
-    expect(wrapper.get('.tool-group-status').classes()).toContain('running')
-    expect(wrapper.find('.tool-group-spinner').exists()).toBe(true)
+  test.each([
+    ['running', 'running'],
+    ['timeout', 'attention'],
+    ['unknown', 'attention'],
+    ['error', 'error'],
+    ['failed', 'error'],
+  ])('starts %s calls collapsed with a visible count and status', (status, tone) => {
+    const call = { ...completed('Bash', 'bash-1', 'npm test', ''), status }
+    const wrapper = mount(ToolCallGroup, { props: { messages: [call] } })
+    const trigger = wrapper.get('.tool-group-trigger')
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(trigger.get('.tool-group-count').text()).toBe('1')
+    expect(trigger.get('.tool-group-status').classes()).toContain(tone)
+    expect(trigger.get('.tool-group-status').text()).not.toBe('')
+    expect(trigger.find('.tool-group-spinner').exists()).toBe(status === 'running')
+    expect(wrapper.find('.tool-group-body').exists()).toBe(false)
+    wrapper.unmount()
   })
 
-  test('automatically collapses a running group after every call completes', async () => {
-    const running = { ...completed('Bash', 'bash-1', 'npm test', ''), status: 'running' }
-    const wrapper = mount(ToolCallGroup, { props: { messages: [running] } })
-    expect(wrapper.get('.tool-group-trigger').attributes('aria-expanded')).toBe('true')
+  test('updates the closed summary as new calls arrive and settle independently', async () => {
+    const read = completed('Read', 'read-1', 'src/App.vue')
+    const cmd = completed('Bash', 'bash-1', 'npm test')
+    const wrapper = mount(ToolCallGroup, { props: { messages: [read] } })
+    const trigger = wrapper.get('.tool-group-trigger')
 
-    await wrapper.setProps({ messages: [{ ...running, output: 'tests passed', status: 'completed' }] })
-
-    expect(wrapper.get('.tool-group-trigger').attributes('aria-expanded')).toBe('false')
+    await wrapper.setProps({ messages: [read, { ...cmd, status: 'running' }] })
+    expect(trigger.get('.tool-group-count').text()).toBe('2')
+    expect(trigger.get('.tool-group-status').classes()).toContain('running')
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    await wrapper.setProps({ messages: [{ ...read, status: 'failed' }, { ...cmd, status: 'running' }] })
+    expect(trigger.get('.tool-group-status').classes()).toContain('running')
+    await wrapper.setProps({ messages: [{ ...read, status: 'failed' }, cmd] })
+    expect(trigger.get('.tool-group-status').classes()).toContain('error')
+    expect(trigger.find('.tool-group-spinner').exists()).toBe(false)
     expect(wrapper.find('.tool-group-body').exists()).toBe(false)
+    expect(wrapper.emitted('change-expanded')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  test('keeps a user-opened output visible at completion and honors a manual collapse', async () => {
+    const cmd = completed('Bash', 'bash-1', 'npm test', 'tests passed')
+    const running = { ...cmd, output: '', status: 'running' }
+    const wrapper = mount(ToolCallGroup, { props: { messages: [running] } })
+    const trigger = wrapper.get('.tool-group-trigger')
+    await trigger.trigger('click')
+    await wrapper.get('[data-tool-detail-toggle]').trigger('click')
+    await wrapper.get('[data-detail-tab="output"]').trigger('click')
+
+    await wrapper.setProps({ messages: [cmd] })
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    expect(trigger.get('.tool-group-status').classes()).toContain('completed')
+    expect(wrapper.get('[data-detail-panel="output"]').isVisible()).toBe(true)
+    expect(wrapper.get('[data-detail-panel="output"]').text()).toContain('tests passed')
+
+    await trigger.trigger('click')
+    await wrapper.setProps({ messages: [cmd, { ...running, call_id: 'bash-2' }] })
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.emitted('change-expanded')).toEqual([[true], [false]])
+    wrapper.unmount()
   })
 
   test('expands long output and copies the complete value', async () => {

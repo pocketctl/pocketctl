@@ -1,17 +1,17 @@
 <template>
   <div class="tool-call-group">
     <div class="tool-group-card">
-      <button type="button" class="tool-group-trigger" :aria-expanded="groupExpanded" :aria-controls="groupBodyId" @click="toggleGroup">
+      <button type="button" class="tool-group-trigger" :aria-expanded="groupExpanded" :aria-controls="groupExpanded ? groupBodyId : undefined" @click="toggleGroup">
         <svg class="tool-group-symbol" viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="3"/><path d="m5 7 3 3-3 3m5 0h5"/></svg>
         <span class="tool-group-copy">
-          <strong class="tool-group-title">{{ t('session.tool_group_heading') }} <span class="tool-group-count">{{ messages.length }}</span></strong>
+          <strong class="tool-group-title"><span>{{ t('session.tool_group_heading') }}</span> <span class="tool-group-count">{{ messages.length }}</span></strong>
           <small>{{ groupSummary }}</small>
         </span>
         <span :class="['tool-group-status', groupStatusClass]">
-          <span v-if="groupStatusClass === 'running'" class="tool-group-spinner"></span>
+          <span v-if="groupStatusClass === 'running'" class="tool-group-spinner" aria-hidden="true"></span>
           <svg v-else-if="groupStatusClass === 'completed'" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg>
           <svg v-else viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 17h.01"/></svg>
-          <span>{{ groupStatusLabel }}</span>
+          <span aria-live="polite">{{ groupStatusLabel }}</span>
           <span v-if="groupDuration">{{ groupDuration }}</span>
         </span>
         <svg class="tool-group-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
@@ -84,17 +84,16 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { useLocale } from '../../composables/useLocale'
 import { isShellTool, parseSimpleToolCommand, toolArgs, toolInputText } from '../../utils/toolDisplay'
 
-const props = withDefaults(defineProps<{ messages: any[]; expanded?: boolean }>(), { expanded: undefined })
+const props = withDefaults(defineProps<{ messages: any[]; expanded?: boolean }>(), { expanded: false })
 const { t } = useLocale()
-const attentionStatuses = new Set(['running', 'timeout', 'unknown', 'error', 'failed'])
 const emit = defineEmits<{ 'change-expanded': [expanded: boolean] }>()
-const groupExpanded = ref(props.expanded ?? props.messages.some(message => attentionStatuses.has(message.status)))
+const groupExpanded = ref(props.expanded)
 function toggleGroup() {
   groupExpanded.value = !groupExpanded.value
   emit('change-expanded', groupExpanded.value)
 }
 watch(() => props.expanded, expanded => {
-  if (expanded !== undefined) groupExpanded.value = expanded
+  groupExpanded.value = expanded
 })
 const selectedKey = ref<string | null>(null)
 const activeTabs = reactive<Record<string, 'input' | 'output'>>({})
@@ -107,11 +106,11 @@ const groupBodyId = computed(() => 'tool-group-' + safeId(messageKey(props.messa
 const groupStatusClass = computed(() => {
   if (props.messages.some(message => message.status === 'running')) return 'running'
   if (props.messages.some(message => ['error', 'failed'].includes(message.status))) return 'error'
-  if (props.messages.some(message => ['timeout', 'unknown'].includes(message.status))) return 'attention'
+  if (props.messages.some(message => message.status !== 'completed')) return 'attention'
   return 'completed'
 })
 const groupStatusLabel = computed(() => {
-  if (groupStatusClass.value === 'running') return t('session.tool_group_running')
+  if (groupStatusClass.value === 'running') return t('session.status.running')
   if (groupStatusClass.value === 'error') return t('session.tool_group_failed')
   if (groupStatusClass.value === 'attention') return t('session.tool_group_attention')
   return t('session.tool_group_completed')
@@ -129,18 +128,6 @@ const groupDuration = computed(() => {
   return values.every(value => value !== null) ? formatDuration(values.reduce<number>((sum, value) => sum + (value || 0), 0)) : ''
 })
 const footerLabel = computed(() => groupStatusClass.value === 'completed' ? t('session.tool_group_footer_completed') : groupStatusLabel.value)
-
-watch(() => props.messages.map(message => message.status).join('|'), () => {
-  if (props.expanded !== undefined) return
-  if (props.messages.some(message => attentionStatuses.has(message.status))) {
-    groupExpanded.value = true
-    return
-  }
-  if (props.messages.length > 0 && props.messages.every(message => message.status === 'completed')) {
-    groupExpanded.value = false
-    selectedKey.value = null
-  }
-})
 
 function safeId(value: string): string { return value.replace(/[^a-zA-Z0-9_-]/g, '-') }
 function messageKey(message: any, index: number): string { return String(message?.call_id || message?.id || 'tool-' + index) }
@@ -248,10 +235,10 @@ onUnmounted(() => {
 .tool-group-trigger:hover { background: var(--surface-hover); }
 .tool-group-trigger:focus-visible, .tool-step:focus-visible, .tool-detail-tabs button:focus-visible, .tool-detail-actions button:focus-visible, .tool-detail-close:focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
 .tool-group-symbol { width: 18px; height: 18px; fill: none; stroke: var(--fg-tertiary); stroke-width: 1.5; }
-.tool-group-count { display: inline-block; padding: 2px 5px; margin-left: 6px; border-radius: 4px; color: var(--fg-tertiary); background: var(--surface-active); font: 500 11px/1 var(--font-mono); }
+.tool-group-count { flex: none; padding: 2px 5px; margin-left: 6px; border-radius: 4px; color: var(--fg-tertiary); background: var(--surface-active); font: 500 11px/1 var(--font-mono); }
 .tool-group-copy { min-width: 0; }
-.tool-group-copy strong, .tool-group-copy small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tool-group-copy strong { color: var(--fg); font-size: 13px; font-weight: 620; }
+.tool-group-copy strong > span:first-child, .tool-group-copy small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-group-copy strong { display: flex; align-items: center; color: var(--fg); font-size: 13px; font-weight: 620; }
 .tool-group-copy small { margin-top: 2px; color: var(--fg-tertiary); font: 11px/1.3 var(--font-mono); }
 .tool-group-status { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-tertiary); font: 11px/1 var(--font-mono); }
 .tool-group-status svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
@@ -323,6 +310,7 @@ onUnmounted(() => {
 }
 @media (prefers-reduced-motion: reduce) {
   .tool-group-chevron, .tool-step-chevron { transition: none; }
+  .tool-group-spinner, .tool-step-spinner { animation: none; }
 }
 @keyframes tool-group-spin { to { transform: rotate(360deg); } }
 .tool-detail-panel .tool-detail-output { color:var(--session-output); border-inline-start:2px solid var(--border-light); }

@@ -1030,7 +1030,7 @@
   "session.tool_group_completed": "Completed",
   "session.tool_group_attention": "Needs attention",
   "session.tool_group_failed": "Failed",
-  "session.tool_group_footer_completed": "Completed calls collapse to a compact summary",
+  "session.tool_group_footer_completed": "All tool calls completed",
   "session.tool_view_detail": "View",
   "session.tool_close_detail": "Collapse tool details",
   "session.tool_detail_tabs": "Tool call details",
