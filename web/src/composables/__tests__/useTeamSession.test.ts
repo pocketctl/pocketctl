@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 const api = vi.hoisted(() => ({
   appendTeamMessage: vi.fn(), controlTeamRun: vi.fn(), createTeamRun: vi.fn(), getTeamCapabilities: vi.fn(),
   getTeamContext: vi.fn(), getTeamSession: vi.fn(), getTeamTask: vi.fn(), listTeamEvents: vi.fn(),
-  listTeamCalls: vi.fn(), listTeamRuns: vi.fn(), setTeamSessionAgentBinding: vi.fn(), supplementTeamRun: vi.fn(),
+  markTeamRead: vi.fn(), listTeamCalls: vi.fn(), listTeamRuns: vi.fn(), setTeamSessionAgentBinding: vi.fn(), supplementTeamRun: vi.fn(),
 }))
 const outboxFixture=vi.hoisted(()=>({data:new Map<string,any>()}))
 const ws = vi.hoisted(() => ({ handlers: new Map<string, (message: any) => void>() }))
@@ -275,6 +275,128 @@ describe('useTeamSession run recovery', () => {
     wrapper.unmount()
   })
 
+  test('waits for the next regular check when a legacy page cannot fill a gap, even during a stream', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({setup() {state = useTeamSession(ref('ctm_1'), ref('css_1')); return () => h('div')}}))
+    const row = (seq:number) => ({id:'e'+seq,event_seq:seq,team_session_id:'css_1',kind:'member_message',target_mode:'discussion'})
+    try {
+      await flushPromises()
+      ws.handlers.get('team_collaboration_subscription')?.({team_session_id:'css_1',subscribed:true})
+      await flushPromises()
+      api.listTeamEvents.mockClear()
+      api.listTeamEvents.mockImplementation(async () => {
+        if (api.listTeamEvents.mock.calls.length > 4) throw new Error('unbounded gap replay')
+        return {events:[],next_cursor:null}
+      })
+      for (let i=2; i<=10; i++) {
+        ws.handlers.get('team_collaboration_event')?.({team_session_id:'css_1',event:row(i)})
+        await flushPromises()
+      }
+      expect(api.listTeamEvents).toHaveBeenCalledTimes(1)
+      expect(state.contiguousEventSeq.value).toBe(0)
+      api.listTeamEvents.mockResolvedValueOnce({events:[row(1)],next_cursor:null})
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(api.listTeamEvents).toHaveBeenCalledTimes(2)
+      expect(state.contiguousEventSeq.value).toBe(10)
+      expect(state.events.value.map(event => event.event_seq)).toEqual([1,2,3,4,5,6,7,8,9,10])
+    } finally { wrapper.unmount() }
+  })
+
+  test('coalesces observed read positions, retries failures and drops delayed writes on revocation', async () => {
+    api.getTeamCapabilities.mockResolvedValueOnce({reads_enabled:true, collaboration:true, writes_enabled:true})
+    api.listTeamRuns.mockResolvedValue([])
+    api.markTeamRead.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({})
+    api.listTeamEvents.mockResolvedValueOnce({events:[{id:'e1',event_seq:1,team_session_id:'css_1'}],next_cursor:null})
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({setup() {state = useTeamSession(ref('ctm_1'), ref('css_1')); return () => h('div')}}))
+    const emit = (seq: number) => ws.handlers.get('team_collaboration_event')?.({team_session_id:'css_1',
+      event:{id:'e'+seq,event_seq:seq,team_session_id:'css_1',kind:'member_message',target_mode:'discussion'}})
+    try {
+      await flushPromises()
+      await expect(state.markRead()).rejects.toThrow('offline')
+      const retry = state.markRead()
+      await vi.advanceTimersByTimeAsync(200)
+      await retry
+      await state.markRead()
+      expect(api.markTeamRead.mock.calls).toEqual([['css_1',1],['css_1',1]])
+      emit(2)
+      const burst = state.markRead()
+      for (let seq=3; seq<=20; seq++) { emit(seq); void state.markRead() }
+      emit(21) // reader scrolled away before this one
+      await vi.advanceTimersByTimeAsync(200)
+      await burst
+      expect(api.markTeamRead.mock.calls).toEqual([['css_1',1],['css_1',1],['css_1',20]])
+      const canceled = state.markRead()
+      ws.handlers.get('team_collaboration_access_revoked')?.({team_session_id:'css_1'})
+      await vi.advanceTimersByTimeAsync(200)
+      await canceled
+      expect(api.markTeamRead).toHaveBeenCalledTimes(3)
+    } finally { wrapper.unmount() }
+  })
+
+  test('keeps idle snapshots stable, polls active calls and wakes on a new call or reconnect', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    let row = { id:'call', state:'completed', event_id:'e1', native_session_id:'' }
+    api.listTeamCalls.mockImplementation(async () => [{...row}])
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({setup() {state = useTeamSession(ref('ctm_1'), ref('css_1')); return () => h('div')}}))
+    try {
+      await flushPromises()
+      const calls = state.calls.value, session = state.session.value
+      expect(api.getTeamSession).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(7999)
+      expect(api.listTeamCalls).toHaveBeenCalledTimes(1)
+      expect(state.session.value).toBe(session)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(api.listTeamCalls).toHaveBeenCalledTimes(2)
+      expect(state.calls.value).toBe(calls)
+      row = {...row, state:'accepted'}
+      const event = {id:'e1', team_session_id:'css_1', kind:'status', call_id:'call', event_seq:1, content:'thinking'}
+      const emit = (value: typeof event) => ws.handlers.get('team_collaboration_event')?.({team_session_id:'css_1',event:value})
+      emit(event)
+      const events = state.events.value
+      emit({...event})
+      expect(state.events.value).toBe(events)
+      emit({...event, content:'corrected'})
+      expect(state.events.value[0].content).toBe('corrected')
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(state.calls.value[0].state).toBe('accepted')
+      row = {...row, native_session_id:'native'}
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(state.calls.value[0].native_session_id).toBe('native')
+      row = {...row, state:'completed'}
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(api.listTeamCalls).toHaveBeenCalledTimes(5)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(api.listTeamCalls).toHaveBeenCalledTimes(5)
+      ws.handlers.get('connection_restored')?.({})
+      await vi.advanceTimersByTimeAsync(1)
+      expect(api.listTeamCalls).toHaveBeenCalledTimes(6)
+    } finally { wrapper.unmount() }
+  })
+
+  test('coalesces a burst during a slow call read and drops the wake on revocation', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    let finish!: (value: unknown[]) => void
+    api.listTeamCalls.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(defineComponent({setup() {useTeamSession(ref('ctm_1'), ref('css_1')); return () => h('div')}}))
+    try {
+      await flushPromises()
+      for (let i=1; i<=20; i++) ws.handlers.get('team_collaboration_event')?.({team_session_id:'css_1',
+        event:{id:'e'+i,event_seq:i,team_session_id:'css_1',call_id:'c',kind:'agent_message',content:'fragment'}})
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(api.listTeamCalls).toHaveBeenCalledTimes(1)
+      finish([]); await flushPromises()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(api.listTeamCalls).toHaveBeenCalledTimes(2)
+      ws.handlers.get('connection_restored')?.({})
+      ws.handlers.get('team_collaboration_access_revoked')?.({team_session_id:'css_1'})
+      await vi.advanceTimersByTimeAsync(16000)
+      expect(api.listTeamCalls).toHaveBeenCalledTimes(2)
+    } finally { wrapper.unmount() }
+  })
+
   test('does not repeatedly reload a session for an owner-hidden native ID when calls are unchanged', async () => {
     api.listTeamRuns.mockResolvedValue([])
     api.getTeamSession.mockImplementation(async (id: string) => ({ ...session(id), agent_bindings: [{
@@ -329,5 +451,81 @@ describe('useTeamSession run recovery', () => {
     wrapper.unmount()
     await vi.advanceTimersByTimeAsync(3_000)
     expect(api.listTeamRuns).toHaveBeenCalledTimes(callsAfterCompletion)
+  })
+  test('keeps streamed text and status live without reloading runs and coalesces run changes in flight', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({ setup() { state = useTeamSession(ref('ctm_1'), ref('css_1')); return () => h('div') } }))
+    await flushPromises()
+    let seq = 0
+    const emit = (kind: string) => ws.handlers.get('team_collaboration_event')?.({
+      team_session_id: 'css_1', event: { id: 'e'+(++seq), event_seq: seq, kind, content: 'delta' },
+    })
+    for (let i=0; i<20; i++) emit(i%2 ? 'agent_message' : 'status')
+    expect(state.events.value).toHaveLength(20)
+    expect(api.listTeamRuns).toHaveBeenCalledTimes(1)
+    let release!: (value:any[])=>void
+    api.listTeamRuns.mockImplementationOnce(() => new Promise(resolve => {release = resolve}))
+      .mockResolvedValue([{...run('run','css_1',3),state:'cancelled',stop_requested:true}])
+    for (let i=0; i<20; i++) emit('run')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(api.listTeamRuns).toHaveBeenCalledTimes(2)
+    release([run('run','css_1',2)])
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(state.latestRun.value?.state).toBe('cancelled')
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(api.listTeamRuns).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
+  test('recovers supplemental input and a missed run event on catch-up, even from a stopped poll', async () => {
+    const waiting = {...run('run','css_1',1),state:'waiting_input'}
+    api.listTeamRuns.mockResolvedValueOnce([waiting]).mockResolvedValueOnce([run('run','css_1',2)])
+      .mockResolvedValue([run('run','css_1',3,'completed')])
+    let state!: ReturnType<typeof useTeamSession>
+    const wrapper = mount(defineComponent({ setup() { state = useTeamSession(ref('ctm_1'),ref('css_1')); return () => h('div') } }))
+    await flushPromises()
+    ws.handlers.get('team_collaboration_event')?.({team_session_id:'css_1',event:{id:'input',kind:'member_message',event_seq:1}})
+    await flushPromises()
+    expect(state.latestRun.value?.revision).toBe(2)
+    api.listTeamEvents.mockResolvedValueOnce({events:[{id:'done',event_seq:2,kind:'run'}],next_cursor:null})
+    ws.handlers.get('team_collaboration_subscription')?.({team_session_id:'css_1',subscribed:true})
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(state.latestRun.value?.state).toBe('completed')
+    wrapper.unmount()
+  })
+  test('protects control results from a slow read, discards a stale pause, and cancels pending work on revocation', async () => {
+    const room = ref('a')
+    let state!: ReturnType<typeof useTeamSession>, release!: (value:any) => void
+    api.listTeamRuns.mockImplementation(async id => [run('run-'+id,id,1)])
+    const wrapper = mount(defineComponent({setup(){state=useTeamSession(ref('ctm_1'),room);return()=>h('div')}}))
+    await flushPromises()
+    api.listTeamRuns.mockImplementationOnce(() => new Promise(resolve => {release=resolve}))
+    const pending = state.refreshRuns()
+    api.controlTeamRun.mockResolvedValueOnce({...run('run-a','a',2),state:'paused'})
+    await state.controlRun('pause')
+    release([run('run-a','a',1)])
+    await pending
+    expect(state.latestRun.value?.state).toBe('paused')
+    api.controlTeamRun.mockImplementationOnce(() => new Promise(resolve => {release=resolve}))
+    const late = state.controlRun('resume')
+    room.value = 'b'
+    await flushPromises()
+    release(run('run-a','a',3))
+    expect(await late).toBe(false)
+    expect(state.latestRun.value?.id).toBe('run-b')
+    api.listTeamRuns.mockImplementationOnce(() => new Promise(resolve => {release=resolve}))
+    const read = state.refreshRuns()
+    ws.handlers.get('team_collaboration_event')?.({team_session_id:'b',event:{id:'run',kind:'run',event_seq:1}})
+    ws.handlers.get('team_collaboration_access_revoked')?.({team_session_id:'b'})
+    const count = api.listTeamRuns.mock.calls.length
+    release([run('run-b','b',2)])
+    await read
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(state.latestRun.value).toBeNull()
+    expect(api.listTeamRuns).toHaveBeenCalledTimes(count)
+    wrapper.unmount()
   })
 })

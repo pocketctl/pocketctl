@@ -46,6 +46,14 @@ function render(overrides: Record<string, unknown> = {}) {
 }
 
 describe('TeamRunPanel', () => {
+  test('a settled cancellation supersedes the previous stop request', () => {
+    const wrapper = render({run:{...run,state:'cancelled',stop_requested:true,terminal_reason:'stop_requested'}})
+    expect(wrapper.get('[data-testid=team-run-status]').classes()).not.toContain('stopping')
+    expect(wrapper.get('[data-testid=team-run-status]').text()).toBe(useLocale().t('memory.skills.cancelled'))
+    expect(wrapper.find('.notice.warning').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   test('shows the frozen objective, dynamic coordinator, participants, budgets, and independent task state', async () => {
     const wrapper = render()
     expect(wrapper.text()).toContain('Context v2')

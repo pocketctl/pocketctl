@@ -192,7 +192,12 @@ export class RealtimeOutboxWriter {
 }
 
 export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
-  constructor(private readonly pool: pg.Pool) {}
+  // Share the existing listener connection. No payload or authorization
+  // decision travels through these hints.
+  constructor(private readonly pool: pg.Pool, private readonly team?: {
+    events(): void
+    commands(): void
+  }) {}
 
   async claimUndelivered(limit = DEFAULT_BATCH_SIZE): Promise<RealtimeOutboxClaim> {
     const client = await this.pool.connect()
@@ -253,6 +258,8 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
     const client = await this.pool.connect()
     const onNotification = (notification: { channel: string }) => {
       if (notification.channel === 'pocketctl_realtime') wake()
+      if (notification.channel === 'team_events') this.team?.events()
+      if (notification.channel === 'team_private_commands') this.team?.commands()
     }
     const onError = (error: Error) => {
       console.error('[realtime-outbox] listener unavailable', { errorName: error.name })
@@ -261,20 +268,24 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
     client.on('error', onError)
     try {
       await client.query('LISTEN pocketctl_realtime')
+      if (this.team) await client.query('LISTEN team_events; LISTEN team_private_commands')
     } catch (error) {
       client.off('notification', onNotification)
       client.off('error', onError)
-      client.release()
+      client.release(true)
       throw error
     }
     return async () => {
       client.off('notification', onNotification)
       client.off('error', onError)
       try {
+        if (this.team) await client.query('UNLISTEN team_events; UNLISTEN team_private_commands')
         await client.query('UNLISTEN pocketctl_realtime')
-      } finally {
-        client.release()
+      } catch (error) {
+        client.release(true)
+        throw error
       }
+      client.release()
     }
   }
 }

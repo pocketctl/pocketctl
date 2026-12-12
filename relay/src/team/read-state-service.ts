@@ -28,19 +28,34 @@ export class TeamReadStateService {
  }
  async summary(sessionId:string,userId:number) {
   await this.authorize(this.pool,sessionId,userId)
-  const row=(await this.pool.query(`SELECT COALESCE(r.event_seq,0) AS read_event_seq,
-    (SELECT COUNT(DISTINCT CASE WHEN e.kind='agent_message' AND e.call_id IS NOT NULL THEN 'call:'||e.call_id ELSE e.event_id END)
-     FROM collaboration_events e WHERE e.team_session_id=s.team_session_id AND e.event_seq>COALESCE(r.event_seq,0)
-       AND e.kind IN ('member_message','agent_message') AND (e.author_user_id IS NULL OR e.author_user_id<>$2)) AS unread_count,
-    latest.kind AS preview_kind,
-    CASE WHEN latest.kind='agent_message' AND latest.call_id IS NOT NULL THEN
-      (SELECT string_agg(part.content,'' ORDER BY part.event_seq) FROM collaboration_events part
-       WHERE part.team_session_id=s.team_session_id AND part.kind='agent_message' AND part.call_id=latest.call_id AND part.event_seq<=latest.event_seq)
-      ELSE latest.content END AS preview
-    FROM collaboration_sessions s LEFT JOIN team_read_positions r ON r.team_session_id=s.team_session_id AND r.user_id=$2
-    LEFT JOIN LATERAL (SELECT e.kind,e.call_id,e.content,e.event_seq FROM collaboration_events e
-      WHERE e.team_session_id=s.team_session_id AND e.kind IN ('member_message','agent_message') ORDER BY e.event_seq DESC LIMIT 1) latest ON true
-    WHERE s.team_session_id=$1`,[sessionId,userId])).rows[0]
-  return {read_event_seq:Number(row.read_event_seq),unread_count:Number(row.unread_count),preview:teamMessagePreview(row.preview??null,row.preview_kind??null)}
+  return (await authorizedReadSummaries(this.pool,[sessionId],userId)).get(sessionId)!
  }
+}
+
+// Callers supply only authorized rooms. The listing uses one read snapshot
+// for membership, the complete set of summaries, and the two roster queries.
+export async function authorizedReadSummaries(db:Pick<pg.Pool,'query'>, sessionIds:string[], userId:number) {
+  // Keep the unread range parameterized by room and read position. A
+  // grouped join can scan unrelated history even if every room is read.
+  const {rows} = await db.query(`
+    SELECT v.team_session_id, COALESCE(r.event_seq,0) AS read_event_seq,
+      (SELECT COUNT(DISTINCT CASE WHEN e.kind='agent_message' AND e.call_id IS NOT NULL THEN 'call:'||e.call_id ELSE e.event_id END)
+       FROM collaboration_events e
+       WHERE e.team_session_id=v.team_session_id AND e.event_seq>COALESCE(r.event_seq,0)
+         AND e.kind IN ('member_message','agent_message') AND (e.author_user_id IS NULL OR e.author_user_id<>$2)) AS unread_count,
+      latest.kind AS preview_kind,
+      CASE WHEN latest.kind='agent_message' AND latest.call_id IS NOT NULL THEN
+        (SELECT string_agg(part.content,'' ORDER BY part.event_seq) FROM collaboration_events part
+         WHERE part.team_session_id=v.team_session_id AND part.kind='agent_message' AND part.call_id=latest.call_id AND part.event_seq<=latest.event_seq)
+        ELSE latest.content END AS preview
+    FROM unnest($1::text[]) v(team_session_id)
+    LEFT JOIN team_read_positions r ON r.team_session_id=v.team_session_id AND r.user_id=$2
+    LEFT JOIN LATERAL (SELECT e.kind,e.call_id,e.content,e.event_seq FROM collaboration_events e
+      WHERE e.team_session_id=v.team_session_id AND e.kind IN ('member_message','agent_message')
+      ORDER BY e.event_seq DESC LIMIT 1) latest ON true`, [sessionIds,userId])
+  return new Map(rows.map(row => [String(row.team_session_id), {
+    read_event_seq: Number(row.read_event_seq),
+    unread_count: Number(row.unread_count),
+    preview: teamMessagePreview(row.preview ?? null, row.preview_kind ?? null),
+  }]))
 }

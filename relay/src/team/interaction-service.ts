@@ -143,18 +143,34 @@ export async function recoverTeamPrivateResolutions(pool:pg.Pool,repository:Pick
  const client=await pool.connect()
  try{
   await client.query('BEGIN')
-  const rows=(await client.query(`SELECT DISTINCT ON(i.item_id) e.id,e.event_type,e.session_id,e.payload,e.created_at,e.body_storage,
-      i.user_id,i.daemon_id,i.provider AS agent_type,s.control_mode,s.title AS session_title,s.status AS session_status
-    FROM attention_items i JOIN sessions s ON s.session_id=i.session_id AND s.user_id=i.user_id AND s.daemon_id=i.daemon_id
-    JOIN events e ON e.session_id=i.session_id AND e.payload->>'request_id'=i.request_id
-    WHERE i.context->>'team_native_request'='true' AND (
-        i.state IN ('open','snoozed','submitting','result_unknown')
-        OR (i.state='resolved' AND i.provider='claude-code' AND i.kind='approval'
-          AND i.resolution->>'source'='daemon' AND i.resolution->>'reason'='claude_result_unconfirmed'
-          AND e.event_type='approval_resolved' AND e.payload->>'reason'='claude_progress_observed'
-          AND e.id>COALESCE(i.resolution_event_id,i.source_event_id,0)))
-      AND e.event_type=CASE WHEN i.kind='approval' THEN 'approval_resolved' ELSE 'question_resolved' END
-    ORDER BY i.item_id,e.id ASC LIMIT 50`)).rows
+  // Keep each partial-index predicate explicit. Hashes narrow the native
+  // lookup only: the full request ID, session and event kind must match.
+  // Limit after finding receipts so an old unanswered item cannot starve later ones.
+  const rows=(await client.query({name:'team-private-resolutions-v2',text:`
+    WITH candidates AS MATERIALIZED (
+      SELECT item_id,user_id,daemon_id,session_id,request_id,kind,provider,NULL::bigint AS after_id
+        FROM attention_items WHERE context->>'team_native_request'='true'
+          AND state IN ('open','snoozed','submitting','result_unknown')
+      UNION ALL
+      SELECT item_id,user_id,daemon_id,session_id,request_id,kind,provider,COALESCE(resolution_event_id,source_event_id,0)
+        FROM attention_items WHERE context->>'team_native_request'='true'
+          AND state='resolved' AND provider='claude-code' AND kind='approval'
+          AND resolution->>'source'='daemon' AND resolution->>'reason'='claude_result_unconfirmed'
+    )
+    SELECT receipt.*,i.user_id,i.daemon_id,i.provider AS agent_type,s.control_mode,s.title AS session_title,s.status AS session_status
+      FROM candidates i JOIN sessions s ON s.session_id=i.session_id AND s.user_id=i.user_id AND s.daemon_id=i.daemon_id
+      CROSS JOIN LATERAL (
+        SELECT id,event_type,session_id,payload,created_at,body_storage FROM events
+          WHERE i.kind='approval' AND session_id=i.session_id AND event_type='approval_resolved'
+            AND md5(payload->>'request_id')=md5(i.request_id) AND payload->>'request_id'=i.request_id
+            AND (i.after_id IS NULL OR (id>i.after_id AND payload->>'reason'='claude_progress_observed'))
+        UNION ALL
+        SELECT id,event_type,session_id,payload,created_at,body_storage FROM events
+          WHERE i.kind='question' AND session_id=i.session_id AND event_type='question_resolved'
+            AND md5(payload->>'request_id')=md5(i.request_id) AND payload->>'request_id'=i.request_id
+        ORDER BY id LIMIT 1
+      ) receipt
+      ORDER BY i.item_id LIMIT 50`})).rows
   for(const row of rows){
    if(row.body_storage==='cold')throw new Error('private interaction recovery requires native body reconciliation')
    const projection=projectAttentionEvent({eventId:Number(row.id),eventType:row.event_type,sessionId:row.session_id,payload:row.payload??{},userId:Number(row.user_id),daemonId:row.daemon_id,provider:row.agent_type,controlMode:row.control_mode,capabilities:['team_private_interactions_v2'],sessionTitle:row.session_title,sessionStatus:row.session_status,daemonAlias:null,daemonHostname:null,createdAt:new Date(row.created_at)})

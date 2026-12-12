@@ -9,12 +9,12 @@ import { createInitialTaskSpec } from './delivery-service.js'
 import { validateReviewPolicy, validateMutation, positiveRevision, stableDigest, type TaskReviewPolicy } from './delivery-contract.js'
 import { requireTeamAccess } from './access.js'
 import { candidateForProvider, type DaemonAgentEvidence } from './agent-offers.js'
-import { TeamReadStateService } from './read-state-service.js'
+import { authorizedReadSummaries } from './read-state-service.js'
 import { TeamAgentConfigService, bindingConfigView, readOnlyQuestionsEnabled, supportsReadOnlyQuestion } from './agent-config-service.js'
 import type { TeamRuntimeConfig, SessionAgentConfig } from './types.js'
 import { TeamEventRepository } from './event-repository.js'
 import { TeamRepositoryError } from './repository.js'
-import type { TeamEvent, TeamMessageTargetMode, TeamProvider, TeamSessionState } from './types.js'
+import type { TeamEvent, TeamMessageTargetMode, TeamProvider, TeamRole, TeamSessionState } from './types.js'
 import type { TeamMemorySourceProjectorLike } from './memory-source-projector.js'
 import type { TeamMemoryContextBridge } from './memory-context-bridge.js'
 
@@ -27,7 +27,7 @@ export interface TeamSessionView {
   round_budget: number
   rounds_used: number
   auto_reply: boolean
-  current_user_role?: import('./types.js').TeamRole
+  current_user_role?: TeamRole
   id: string
   team_id: string
   creator_user_id: number
@@ -62,6 +62,23 @@ function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+interface SessionBindingRow extends pg.QueryResultRow {
+  team_session_id: string
+  provider: TeamProvider
+  agents: unknown
+  collaboration_capabilities: unknown
+}
+
+function groupBySession<T extends pg.QueryResultRow>(rows: T[]) {
+  const groups = new Map<string, T[]>()
+  for (const row of rows) {
+    const group = groups.get(row.team_session_id)
+    if (group) group.push(row)
+    else groups.set(row.team_session_id, [row])
+  }
+  return groups
+}
+
 export class TeamSessionService {
   private readonly events = new TeamEventRepository()
 
@@ -87,10 +104,10 @@ export class TeamSessionService {
   }
   readonly assignments: TeamGroupAssignments
 
-  private async transaction<T>(run: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  private async transaction<T>(run: (client: pg.PoolClient) => Promise<T>, mode: 'write' | 'readSnapshot' = 'write'): Promise<T> {
     const client = await this.pool.connect()
     try {
-      await client.query('BEGIN')
+      await client.query(mode === 'readSnapshot' ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN')
       const result = await run(client)
       await client.query('COMMIT')
       return result
@@ -129,13 +146,14 @@ export class TeamSessionService {
     return this.ownerView(result.response, actorUserId)
   }
 
-  private async requireMember(db: Pick<pg.Pool, 'query'>, teamId: string, userId: number, lock = false): Promise<void> {
+  private async requireMember(db: Pick<pg.Pool, 'query'>, teamId: string, userId: number, lock = false): Promise<TeamRole> {
     await requireTeamAccess(db, userId, lock)
     const role = await this.requireActiveMembership(db, teamId, userId, lock)
     if (lock && role === 'viewer') throw new TeamRepositoryError('team_access_denied', 'read-only team member')
+    return role
   }
 
-  private async requireActiveMembership(db: Pick<pg.Pool, 'query'>, teamId: string, userId: number, lock = false): Promise<string | undefined> {
+  private async requireActiveMembership(db: Pick<pg.Pool, 'query'>, teamId: string, userId: number, lock = false): Promise<TeamRole> {
     if (lock) {
       const team = await db.query(`SELECT 1 FROM collaboration_teams WHERE team_id = $1 AND state = 'active' FOR SHARE`, [teamId])
       if (!team.rows[0]) throw new TeamRepositoryError('team_not_found', 'team not found')
@@ -146,12 +164,13 @@ export class TeamSessionService {
       return member.rows[0].role
     }
     const result = await db.query(
-      `SELECT 1 FROM collaboration_teams team
+      `SELECT member.role FROM collaboration_teams team
        JOIN collaboration_team_memberships member ON member.team_id = team.team_id
        WHERE team.team_id = $1 AND team.state = 'active' AND member.user_id = $2 AND member.state = 'active'`,
       [teamId, userId],
     )
     if (!result.rows[0]) throw new TeamRepositoryError('team_not_found', 'team not found')
+    return result.rows[0].role
   }
 
   private async sessionFor(db: Pick<pg.Pool, 'query'>, sessionId: string, actorUserId: number, lock = false): Promise<any> {
@@ -208,29 +227,41 @@ export class TeamSessionService {
   }
 
   async listSessions(teamId: string, actorUserId: number, filters: { daemonId?: string; provider?: TeamProvider } = {}): Promise<TeamSessionView[]> {
-    await this.requireMember(this.pool, teamId, actorUserId)
-    const result = await this.pool.query(
-      `SELECT DISTINCT session.* FROM collaboration_sessions session
-       JOIN collaboration_session_participants participant
-         ON participant.team_session_id = session.team_session_id
-        AND participant.user_id = $2 AND participant.state = 'active'
-       WHERE session.team_id = $1
-         AND ($3::text IS NULL OR EXISTS (
-           SELECT 1 FROM collaboration_session_agent_bindings sb
-           JOIN team_agent_offers offer ON offer.offer_id = sb.offer_id
-           WHERE sb.team_session_id = session.team_session_id AND sb.state = 'active'
-             AND offer.daemon_id = $3
-             AND ($4::text IS NULL OR offer.provider = $4)
-         ))
-         AND ($3::text IS NOT NULL OR $4::text IS NULL OR EXISTS (
-           SELECT 1 FROM collaboration_session_agent_bindings sb
-           JOIN team_agent_offers offer ON offer.offer_id = sb.offer_id
-           WHERE sb.team_session_id = session.team_session_id AND sb.state = 'active' AND offer.provider = $4
-         ))
-       ORDER BY session.updated_at DESC`,
-      [teamId, actorUserId, filters.daemonId ?? null, filters.provider ?? null],
-    )
-    return Promise.all(result.rows.map(async row => ({...await this.view(this.pool,row,actorUserId),...await new TeamReadStateService(this.pool).summary(row.team_session_id,actorUserId)})))
+    // Membership and all data returned must belong to the same snapshot.
+    // The unique participant key guarantees one row per visible session.
+    return this.transaction(async client => {
+      const role = await this.requireMember(client, teamId, actorUserId)
+      const result = await client.query(
+        `SELECT session.* FROM collaboration_sessions session
+         JOIN collaboration_session_participants participant
+           ON participant.team_session_id = session.team_session_id
+          AND participant.user_id = $2 AND participant.state = 'active'
+         WHERE session.team_id = $1
+           AND ($3::text IS NULL OR EXISTS (
+             SELECT 1 FROM collaboration_session_agent_bindings sb
+             JOIN team_agent_offers offer ON offer.offer_id = sb.offer_id
+             WHERE sb.team_session_id = session.team_session_id AND sb.state = 'active'
+               AND offer.daemon_id = $3
+               AND ($4::text IS NULL OR offer.provider = $4)
+           ))
+           AND ($3::text IS NOT NULL OR $4::text IS NULL OR EXISTS (
+             SELECT 1 FROM collaboration_session_agent_bindings sb
+             JOIN team_agent_offers offer ON offer.offer_id = sb.offer_id
+             WHERE sb.team_session_id = session.team_session_id AND sb.state = 'active' AND offer.provider = $4
+           ))
+         ORDER BY session.updated_at DESC`,
+        [teamId, actorUserId, filters.daemonId ?? null, filters.provider ?? null],
+      )
+      if (!result.rows.length) return []
+      const ids = result.rows.map(row => row.team_session_id)
+      const participants = groupBySession(await this.participants(client, ids, teamId))
+      const bindings = groupBySession(await this.bindings(client, ids, false))
+      const summaries = await authorizedReadSummaries(client, ids, actorUserId)
+      return result.rows.map(row => ({
+        ...this.sessionView(row, actorUserId, role, participants.get(row.team_session_id) ?? [], bindings.get(row.team_session_id) ?? []),
+        ...summaries.get(row.team_session_id)!,
+      }))
+    }, 'readSnapshot')
   }
 
   async getSession(sessionId: string, actorUserId: number): Promise<TeamSessionView> {
@@ -707,6 +738,28 @@ export class TeamSessionService {
     return result.rows
   }
 
+  // Same read authority as sessionFor, including archived sessions and viewers.
+  // Use the cursor transaction for journal delivery so a busy Relay never has
+  // to borrow a second connection while holding the cursor lock.
+  async authorizedParticipants(sessionIds: string[], userIds: number[], db: Pick<pg.Pool, 'query'> = this.pool) {
+    const allowed = new Map<string, Set<number>>()
+    if (!sessionIds.length || !userIds.length) return allowed
+    const result = await db.query(`SELECT p.team_session_id, p.user_id
+      FROM collaboration_session_participants p
+      JOIN users u ON u.id=p.user_id AND u.team_enabled
+      JOIN collaboration_sessions s ON s.team_session_id=p.team_session_id
+      JOIN collaboration_teams t ON t.team_id=s.team_id AND t.state='active'
+      JOIN collaboration_team_memberships m ON m.team_id=t.team_id AND m.user_id=p.user_id AND m.state='active'
+      WHERE p.state='active' AND p.team_session_id=ANY($1::text[]) AND p.user_id=ANY($2::int[])`,
+    [sessionIds, userIds])
+    for (const row of result.rows) {
+      const members = allowed.get(row.team_session_id) ?? new Set<number>()
+      members.add(Number(row.user_id))
+      allowed.set(row.team_session_id, members)
+    }
+    return allowed
+  }
+
   async canSubscribe(userId: number, sessionId: string): Promise<boolean> {
     try { await this.sessionFor(this.pool, sessionId, userId); return true } catch { return false }
   }
@@ -717,16 +770,18 @@ export class TeamSessionService {
     })) }
   }
 
-  private async view(db: Pick<pg.Pool, 'query'>, row: any, actorUserId: number, includeActiveCalls = false): Promise<TeamSessionView> {
-    const [participants, bindings, actorRole] = await Promise.all([
-      db.query(`SELECT participant.participant_id, participant.user_id, participant.state, participant.revision
+  private async participants(db: Pick<pg.Pool, 'query'>, ids: string[], teamId: string) {
+    return (await db.query(`SELECT participant.team_session_id, participant.participant_id, participant.user_id, participant.state, participant.revision
         FROM collaboration_session_participants participant
         JOIN collaboration_team_memberships member ON member.team_id = $2
           AND member.user_id = participant.user_id AND member.state = 'active'
-        WHERE participant.team_session_id = $1 AND participant.state = 'active'
-        ORDER BY participant.created_at`, [row.team_session_id, row.team_id]),
-      db.query(
-        `SELECT binding.*, offer.daemon_id, offer.provider, owner.team_enabled AS owner_team_enabled, daemon.hostname, daemon.status, daemon.agents,
+        WHERE participant.team_session_id = ANY($1::text[]) AND participant.state = 'active'
+        ORDER BY participant.created_at`, [ids,teamId])).rows
+  }
+
+  private async bindings(db: Pick<pg.Pool, 'query'>, ids: string[], includeActiveCalls: boolean) {
+    return (await db.query<SessionBindingRow>(
+      `SELECT binding.*, offer.daemon_id, offer.provider, owner.team_enabled AS owner_team_enabled, daemon.hostname, daemon.status, daemon.agents,
                 daemon.collaboration_capabilities, team_binding.team_id AS occupied_team_id
                 ${includeActiveCalls ? ", active.call_id, active.accepted_at, active.outcome = 'waiting_owner' AS waiting_owner" : ''}
          FROM collaboration_session_agent_bindings binding
@@ -736,18 +791,27 @@ export class TeamSessionService {
          LEFT JOIN collaboration_team_daemon_bindings team_binding ON team_binding.daemon_id = offer.daemon_id
          ${includeActiveCalls ? `LEFT JOIN collaboration_calls active ON active.binding_id = binding.binding_id
            AND active.team_session_id = binding.team_session_id AND active.state = 'accepted'` : ''}
-         WHERE binding.team_session_id = $1 AND binding.state = 'active' ORDER BY binding.created_at`,
-        [row.team_session_id],
-      ),
-      row.actor_team_role !== undefined
-        ? Promise.resolve({ rows: [{ role: row.actor_team_role }] })
-        : db.query<{role: string}>(`SELECT role FROM collaboration_team_memberships
-            WHERE team_id = $1 AND user_id = $2 AND state = 'active'`, [row.team_id, actorUserId]),
+         WHERE binding.team_session_id = ANY($1::text[]) AND binding.state = 'active' ORDER BY binding.created_at`, [ids],
+    )).rows
+  }
+
+  private async view(db: Pick<pg.Pool, 'query'>, row: any, actorUserId: number, includeActiveCalls = false): Promise<TeamSessionView> {
+    const ids = [row.team_session_id]
+    const [participants, bindings, role] = await Promise.all([
+      this.participants(db, ids, row.team_id),
+      this.bindings(db, ids, includeActiveCalls),
+      row.actor_team_role ?? db.query<{role: TeamRole}>(`SELECT role FROM collaboration_team_memberships
+        WHERE team_id = $1 AND user_id = $2 AND state = 'active'`, [row.team_id, actorUserId]).then(result => result.rows[0]?.role),
     ])
-    if (!actorRole.rows[0]) throw new TeamRepositoryError('team_not_found', 'team not found')
+    if (!role) throw new TeamRepositoryError('team_not_found', 'team not found')
+    return this.sessionView(row, actorUserId, role, participants, bindings)
+  }
+
+  private sessionView(row: pg.QueryResultRow, actorUserId: number, role: TeamRole,
+    participants: pg.QueryResultRow[], bindings: SessionBindingRow[]): TeamSessionView {
     return {
       id: row.team_session_id,
-      current_user_role: actorRole.rows[0].role,
+      current_user_role: role,
       team_id: row.team_id,
       creator_user_id: Number(row.creator_user_id),
       task_id: row.task_id,
@@ -761,8 +825,8 @@ export class TeamSessionService {
       current_context_version: Number(row.current_context_version),
       group_assignments: this.deliveryEnabledForTeam(row.team_id),
       group_plans:this.plansEnabledForTeam(row.team_id),
-      participants: participants.rows.map(participant => ({ id: participant.participant_id, user_id: Number(participant.user_id), state: participant.state, revision: Number(participant.revision) })),
-      agent_bindings: bindings.rows.map(binding => ({
+      participants: participants.map(participant => ({ id: participant.participant_id, user_id: Number(participant.user_id), state: participant.state, revision: Number(participant.revision) })),
+      agent_bindings: bindings.map(binding => ({
         ...(binding.call_id ? { active_call: { id: binding.call_id,
           accepted_at: binding.accepted_at ? iso(binding.accepted_at) : null, waiting_owner: binding.waiting_owner === true } } : {}),
         config: bindingConfigView(binding),

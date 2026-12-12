@@ -190,7 +190,7 @@ import { useSessionDeliveries } from '../composables/useSessionDeliveries'
 import type { SessionDeliveryCard } from '../types/teamDelivery'
 import TeamGroupAssignment from '../components/team/TeamGroupAssignment.vue'
 import TeamOverlay from '../components/team/TeamOverlay.vue'
-import { teamTimeline, teamActivityLabels } from '../utils/teamTimeline'
+import { createTeamTimeline, teamActivityLabels } from '../utils/teamTimeline'
 import { teamMentionTarget, type TeamMention } from '../utils/teamMentions'
 import TeamAgentTargetPicker from '../components/team/TeamAgentTargetPicker.vue'
 import TeamContextPanel from '../components/team/TeamContextPanel.vue'
@@ -243,15 +243,28 @@ function assignedDelivery(id:string){deliveryTaskID.value=id;void deliveryCards.
 watch(sessionID,()=>{deliveryTaskID.value=''; moreOpen.value=false})
 watch(()=>deliveryCards.available.value,available=>{if(!available&&!deliveryCards.loading.value)deliveryTaskID.value=''})
 function deliveryReviewer(id:number){return members.value.find(m=>m.user_id===Number(id))?.display_label || `成员 ${id}`}
-const deliveriesByEvent=computed(()=>{
- const map=new Map<string,SessionDeliveryCard[]>()
- for(const card of deliveryCards.items.value){const anchor=displayEvents.value.find(e=>e.kind==='agent_message'&&e.call_id===card.source_call_id)?.id||card.event_id
-  if(anchor&&displayEvents.value.some(e=>e.id===anchor))map.set(anchor,[...(map.get(anchor)||[]),card])
- }
- return map
+const deliveriesByEvent = computed(() => {
+  const map = new Map<string | null, SessionDeliveryCard[]>()
+  if (!deliveryCards.items.value.length) return map
+  const firstReply = new Map<string, string>()
+  for (const event of displayEvents.value) {
+    if (event.kind === 'agent_message' && event.call_id && !firstReply.has(event.call_id)) firstReply.set(event.call_id, event.id)
+  }
+  for (const card of deliveryCards.items.value) {
+    const source = (card.source_call_id && firstReply.get(card.source_call_id)) || card.event_id
+    const anchor = source && visibleById.value.has(source) ? source : null
+    const group = map.get(anchor)
+    if (group) group.push(card)
+    else map.set(anchor, [card])
+  }
+  return map
 })
-const unanchoredDeliveries=computed(()=>{const ids=new Set([...deliveriesByEvent.value.values()].flat().map(c=>c.task_id));return deliveryCards.items.value.filter(c=>!ids.has(c.task_id))})
-function sentTask(event:TeamEvent){if(!events.value.some(e=>e.id===event.id))events.value.push(event)}
+const unanchoredDeliveries = computed(() => deliveriesByEvent.value.get(null) ?? [])
+function sentTask(event: TeamEvent) {
+  if (event.team_session_id === sessionID.value && !events.value.some(e => e.id === event.id)) {
+    events.value = events.value.concat(event).sort((a,b) => a.event_seq - b.event_seq)
+  }
+}
 function applyBrowserUpdate(updated: TeamSession) {
   if (updated.id === sessionID.value && updated.team_id === teamID.value) session.value = updated
 }
@@ -313,7 +326,8 @@ const pendingWaits = computed(() => new Set(approvalCards.value.flatMap(card => 
   const id = (card.owner ?? card.shared!).event_id
   return id && !settled(card) && !unified(card) ? [id] : []
 })))
-const timeline = computed(() => teamTimeline(events.value, calls?.value, pendingWaits.value))
+const projectTimeline = createTeamTimeline()
+const timeline = computed(() => projectTimeline(events.value, calls?.value, pendingWaits.value))
 const runningAgents = computed(() => (session.value?.agent_bindings ?? []).flatMap(binding => {
   const call = binding.active_call
   if (!call || timeline.value.terminal.has(call.id)) return []
@@ -325,6 +339,7 @@ const runningAgents = computed(() => (session.value?.agent_bindings ?? []).flatM
   return [{ id: call.id, name: agentLabel(binding.offer_id), status: t(label), start: Date.parse(call.accepted_at ?? '') }]
 }))
 const displayEvents = computed(() => timeline.value.rows)
+const visibleById = computed(() => new Map(displayEvents.value.map(row => [row.id, row])))
 const callsByEvent = computed(() => {
   const byEvent = new Map<string, TeamCallSummary[]>()
   for (const call of calls?.value ?? []) byEvent.set(call.event_id, [...(byEvent.get(call.event_id) ?? []), call])
@@ -335,6 +350,9 @@ function unified(card: ApprovalCard) {
   return interactions.grouped.value && item.provider==='claude-code' && item.call_id && (!card.owner || card.owner.kind==='approval')
 }
 const placement = computed(() => {
+  const groups = new Map<string | null, ApprovalCard[]>()
+  const byAnchor = new Map<string | null, Array<{call: string; cards: ApprovalCard[]}>>()
+  if (!approvalCards.value.length && !interactions.policies.value.length) return { groups, byAnchor }
   const raw = new Map(events.value.map(event => [event.id, event]))
   const anchorByCall = new Map<string, string>()
   for (const call of calls?.value ?? []) {
@@ -346,7 +364,6 @@ const placement = computed(() => {
       anchorByCall.set(event.call_id, event.id)
     }
   }
-  const groups = new Map<string | null, ApprovalCard[]>()
   const bundles = new Map<string,{call:string;cards:ApprovalCard[];anchor:string|null}>()
   const ordered = approvalCards.value.map(card => {
     const item = card.owner ?? card.shared!
@@ -369,7 +386,6 @@ const placement = computed(() => {
   for (const p of interactions.policies.value) {
     if (!bundles.has(p.call_id)) bundles.set(p.call_id,{call:p.call_id,cards:[],anchor:anchorByCall.get(p.call_id) ?? null})
   }
-  const byAnchor = new Map<string|null,Array<{call:string;cards:ApprovalCard[]}>>()
   for (const bundle of bundles.values()) {
     const list=byAnchor.get(bundle.anchor) ?? []
     list.push(bundle); byAnchor.set(bundle.anchor,list)
@@ -407,7 +423,7 @@ function authorLabel(event: TeamEvent): string {
 }
 function referenceLabel(id: string): string {
   const anchor = timeline.value.anchorById.get(id)
-  const original = displayEvents.value.find(event => event.id === anchor)
+  const original = anchor && visibleById.value.get(anchor)
   return original ? `${authorLabel(original)} · ${original.content.slice(0,160)}` : t('workspace.reference_unavailable')
 }
 function agentLabel(offerID: string): string {

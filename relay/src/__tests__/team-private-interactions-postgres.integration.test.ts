@@ -50,6 +50,28 @@ async function claudeApprovalGroup(pool:pg.Pool) {
   expect(await recoverTeamPrivateResolutions(pool,repository)).toBe(0)
   expect(Number((await pool.query(`SELECT last_event_id FROM attention_projection_cursor WHERE projector_name='attention-inbox-v1'`)).rows[0].last_event_id)).toBe(Number(event))
  })
+ test('recovers questions by exact kind and session after unmatched items and uses the first matching receipt',async()=>{
+  const {owner,daemon,native}=await claudeApprovalGroup(pool)
+  const repository=new AttentionInboxRepository(pool,'questions')
+  await pool.query(`INSERT INTO attention_items(item_id,user_id,daemon_id,session_id,request_id,provider,kind,state,context,source_event_type)
+    SELECT md5(n::text)::uuid,$1,$2,$3,'never-'||n,'claude-code','approval','open','{"team_native_request":true}','approval_request'
+    FROM generate_series(1,60) n`,[owner,daemon,native])
+  const item='ffffffff-ffff-ffff-ffff-ffffffffffff'
+  await pool.query(`INSERT INTO attention_items(item_id,user_id,daemon_id,session_id,request_id,provider,kind,state,context,source_event_type)
+    VALUES ($1,$2,$3,$4,'same','claude-code','question','result_unknown','{"team_native_request":true}','question_request')`,[item,owner,daemon,native])
+  const other=(await claudeApprovalGroup(pool)).native
+  await pool.query(`INSERT INTO events(session_id,event_type,payload) VALUES
+    ($1,'approval_resolved','{"request_id":"same"}'),($2,'question_resolved','{"request_id":"same"}'),
+    ($1,'question_resolved','{"request_id":"same-extra"}')`,[native,other])
+  expect(await recoverTeamPrivateResolutions(pool,repository)).toBe(0)
+  const receipts=await pool.query(`INSERT INTO events(session_id,event_type,payload) VALUES
+    ($1,'question_resolved','{"request_id":"same","rejected":true}'),
+    ($1,'question_resolved','{"request_id":"same","rejected":false}') RETURNING id`,[native])
+  expect(await recoverTeamPrivateResolutions(pool,repository)).toBe(1)
+  expect((await pool.query('SELECT state,resolution,resolution_event_id FROM attention_items WHERE item_id=$1',[item])).rows[0])
+    .toEqual({state:'resolved',resolution:{source:'daemon',rejected:true},resolution_event_id:receipts.rows[0].id})
+  expect(await recoverTeamPrivateResolutions(pool,repository)).toBe(0)
+ })
  test('links the same native request, excludes nonowners and closes Team access after removal',async()=>{
   const f=await humanTeamFixture(pool),owner=f.users[1],daemon=`d-${f.key}`,offer=`o-${f.key}`,item=randomUUID(),native=`n-${f.key}`
   await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'private','online',$2,'[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1"]')`,[daemon,owner])
@@ -180,7 +202,7 @@ async function claudeApprovalGroup(pool:pg.Pool) {
   const policies=new TeamCallApprovalPolicies(pool,{submitAction} as unknown as AttentionInboxService)
   const scans=vi.spyOn(policies,'runOnce')
   const dispatch=new TeamDispatchRepository(pool)
-  const fanout=new TeamEventFanout(pool,'approval-scheduler-'+f.key,async(_session,_participants,event)=>policies.onTeamEvent(event))
+  const fanout=new TeamEventFanout(pool,'approval-scheduler-'+f.key,async events=>events.forEach(event=>policies.onTeamEvent(event)))
   const notifier=createAttentionNotifier({pool,loadItem:async(user,id,rev)=>{
    const item=await repository.getItem(user,id,rev)
    policies.onInboxChange(item)

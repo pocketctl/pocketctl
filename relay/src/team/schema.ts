@@ -1,3 +1,4 @@
+import { initTeamChatSchema } from './chat-schema.js'
 import { initApprovalHistorySchema } from './approval-history-schema.js'
 import { initTeamNativeCallHistory } from './native-call-history-schema.js'
 import {initGroupAssignmentSchema} from './group-assignment-schema.js'
@@ -587,6 +588,7 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
   await db.query(`CREATE INDEX IF NOT EXISTS idx_team_code_call_native
     ON collaboration_calls(native_session_id) WHERE code_workspace IS NOT NULL AND native_session_id IS NOT NULL`)
   await initTeamTemplateSchema(db)
+  await initTeamChatSchema(db)
   await initTeamNativeCallHistory(db)
   await initTeamEvidenceSchema(db)
   await initTeamTaskReadinessSchema(db)

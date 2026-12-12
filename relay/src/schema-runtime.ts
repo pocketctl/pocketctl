@@ -1,3 +1,4 @@
+import { chatIndexesReady } from './team/chat-schema.js'
 import {approvalIndexesReady} from './team/approval-history-indexes.js'
 import {teamPrivateInteractionsFlag} from './team/config.js'
 import {assertHistorySchema} from './usage-analytics/history-schema.js'
@@ -73,6 +74,12 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
   for(const [table,columns] of Object.entries({events:['id','session_id','event_type','payload','effect_status','user_id'],sessions:['session_id','user_id'],daemons:['daemon_id'],event_inbox:['inbox_id'],realtime_outbox:['outbox_id']})){
    const actual=(await c.query('SELECT attname FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped',['public.'+table])).rows.map(r=>r.attname)
    if(columns.some(column=>!actual.includes(column)))throw new Error('relay_schema_contract_missing')
+  }
+  if (process.env.TEAM_COLLABORATION?.trim() === 'on') {
+   const chat = await c.query(`SELECT ${chatIndexesReady}
+     AND COALESCE(has_table_privilege(to_regclass('public.team_activity_receipts'),'SELECT'),false)
+     AND COALESCE(has_table_privilege(to_regclass('public.team_activity_receipts'),'INSERT'),false) AS ready`)
+   if (!chat.rows[0]?.ready) throw Error('team_chat_migrator_required')
   }
   if (teamPrivateInteractionsFlag(process.env) === 'on') {
    const access = await c.query(`SELECT bool_and(COALESCE(has_table_privilege(to_regclass(name), privilege),false)) AS ready

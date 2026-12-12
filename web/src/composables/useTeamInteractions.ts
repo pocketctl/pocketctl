@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
 import { actTeamInteraction, setTeamApprovalPolicy, listTeamInteractions, TeamApiError } from '../services/teamClient'
 import type { TeamPrivateInteraction, TeamSharedApproval, TeamApprovalPolicy, TeamInteractionList } from '../types/team'
+import { sameTeamSnapshot } from '../utils/teamSnapshot'
 import { useAuth } from './useAuth'
 import { getRelayOrigin } from './useEnv'
 import { useLocale } from './useLocale'
@@ -118,7 +119,7 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
         liveCursor = result.sync_cursor
         olderCursor = result.next_before || undefined
         grouped.value = !!result.approval_groups_v1
-        policies.value = result.approval_calls ?? []
+        if (!sameTeamSnapshot(policies.value, result.approval_calls ?? [])) policies.value = result.approval_calls ?? []
         items.value = result.items
         sharedApprovals.value = result.shared_approvals ?? []
         more.value = liveCursor ? !!olderCursor : !!result.more_approvals && legacyLimit < 5000
@@ -130,7 +131,7 @@ export function useTeamInteractions(session: Readonly<Ref<string>>, enabled: Rea
           more.value = !!olderCursor
         } else {
           liveCursor = result.sync_cursor
-          if (result.approval_calls) policies.value = result.approval_calls
+          if (result.approval_calls && !sameTeamSnapshot(policies.value, result.approval_calls)) policies.value = result.approval_calls
           stale.value = false
         }
       }

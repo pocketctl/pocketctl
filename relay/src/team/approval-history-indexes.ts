@@ -10,6 +10,8 @@ const specs = `(VALUES
   ('idx_team_interaction_live_calls','collaboration_calls',$definition$btree (team_session_id, offer_id) WHERE (((state)::text = ANY ((ARRAY['accepted'::character varying, 'dispatched'::character varying])::text[])) AND (finished_at IS NULL))$definition$),
   ('idx_team_interaction_native_calls','collaboration_calls',$definition$btree (native_session_id, team_session_id) WHERE (native_session_id IS NOT NULL)$definition$),
   ('idx_team_interaction_request_hash','events',$definition$btree (session_id, event_type, md5((payload ->> 'request_id'::text)), id) WHERE ((event_type)::text = ANY ((ARRAY['approval_request'::character varying, 'approval_resolved'::character varying])::text[]))$definition$),
+  ('idx_team_interaction_question_hash','events',$definition$btree (session_id, md5((payload ->> 'request_id'::text)), id) WHERE ((event_type)::text = 'question_resolved'::text)$definition$),
+  ('idx_team_unconfirmed_native','attention_items',$definition$btree (item_id) WHERE (((context ->> 'team_native_request'::text) = 'true'::text) AND ((state)::text = 'resolved'::text) AND ((provider)::text = 'claude-code'::text) AND ((kind)::text = 'approval'::text) AND ((resolution ->> 'source'::text) = 'daemon'::text) AND ((resolution ->> 'reason'::text) = 'claude_result_unconfirmed'::text))$definition$),
   ('idx_team_private_interaction_pages','team_private_interaction_links',$definition$btree (team_session_id, owner_user_id, created_at DESC, attention_item_id DESC)$definition$)
 ) AS s(name,relation,definition)`
 const matches = `i.indrelid=to_regclass('public.'||s.relation) AND i.indisready AND i.indisvalid AND i.indislive

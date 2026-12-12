@@ -79,6 +79,7 @@ import {
   handleSessionHistoryReadMessage,
   type SessionHistoryReadBroker,
 } from './session-history-read.js';
+import type { TeamEvent } from './team/types.js';
 import type { TeamSubscriptionAuthorizer } from './team/subscription.js';
 
 function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilities: string[] } {
@@ -212,6 +213,7 @@ interface DaemonRevocationGateState {
 
 export interface RouterOptions {
   teamSubscriptionAuthorizer?: TeamSubscriptionAuthorizer;
+  onPrivateResolution?: () => void;
   teamDispatchBroker?: {
     handleDaemonEvent(daemonId: string, ownerUserId: number, message: Record<string, unknown>, daemonGeneration?: number, materializedEventId?: number | null): Promise<void>;
     handleDaemonDisconnected(daemonId: string): Promise<void>;
@@ -311,6 +313,7 @@ export class Router {
   private memoryCodegraphGrantBroker?: MemoryCodegraphGrantBroker;
   private sessionHistoryReadBroker?: SessionHistoryReadBroker;
   private teamSubscriptionAuthorizer?: TeamSubscriptionAuthorizer;
+  private readonly onPrivateResolution?: () => void;
   private teamDispatchBroker?: RouterOptions['teamDispatchBroker'];
   private messageQueue?: MessageQueueService;
   startMessageQueue(): void {
@@ -490,6 +493,7 @@ export class Router {
     this.memoryCodegraphGrantBroker = options.memoryCodegraphGrantBroker;
     this.sessionHistoryReadBroker = options.sessionHistoryReadBroker;
     this.teamSubscriptionAuthorizer = options.teamSubscriptionAuthorizer;
+    this.onPrivateResolution = options.onPrivateResolution;
     this.teamDispatchBroker = options.teamDispatchBroker;
     this.ingestPool = normalized.ingest;
     this.queryPool = normalized.query;
@@ -831,6 +835,9 @@ export class Router {
 
   deliverMaterializedEvent(delivery: MaterializedDelivery): boolean {
     this.applyRuntimeMutation(delivery);
+    if (delivery.type === 'approval_resolved' || delivery.type === 'question_resolved') {
+      this.onPrivateResolution?.();
+    }
     if (delivery.audience === 'interaction-origin') {
       const operation = String(delivery.payload.operation ?? '');
       const origin = this.takeInteractionClient(
@@ -3584,8 +3591,10 @@ export class Router {
             if(!await this.isSharedTeamDaemonOnline(daemonId,userId))return {accepted:false,code:'daemon_unreachable'};
             // Only Inbox's already claimed, owner-authorized action reaches
             // this path. The outbox carries delivery, never approval truth.
-            await lockedClient.query(`INSERT INTO team_private_command_outbox(owner_user_id,daemon_id,session_id,request_id,command)
-              VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(owner_user_id,session_id,request_id) DO NOTHING`,[userId,daemonId,command.session_id,command.request_id,JSON.stringify(command)]);
+            await lockedClient.query(`WITH queued AS (
+                INSERT INTO team_private_command_outbox(owner_user_id,daemon_id,session_id,request_id,command)
+                VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(owner_user_id,session_id,request_id) DO NOTHING RETURNING 1
+              ) SELECT pg_notify('team_private_commands','') FROM queued`,[userId,daemonId,command.session_id,command.request_id,JSON.stringify(command)]);
             if (!automatic) await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
             return {accepted:true};
           }
@@ -4260,9 +4269,9 @@ export class Router {
     return Boolean(row && row.status==='online' && Date.now()-new Date(row.last_heartbeat).getTime()<this.heartbeatTimeoutMs);
   }
 
-  async drainTeamPrivateCommands():Promise<void>{
+  async drainTeamPrivateCommands():Promise<number>{
     const ids=[...this.daemons.values()].filter(d=>d.ws.readyState===1).map(d=>d.daemonId);
-    if(!ids.length)return;
+    if(!ids.length)return 0;
     const client=await this.controlPool.connect();
     try{
       await client.query('BEGIN');
@@ -4284,6 +4293,7 @@ export class Router {
         await client.query(`UPDATE team_private_command_outbox SET state='delivered' WHERE command_id=$1`,[row.command_id]);
       }
       await client.query('COMMIT');
+      return rows.length;
     }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
   }
 
@@ -4315,49 +4325,99 @@ export class Router {
   }
 
   broadcastTeamEvent(teamSessionId: string, participantUserIds: number[], event: unknown): Promise<void> {
-    // Preserve event order while authorization now requires an asynchronous read.
-    this.teamEventQueue = this.teamEventQueue.then(() => this.sendAuthorizedTeamEvent(teamSessionId, participantUserIds, event))
+    // Direct producers may have captured an older audience. Never revoke a
+    // newly joined member merely because that earlier list omitted them.
+    return this.queueTeamEvents([{ teamSessionId, event }], new Set(participantUserIds))
       .catch(error => console.error('[team] event delivery failed', { error }));
-    return this.teamEventQueue;
   }
 
-  private async sendAuthorizedTeamEvent(teamSessionId: string, participantUserIds: number[], event: unknown): Promise<void> {
-    const allowed = new Set(participantUserIds);
-    for (const [ws, client] of this.clients) {
-      if (client.userId === null || !allowed.has(client.userId)) continue;
-      const authorized = client.userId !== null
-        && await this.teamSubscriptionAuthorizer?.canSubscribe(client.userId, teamSessionId).catch(() => false);
-      // A disconnect/unsubscribe may complete during the authority check.
-      if (this.clients.get(ws) !== client) continue;
-      if (authorized) this.send(ws, { type:'team_collaboration_session_changed', team_session_id:teamSessionId });
-      if (!client.subscribedTeamSessions.has(teamSessionId)) continue;
-      if (!authorized) {
-        client.subscribedTeamSessions.delete(teamSessionId);
-        this.send(ws, { type: 'team_collaboration_access_revoked', team_session_id: teamSessionId });
-        continue;
+  broadcastTeamEvents(events: TeamEvent[], db: pg.PoolClient): Promise<void> {
+    return this.queueTeamEvents(events.map(event => ({teamSessionId:event.team_session_id, event})), undefined, db);
+  }
+
+  private queueTeamEvents(events: {teamSessionId:string; event:unknown}[], audience?: Set<number>, db?: pg.PoolClient) {
+    const work = this.teamEventQueue.then(async () => {
+      const byUser = new Map<number, ClientConnection[]>();
+      for (const client of this.clients.values()) {
+        const {userId, ws} = client;
+        if (ws.readyState !== 1 || userId === null || (audience && !audience.has(userId))) continue;
+        const connections = byUser.get(userId) ?? [];
+        connections.push(client);
+        byUser.set(userId, connections);
       }
-      // An earlier event may have captured its audience before this authorized
-      // participant joined. Skip that event without withdrawing current access.
-      if (!allowed.has(client.userId!)) continue;
-      this.send(ws, { type: 'team_collaboration_event', protocol: 'team_collaboration_v1', team_session_id: teamSessionId, event });
+      if (!byUser.size || !events.length) return;
+      const rooms = new Set(events.map(e => e.teamSessionId));
+      const allowed = await this.authorizeTeamClients([...rooms], [...byUser.keys()], db);
+      // No await between this fresh authorization and the ordered sends.
+      // Recheck the socket and its current subscriptions after the query.
+      for (const [user, clients] of byUser) {
+        for (const client of clients) {
+          if (this.clients.get(client.ws) !== client) continue;
+          for (const room of client.subscribedTeamSessions) {
+            if (rooms.has(room) && !allowed.get(room)?.has(user)) this.dropTeamSubscription(client, room);
+          }
+        }
+      }
+      for (const {teamSessionId, event} of events) {
+        const members = allowed.get(teamSessionId);
+        if (!members) continue;
+        for (const user of members) {
+          for (const client of byUser.get(user) ?? []) {
+            const {ws, subscribedTeamSessions} = client;
+            if (this.clients.get(ws) !== client || ws.readyState !== 1) continue;
+            this.send(ws, { type:'team_collaboration_session_changed', team_session_id:teamSessionId });
+            if (subscribedTeamSessions.has(teamSessionId)) {
+              this.send(ws, { type:'team_collaboration_event', protocol:'team_collaboration_v1', team_session_id:teamSessionId, event });
+            }
+          }
+        }
+      }
+    });
+    // Roll back a failed journal batch, but keep the queue usable for its retry.
+    this.teamEventQueue = work.catch(() => {});
+    return work;
+  }
+
+  private async authorizeTeamClients(rooms: string[], users: number[], db?: pg.PoolClient) {
+    const authorizer = this.teamSubscriptionAuthorizer;
+    if (authorizer?.authorizedParticipants) return authorizer.authorizedParticipants(rooms, users, db);
+    const allowed = new Map<string, Set<number>>();
+    if (!authorizer) return allowed;
+    for (const room of rooms) {
+      const members = new Set<number>();
+      for (const user of users) {
+        if (await authorizer.canSubscribe(user, room)) members.add(user);
+      }
+      allowed.set(room, members);
+    }
+    return allowed;
+  }
+
+  private dropTeamSubscription(client: ClientConnection, teamSessionId: string) {
+    if (client.subscribedTeamSessions.delete(teamSessionId)) {
+      this.send(client.ws, {type:'team_collaboration_access_revoked', team_session_id:teamSessionId});
     }
   }
 
   revokeTeamSubscription(teamSessionId: string, userId: number): void {
-    for (const [ws, client] of this.clients) {
-      if (client.userId !== userId || !client.subscribedTeamSessions.delete(teamSessionId)) continue;
-      this.send(ws, { type: 'team_collaboration_access_revoked', team_session_id: teamSessionId });
+    for (const client of this.clients.values()) {
+      if (client.userId === userId) this.dropTeamSubscription(client, teamSessionId);
     }
   }
 
   async revalidateTeamSubscriptions(): Promise<void> {
     if (!this.teamSubscriptionAuthorizer) return;
-    for (const [ws, client] of this.clients) {
-      if (client.userId === null) continue;
-      for (const teamSessionId of [...client.subscribedTeamSessions]) {
-        if (await this.teamSubscriptionAuthorizer.canSubscribe(client.userId, teamSessionId)) continue;
-        client.subscribedTeamSessions.delete(teamSessionId);
-        this.send(ws, { type: 'team_collaboration_access_revoked', team_session_id: teamSessionId });
+    const subscriptions = [...this.clients.values()]
+      .filter(c => c.userId !== null && c.ws.readyState === 1 && c.subscribedTeamSessions.size)
+      .map(client => ({client, rooms:[...client.subscribedTeamSessions]}));
+    if (!subscriptions.length) return;
+    const rooms = [...new Set(subscriptions.flatMap(s => s.rooms))];
+    const users = [...new Set(subscriptions.map(s => s.client.userId!))];
+    const allowed = await this.authorizeTeamClients(rooms, users);
+    for (const {client, rooms} of subscriptions) {
+      if (this.clients.get(client.ws) !== client) continue;
+      for (const room of rooms) {
+        if (!allowed.get(room)?.has(client.userId!)) this.dropTeamSubscription(client, room);
       }
     }
   }

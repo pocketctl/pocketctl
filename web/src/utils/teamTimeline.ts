@@ -18,13 +18,25 @@ interface TimelineEvent extends TeamEvent {
   completedAt?: string
 }
 
+// Each call groups only its own fragments. Prompt completion times are the
+// exception: several interleaved calls can finish against the same prompt.
+function replyTimes(events: readonly TeamEvent[], calls: readonly TeamCallSummary[]) {
+  const promptByCall = new Map(calls.map(call => [call.id, call.event_id]))
+  const times = new Map<string, string>()
+  for (const event of events) {
+    if (event.kind !== 'status' || event.content !== 'completed' || !event.call_id) continue
+    const prompt = event.prompt_event_id ?? promptByCall.get(event.call_id)
+    if (prompt) times.set(prompt, event.created_at)
+  }
+  return times
+}
+
 export function teamTimeline(events: readonly TeamEvent[], calls: readonly TeamCallSummary[] = [], pendingWaits = new Set<string>()) {
   const rows: TimelineEvent[] = []
   const grouped = new Map<string, TimelineEvent>()
   const anchorById = new Map<string, string>()
   const completedByCall = new Map<string, string>()
-  const promptByCall = new Map(calls.map(call => [call.id, call.event_id]))
-  const latestReplyByPrompt = new Map<string, string>()
+  const latestReplyByPrompt = replyTimes(events, calls)
   const latest = new Map<string, TeamEvent>()
   const lastActivity = new Map<string, string>()
   const terminal = new Map<string, TeamEvent>()
@@ -43,8 +55,6 @@ export function teamTimeline(events: readonly TeamEvent[], calls: readonly TeamC
     if (event.kind === 'agent_message' && event.call_id && event.event_seq < (lastTool.get(event.call_id) ?? 0)) continue
     if (event.kind === 'status' && event.content === 'completed' && event.call_id) {
       completedByCall.set(event.call_id, event.created_at)
-      const promptId = event.prompt_event_id ?? promptByCall.get(event.call_id)
-      if (promptId) latestReplyByPrompt.set(promptId, event.created_at)
     }
     const activity = event.kind === 'status' && teamActivityLabels.has(event.content)
     const groupable = event.call_id && !pendingWaits.has(event.id) && (event.kind === 'agent_message' || event.kind === 'status')
@@ -79,4 +89,50 @@ export function teamTimeline(events: readonly TeamEvent[], calls: readonly TeamC
     if (anchor) anchorById.set(event.id, anchor)
   }
   return { latest, terminal, rows: rows.filter(row => row.kind !== 'agent_message' || row.content.trim()), anchorById, latestReplyByPrompt }
+}
+
+// One projector per open detail. Inputs are immutable server snapshots. Keep a
+// single prefix only, and rebuild on retention, replay corrections or new waits.
+export function createTeamTimeline() {
+  let previous: readonly TeamEvent[] = []
+  let prompts: readonly TeamCallSummary[] = []
+  let waits = new Set<string>()
+  let view = teamTimeline([])
+
+  return (events: readonly TeamEvent[], calls: readonly TeamCallSummary[] = [], pendingWaits = new Set<string>()) => {
+    const sameWaits = waits.size === pendingWaits.size && [...waits].every(id => pendingWaits.has(id))
+    const samePrompts = calls === prompts || (prompts.length === calls.length && prompts.every((call, i) =>
+      call.id === calls[i].id && call.event_id === calls[i].event_id))
+    const prefix = events === previous || (events.length >= previous.length && previous.every((event, i) => events[i] === event))
+    if (!prefix || !sameWaits || !previous.length) {
+      view = teamTimeline(events, calls, pendingWaits)
+    } else if (events.length > previous.length) {
+      const tail = events.slice(previous.length)
+      const changed = new Set(tail.map(event => event.call_id).filter(Boolean))
+      const affected = (event: TeamEvent) => !!event.call_id && changed.has(event.call_id)
+      const replay = changed.size ? previous.filter(affected).concat(tail) : tail
+      const patch = teamTimeline(replay, calls, pendingWaits)
+      const rows = replay.length === tail.length ? view.rows.concat(patch.rows)
+        : view.rows.filter(row => !affected(row)).concat(patch.rows).sort((a,b) => a.event_seq - b.event_seq)
+      const anchorById = new Map(view.anchorById)
+      // A later tool invocation may hide earlier narration, including its anchor.
+      for (const event of replay) {
+        const anchor = patch.anchorById.get(event.id)
+        if (anchor) anchorById.set(event.id, anchor)
+        else anchorById.delete(event.id)
+      }
+      const latest = new Map(view.latest), terminal = new Map(view.terminal)
+      patch.latest.forEach((event, id) => latest.set(id, event))
+      patch.terminal.forEach((event, id) => terminal.set(id, event))
+      const latestReplyByPrompt = !samePrompts || patch.latestReplyByPrompt.size
+        ? replyTimes(events, calls) : view.latestReplyByPrompt
+      view = { rows, latest, terminal, anchorById, latestReplyByPrompt }
+    } else if (!samePrompts) {
+      view = { ...view, latestReplyByPrompt: replyTimes(events, calls) }
+    }
+    previous = events
+    prompts = calls
+    waits = pendingWaits
+    return view
+  }
 }

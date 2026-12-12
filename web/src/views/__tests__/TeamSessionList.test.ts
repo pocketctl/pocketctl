@@ -13,6 +13,17 @@ vi.mock('../../composables/useAuth', async()=>{const {ref}=await import('vue');r
 let writesEnabled = true
 vi.mock('../../composables/useTeamAccess', async()=>{const {ref}=await import('vue');return {useTeamAccess:()=>({capabilities:ref({writes_enabled:writesEnabled})})}})
 
+const events = vi.hoisted(() => new Map<string, (data: unknown) => void>())
+vi.mock('../../composables/useWebSocket', () => ({
+  useWebSocket: () => ({
+    onEvent: (name:string, cb:(data:unknown)=>void) => {
+      events.set(name,cb)
+      return () => events.delete(name)
+    },
+  }),
+}))
+const changed = (id = 'css_1') => events.get('team_collaboration_session_changed')?.({ team_session_id:id })
+
 const session = {
   id: 'css_1', team_id: 'ctm_1', creator_user_id: 7, task_id: null, title: 'Joint review', state: 'active', revision: 1,
   latest_event_seq: 3, current_context_version: 1, created_at: '', updated_at: '2026-09-25T00:00:00Z',
@@ -50,6 +61,72 @@ beforeEach(() => {
 })
 
 describe('team session list', () => {
+  test('bounds list loads during sustained streaming, refreshes the tail and cancels on unmount', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await render()
+    expect(api.listTeamSessions).toHaveBeenCalledTimes(1)
+    changed('other-team')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(api.listTeamSessions).toHaveBeenCalledTimes(1)
+    for (let n=0;n<20;n++) {
+      changed()
+      await vi.advanceTimersByTimeAsync(200)
+    }
+    expect(api.listTeamSessions).toHaveBeenCalledTimes(3)
+    api.listTeamSessions.mockResolvedValue([{...session,title:'Latest reply'}])
+    await vi.advanceTimersByTimeAsync(400)
+    expect(wrapper.text()).toContain('Latest reply')
+    expect(api.listTeamSessions).toHaveBeenCalledTimes(4)
+    changed()
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(api.listTeamSessions).toHaveBeenCalledTimes(4)
+  })
+
+  test('coalesces presence and event refreshes behind one slow read, even after errors', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await render()
+    let fail!: (e:Error)=>void
+    api.listTeamSessions.mockImplementationOnce(() => new Promise((_,reject)=>{fail=reject}))
+    changed()
+    await vi.advanceTimersByTimeAsync(5001)
+    expect(api.listTeamSessions).toHaveBeenCalledTimes(2)
+    changed(); changed()
+    fail(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(200)
+    expect(api.listTeamSessions).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
+  test('a new room is discovered by the fallback even if the host directory fails', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await render()
+    changed('new-room')
+    api.listTeamSessions.mockResolvedValue([session, {...session,id:'new-room',title:'New room'}])
+    api.listTeamAgentOffers.mockRejectedValueOnce(new Error('hosts unavailable'))
+    await vi.advanceTimersByTimeAsync(5100)
+    expect(api.listTeamSessions).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('New room')
+    wrapper.unmount()
+  })
+
+  test('does not apply a late list response from the previous team', async () => {
+    vi.useFakeTimers()
+    const { wrapper, router } = await render()
+    let complete!: (rows:unknown[])=>void
+    api.listTeamSessions.mockImplementationOnce(() => new Promise(resolve=>{complete=resolve}))
+    changed()
+    await vi.advanceTimersByTimeAsync(100)
+    api.listTeamSessions.mockResolvedValue([{...session,team_id:'ctm_2',id:'other',title:'New team'}])
+    await router.push('/team/ctm_2/sessions')
+    await flushPromises()
+    complete([session])
+    await flushPromises()
+    expect(wrapper.text()).toContain('New team')
+    expect(wrapper.text()).not.toContain('Joint review')
+    wrapper.unmount()
+  })
+
   test('refreshes shared host presence without personal daemon events or a page reload', async () => {
     vi.useFakeTimers()
     const { wrapper } = await render()

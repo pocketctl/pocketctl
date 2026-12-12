@@ -347,9 +347,47 @@ const hostQuery = ref(""),
   error = ref(""),
   filtersElement = ref<HTMLElement | null>(null);
 let generation = 0;
-const {onEvent:watchTeamEvent}=useWebSocket()
-let listDetach:(()=>void)|undefined,listTimer:ReturnType<typeof setTimeout>|undefined
-async function refreshList(){const g=generation;try{const next=await listTeamSessions(props.teamId);if(g===generation)sessions.value=next}catch{}}
+const { onEvent: watchTeamEvent } = useWebSocket()
+const listedIds = computed(() => new Set(sessions.value.map(item => item.id)))
+let listDetach: (() => void) | undefined
+let listTimer: ReturnType<typeof setTimeout> | undefined
+let listPending = false
+let listInFlight = false
+let nextListRefresh = 0
+
+function resetListRefresh() {
+  clearTimeout(listTimer)
+  listTimer = undefined
+  listPending = false
+  listInFlight = false
+  nextListRefresh = 0
+}
+
+// One leading refresh per burst, then at most one snapshot every two seconds.
+// A continuous stream cannot postpone the trailing read or queue up requests.
+function requestListRefresh(delay = 80) {
+  if (!props.teamId) return
+  listPending = true
+  if (loading.value || listInFlight || listTimer !== undefined) return
+  const current = generation
+  listTimer = setTimeout(async () => {
+    listTimer = undefined
+    listPending = false
+    listInFlight = true
+    nextListRefresh = Date.now() + 2000
+    try {
+      const next = await listTeamSessions(props.teamId)
+      if (current === generation) sessions.value = next
+    } catch {
+      // Retain the last authorized snapshot on a transient failure.
+    } finally {
+      if (current === generation) {
+        listInFlight = false
+        if (listPending) requestListRefresh()
+      }
+    }
+  }, Math.max(delay, nextListRefresh - Date.now()))
+}
 let presenceTimer: ReturnType<typeof setTimeout> | undefined;
 function clearPresencePoll() {
   if (presenceTimer) clearTimeout(presenceTimer);
@@ -363,11 +401,11 @@ function schedulePresencePoll(current: number) {
   const requestedTeam = props.teamId;
   presenceTimer = setTimeout(async () => {
     presenceTimer = undefined;
+    requestListRefresh(0)
     try {
       const nextOffers = await listTeamAgentOffers(requestedTeam);
       if (current !== generation) return;
       offers.value = nextOffers.filter((offer) => offer.state === "active");
-      await refreshList();
     } catch {
       // A transport failure is not evidence that a host went offline.
       // Keep the last snapshot and retry; the request never overlaps itself.
@@ -457,6 +495,7 @@ function changeScope(scope: SessionScope) {
 }
 async function load() {
   clearPresencePoll();
+  resetListRefresh();
   const current = ++generation;
   loading.value = true;
   error.value = "";
@@ -483,6 +522,7 @@ async function load() {
   } finally {
     if (current === generation) {
       loading.value = false;
+      if (listPending) requestListRefresh()
       schedulePresencePoll(current);
     }
   }
@@ -508,10 +548,20 @@ watch([filtered, loading], () => {
           props.currentTeamId !== props.teamId),
     );
 });
-onMounted(() => {document.addEventListener("click", outsideClick);listDetach=watchTeamEvent('team_collaboration_session_changed',()=>{if(listTimer)clearTimeout(listTimer);listTimer=setTimeout(()=>void refreshList(),80)})});
+onMounted(() => {
+  document.addEventListener("click", outsideClick)
+  listDetach = watchTeamEvent('team_collaboration_session_changed', message => {
+    // This notification also goes to participants browsing other teams.
+    // Newly joined rooms are discovered by the periodic snapshot.
+    const id = message.team_session_id
+    if (id && (loading.value || listedIds.value.has(id))) requestListRefresh()
+  })
+})
 onBeforeUnmount(() => {
-  generation++;
-  clearPresencePoll();listDetach?.();if(listTimer)clearTimeout(listTimer);
+  generation++
+  clearPresencePoll()
+  listDetach?.()
+  resetListRefresh()
   document.removeEventListener("click", outsideClick);
 });
 </script>
