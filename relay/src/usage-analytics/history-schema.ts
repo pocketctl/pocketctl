@@ -1,3 +1,5 @@
+import {revisionSchemaSQL} from './revision.js'
+import {reportSchemaSQL} from './reports.js'
 import type pg from 'pg'
 
 const utcToday = "(statement_timestamp() AT TIME ZONE 'UTC')::date"
@@ -125,6 +127,7 @@ export async function initHistorySchema(db: Pick<pg.Pool, 'query'>): Promise<voi
     -- splits. An older worker can publish a day during a rolling upgrade.
     ALTER TABLE public.usage_history_days ADD COLUMN IF NOT EXISTS token_composition_revision BIGINT;
     ALTER TABLE public.usage_history_days
+      ADD COLUMN IF NOT EXISTS failures integer NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS hourly_through timestamptz,
       ADD COLUMN IF NOT EXISTS hourly_mark numeric,
       ADD COLUMN IF NOT EXISTS hourly_payload jsonb;
@@ -201,16 +204,30 @@ export async function initHistorySchema(db: Pick<pg.Pool, 'query'>): Promise<voi
       ON public.usage_source_metadata(source_session, logical_usage_id) INCLUDE (fact_key);
 
     ${invalidationTriggers()}
+    ${revisionSchemaSQL}
+    ${reportSchemaSQL}
   `)
 }
 
 export async function assertHistorySchema(db: Pick<pg.Pool, 'query'>, options: { write?: boolean } = {}): Promise<void> {
   const privileges = options.write ? ['SELECT', 'UPDATE', 'DELETE'] : ['SELECT']
+  const requireReports = (options.write ? process.env.PERSONAL_USAGE_REPORT_WRITE : process.env.PERSONAL_USAGE_REPORT_READ) === 'true'
   const result = await db.query<{ ready: boolean }>(`
     SELECT ${options.write?`EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.usage_history_days')
-        AND attname='hourly_payload' AND NOT attisdropped) AND`:''}
+        AND attname='hourly_payload' AND NOT attisdropped) AND
+      EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.usage_history_days')
+        AND attname='failures' AND NOT attisdropped) AND`:''}
       COALESCE(bool_and(has_table_privilege(current_user,
       to_regclass('public.usage_history_days'), privilege)), FALSE)
+      ${requireReports?`AND COALESCE((
+        SELECT bool_and(coalesce(has_table_privilege(current_user,to_regclass('public.'||table_name),permission),false))
+        FROM (VALUES ('usage_revision_bases','SELECT'), ('usage_revision_dirty','SELECT'),
+          ('usage_hourly_reports','SELECT')
+          ${options.write?`,('usage_revision_bases','INSERT'), ('usage_revision_bases','UPDATE'),
+              ('usage_revision_dirty','UPDATE'), ('usage_revision_dirty','DELETE'),
+              ('usage_hourly_reports','INSERT'), ('usage_hourly_reports','DELETE')`:''}
+        ) needed(table_name,permission)
+      ),false)`:''}
       AND COALESCE(has_table_privilege(current_user,
         to_regclass('public.usage_history_owners'), 'SELECT'), FALSE) AS ready
     FROM unnest($1::text[]) AS p(privilege)

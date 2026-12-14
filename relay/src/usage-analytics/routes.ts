@@ -1,3 +1,5 @@
+import {usageRevision} from './revision.js'
+import {readReport} from './reports.js'
 import { completedHour } from '../reporting-hour.js'
 import type pg from 'pg'
 import type {FastifyInstance,FastifyReply,FastifyRequest} from 'fastify'
@@ -35,7 +37,7 @@ export async function personalUsageQuery(
  if(typeof daemon!=='string'||daemon.length>64||!daemon)throw new UsageError('invalid_daemon')
  if(q.snapshot_token!==undefined&&typeof q.snapshot_token!=='string')throw new UsageError('invalid_query')
  const snapshot=typeof q.snapshot_token==='string'?readSnapshot(q.snapshot_token,actor,daemon,range):null
- const asOf=snapshot?new Date(snapshot.as_of):completedHour(new Date())
+ const through=snapshot?new Date(snapshot.as_of):completedHour(new Date())
  const measure=<T>(phase:Parameters<UsageTiming['measure']>[0],fn:()=>Promise<T>)=>timing?timing.measure(phase,fn):fn()
  let client:pg.PoolClient
  try { client=await measure('pool',()=>pool.connect()) }
@@ -48,40 +50,40 @@ export async function personalUsageQuery(
  try{
   await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
   await client.query("SET LOCAL statement_timeout='5s'")
-  const {historyWatermark,historyComponents,hourlyHistory}=await measure('readiness',()=>readUsageAnalyticsSchemaCapabilities(client)).catch(error=>{
+  const {historyWatermark,historyComponents,hourlyHistory,compactRevision,reports}=await measure('readiness',()=>readUsageAnalyticsSchemaCapabilities(client)).catch(error=>{
    if((error as {code?:string}).code==='57014')throw error
    throw new UsageError('usage_schema_not_ready',503)
   })
-  const history=hourlyHistory&&historyWatermark&&(historyComponents||endpoint==='calls'||endpoint==='object')&&endpoint!=='coverage'&&historyEnabled(actor)&&await measure('readiness',async()=>(
+  const history=hourlyHistory&&historyWatermark&&(historyComponents||endpoint==='calls'||endpoint==='object')&&historyEnabled(actor)&&await measure('readiness',async()=>(
    await client.query('SELECT 1 FROM usage_history_owners WHERE owner_user_id=$1',[actor])
   ).rowCount===1)
   if(timing)timing.history=history
+  const published=history && process.env.PERSONAL_USAGE_REPORT_READ==='true'
+  if(published && (!reports || !compactRevision))throw new UsageError('usage_schema_not_ready',503)
+  const report=published?await measure('snapshot',()=>readReport(client,actor,daemon,range,through,!!snapshot,endpoint==='dashboard'||includeDashboard)):null
+  const asOf=report?.as_of??through
   const w=rangeWindow(range,asOf)
   const scopeWindow=rangeWindow('all',asOf)
-  const scope=await measure('authorization',()=>resolvePersonalUsageScope(client,actor,daemon,scopeWindow))
+  const scope=await measure('authorization',()=>resolvePersonalUsageScope(client,actor,daemon,scopeWindow,published))
   if(snapshot&&snapshot.authorization_revision!==scope.authorizationRevision)throw new UsageError('snapshot_authorization_changed',409)
-  // Legacy entries are immutable. Committed hourly markers advance monotonically.
-  // SUM also detects out-of-order commits to different scope keys.
-  // Personal scope gives every authorized host this same 365-day window.
-  const revision=await measure('snapshot',async()=>String((await client.query(`
-   SELECT COALESCE(${historyWatermark?'SUM':'MAX'}(c.revision),0)::text AS revision FROM usage_scope_changes c
-   WHERE c.owner_user_id=$1 AND c.daemon_id=ANY($2::text[])
-    AND c.from_at<$4::timestamptz AND c.to_exclusive>$3::timestamptz
-    ${historyWatermark?`AND (NOT c.legacy_day OR (c.from_at>=$3::timestamptz AND c.to_exclusive<=$4::timestamptz))`:''}
-  `,[actor,scope.windows.map(w=>w.daemonId),scopeWindow.from,scopeWindow.toExclusive])).rows[0].revision))
+  const revision=await measure('snapshot',()=>usageRevision(client,scope,scopeWindow,historyWatermark,compactRevision))
   if(snapshot&&snapshot.revision!==revision)throw new UsageError('snapshot_changed',409)
+  if(report && (report.authority!==scope.reportAuthority || report.revision!==revision)){
+   throw new UsageError(snapshot?'snapshot_changed':'usage_report_preparing',snapshot?409:503)
+  }
   // Only read-service SQL uses this adapter; existing pool query overloads stay
   // available to callers. Timing counts every query, including a failed one.
   const db=timing?{query:(sql:string,params?:unknown[])=>measure('sql',()=>client.query(sql,params))} as Pick<pg.Pool,'query'>:client
+  const loadDashboard=async()=>report?{...report.dashboard,hosts:scope.daemons}:getPersonalDashboard(db,scope,range,asOf,history&&historyComponents)
   const data:any=await measure('result',async()=>{
-   if(endpoint==='dashboard')return getPersonalDashboard(db,scope,range,asOf,history)
+   if(endpoint==='dashboard')return loadDashboard()
    if(endpoint==='sessions'||endpoint==='session')return getPersonalSessions(db,scope,range,asOf,q,endpoint==='session'?id:undefined,history)
    if(endpoint==='calls'||endpoint==='object')return getPersonalCalls(db,scope,range,asOf,q,endpoint==='object'?id:undefined,history)
    return {coverage:await readUsageCoverage(db,scope,w),reason:'Observed record dates are not continuous collection coverage.'}
   })
   // A fresh list can recover the visible overview and page after a stale
   // snapshot in the same authorized repeatable-read transaction.
-  const dashboard=includeDashboard?await measure('result',()=>getPersonalDashboard(db,scope,range,asOf,history&&historyComponents)):null
+  const dashboard=includeDashboard?await measure('result',loadDashboard):null
   const snapshotToken=q.snapshot_token??issueSnapshot({actor,daemon,range,as_of:asOf.toISOString(),revision,authorization_revision:scope.authorizationRevision})
   const withMeta=(value:typeof data)=>({meta:{
    contract:'personal-v1',accounting_version:'normalized-v1',scope:{kind:'personal',daemon},range,window_days:w.days,
@@ -89,6 +91,7 @@ export async function personalUsageQuery(
    display_from:value.analysis?.display_from??value.display_from??w.from,granularity:value.analysis?.granularity??value.granularity??'day',
    coverage:value.analysis?.coverage??(typeof value.coverage==='string'?value.coverage:'unknown'),
    snapshot_token:snapshotToken,revision,
+   ...(report?{report_state:+asOf<+completedHour(new Date())?'updating':'ready'}:{}),
   },...value})
   await client.query('COMMIT')
   return dashboard?{...withMeta(data),dashboard:withMeta(dashboard)}:withMeta(data)

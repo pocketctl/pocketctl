@@ -1,9 +1,14 @@
+import {buildRevisionBase} from './revision.js'
+import {reportSweep} from './reports.js'
 import type pg from 'pg'
 import { partialDayMark } from './history-query.js'
 import { buildHistoryDay } from './history-build.js'
 
 const intervalMs = 5_000
-const retrySeconds = 60
+// Jitter keeps a batch of hot days from repeatedly waking up together.
+export function historyRetrySeconds(failures: number, random = Math.random()) {
+  return Math.min(3600, Math.round(60 * 2 ** Math.min(6, failures) * (1 + random * 0.25)))
+}
 const batchSize = 8
 const retentionBatchSize = 64
 const utcToday = "(statement_timestamp() AT TIME ZONE 'UTC')::date"
@@ -27,9 +32,14 @@ function errorCode(error: unknown): string | undefined {
 
 /** Return false if the key is already built, skipped by another worker, or raced a source write. */
 export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourly = false): Promise<boolean> {
-  const client = await pool.connect()
+  const client = await pool.connect().catch(error=>{
+    console.error('[usage-history] day refresh failed',{step:'connect',code:errorCode(error)})
+    throw error
+  })
   const values = [day.owner_user_id, day.daemon_id, day.day]
   let revision: string | undefined
+  let failures = 0
+  let step = 'claim'
   let discardClient = false
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
@@ -45,8 +55,8 @@ export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourl
       return false
     }
     const due = hourly ? hourlyDue : `${dirty} AND day BETWEEN ${utcToday}-364 AND ${utcToday}-1`
-    const state = await client.query<{ revision: string; through: Date | null; mark: string | null }>(`
-      SELECT revision::text,${hourly ? hourEnd : 'NULL::timestamptz'} AS through,
+    const state = await client.query<{ revision: string; failures: number; through: Date | null; mark: string | null }>(`
+      SELECT revision::text, failures,${hourly ? hourEnd : 'NULL::timestamptz'} AS through,
         ${hourly ? mark : 'NULL::numeric'} AS mark
       FROM public.usage_history_days h WHERE ${key} AND ${due} AND retry_at<=statement_timestamp()
     `, values)
@@ -56,15 +66,18 @@ export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourl
       await client.query('ROLLBACK')
       return false
     }
+    failures = row.failures
+    step = 'build'
     const data = await buildHistoryDay(client, day.owner_user_id, day.daemon_id, day.day, row.through ?? undefined)
+    step = 'publish'
     const update = row.through ? await client.query(`
       UPDATE public.usage_history_days SET hourly_through=$5,hourly_mark=$6,
-        hourly_payload=jsonb_build_object('tokens',$7::jsonb,'calls',$8::jsonb,'skills',$9::jsonb),retry_at='-infinity'
+        hourly_payload=jsonb_build_object('tokens',$7::jsonb,'calls',$8::jsonb,'skills',$9::jsonb),failures=0,retry_at='-infinity'
       WHERE ${key} AND revision=$4::bigint
     `, [...values, revision, row.through, row.mark, data.tokens, data.calls, data.skills]) : await client.query(`
       UPDATE public.usage_history_days
       SET built_revision=revision, token_composition_revision=revision, tokens=$5::jsonb, residual=$6::jsonb, calls=$7::jsonb, skills=$8::jsonb,
-        hourly_through=NULL,hourly_mark=NULL,hourly_payload=NULL,retry_at='-infinity'
+        hourly_through=NULL,hourly_mark=NULL,hourly_payload=NULL,failures=0,retry_at='-infinity'
       WHERE ${key} AND revision=$4::bigint AND ${dirty}
     `, [...values, revision, data.tokens, data.residual, data.calls, data.skills])
     await client.query('COMMIT')
@@ -77,9 +90,9 @@ export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourl
         await client.query('BEGIN')
         await client.query("SET LOCAL statement_timeout='1s'; SET LOCAL lock_timeout='500ms'")
         await client.query(`
-          UPDATE public.usage_history_days SET retry_at=statement_timestamp()+make_interval(secs=>$5)
+          UPDATE public.usage_history_days SET failures=least(failures+1,30),retry_at=statement_timestamp()+make_interval(secs=>$5)
           WHERE ${key} AND revision=$4::bigint
-        `, [...values, revision, retrySeconds])
+        `, [...values, revision, historyRetrySeconds(failures)])
         await client.query('COMMIT')
       }
     } catch {
@@ -87,6 +100,7 @@ export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourl
       // transaction in the pool. The unbuilt key remains eligible for retry.
       discardClient = true
     }
+    console.error('[usage-history] day refresh failed', { step, day: day.day, hourly, failures: failures + 1, code: errorCode(error) })
     throw error
   } finally {
     client.release(discardClient)
@@ -109,6 +123,8 @@ export function createHistoryWorker(pool: pg.Pool) {
   let running = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let active: Promise<void> | undefined
+  let canBuildBase:boolean|undefined
+  const sweep=reportSweep(pool)
   let nextPrune = 0
   let nextHourlyRefresh = 0
 
@@ -126,9 +142,9 @@ export function createHistoryWorker(pool: pg.Pool) {
         ORDER BY owner_user_id,daemon_id LIMIT $1
       `, [batchSize])
       candidates.push(...due.rows.map(day => ({ ...day, hourly: true })))
-      // Drain a backlog in bounded batches. Once caught up, a late correction
-      // reads live until the next hourly refresh, without polling every owner.
-      nextHourlyRefresh = due.rows.length === batchSize ? 0 : (Math.floor(startedAt / 3_600_000) + 1) * 3_600_000
+      // Drain a backlog in bounded batches. Recheck late corrections and failed
+      // partial days within a minute, even without a new hour boundary.
+      nextHourlyRefresh = due.rows.length === batchSize ? 0 : Math.min(startedAt + 60_000, (Math.floor(startedAt / 3_600_000) + 1) * 3_600_000)
     }
     const daily = await pool.query<HistoryDayKey>(`
       SELECT owner_user_id, daemon_id, to_char(day, 'YYYY-MM-DD') AS day FROM public.usage_history_days
@@ -141,14 +157,23 @@ export function createHistoryWorker(pool: pg.Pool) {
       if (!running) return
       try {
         await refreshHistoryDay(pool, day, day.hourly)
-      } catch (error) {
-        reportError(error)
-      }
+      } catch { /* refreshHistoryDay records the stage and retry count. */ }
     }
     if (running && Date.now() >= nextPrune) {
       nextPrune = Date.now() + 60_000
       await pruneHistoryDays(pool)
     }
+    // A restricted history-only role remains usable during a rolling grant.
+    if (running && canBuildBase===undefined) {
+      const access=await pool.query(`SELECT bool_and(coalesce(has_table_privilege(
+        current_user,to_regclass('public.'||name),permission),false)) AS allowed
+        FROM (VALUES ('usage_revision_bases','SELECT'),('usage_revision_bases','UPDATE'),
+          ('usage_revision_bases','INSERT'),('usage_revision_dirty','SELECT'),
+          ('usage_revision_dirty','DELETE'),('usage_revision_dirty','UPDATE')) grants(name,permission)`)
+      canBuildBase=access.rows[0].allowed
+    }
+    if(running && canBuildBase)await buildRevisionBase(pool).catch(reportError)
+    if(running && process.env.PERSONAL_USAGE_REPORT_WRITE==='true')await sweep()
 
   }
 

@@ -1,4 +1,7 @@
 {
+  "personalUsage.preparing": "Your usage report is being prepared. Try again shortly.",
+  "personalUsage.updating": "Updating. Showing the previous report.",
+  "personalUsage.cutoff": "Data through",
   "cu.env.title": "Runtime diagnostics",
   "cu.env.check": "Check runtime",
   "cu.env.again": "Check again",

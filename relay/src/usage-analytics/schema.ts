@@ -343,7 +343,10 @@ export async function readUsageAnalyticsSchemaCapabilities(db:Pick<pg.Pool,'quer
    EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.usage_history_days')
      AND attname='hourly_payload' AND attnum>0 AND NOT attisdropped)
     AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.usage_scope_changes')
-     AND attname='hourly_marker' AND attnum>0 AND NOT attisdropped) AS hourly_history
+     AND attname='hourly_marker' AND attnum>0 AND NOT attisdropped) AS hourly_history,
+   COALESCE(has_table_privilege(current_user,to_regclass('public.usage_revision_bases'),'SELECT'),false)
+     AND COALESCE(has_table_privilege(current_user,to_regclass('public.usage_revision_dirty'),'SELECT'),false) AS compact_revision,
+   COALESCE(has_table_privilege(current_user,to_regclass('public.usage_hourly_reports'),'SELECT'),false) AS reports
  `)
  if(!r.rows[0]?.ready)throw Error('usage_schema_migrator_required')
  const v=await db.query('SELECT version,write_enabled FROM usage_analytics_state')
@@ -354,7 +357,7 @@ export async function readUsageAnalyticsSchemaCapabilities(db:Pick<pg.Pool,'quer
   const capability=await db.query("SELECT COALESCE(has_sequence_privilege(current_user,to_regclass('public.usage_change_revision'),'USAGE'),FALSE) AS ready")
   if(!capability.rows[0]?.ready)throw Error('usage_change_sequence_usage_required')
  }
- return {historyWatermark:r.rows[0].history_watermark===true,historyComponents:r.rows[0].history_components===true,hourlyHistory:r.rows[0].hourly_history===true}
+ return {compactRevision:r.rows[0].compact_revision===true,reports:r.rows[0].reports===true,historyWatermark:r.rows[0].history_watermark===true,historyComponents:r.rows[0].history_components===true,hourlyHistory:r.rows[0].hourly_history===true}
 }
 
 export async function assertUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>):Promise<void>{

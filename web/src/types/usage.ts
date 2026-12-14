@@ -15,5 +15,5 @@ export interface UsageBucket extends UsagePeriod {
   coverage: string
 }
 export interface UsageDay extends UsagePeriod {date: string; coverage: string}
-export interface UsageMeta {contract:'personal-v1';scope:{kind:'personal';daemon:string};range:UsageRange;as_of:string;requested_from:string;to_exclusive:string;display_from:string;granularity:string;coverage:string;snapshot_token:string;revision:string}
+export interface UsageMeta {report_state?:'ready'|'updating';contract:'personal-v1';scope:{kind:'personal';daemon:string};range:UsageRange;as_of:string;requested_from:string;to_exclusive:string;display_from:string;granularity:string;coverage:string;snapshot_token:string;revision:string}
 export interface UsageDashboard {composition?:UsageComposition;meta:UsageMeta;hosts:{daemon_id:string;name:string;historical:boolean}[];overview:Record<string,UsageAmounts>;analysis:UsageAmounts&{series:UsageBucket[];granularity:string;coverage:string};distributions:Record<string,any[]>;heatmap:{days:UsageDay[];active_days:number;peak:UsageDay|null;requested_from:string;to_exclusive:string};unattributed_total:string|null}

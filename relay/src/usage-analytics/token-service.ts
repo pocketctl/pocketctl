@@ -78,8 +78,11 @@ export function series(rows: TokenRow[], range: UsageRange, asOf: Date, w = rang
   series: periods.map((bucket, i) => ({ ...bucket, ...periodAmounts(groups[i]) })),
  }
 }
-export function tokenDashboard(rows:TokenRow[],scope:AuthorizedUsageScope,range:UsageRange,asOf:Date){
- const within=(w:Window)=>{const from=Date.parse(w.from),to=Date.parse(w.toExclusive);return rows.filter(r=>{const at=prepare(r).at;return at>=from&&at<to})},selected=within(rangeWindow(range,asOf))
+export function dashboardParts(rows:TokenRow[],asOf:Date){
+ const within=(w:Window)=>{
+  const from=Date.parse(w.from),to=Date.parse(w.toExclusive)
+  return rows.filter(r=>{const at=prepare(r).at;return at>=from&&at<to})
+ }
  const heatWindow=rangeWindow('all',asOf);heatWindow.days=90;heatWindow.from=new Date(Date.UTC(asOf.getUTCFullYear(),asOf.getUTCMonth(),asOf.getUTCDate())-89*DAY).toISOString()
  const heatFrom = Date.parse(heatWindow.from)
  const heatDays = Array.from({length:90}, (): TokenRow[] => [])
@@ -92,6 +95,25 @@ export function tokenDashboard(rows:TokenRow[],scope:AuthorizedUsageScope,range:
  }))
  const overview: Record<string,TokenAmounts & {coverage:CoverageState}> = {}
  for(const value of ['all','today','7d','30d'] as UsageRange[]){const included=within(rangeWindow(value,asOf));overview[value]={...amounts(included),coverage:rowCoverage(included)}}
- return {hosts:scope.daemons,overview,composition:tokenComposition(selected),analysis:{...amounts(selected),...series(selected,range,asOf),coverage:rowCoverage(selected)},distributions:{host:distribution(selected,'daemon_id'),agent:distribution(selected,'agent_type'),model:distribution(selected,'model')},heatmap:{window_days:90,requested_from:heatWindow.from,to_exclusive:asOf.toISOString(),days:heat,active_days:heat.filter(d=>BigInt(d.total??0)>0n).length,peak:heat.filter(d=>d.total!==null).sort((a,b)=>BigInt(a.total!)>BigInt(b.total!)?-1:1)[0]??null,coverage:rowCoverage(rows)},unattributed_total:amounts(selected.filter(r=>r.attribution_revoked)).total}
+ const heatmap={
+  window_days:90,requested_from:heatWindow.from,to_exclusive:asOf.toISOString(),days:heat,
+  active_days:heat.filter(d=>BigInt(d.total??0)>0n).length,
+  peak:heat.filter(d=>d.total!==null).sort((a,b)=>BigInt(a.total!)>BigInt(b.total!)?-1:1)[0]??null,
+  coverage:rowCoverage(rows),
+ }
+ const variant=(range:UsageRange)=>{
+  const selected=within(rangeWindow(range,asOf))
+  return {
+   composition:tokenComposition(selected),
+   analysis:{...amounts(selected),...series(selected,range,asOf),coverage:rowCoverage(selected)},
+   distributions:{host:distribution(selected,'daemon_id'),agent:distribution(selected,'agent_type'),model:distribution(selected,'model')},
+   unattributed_total:amounts(selected.filter(r=>r.attribution_revoked)).total,
+  }
+ }
+ return {common:{overview,heatmap},variant}
+}
+export function tokenDashboard(rows:TokenRow[],scope:AuthorizedUsageScope,range:UsageRange,asOf:Date){
+ const {common,variant}=dashboardParts(rows,asOf)
+ return {hosts:scope.daemons,...common,...variant(range)}
 }
 export async function getPersonalDashboard(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,range:UsageRange,asOf:Date,history=false){return tokenDashboard(await readTokenRows(db,scope,rangeWindow('all',asOf),{aggregate:true,history}),scope,range,asOf)}

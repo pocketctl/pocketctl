@@ -91,14 +91,16 @@ export const historyResidualSQL = `
   JOIN token_usage_facts f ON f.user_id=d.user_id AND f.daemon_id=d.daemon_id
    AND f.usage_date=d.date AND f.model=d.model
   JOIN usage_source_metadata m ON m.fact_key=f.fact_key
-  -- A live gap can be today's partial date or an unused historical date.
-  -- Check the small daily relation before touching raw accounting tables.
-  WHERE EXISTS (SELECT 1 FROM daily)
-   AND EXISTS (
+  -- Probe the full prefix of usage_token_projection_pkey. A session can
+  -- contain thousands of unrelated logical events. Take at most one version
+  -- per fact, even when multiple accounting versions cover the same identity.
+  JOIN LATERAL (
     SELECT 1 FROM usage_token_projection p
     WHERE p.owner_user_id=f.user_id AND p.daemon_id=f.daemon_id
       AND p.source_session=m.source_session AND p.logical_usage_id=m.logical_usage_id
-  )
+    ORDER BY p.accounting_version LIMIT 1
+  ) matched ON true
+  WHERE EXISTS (SELECT 1 FROM daily)
   GROUP BY d.user_id,d.daemon_id,d.date,d.model
  ),
  legacy AS (

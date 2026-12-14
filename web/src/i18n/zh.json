@@ -1,4 +1,7 @@
 {
+  "personalUsage.preparing": "正在生成用量统计，请稍后重试。",
+  "personalUsage.updating": "正在更新，显示上一份统计",
+  "personalUsage.cutoff": "统计截至",
   "cu.env.title": "运行环境诊断",
   "cu.env.check": "检查运行环境",
   "cu.env.again": "重新检查",
