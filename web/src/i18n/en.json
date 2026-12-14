@@ -1,4 +1,7 @@
 {
+  "personalUsage.preparing": "Your usage report is being prepared. Try again shortly.",
+  "personalUsage.updating": "Updating. Showing the previous report.",
+  "personalUsage.cutoff": "Data through",
   "cu.env.title": "Runtime diagnostics",
   "cu.env.check": "Check runtime",
   "cu.env.again": "Check again",
@@ -2516,6 +2519,8 @@
   "attention.notification.result.cancelled": "Cancelled",
   "attention.notification.reason.fixture": "Local test operation",
   "attention.notification.reason.resumed": "New business interaction",
+  "attention.notification.reason.inactivity5": "More than 5 days without business activity",
+  "attention.notification.reason.archived2": "The 2-day archive retention period has elapsed",
   "attention.notification.reason.inactivity7": "More than 7 days without business activity",
   "attention.notification.reason.archived3": "The 3-day archive retention period has elapsed",
   "attention.notification.reason.transfer": "Transfer of archived content to cold storage",

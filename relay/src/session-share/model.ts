@@ -8,6 +8,7 @@ export interface ShareItem {
   status?: string; revision?: number; eventId?: string; streaming?: boolean;
   records: ShareEvent[];
   streamOutput?: boolean;
+  continuation?: boolean;
 }
 export interface ShareTurn { id: string; items: ShareItem[]; records: ShareEvent[] }
 const privateTypes = new Set(['session_document_begin', 'session_document_chunk', 'session_document_commit', 'session_documents_changed']);
@@ -35,7 +36,7 @@ function streamDisplayId(id: string): string {
 }
 
 /** Assemble durable chunks offline: sequence AND UTF-8 byte offsets must be contiguous. */
-function assemble(records: ShareEvent[], output: boolean): { text: string; incomplete: boolean } {
+function assemble(records: ShareEvent[], output: boolean, allowContinuation: boolean): { text: string; incomplete: boolean } {
   const streams = new Map<string, Map<number, Payload>>();
   let malformed = false;
   for (const record of records) {
@@ -54,8 +55,13 @@ function assemble(records: ShareEvent[], output: boolean): { text: string; incom
   }
   let best = { text: '', incomplete: true };
   for (const chunks of streams.values()) {
-    let bytes = 0; let text = ''; let final = false; let count = 0;
-    for (let seq = 0; chunks.has(seq); seq++) {
+    // A long stream may exceed an entire page. Preserve contiguous suffixes
+    // with their original byte offsets and label the split explicitly.
+    const start = allowContinuation ? Math.min(...chunks.keys()) : 0;
+    const offset = chunks.get(start)?.byte_offset;
+    let bytes = start > 0 && typeof offset === 'number' ? offset : 0;
+    let text = ''; let final = false; let count = 0;
+    for (let seq = start; chunks.has(seq); seq++) {
       const chunk = chunks.get(seq)!;
       if (chunk.byte_offset !== bytes) break;
       const content = output ? readable(chunk.output ?? chunk.result) : str(chunk.text ?? chunk.content);
@@ -75,7 +81,7 @@ function assemble(records: ShareEvent[], output: boolean): { text: string; incom
   return best;
 }
 
-export function projectShareEvents(events: ShareEvent[]): ShareTurn[] {
+export function projectShareEvents(events: ShareEvent[], continuation = false): ShareTurn[] {
   const turns: ShareTurn[] = [];
   const byTurn = new Map<string, ShareTurn>();
   const identities = new Map<string, ShareItem>();
@@ -208,7 +214,8 @@ export function projectShareEvents(events: ShareEvent[]): ShareTurn[] {
   }
   for (const turn of turns) for (const row of turn.items) {
     if (row.streamOutput === undefined) continue;
-    const update = assemble(row.records, row.streamOutput);
+    const update = assemble(row.records, row.streamOutput, continuation);
+    row.continuation = continuation && !row.records.some(record => payload(record).chunk_seq === 0);
     row.incomplete = update.incomplete;
     if (row.streamOutput) {
       row.output = update.text;

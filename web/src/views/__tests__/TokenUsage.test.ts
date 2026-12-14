@@ -247,3 +247,20 @@ it('keeps legacy unknowns if reported component subtotals disagree with the sele
   expect(w.findAll('.pu-two > section:last-child .pu-kv')).toHaveLength(0)
   w.unmount()
 })
+
+it('labels the actual UTC cutoff and drops an invalidated report while a replacement is pending', async () => {
+  const response = structuredClone(fixture.dashboard)
+  Object.assign(response.meta, { report_state: 'updating', as_of: '2026-12-14T08:00:00.000Z' })
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => path.includes('/sessions')
+    ? {ok:false,status:503,json:async()=>({error:'usage_report_preparing'})}
+    : {ok:true,status:200,json:async()=>response}))
+  const w=mount(TokenUsage)
+  await flushPromises()
+  expect(w.text()).toContain('统计截至 2026-12-14 08:00 UTC')
+  expect(w.text()).toContain('正在更新，显示上一份统计')
+  await w.get('[role="tablist"]').findAll('button')[2]!.trigger('click')
+  await flushPromises()
+  expect(w.text()).toContain('正在生成用量统计，请稍后重试。')
+  expect(w.findAll('.pu-summary')).toHaveLength(0)
+  w.unmount()
+})

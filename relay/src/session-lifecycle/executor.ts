@@ -97,7 +97,7 @@ export class SessionLifecycleExecutor {
     if(current.prediction.blockedReasons.length)throw new Superseded()
     const action=current.prediction.action
     if(action!==lease.action&&!(lease.action==='archive'&&action==='cool'&&current.root.archive_reason==='inactivity'))throw new Superseded()
-    if(!(action==='purge' && current.root.daemon_id===null) && (await db.query('SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2',[current.root.daemon_id,lease.userId])).rows.length!==1)throw new Superseded()
+    if(current.root.daemon_id!==null && (await db.query('SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2',[current.root.daemon_id,lease.userId])).rows.length!==1)throw new Superseded()
     return current
   }
   private async settleStale(db:pg.PoolClient,lease:LifecycleJob,current:LifecycleEligibility){
@@ -150,7 +150,7 @@ export class SessionLifecycleExecutor {
           // The first notice and any transfer retry use the committed archive
           // clock, including a later archive in the same dependency component.
           current=await inspectLifecycleEligibility(db,lease.sessionId,this.config)
-          await this.record(db,lease,current,'running','inactivity_7_days',{archive:'succeeded',cool:'pending'})
+          await this.record(db,lease,current,'running','inactivity_5_days',{archive:'succeeded',cool:'pending'})
         }
         await db.query("UPDATE sessions SET content_state='cooling',cooling_operation_id=$2 WHERE session_id=$1",[lease.sessionId,lease.operationId])
         return current
@@ -164,8 +164,11 @@ export class SessionLifecycleExecutor {
       const deadline=performance.now()+this.config.runBudgetMs
       const check=async()=>{
         if(!await this.jobs.renew(lease,this.leaseMs))throw new Superseded()
-        if(!(await this.pool.query(`SELECT 1 FROM sessions s JOIN daemons d USING(daemon_id) WHERE s.session_id=$1 AND s.user_id=$2
-          AND d.user_id=$2 AND s.activity_epoch=$3 AND s.content_state='cooling'`,[lease.sessionId,lease.userId,lease.activityEpoch])).rows[0])throw new Superseded()
+        if(!(await this.pool.query(`SELECT 1 FROM sessions s WHERE s.session_id=$1 AND s.user_id=$2
+          AND s.activity_epoch=$3 AND s.content_state='cooling' AND s.cooling_operation_id=$4
+          AND s.daemon_id IS NOT DISTINCT FROM $5::varchar
+          AND (s.daemon_id IS NULL OR EXISTS(SELECT 1 FROM daemons d WHERE d.daemon_id=s.daemon_id AND d.user_id=$2))`,
+          [lease.sessionId,lease.userId,lease.activityEpoch,lease.operationId,snapshot!.root!.daemon_id])).rows[0])throw new Superseded()
       }
       const upload=async(encoded:{bytes:Buffer;manifest:ArchiveChunkManifest},data:Omit<StagedChunk,'manifest'>)=>{
         const m=encoded.manifest,key=archiveObjectKey(m.manifestId,m.ordinal)
@@ -244,9 +247,9 @@ export class SessionLifecycleExecutor {
         // Retained originals keep their physical hot custody. They are not
         // current-owner work and must not cause a permanent partial retry.
         await db.query("UPDATE sessions SET content_state=$2,cooling_operation_id=NULL,updated_at=NOW() WHERE session_id=$1",[lease.sessionId,remaining.physical?'mixed':'cold'])
-        await this.record(db,lease,current,hot?'partial':'succeeded',hot?'transfer_budget_reached':'inactivity_7_days',{archive:archived?'succeeded':'not_applicable',cool:hot?'pending':'succeeded'})
+        await this.record(db,lease,current,hot?'partial':'succeeded',hot?'transfer_budget_reached':'inactivity_5_days',{archive:archived?'succeeded':'not_applicable',cool:hot?'pending':'succeeded'})
         if(!await new LifecycleJobRepository(db).finish(lease,hot?'partial':'succeeded',{
-          reason:hot?'transfer_budget_reached':'inactivity_7_days',chunks:chunks.length,bytes:bytesTransferred,
+          reason:hot?'transfer_budget_reached':'inactivity_5_days',chunks:chunks.length,bytes:bytesTransferred,
           ...(publishLockRetries>0?{publish_lock_retries:publishLockRetries}:{})
         }))throw new Superseded()
         if (!hot && lease.action==='archive') {
@@ -348,7 +351,7 @@ export class SessionLifecycleExecutor {
             await sealPurge(db,operation,{sessionId:member.session_id,userId:lease.userId,daemonId:member.daemon_id,
               activityEpoch:member.epoch,historicalIds:(member.owned_names??[]).filter((id:string)=>id!==member.session_id)},options)
           }
-          await this.record(db,operation,{...current,root:member},'partial',member.daemon_id===null?'detached_session_expired':'archived_3_days',
+          await this.record(db,operation,{...current,root:member},'partial','archived_2_days',
             {database:atomic?'succeeded':'pending',objects:'pending',memory:'pending'},notificationId)
           const result={reason:atomic?'external_cleanup_pending':'purge_page_pending'}
           if(operation.operationId===lease.operationId){

@@ -84,6 +84,10 @@ export const initialPurgeControlSchema = `
     CHECK (jsonb_typeof(admission_scope)='object');
   INSERT INTO session_lifecycle_purge_control(singleton) VALUES(true) ON CONFLICT DO NOTHING;`
 
+export function purgeRestMs(elapsedMs:number,limits:PurgeLimits=defaultPurgeLimits):number{
+  return Math.ceil((100/limits.dutyPercent-1)*elapsedMs)
+}
+
 /** One shared ticket across all shards and overlapping daily slots. Reserve
  * the full 2 s page + 80% rest on crash. The executor independently fences
  * actual DB work with an xact lock, including recovery after ticket expiry. */
@@ -110,7 +114,7 @@ export async function withPurgeTicket(pool:pg.Pool,work:()=>Promise<void>,limits
   const start=performance.now()
   try{await work();return true}
   finally{
-    const restMs=Math.ceil((100/limits.dutyPercent-1)*(performance.now()-start))
+    const restMs=purgeRestMs(performance.now()-start,limits)
     await pool.query(`UPDATE session_lifecycle_purge_control SET ticket=NULL,
       next_page_at=clock_timestamp()+($2::bigint*interval '1 millisecond') WHERE singleton AND ticket=$1`,[ticket,restMs])
   }

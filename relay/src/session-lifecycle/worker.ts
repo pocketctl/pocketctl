@@ -12,7 +12,7 @@ import { sessionLifecycleReadiness } from './readiness.js'
 import { nextMaintenanceAt } from './schedule.js'
 import { DailyMaintenanceSchedule } from './schedule.js'
 import { maintenanceLoop } from './maintenance-loop.js'
-import { hostCpuCounters, PurgePressure, withPurgeTicket } from './purge-pressure.js'
+import { hostCpuCounters, PurgePressure, purgeRestMs, withPurgeTicket } from './purge-pressure.js'
 import { LifecycleJobRepository, transferJobClaimable } from './repository.js'
 import { purgeTransaction, runAcceptedPurge } from './purge-slices.js'
 import { runSessionUsageRevocationRepair } from './usage-retention.js'
@@ -31,9 +31,11 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
   const pageLimit=Math.min(config.batchSessions,100)
   let nextDelayMs=60_000
   const continuationDelayMs=Math.min(config.continuationDelayMs,config.scanIntervalMs)
-  // One page per wake. A shorter poll never bypasses the shared duty cycle,
-  // foreground pressure checks, job retry time or a fresh lease.
-  const bulkDelayMs=Math.min(500,continuationDelayMs)
+  // Schedule one more wake only after progress. Include the claim/release
+  // overhead in our estimate. The shared ticket still enforces the actual
+  // cooldown across workers, even when the configured poll is shorter.
+  const progressDelayMs=(start:number)=>Math.min(continuationDelayMs,
+    Math.max(100,purgeRestMs(performance.now()-start,config.purgeLimits)))
   const scheduleRuns=new DailyMaintenanceSchedule(pool)
   const executor=storage?new SessionLifecycleExecutor(pool,config,storage,secret):undefined
   const collector=storage?new ArchiveObjectCollector(pool,storage):undefined
@@ -106,19 +108,14 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
     if(!run){emit();return}
     report.scheduledAction=run.action;report.scheduledAt=run.scheduledAt
     let afterRowId=run.afterRowId,scanComplete=run.scanComplete,completed=false,continuationWakeAt:number|null=null
-    let bulkProgress=false
+    let purgeProgress=false
+    const pageStart=performance.now()
     const runPage=async()=>{
       const inspectionStart=performance.now()
       if(!scanComplete){
         const cutoff="NOW()-($2::int*interval '24 hours')"
-        const params=[afterRowId,config.archiveDays,config.batchSessions+1]
-        let due=`last_activity_at IS NULL OR last_activity_at<${cutoff}`
-        if(run.action==='purge'){
-          params[1]=config.purgeDays
-          params.push(config.archiveDays+config.purgeDays)
-          due=`archived_at<${cutoff} OR (daemon_id IS NULL AND user_id IS NOT NULL
-            AND (last_activity_at IS NULL OR last_activity_at<NOW()-($4::int*interval '24 hours')))`
-        }
+        const params=[afterRowId,run.action==='purge'?config.purgeDays:config.archiveDays,config.batchSessions+1]
+        const due=run.action==='purge' ? `archived_at<${cutoff}` : `last_activity_at IS NULL OR last_activity_at<${cutoff}`
         const rows=(await pool.query(`SELECT id,session_id,user_id,activity_epoch FROM sessions
           WHERE id>$1 AND (${due}) ORDER BY id LIMIT $3`,params)).rows
         let inspected=0
@@ -159,8 +156,8 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
         const state=await executor.execute(lease,options.deleteOptions)
         report.executed=Number(report.executed)+1;counts[state]=(counts[state]??0)+1
         const result=(await pool.query('SELECT result FROM session_lifecycle_jobs WHERE operation_id=$1',[lease.operationId])).rows[0]?.result
-        bulkProgress=run.action==='purge' && result?.reason==='purge_page_pending'
-          && ['events','finish','archive_chunks','archive_manifest'].includes(result.stage)
+        purgeProgress=run.action==='purge' && (result?.reason==='purge_page_pending'
+          || result?.reason==='external_cleanup_pending')
         report.bytes=Number(report.bytes)+Number(result?.bytes??0)
         if(run.action==='purge'||Number(report.bytes)>=config.batchBytes||lease.action==='archive'||lease.action==='cool')break
       }
@@ -187,15 +184,18 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
       report.scanCheckpointSaved=await scheduleRuns.finish(run,afterRowId,scanComplete,completed)
       nextDelayMs=completed?60_000:scanComplete&&continuationWakeAt!==null&&continuationWakeAt>Date.now()
         ?Math.min(60_000,Math.max(1,continuationWakeAt-Date.now()))
-        :scanComplete&&bulkProgress?bulkDelayMs:continuationDelayMs
+        :purgeProgress?progressDelayMs(pageStart):continuationDelayMs
     }
     emit()
   }
   const failure=(task:string)=>(err:unknown)=>options.onReport?.({task,errorName:err instanceof Error?err.name:'unknown'})
   const daily=maintenanceLoop(pass,()=>nextDelayMs,failure('daily_run'))
+  let collectDelayMs=continuationDelayMs
   const collect=maintenanceLoop(async()=>{
-    if(collector)await collector.runOnce(pageLimit,false)
-  },()=>continuationDelayMs,failure('object_cleanup'))
+    collectDelayMs=continuationDelayMs
+    if(collector && await collector.runOnce(pageLimit,false)===pageLimit)
+      collectDelayMs=Math.min(500,continuationDelayMs)
+  },()=>collectDelayMs,failure('object_cleanup'))
   const receipts=maintenanceLoop(reconcile,()=>continuationDelayMs,failure('external_receipts'))
   const summaryPage={limit:pageLimit}
   const summaries=maintenanceLoop(async()=>{
@@ -214,21 +214,29 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
     recoverDelayMs=continuationDelayMs
     if(!pressure.allows(performance.now()) || pool.waitingCount>0)return
     const due=(await pool.query(`SELECT EXISTS(SELECT 1 FROM session_usage_revocations
-        WHERE next_attempt_at<=statement_timestamp()) OR EXISTS(
+        WHERE next_attempt_at<=statement_timestamp()) AS repair, EXISTS(
         SELECT 1 FROM session_lifecycle_purge_progress p JOIN session_lifecycle_jobs j USING(operation_id)
         WHERE (j.state IN ('queued','partial','failed') AND j.next_attempt_at<=statement_timestamp())
-          OR (j.state='running' AND j.lease_until<=statement_timestamp())) AS ready`)).rows[0]?.ready
-    if(!due)return
+          OR (j.state='running' AND j.lease_until<=statement_timestamp())) AS purge`)).rows[0]
+    if(!due?.repair && !due?.purge)return
+    const pageStart=performance.now()
+    let progressed=false
     await withPurgeTicket(pool,async()=>{
       repairFirst=!repairFirst
-      if(repairFirst && await runSessionUsageRevocationRepair(pool))return
-      const lease=await jobs.claimAcceptedPurge(options.workerId,300_000)
-      if(lease){
-        if(await runAcceptedPurge(pool,lease))recoverDelayMs=bulkDelayMs
+      if(repairFirst && due.repair && await runSessionUsageRevocationRepair(pool)){
+        // A repair used this turn. Do not charge the waiting purge a full
+        // idle interval, or accelerate a repair queue on its own.
+        progressed=due.purge
         return
       }
-      if(!repairFirst)await runSessionUsageRevocationRepair(pool)
+      const lease=due.purge && await jobs.claimAcceptedPurge(options.workerId,300_000)
+      if(lease){
+        progressed=await runAcceptedPurge(pool,lease)
+        return
+      }
+      if(!repairFirst && due.repair)await runSessionUsageRevocationRepair(pool)
     },config.purgeLimits)
+    if(progressed)recoverDelayMs=progressDelayMs(pageStart)
   },()=>recoverDelayMs,failure('purge_continuation'))
   const loops=[daily,collect,receipts,summaries,notifications,recover]
   return {

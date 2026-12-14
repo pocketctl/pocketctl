@@ -42,6 +42,7 @@ describe('temporary session share links', () => {
   })
 
   afterEach(async () => {
+    vi.restoreAllMocks()
     await Promise.all(apps.splice(0).map((app) => app.close()))
   })
 
@@ -64,7 +65,10 @@ describe('temporary session share links', () => {
       isSessionOwnedByUser: vi.fn(async (_pool, userId, sessionId) =>
         (options.owned ?? ((candidateUserId, candidateSessionId) =>
           candidateUserId === 7 && candidateSessionId === 'ses_1'))(userId, sessionId)),
-      getSessionAllEvents: options.history ?? vi.fn(async () => options.events ?? [
+      readPage: vi.fn(async (_pool, _session, cursor) => ({
+        position: cursor ?? { after: '0', through: '10' },
+        next: cursor?.after === '2' ? undefined : { after: '2', through: '10' },
+        events: options.history ? await options.history() : options.events ?? [
         {
           id: 1,
           event_type: 'user_text',
@@ -77,7 +81,8 @@ describe('temporary session share links', () => {
           created_at: '2026-08-06T00:00:01.000Z',
           payload: { type: 'tool_result', output: 'second-event' },
         },
-      ]),
+      ],
+      })),
       verifySessionShareToken,
     })
     return app
@@ -125,7 +130,7 @@ describe('temporary session share links', () => {
     expect(unowned.statusCode).toBe(404)
   })
 
-  test('public viewer renders every owned event as escaped, non-cacheable HTML', async () => {
+  test('public viewer renders a bounded first page as escaped, non-cacheable HTML', async () => {
     const app = makeApp()
     const token = signSessionShareToken(7, 'ses_1')
     const response = await app.inject({ method: 'GET', url: `/share/session/${token}` })
@@ -137,15 +142,24 @@ describe('temporary session share links', () => {
     expect(response.headers['referrer-policy']).toBe('no-referrer')
     expect(response.headers['x-robots-tag']).toBe('noindex, nofollow, noarchive')
     expect(response.headers['x-content-type-options']).toBe('nosniff')
+    const { readerIntegrity, readerScript } = await import('../session-share/reader.js')
     expect(response.headers['content-security-policy']).toBe(
-      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src '" + readerIntegrity + "'; connect-src 'self'",
     )
+    expect(response.body).toContain('integrity="' + readerIntegrity + '"')
+    expect((await app.inject('/share/session/reader.js')).body).toBe(readerScript)
     expect(response.headers['set-cookie']).toBeUndefined()
-    expect(response.body).toContain('first-event')
-    expect(response.body).toContain('second-event')
+    expect(response.body).not.toContain('first-event')
+    expect(response.body).not.toContain('second-event')
+    const cursor = response.body.match(/data-cursor="([^"]+)"/)![1]
+    const raw = await app.inject('/share/session/' + token + '?page=' + cursor + '&detail=raw-1')
+    expect(raw.json().html).toContain('first-event')
+    const detail = await app.inject('/share/session/' + token + '?page=' + cursor + '&detail=item-2')
+    expect(detail.json().html).toContain('second-event')
+    expect(detail.json().html).not.toContain('first-event')
     expect(response.body).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
     expect(response.body).not.toContain('<script>alert(1)</script>')
-    expect(response.body).not.toMatch(/<script|<form|<iframe/i)
+    expect(response.body).not.toMatch(/<script(?! defer src="\/share\/session\/reader.js")|<form|<iframe/i)
   })
 
   test('public viewer excludes document protocol events, metadata, and bodies', async () => {
@@ -188,7 +202,7 @@ describe('temporary session share links', () => {
       const response = await app.inject({ method: 'GET', url: `/share/session/${token}` })
 
       expect(response.statusCode).toBe(200)
-      expect(response.body).toContain('first-event')
+      expect(response.body).toContain('class="user-message"')
     } finally {
       vi.useRealTimers()
     }
@@ -288,7 +302,72 @@ describe('temporary session share links', () => {
     const app=makeApp({store,history:async()=>{await store.revoke(7,'11111111-1111-4111-8111-111111111111');return []}})
     expect((await app.inject(`/share/session/${token}`)).statusCode).toBe(404)
     store.get=async()=>{throw new Error('database unavailable')}
-    expect((await app.inject(`/share/session/${token}`)).statusCode).toBe(404)
+    expect((await app.inject(`/share/session/${token}`)).statusCode).toBe(503)
+  })
+
+  test('a private-only page advances without exposing document data and a revoked cursor stops', async () => {
+    const store = memoryStore()
+    const app = makeApp({store,events:[{id:1,event_type:'unknown',payload:{type:'session_document_chunk',text:'SECRET'}}]})
+    const path = '/share/session/' + signSessionShareToken(7, 'ses_1')
+    const first = await app.inject(path)
+    expect(first.body).not.toContain('SECRET')
+    const cursor = first.body.match(/data-next="([^"]+)"/)![1]
+    const url = path + '?page=' + cursor
+    const next = await app.inject(url)
+    expect(next.json().html).toContain('data-next=""')
+    expect(next.body).not.toContain('SECRET')
+    expect((await app.inject(url + '&detail=raw-1')).statusCode).toBe(404)
+    expect((await app.inject(url + 'x')).statusCode).toBe(404)
+    const other = await store.create(7, 'ses_1', randomUUID())
+    const {signManagedSessionShareToken} = await import('../auth.js')
+    const otherToken = signManagedSessionShareToken({userId:7,sessionId:'ses_1',shareId:other.id,iat:fixtureIssuedAt,exp:fixtureIssuedAt+900})
+    expect((await app.inject('/share/session/' + otherToken + '?page=' + cursor)).statusCode).toBe(404)
+    await store.revoke(7, '11111111-1111-4111-8111-111111111111')
+    expect((await app.inject(url)).statusCode).toBe(404)
+  })
+
+  test('timeouts are retryable and never log input or exception data', async () => {
+    let logs = ''
+    vi.spyOn(console, 'warn').mockImplementation((...args) => { logs += JSON.stringify(args) })
+    const app = makeApp({history:async()=>{throw Object.assign(new Error('sensitive'), {code:'57014'}) }})
+    const token = signSessionShareToken(7, 'ses_1')
+    const result = await app.inject('/share/session/' + token)
+    expect(result.statusCode).toBe(503)
+    expect(result.body).toContain('重新加载')
+    expect(logs).toContain('history-timeout')
+    expect(logs).not.toContain(token)
+    expect(logs).not.toContain('sensitive')
+  })
+
+  test('bounds concurrent history reads and restores capacity after completion', async () => {
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const history = vi.fn(async () => { await gate; return [] })
+    const app = makeApp({history})
+    const path = '/share/session/' + signSessionShareToken(7, 'ses_1')
+    const active = Promise.all(Array.from({length:4},()=>app.inject(path)))
+    try {
+      await vi.waitFor(() => expect(history).toHaveBeenCalledTimes(4))
+      expect((await app.inject(path)).statusCode).toBe(503)
+      expect(history).toHaveBeenCalledTimes(4)
+    } finally {
+      release()
+      await active
+    }
+    expect((await app.inject(path)).statusCode).toBe(200)
+  })
+
+  test('expiry blocks follow-up reads even when a browser still has a valid page cursor', async () => {
+    const history = vi.fn(async () => [])
+    const app = makeApp({history})
+    const path = '/share/session/' + signSessionShareToken(7, 'ses_1')
+    const cursor = (await app.inject(path)).body.match(/data-next="([^"]+)"/)![1]
+    vi.useFakeTimers({toFake:['Date']})
+    try {
+      vi.setSystemTime((fixtureIssuedAt+901)*1000)
+      expect((await app.inject(path+'?page='+cursor)).statusCode).toBe(404)
+      expect(history).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
   })
 
   test('production server registers the route with the resolved public issuer', () => {

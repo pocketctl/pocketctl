@@ -16,7 +16,8 @@ const panelMeta = computed(() => {
   if (tab.value === 'tokens') return d.value?.meta
   return (tab.value === 'calls' ? calls.value : sessions.value)?.meta
 })
-const displayedError = computed(() => ['personal_usage_not_enabled', 'upgrade_required'].includes(error.value)
+const displayedError = computed(() => error.value === 'usage_report_preparing'
+  ? tr('正在生成用量统计，请稍后重试。') : ['personal_usage_not_enabled', 'upgrade_required'].includes(error.value)
   ? tr('服务需升级或开启个人用量统计') : error.value)
 const periodPopover=ref<InstanceType<typeof UsagePeriodPopover>|null>(null)
 function openPeriod(bucket: any, event: Event, type = 'tokens') {
@@ -129,6 +130,10 @@ onMounted(u.load)
   </div>
   <div v-if="loading && !summary" role="status">{{tr('正在加载用量…')}}</div>
   <template v-if="summary">
+    <div class="pu-note" aria-live="polite">
+      {{tr('统计截至')}} {{summary.meta.as_of.slice(0,16).replace('T',' ')}} UTC
+      <span v-if="summary.meta.report_state==='updating'"> · {{tr('正在更新，显示上一份统计')}}</span>
+    </div>
     <div class="pu-banner">
       {{tr('已确认小计，历史与采集缺口不视为0。')}}<button :disabled="!meta" @click="coverage">{{tr('数据覆盖')}}</button>
     </div>

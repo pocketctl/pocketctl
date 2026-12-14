@@ -5,9 +5,9 @@ describe('session lifecycle config', () => {
   test('defaults are versioned and enabled', () => {
     expect(sessionLifecycleConfig({})).toMatchObject({
       mode: 'enforce',
-      archiveDays: 7,
-      purgeDays: 3,
-      policyVersion: 'session-lifecycle-v3',
+      archiveDays: 5,
+      purgeDays: 2,
+      policyVersion: 'session-lifecycle-v5',
       notificationRetentionDays: 90,
       scanIntervalMs: 3_600_000,
       continuationDelayMs: 5_000,
@@ -17,6 +17,9 @@ describe('session lifecycle config', () => {
   })
   test.each([
     { SESSION_LIFECYCLE_MODE: 'on' },
+    { SESSION_LIFECYCLE_ARCHIVE_DAYS: '7' },
+    { SESSION_LIFECYCLE_PURGE_DAYS: '3' },
+    { SESSION_LIFECYCLE_POLICY_VERSION: 'session-lifecycle-v4' },
     { SESSION_LIFECYCLE_ARCHIVE_DAYS: '90' },
     { SESSION_LIFECYCLE_PURGE_DAYS: '90' },
     { SESSION_LIFECYCLE_BATCH_SESSIONS: '20junk' },

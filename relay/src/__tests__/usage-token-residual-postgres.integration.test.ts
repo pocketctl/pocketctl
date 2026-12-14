@@ -160,6 +160,15 @@ test('large legacy dashboard stays within a bounded database read-work budget', 
   expect(buffers).toBeLessThan(100000)
   expect(sum(await readTokenRows(db, scope(), window, { aggregate: true }))).toBe(120000n)
 
+  // A missing snapshot for two days in one unusually long session must
+  // not probe all 40k session events for each of the covered legacy facts.
+  const gap = {from:'2026-01-01T00:00:00Z',toExclusive:'2026-01-03T00:00:00Z',days:2}
+  await readTokenRows(measured, scope(gap), gap, {aggregate:true,history:true})
+  const gapBuffers = plan.Plan['Shared Hit Blocks'] + plan.Plan['Shared Read Blocks']
+  console.info(JSON.stringify({ benchmark: 'history-gap-long-session', executionMs: plan['Execution Time'], buffers:gapBuffers }))
+  expect(gapBuffers).toBeLessThan(30000)
+  expect(await readTokenRows(db,scope(gap),gap,{aggregate:true,history:true}))
+    .toEqual(await readTokenRows(db,scope(gap),gap,{aggregate:true}))
   // Host switching still returns the complete list of hosts. Its cost should
   // depend on the host count, even when the selected host has 120k facts.
   type PlanNode = {

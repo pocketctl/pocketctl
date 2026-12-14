@@ -46,7 +46,7 @@ export async function initLifecycleResumeSchema(db:Pick<pg.Pool,'query'>):Promis
           AND r.action IN ('archive','cool') AND n.user_id=NEW.user_id AND n.expires_at>NOW()
         ORDER BY r.created_at DESC,r.operation_id DESC LIMIT 1;
       INSERT INTO session_lifecycle_jobs(operation_id,user_id,session_id,action,policy_version,activity_epoch,state,result)
-        VALUES(operation,NEW.user_id,NEW.session_id,'resume','session-lifecycle-v3',NEW.activity_epoch,'succeeded','{"reason":"business_activity"}');
+        VALUES(operation,NEW.user_id,NEW.session_id,'resume','session-lifecycle-v5',NEW.activity_epoch,'succeeded','{"reason":"business_activity"}');
       INSERT INTO session_lifecycle_results(operation_id,user_id,session_id,daemon_id,title_snapshot,daemon_name_snapshot,action,state,activity_at,
         executed_at,effective_purge_at,reason_code,stages,notification_id,notification_revision)
         VALUES(operation,NEW.user_id,NEW.session_id,NEW.daemon_id,left(COALESCE(NEW.title,''),512),left(host_name,255),'resume','succeeded',NEW.last_activity_at,

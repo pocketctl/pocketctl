@@ -15,8 +15,9 @@ export function installDocumentBodyReader(db:Database,storage:ArchiveStorage,lim
 export async function readDocumentBody(db:Database,input:{userId:number;sessionId:string;documentId:string;versionId:string},row:Record<string,any>):Promise<Buffer> {
   const authorize=async()=>{
       const current=await db.query(`SELECT 1 FROM session_document_versions v JOIN session_documents document ON document.document_id=v.document_id AND document.user_id=v.user_id AND NOT document.owner_retired JOIN sessions s ON s.session_id=v.session_id AND s.user_id=v.user_id
-        JOIN daemons d ON d.daemon_id=s.daemon_id AND d.user_id=s.user_id
+        LEFT JOIN daemons d ON d.daemon_id=s.daemon_id AND d.user_id=s.user_id
         WHERE v.version_id=$4 AND v.document_id=$3 AND v.session_id=$2 AND v.user_id=$1 AND v.sha256=$5
+          AND (d.user_id=$1 OR (s.daemon_id IS NULL AND s.archived_at IS NOT NULL AND s.archive_reason IS NOT NULL))
           AND (v.body_storage,v.body_manifest_id::text,v.body_chunk_ordinal,v.body_activity_epoch::text,v.body_session_id)
             IS NOT DISTINCT FROM($6::text,$7::text,$8::int,$9::text,$10::text)
           AND public.native_session_authority(s.session_id,$1,NULL)->>'state'='current'

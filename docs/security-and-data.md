@@ -9,11 +9,11 @@ that does **not** mean session content stays local.
 
 ### Cloud retention for personal sessions
 
-- A host-bound personal session archives automatically after more than 7 days without qualifying activity. Its history remains readable under the original permissions for 3 full days from actual archiving. Purge follows expiry and protection checks.
-- When all linked sessions belong to the same verified account and none has a host binding, unarchived members can be purged directly after more than 10 days since the group’s last qualifying activity. Archived members retain their full grace period. The group is purged together after checks pass.
-- New qualifying activity restores an automatic archive. A manually archived session stays archived and receives another 3 days from that activity. Reading, pinning and reconnecting do not renew retention.
+- A personal session archives automatically after more than 5 days without qualifying activity. Its history remains readable under the original permissions for 2 full days from actual archiving. Purge follows expiry and protection checks.
+- Personal sessions with or without a host must be archived before automatic deletion. Linked sessions are deleted together only after every member has been archived, more than 2 days have passed since the latest archive or subsequent qualifying activity, and protection checks pass.
+- New qualifying activity restores an automatic archive. A manually archived session stays archived and receives another 2 days from that activity. Reading, pinning and reconnecting do not renew retention.
 
-Maintenance starts daily at 03:00 Asia/Shanghai. Protections cover Team sessions, unresolved ownership or dependencies, and valid in-flight operations. The formal notice and activation record govern effective dates and transition deadlines for existing data. [Personal session lifecycle notice](https://www.pocketctl.me/session-lifecycle-notice-20261203.txt)
+Maintenance starts daily at 03:00 Asia/Shanghai. Protections cover Team sessions, unresolved ownership or dependencies, and valid in-flight operations. The formal notice and activation record govern effective dates and transition deadlines for existing data. [Personal session lifecycle notice](https://www.pocketctl.me/session-lifecycle-notice-20261214-v5.txt)
 
 ### Transport and sharing
 

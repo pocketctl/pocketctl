@@ -29,7 +29,7 @@ export function usePersonalUsage(initialDaemon = 'all') {
   const association = ref<Record<string, string>>({})
   const dashboard = ref<UsageDashboard | null>(null)
   const hosts = ref<UsageDashboard['hosts'] | null>(null)
-  const summary = ref<Pick<UsageDashboard, 'overview' | 'heatmap'> | null>(null)
+  const summary = ref<Pick<UsageDashboard, 'overview' | 'heatmap' | 'meta'> | null>(null)
   const meta = ref<UsageMeta | null>(null)
   const calls = ref<any>(null)
   const sessions = ref<any>(null)
@@ -123,7 +123,7 @@ export function usePersonalUsage(initialDaemon = 'all') {
     if (!response.ok) {
       const code = response.data?.error ?? 'request_failed'
       if (response.status === 401 || response.status === 403 ||
-          ['daemon_not_found', 'authorization_changed', 'snapshot_authorization_changed', 'snapshot_invalid', 'personal_usage_not_enabled'].includes(code)) {
+          ['usage_report_preparing', 'daemon_not_found', 'authorization_changed', 'snapshot_authorization_changed', 'snapshot_invalid', 'personal_usage_not_enabled'].includes(code)) {
         clearData()
         error.value = code
       }
@@ -147,7 +147,7 @@ export function usePersonalUsage(initialDaemon = 'all') {
     dashboard.value = data
     hosts.value = data.hosts
     summaryScope = hostKey()
-    summary.value = { overview: data.overview, heatmap: data.heatmap }
+    summary.value = { meta: data.meta, overview: data.overview, heatmap: data.heatmap }
   }
 
   function fetchDashboard(snapshot?: string) {
@@ -258,7 +258,7 @@ export function usePersonalUsage(initialDaemon = 'all') {
   async function loadCurrent() {
     // Any personal-v1 endpoint can issue a snapshot. With the host summary already
     // visible, a new range on calls or sessions only needs that section's request.
-    if (!summary.value || summaryScope !== hostKey() || tab.value === 'tokens') {
+    if (!summary.value || summaryScope !== hostKey() || tab.value === 'tokens' || summary.value.meta.report_state) {
       const snapshot = currentSnapshot()
       try {
         await fetchDashboard(snapshot)

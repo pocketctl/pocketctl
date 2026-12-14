@@ -65,7 +65,9 @@ suite('bounded lifecycle backlog scheduling and durable scan progress PostgreSQL
   }
   test('purge slot deletes expired detached data, preserves account usage and settles an owner-only receipt', async () => {
     await detachedSession('detached-expired',12)
-    await detachedSession('detached-young',9)
+    await pool.query("UPDATE sessions SET archived_at=now()-interval '49 hours',archive_reason='inactivity' WHERE session_id='detached-expired'")
+    // A missed archive batch must never turn an old session into a purge candidate.
+    await detachedSession('detached-young',90)
     await detachedSession('detached-no-owner',15,null)
     await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at)
       SELECT $1,'detached-expired','agent_text','{"usage":{"input_tokens":7,"output_tokens":3}}','completed',now()-interval '12 days'
@@ -76,9 +78,11 @@ suite('bounded lifecycle backlog scheduling and durable scan progress PostgreSQL
     vi.spyOn(PurgePressure.prototype,'allows').mockReturnValue(true)
     await pool.query("UPDATE session_lifecycle_daily_runs SET action='archive' WHERE action='purge'")
     await pool.query("UPDATE session_lifecycle_purge_control SET paused=false,next_page_at='-infinity',foreground_busy_until='-infinity',admission_scope=NULL")
-    expect(await run()).toMatchObject({scheduledAction:'purge',executed:1})
+    const firstPage=await run()
+    expect(firstPage).toMatchObject({scheduledAction:'purge',executed:1})
+    expect(firstPage.nextDelayMs).toBeLessThan(config.continuationDelayMs)
     const receipt=(await pool.query('SELECT * FROM session_lifecycle_results')).rows[0]
-    expect(receipt).toMatchObject({session_id:'detached-expired',daemon_id:null,reason_code:'detached_session_expired',state:'partial'})
+    expect(receipt).toMatchObject({session_id:'detached-expired',daemon_id:null,reason_code:'archived_2_days',state:'partial'})
     const jobs=new LifecycleJobRepository(pool)
     for(let i=0;i<60;i++){
       const lease=await jobs.claimAcceptedPurge('drain',300_000)
@@ -104,12 +108,15 @@ suite('bounded lifecycle backlog scheduling and durable scan progress PostgreSQL
     await detachedSession('detached-dependent',15)
     await pool.query("UPDATE sessions SET parent_session_id='detached-parent' WHERE session_id='detached-dependent'")
     const action=async()=>(await eligibility.inspectLifecycleEligibility(pool,'detached-parent',config)).prediction.action
-    expect(await action()).toBe('purge')
-    await pool.query("UPDATE sessions SET archived_at=now()-interval '2 days',archive_reason='manual' WHERE session_id='detached-dependent'")
+    expect(await action()).toBe('archive')
+    await pool.query("UPDATE sessions SET archived_at=now()-interval '5 days',archive_reason='manual',content_state='cold' WHERE session_id='detached-parent'")
     expect(await action()).toBeNull()
-    await pool.query("UPDATE sessions SET archived_at=now()-interval '4 days' WHERE session_id='detached-dependent'")
+    expect((await eligibility.inspectLifecycleEligibility(pool,'detached-dependent',config)).prediction.action).toBe('archive')
+    await pool.query("UPDATE sessions SET archived_at=now()-interval '47 hours',archive_reason='manual',content_state='cold' WHERE session_id='detached-dependent'")
+    expect(await action()).toBeNull()
+    await pool.query("UPDATE sessions SET archived_at=now()-interval '49 hours' WHERE session_id='detached-dependent'")
     expect(await action()).toBe('purge')
-    await pool.query("UPDATE sessions SET last_business_activity_at=now()-interval '6 days' WHERE session_id='detached-dependent'")
+    await pool.query("UPDATE sessions SET last_business_activity_at=now()-interval '1 day' WHERE session_id='detached-dependent'")
     expect(await action()).toBeNull()
   })
   test('a bound child, conflicting event owner or rebind before admission protects the data',async()=>{
@@ -124,6 +131,8 @@ suite('bounded lifecycle backlog scheduling and durable scan progress PostgreSQL
       VALUES($1,'detached-child','agent_text','{}','completed',now()-interval '15 days')`,[other])
     expect((await inspect()).prediction.blockedReasons).toContain('owner_unknown')
     await pool.query("DELETE FROM events WHERE session_id='detached-child'")
+    expect((await inspect()).prediction.action).toBe('archive')
+    await pool.query("UPDATE sessions SET archived_at=now()-interval '49 hours',archive_reason='manual'")
     const snapshot=await inspect()
     expect(snapshot.prediction.action).toBe('purge')
     const executor=new SessionLifecycleExecutor(pool,config,storage,'scan-fixture-secret')
@@ -176,6 +185,44 @@ suite('bounded lifecycle backlog scheduling and durable scan progress PostgreSQL
       expect(instance.report().nextDelayMs).toBe(60_000)
     } finally { await instance.stop() }
   })
+  test('full object batches continue promptly without touching objects in the safety window', async () => {
+    const fixture={...storage,namespace:'gc-quick-follow',delete:vi.fn(async (_key:string)=>{})}
+    const instance=createSessionLifecycleWorker(pool,{...config,mode:'off',batchSessions:2,continuationDelayMs:5000},
+      fixture,'gc-fixture',{workerId:'gc-fixture'})
+    await pool.query(`INSERT INTO session_archive_object_deletions(storage_namespace,object_key,user_id,session_id,next_attempt_at)
+      SELECT $1,'ready-'||i,$2,'gc-subject',now() FROM generate_series(1,3) i`,[fixture.namespace,userId])
+    await pool.query(`INSERT INTO session_archive_object_deletions(storage_namespace,object_key,user_id,session_id)
+      VALUES($1,'protected',$2,'gc-subject')`,[fixture.namespace,userId])
+    try {
+      instance.start()
+      await vi.waitFor(()=>expect(fixture.delete).toHaveBeenCalledTimes(3),{timeout:3500})
+      await instance.stop()
+      expect(fixture.delete.mock.calls.map(([key])=>key).sort()).toEqual(['ready-1','ready-2','ready-3'])
+      const protectedObject=await pool.query(`SELECT state,attempt,next_attempt_at-created_at=interval '10 minutes' AS delayed
+        FROM session_archive_object_deletions WHERE storage_namespace=$1 AND object_key='protected'`,[fixture.namespace])
+      expect(protectedObject.rows[0]).toMatchObject({state:'pending',attempt:0,delayed:true})
+    } finally {
+      await instance.stop()
+      await pool.query('DELETE FROM session_archive_object_deletions WHERE storage_namespace=$1',[fixture.namespace])
+    }
+  })
+
+  test('recovery advances ordinary checkpoints without paying the idle interval per page', async () => {
+    await seed(1)
+    expect(await acceptOwnedSessionDeletion(pool,userId,'scan-1',{})).toBe(true)
+    await pool.query(`UPDATE session_lifecycle_purge_control SET paused=false,next_page_at='-infinity',foreground_busy_until='-infinity'`)
+    vi.spyOn(PurgePressure.prototype,'allows').mockReturnValue(true)
+    const instance=worker({mode:'off',continuationDelayMs:2000})
+    try {
+      instance.start()
+      await vi.waitFor(async()=>{
+        const result=await pool.query("SELECT attempt,result->>'reason' reason FROM session_lifecycle_jobs WHERE session_id='scan-1'")
+        expect(result.rows[0].attempt).toBeGreaterThanOrEqual(8)
+        expect(['external_cleanup_pending','cloud_cleanup_completed']).toContain(result.rows[0].reason)
+      },{timeout:6500})
+    } finally { await instance.stop() }
+  })
+
   test('accepted bulk pages resume promptly but recheck the shared pause between transactions', async () => {
     await seed(1)
     await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status)

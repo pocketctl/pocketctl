@@ -155,14 +155,14 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
   const times=activitySources.filter(Boolean).map(value=>timestampMicros(value))
   const latestMicros=times.length?times.reduce((a,b)=>a>b?a:b):null
   const latestAt=latestMicros===null?null:microsTimestamp(latestMicros)
-  // Only an entirely detached, single-account component may use direct expiry.
+  // Without a host, require a single verified account across the entire component.
   const detached=!!root?.user_id && rows.every(row=>row.daemon_id===null && row.user_id===root.user_id)
   const stale=latestMicros!==null && timestampMicros(clock)-latestMicros>BigInt(config.archiveDays)*DAY_US
     && !overflow && !!root && (detached || rows.every(row=>row.user_id===root.user_id&&row.daemon_owner===root.user_id))
     && rows.every(row=>inactive.has(row.status)||active.has(row.status)||['unknown','disconnected','shell'].includes(row.status))
     && [...bucketRows.values()].every(row=>row.kind==='sdk_session'?terminalSdkStatus(row.status):buckets.has(row.kind)&&(inactive.has(row.status)||active.has(row.status)))
   for(const row of rows){
-    if(detached && row.archive_reason && !row.archive_time)blocked.add('archive_time_unknown')
+    if(Boolean(row.archive_reason)!==Boolean(row.archive_time))blocked.add('archive_time_unknown')
     if(!detached && (!root?.user_id||row.user_id!==root.user_id||row.daemon_owner!==root.user_id))blocked.add('owner_unknown')
     if(!stale&&!row.activity_verified)blocked.add('activity_unverified')
     if(!stale&&(row.turn_started_at||active.has(row.status)))blocked.add('session_active')
@@ -219,14 +219,13 @@ export async function inspectLifecycleEligibility(db:Database,sessionId:string,c
   // full archive window, including children discovered after the root archived.
   const archivedAt=rows.length && rows.every(row=>row.archive_reason && row.archive_time)
     ? rows.map(row=>row.archive_time as string).sort().at(-1)! : null
-  const latestMemberArchiveAt=detached ? rows.map(row=>row.archive_time).filter(Boolean).sort().at(-1) : null
   const historical=!!config.effectiveAt && rows.some(row=>{
     const time=row.activity_time??(detached ? row.creation_time : null)
     return time && timestampMicros(time)<timestampMicros(config.effectiveAt!)
   })
   const input:LifecycleInput={ownerUserId:root?.user_id??null,scope:demo?'demo':(p.historical_team||rows.some(row=>row.team_bound))?'team':'personal',activityAt:latestAt??root?.activity_time??null,
     activityVerified:stale||(root?.activity_verified??false),staleSnapshot:stale,status:root?.status??null,turnActive:!!root?.turn_started_at,
-    detachedComponent:detached,archivedAt,latestMemberArchiveAt,archiveReason:root?.archive_reason??null,
+    archivedAt,archiveReason:root?.archive_reason??null,
     contentState:coolingOwned?'hot':root?.content_state??'hot',dependencyActivityAt:stale?[]:rows.map(row=>row.activity_time??null),
     historical,blockers:[...blocked]}
   const sdkChildIds=[...new Set<string>([...bucketRows.values()].filter(row=>row.kind==='sdk_session').map(row=>row.agent_id))].sort()

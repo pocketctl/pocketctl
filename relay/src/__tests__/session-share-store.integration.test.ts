@@ -11,7 +11,7 @@ beforeAll(async()=>{
   const info=await pool.query('SELECT current_database() AS name')
   if(info.rows[0].name!=='share_verification')throw new Error('requires disposable share_verification database')
   await pool.query('DROP TABLE IF EXISTS session_share_links,sessions,users CASCADE')
-  await pool.query('CREATE TABLE users(id INT PRIMARY KEY); CREATE TABLE sessions(session_id VARCHAR(64) PRIMARY KEY,user_id INT REFERENCES users(id),title TEXT); INSERT INTO users VALUES(7),(8); INSERT INTO sessions VALUES(\'s1\',7,\'First\'),(\'s2\',7,\'Second\'),(\'other\',8,\'Other\')')
+  await pool.query('CREATE TABLE users(id INT PRIMARY KEY); CREATE TABLE sessions(session_id VARCHAR(64) PRIMARY KEY,user_id INT REFERENCES users(id),title TEXT,content_state TEXT DEFAULT \'hot\'); INSERT INTO users VALUES(7),(8); INSERT INTO sessions(session_id,user_id,title) VALUES(\'s1\',7,\'First\'),(\'s2\',7,\'Second\'),(\'other\',8,\'Other\')')
   await initSessionShareSchema(pool)
   await initSessionShareSchema(pool)
 })

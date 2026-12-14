@@ -16,17 +16,10 @@ const session: LifecycleInput = {
   blockers: [],
 }
 describe('session lifecycle policy', () => {
-  test('detached direct purge observes ten full days, archive grace and historical transition', () => {
-    const detached = {...session, detachedComponent:true}
-    const at = (now:string) => evaluateLifecycle(detached, now, config).action
-    expect(at('2026-01-09T00:00:00Z')).toBeNull()
-    expect(at('2026-01-11T00:00:00Z')).toBeNull()
-    expect(at('2026-01-11T00:00:00.000001Z')).toBe('purge')
-    const partial = {...detached, latestMemberArchiveAt:'2026-01-10T00:00:00Z'}
-    expect(evaluateLifecycle(partial,'2026-01-13T00:00:00Z',config).action).toBeNull()
-    expect(evaluateLifecycle({...partial,archivedAt:partial.latestMemberArchiveAt,archiveReason:'manual'},'2026-01-13T00:00:00.000001Z',config).action).toBe('purge')
-    expect(evaluateLifecycle({...detached,historical:true},'2026-01-14T00:00:00Z',
-      {...config,transitionDeadline:'2026-01-15T00:00:00Z'}).action).toBeNull()
+  test('even a very old unarchived session has no automatic purge deadline', () => {
+    expect(evaluateLifecycle(session,'2026-04-01T00:00:00Z',config)).toMatchObject({
+      action:'archive',archiveAt:'2026-01-06T00:00:00.000000Z',purgeAt:null,
+    })
   })
   test.each([
     ['2026-03-12T00:00:00Z', null, false],
@@ -37,17 +30,17 @@ describe('session lifecycle policy', () => {
       .toMatchObject({ action: null, archiveAt: null, purgeAt: null, blockedReasons: ['demo_excluded'] })
   })
   test.each([
-    ['2026-01-08T00:00:00.000000Z', null],
-    ['2026-01-08T00:00:00.000001Z', 'archive'],
+    ['2026-01-06T00:00:00.000000Z', null],
+    ['2026-01-06T00:00:00.000001Z', 'archive'],
     ['2026-06-01T00:00:00.000000Z', 'archive'],
-  ])('only archive is due after seven full days at %s', (now, action) => {
+  ])('only archive is due after five full days at %s', (now, action) => {
     expect(evaluateLifecycle(session, now, config)).toMatchObject({action, purgeAt: null})
   })
-  test.each(['manual','inactivity'] as const)('three full days after actual %s archive', archiveReason => {
+  test.each(['manual','inactivity'] as const)('two full days after actual %s archive', archiveReason => {
     const archived = {...session, archiveReason, archivedAt:'2026-03-12T06:00:00.123456Z', contentState:'cold' as const, pinned:true}
-    expect(evaluateLifecycle(archived,'2026-03-15T06:00:00.123456Z',config).action).toBeNull()
-    expect(evaluateLifecycle(archived,'2026-03-15T06:00:00.123457Z',config)).toMatchObject({
-      action:'purge',purgeAt:'2026-03-15T06:00:00.123456Z'})
+    expect(evaluateLifecycle(archived,'2026-03-14T06:00:00.123456Z',config).action).toBeNull()
+    expect(evaluateLifecycle(archived,'2026-03-14T06:00:00.123457Z',config)).toMatchObject({
+      action:'purge',purgeAt:'2026-03-14T06:00:00.123456Z'})
     expect(evaluateLifecycle({...archived, archivedAt:null},'2026-06-01T00:00:00Z',config).purgeAt).toBeNull()
     expect(evaluateLifecycle({...archived, activityAt:'2026-03-14T06:00:00Z'},'2026-03-16T06:00:00Z',config).action).toBeNull()
   })

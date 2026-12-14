@@ -27,7 +27,7 @@ function historicalHostsSQL() {
   rows:hostSources.map((_source,index)=>`SELECT daemon_id,'历史主机' AS label,FALSE AS current_host FROM historical_${index}`),
  }
 }
-export async function resolvePersonalUsageScope(db:Pick<pg.Pool,'query'>,owner:number,daemon:string,w:Window):Promise<AuthorizedUsageScope>{
+export async function resolvePersonalUsageScope(db:Pick<pg.Pool,'query'>,owner:number,daemon:string,w:Window,report=false):Promise<AuthorizedUsageScope>{
  const hosts=historicalHostsSQL()
  const rows=(await db.query(`${hosts.prefix}
  SELECT daemon_id,COALESCE(MAX(label) FILTER(WHERE current_host),'历史主机') AS label,bool_or(current_host) AS current_host FROM (
@@ -48,6 +48,23 @@ export async function resolvePersonalUsageScope(db:Pick<pg.Pool,'query'>,owner:n
     , (SELECT count(*)::text FROM session_usage_revocations WHERE requested_by=$1) AS deletions
   FROM session_aliases WHERE owner_user_id=$1
  `,[owner])).rows[0]
- return {kind:'personal',actorUserId:owner,windows,daemons,
-  authorizationRevision:createHash('sha256').update(JSON.stringify([windows,authority?.aliases??'[]',authority?.deletions??'0'])).digest('hex')}
+ const identity=[authority?.aliases??'[]',authority?.deletions??'0']
+ let reportAuthority:string|undefined
+ if(report){
+  // Recheck actual attribution, including global revocations, tombstones and
+  // blocked aliases. A report must never preserve an obsolete session mapping.
+  const {rows}=await db.query(`
+    SELECT
+      (SELECT jsonb_agg(jsonb_build_array(daemon_id,source_session,current_session)
+         ORDER BY daemon_id,source_session,current_session)::text FROM usage_session_authority
+       WHERE owner_user_id=$1) AS visible,
+      (SELECT jsonb_agg(jsonb_build_array(scope_owner,source_session)
+         ORDER BY scope_owner,source_session)::text FROM session_usage_revocations
+       WHERE scope_owner IN (0,$1)) AS revoked
+  `,[owner])
+  reportAuthority=createHash('sha256').update(JSON.stringify([daemons.map(d=>d.daemon_id),identity,rows[0]])).digest('hex')
+  identity.push(reportAuthority)
+ }
+ return {kind:'personal',actorUserId:owner,windows,daemons,reportAuthority,
+  authorizationRevision:createHash('sha256').update(JSON.stringify([windows,...identity])).digest('hex')}
 }
