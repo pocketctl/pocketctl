@@ -2,9 +2,15 @@ import { describe,expect,it,vi } from 'vitest'
 import type pg from 'pg'
 import { observeChunkPage } from '../session-lifecycle/purge-diagnostics.js'
 import { maintenanceLoop } from '../session-lifecycle/maintenance-loop.js'
-import { PurgePressure,slowAckReporter } from '../session-lifecycle/purge-pressure.js'
+import { defaultPurgeLimits, purgeRestMs, PurgePressure,slowAckReporter } from '../session-lifecycle/purge-pressure.js'
 
 describe('purge work yields to foreground pressure',()=>{
+  it('charges the same duty cycle for scheduling and the shared ticket',()=>{
+    expect(purgeRestMs(3.2)).toBe(13)
+    expect(purgeRestMs(250,defaultPurgeLimits)).toBe(1000)
+    expect(purgeRestMs(250,{...defaultPurgeLimits,dutyPercent:10})).toBe(2250)
+  })
+
   it('cancels fast-page timers and never queues diagnostic reads on a saturated pool',async()=>{
     vi.useFakeTimers()
     const query=vi.fn()

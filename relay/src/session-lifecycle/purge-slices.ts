@@ -54,7 +54,7 @@ export function purgeRetryDelay(failures:number):number{
   return base+Math.floor(Math.random()*base/10)
 }
 
-// Only a committed bulk page can request an earlier wake. The durable job
+// Only a committed page can request an earlier wake. The durable job
 // remains partial until the external receipts are reconciled.
 export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<boolean>{
   let stage:Stage|undefined, pageSize=PAGE_LIMIT
@@ -169,7 +169,7 @@ export async function runAcceptedPurge(pool:pg.Pool,lease:LifecycleJob):Promise<
       await db.query(`UPDATE session_lifecycle_purge_progress SET stage=$2,consecutive_failures=0,
         inbox_cursor=COALESCE($3::bigint,inbox_cursor) WHERE operation_id=$1`,[lease.operationId,next,lastInboxId])
       if(!await jobs.finish(lease,'partial',{reason:'purge_page_pending',stage:next},0))throw Error('expired purge lease')
-      return next==='events'||next==='finish'
+      return true
     })
     return more===true
   } catch(error){
