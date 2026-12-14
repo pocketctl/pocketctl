@@ -15,8 +15,8 @@ describe('versioned release-file configuration', () => {
     writeFileSync(file, JSON.stringify(releaseFixture('namespace')), { mode: 0o600 })
     expect(load()).toMatchObject({ effectiveAt: '2026-01-01T00:00:00Z', transitionDeadline: '2026-02-01T00:00:00Z' })
   })
-  test('v2 publication evidence cannot activate the shorter v3 policy', () => {
-    writeFileSync(file, JSON.stringify(releaseFixture('namespace', {policyVersion:'session-lifecycle-v2'})), {mode:0o600})
+  test.each(['session-lifecycle-v2', 'session-lifecycle-v3', 'session-lifecycle-v4'])('%s publication evidence cannot activate the unified v5 policy', policyVersion => {
+    writeFileSync(file, JSON.stringify(releaseFixture('namespace', {policyVersion})), {mode:0o600})
     const status = sessionLifecycleReadiness(load(), {namespace:'namespace'})
     expect(status.release_blockers).toContain('release_policy_mismatch')
     expect(status.production_release_ready).toBe(false)

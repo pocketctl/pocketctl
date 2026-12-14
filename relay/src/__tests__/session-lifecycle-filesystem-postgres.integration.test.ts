@@ -13,6 +13,7 @@ import { enableSessionColdBodies } from '../session-lifecycle/cold-schema.js'
 import { configuredArchiveStorage, installConfiguredHistoryReader } from '../session-history/runtime.js'
 import { withSessionHistoryScope } from '../session-history/postgres-reader.js'
 import { remainingHotBodiesSql } from '../session-lifecycle/remaining-hot-bodies.js'
+import { AttentionNotificationRepository } from '../attention-inbox/notification-repository.js'
 import { PurgePressure } from '../session-lifecycle/purge-pressure.js'
 import { maintenanceSlot, nextMaintenanceAt } from '../session-lifecycle/schedule.js'
 import { RELAY_SOURCE_CAPTURE_SQL } from '../shared-source/capture-contract.js'
@@ -260,7 +261,7 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     expect((await pool.query("SELECT content_state FROM sessions WHERE session_id='root'")).rows[0].content_state).toBe('cold')
   })
   test('budget-limited cold transfer continues after restart in the same daily batch and notification', async () => {
-    await pool.query("INSERT INTO session_lifecycle_daily_runs(policy_version,action,scheduled_at,completed_at) VALUES('session-lifecycle-v3','purge',$1,NOW())", [maintenanceSlot('purge', new Date())])
+    await pool.query("INSERT INTO session_lifecycle_daily_runs(policy_version,action,scheduled_at,completed_at) VALUES('session-lifecycle-v5','purge',$1,NOW())", [maintenanceSlot('purge', new Date())])
     await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at)
       SELECT $1,'root','agent_text',jsonb_build_object('text',repeat('x',100),'sequence',i),'completed',NOW()-interval '40 days'
       FROM generate_series(1,100) i`,[userId])
@@ -284,20 +285,37 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     expect((await withSessionHistoryScope({ userId }, () => getSessionAllEvents(pool, 'root'))).map(r => r.payload)).toEqual(expected)
     expect(await run(config)).not.toHaveProperty('scheduledAction')
   })
+  test('detached history is archived, readable only by its owner and protected from immediate expiry',async()=>{
+    await pool.query("UPDATE sessions SET daemon_id=NULL,created_at=now()-interval '40 days',last_activity_at=NULL,last_business_activity_at=NULL,activity_verified=false")
+    expect(await run()).toMatchObject({scheduledAction:'archive',executed:1})
+    const row=(await pool.query(`SELECT s.content_state,s.archive_reason,r.daemon_id,r.reason_code,r.state,r.notification_id,
+      r.effective_purge_at=s.archived_at+interval '48 hours' AS full_period
+      FROM sessions s JOIN session_lifecycle_results r USING(session_id) WHERE r.action='archive'`)).rows[0]
+    expect(row).toMatchObject({content_state:'cold',archive_reason:'inactivity',daemon_id:null,reason_code:'inactivity_5_days',state:'succeeded',full_period:true})
+    expect(await run()).toMatchObject({scheduledAction:'purge',executed:0})
+    const history=await withSessionHistoryScope({userId},()=>getSessionAllEvents(pool,'root'))
+    expect(history.map(e=>e.payload.text)).toEqual(['exact original 中文','exact original response'])
+    await expect(withSessionHistoryScope({userId:userId+1},()=>getSessionAllEvents(pool,'root'))).rejects.toThrow()
+    await pool.query('UPDATE attention_notifications SET published_at=now() WHERE notification_id=$1',[row.notification_id])
+    const notices=new AttentionNotificationRepository(pool,'disk-test-secret')
+    expect((await notices.get(userId,row.notification_id))?.subjects[0]).toMatchObject({action:'archive',sessionId:'root'})
+    expect(await notices.get(userId,row.notification_id,'host')).toBeNull()
+    expect(await notices.get(userId+1,row.notification_id)).toBeNull()
+  })
   test('an overdue active-list session survives the purge batch immediately after its first archive', async () => {
     await pool.query("UPDATE sessions SET last_activity_at=NOW()-interval '100 days',last_business_activity_at=NOW()-interval '100 days'")
     await pool.query("UPDATE events SET created_at=NOW()-interval '100 days'")
     expect(await run()).toMatchObject({scheduledAction:'archive',executed:1})
     expect(await run()).toMatchObject({scheduledAction:'purge',executed:0})
-    const result = (await pool.query(`SELECT archived_at, effective_purge_at=archived_at+interval '72 hours' AS full_period
+    const result = (await pool.query(`SELECT archived_at, effective_purge_at=archived_at+interval '48 hours' AS full_period
       FROM sessions JOIN session_lifecycle_results USING(session_id) WHERE session_id='root'`)).rows
     expect(result).toHaveLength(1)
     expect(result[0].full_period).toBe(true)
     expect(await withSessionHistoryScope({userId},()=>getSessionAllEvents(pool,'root'))).toHaveLength(2)
   })
-  test('manual archive uses its own clock even before seven days of inactivity', async () => {
-    await pool.query("UPDATE sessions SET last_activity_at=NOW()-interval '5 days',last_business_activity_at=NOW()-interval '5 days'")
-    await pool.query("UPDATE sessions SET archived_at=NOW()-interval '4 days',archive_reason='manual'")
+  test('manual archive uses its own clock even before five days of inactivity', async () => {
+    await pool.query("UPDATE sessions SET last_activity_at=NOW()-interval '4 days',last_business_activity_at=NOW()-interval '4 days'")
+    await pool.query("UPDATE sessions SET archived_at=NOW()-interval '3 days',archive_reason='manual'")
     expect(await run()).toMatchObject({scheduledAction:'archive',executed:0})
     expect(await run()).toMatchObject({scheduledAction:'purge',executed:1})
     expect((await pool.query("SELECT session_id FROM session_lifecycle_deletions")).rows).toEqual([{session_id:'root'}])
@@ -324,7 +342,7 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
   })
   test('executor independently rejects missing release evidence before mutating a session', async () => {
     const executor = new SessionLifecycleExecutor(pool, sessionLifecycleConfig(env), storage, 'disk-test-secret')
-    await executor.jobs.enqueue({ userId, sessionId: 'root', activityEpoch: '0', action: 'archive', policyVersion: 'session-lifecycle-v3' })
+    await executor.jobs.enqueue({ userId, sessionId: 'root', activityEpoch: '0', action: 'archive', policyVersion: 'session-lifecycle-v5' })
     const lease = (await executor.jobs.claim('direct-fixture', 300_000))!
     await expect(executor.execute(lease)).rejects.toThrow('production_release_not_ready')
     expect((await pool.query("SELECT archive_reason,content_state FROM sessions WHERE session_id='root'")).rows[0])
@@ -336,7 +354,7 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     expect(await run(config)).toMatchObject({ executed: 0, readinessBlockers: ['policy_not_effective'] })
     expect((await pool.query('SELECT count(*)::int AS n FROM session_lifecycle_jobs')).rows[0].n).toBe(0)
     const executor = new SessionLifecycleExecutor(pool, config, storage, 'disk-test-secret')
-    await executor.jobs.enqueue({ userId, sessionId: 'root', activityEpoch: '0', action: 'archive', policyVersion: 'session-lifecycle-v3' })
+    await executor.jobs.enqueue({ userId, sessionId: 'root', activityEpoch: '0', action: 'archive', policyVersion: 'session-lifecycle-v5' })
     await expect(executor.execute((await executor.jobs.claim('future-direct', 300_000))!)).rejects.toThrow('policy_not_effective')
   })
   test('a historical session past 90 days is not purged before the transition deadline', async () => {

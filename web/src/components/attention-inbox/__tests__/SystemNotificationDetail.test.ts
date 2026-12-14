@@ -51,6 +51,8 @@ test.each([
   ['unknown_manual_cleanup', 'unknown'],
   ['cloud_cleanup_completed', 'purge'],
   ['detached_session_expired', 'purge'],
+  ['inactivity_5_days', 'inactivity5'],
+  ['archived_2_days', 'archived2'],
   ['inactivity_7_days', 'inactivity7'],
   ['archived_3_days', 'archived3'],
 ])('uses the recorded reason for %s rather than guessing from purge', async (reason_code, label) => {

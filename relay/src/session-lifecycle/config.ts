@@ -4,9 +4,9 @@ import type { SessionLifecycleConfig } from './types.js'
 import { loadSessionLifecycleRelease } from './release.js'
 
 const POLICY = {
-  version: 'session-lifecycle-v3',
-  archiveDays: 7,
-  purgeDays: 3,
+  version: 'session-lifecycle-v5',
+  archiveDays: 5,
+  purgeDays: 2,
   notificationRetentionDays: 90,
 }
 

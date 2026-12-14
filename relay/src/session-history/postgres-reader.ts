@@ -31,8 +31,9 @@ export function installPostgresHistoryBodyReader(db: Queryable, storage: Archive
     async authorize(userId, sessionId) {
       const context = scopeContext.getStore()
       if (context && (context.userId !== userId || (context.authorize && !await context.authorize()))) return false
-      const result = await db.query(`SELECT 1 FROM sessions s JOIN daemons d ON d.daemon_id=s.daemon_id
-        WHERE s.session_id=$1 AND s.user_id=$2 AND d.user_id=$2
+      const result = await db.query(`SELECT 1 FROM sessions s LEFT JOIN daemons d ON d.daemon_id=s.daemon_id
+        WHERE s.session_id=$1 AND s.user_id=$2
+          AND (d.user_id=$2 OR (s.daemon_id IS NULL AND s.archived_at IS NOT NULL AND s.archive_reason IS NOT NULL))
           AND s.content_state NOT IN ('deleting','deleted')
           AND public.native_session_authority(s.session_id,$2,NULL)->>'state'='current'
           AND NOT EXISTS (SELECT 1 FROM deleted_sessions t WHERE t.session_id=s.session_id)`, [sessionId,userId])

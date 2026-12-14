@@ -114,14 +114,8 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
       const inspectionStart=performance.now()
       if(!scanComplete){
         const cutoff="NOW()-($2::int*interval '24 hours')"
-        const params=[afterRowId,config.archiveDays,config.batchSessions+1]
-        let due=`last_activity_at IS NULL OR last_activity_at<${cutoff}`
-        if(run.action==='purge'){
-          params[1]=config.purgeDays
-          params.push(config.archiveDays+config.purgeDays)
-          due=`archived_at<${cutoff} OR (daemon_id IS NULL AND user_id IS NOT NULL
-            AND (last_activity_at IS NULL OR last_activity_at<NOW()-($4::int*interval '24 hours')))`
-        }
+        const params=[afterRowId,run.action==='purge'?config.purgeDays:config.archiveDays,config.batchSessions+1]
+        const due=run.action==='purge' ? `archived_at<${cutoff}` : `last_activity_at IS NULL OR last_activity_at<${cutoff}`
         const rows=(await pool.query(`SELECT id,session_id,user_id,activity_epoch FROM sessions
           WHERE id>$1 AND (${due}) ORDER BY id LIMIT $3`,params)).rows
         let inspected=0

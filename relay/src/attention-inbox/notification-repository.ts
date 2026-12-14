@@ -44,7 +44,7 @@ const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
 // user/daemon subject ledger, rather than requiring the removed session row.
 const visibility = `s.user_id=$1 AND ($2::text IS NULL OR s.daemon_id=$2)
   AND (EXISTS(SELECT 1 FROM daemons d WHERE d.daemon_id=s.daemon_id AND d.user_id=$1)
-    OR (s.daemon_id IS NULL AND s.action='purge'))
+    OR (s.daemon_id IS NULL AND s.action IN ('archive','cool','purge')))
   AND NOT EXISTS(SELECT 1 FROM sessions live WHERE live.session_id=s.session_id
     AND (live.user_id IS DISTINCT FROM $1 OR live.daemon_id IS DISTINCT FROM s.daemon_id))`
 const noticeVisibility = `(EXISTS(SELECT 1 FROM attention_notification_subjects s
@@ -162,6 +162,10 @@ export class AttentionNotificationRepository {
       `SELECT j.operation_id,j.maintenance_scheduled_at FROM session_lifecycle_jobs j
       WHERE operation_id=$1 AND user_id=$2 AND session_id=$3 AND action=$4
         AND (EXISTS(SELECT 1 FROM daemons WHERE daemon_id=$5 AND user_id=$2)
+          OR ($5::varchar IS NULL AND j.action IN ('archive','cool') AND EXISTS(
+            SELECT 1 FROM sessions live WHERE live.session_id=j.session_id AND live.user_id=j.user_id
+              AND live.daemon_id IS NULL AND live.activity_epoch=j.activity_epoch AND live.archived_at IS NOT NULL
+              AND live.content_state NOT IN ('deleting','deleted')))
           OR ($5::varchar IS NULL AND j.action='purge' AND (
             EXISTS(SELECT 1 FROM session_lifecycle_purge_progress p JOIN sessions live ON live.session_id=j.session_id
               WHERE p.operation_id=j.operation_id AND p.daemon_id IS NULL AND live.user_id=j.user_id

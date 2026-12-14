@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "policyVersion": "session-lifecycle-v3",
+  "policyVersion": "session-lifecycle-v5",
   "publishedAt": null,
   "effectiveAt": null,
   "transitionDeadline": null,

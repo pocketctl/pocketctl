@@ -42,7 +42,7 @@ export async function sealPurge(db:pg.PoolClient,operation:LifecycleJob,scope:Ac
 export async function acceptManualPurge(db:pg.PoolClient,scope:AcceptedScope,options:DeleteOptions):Promise<void>{
   const jobs=new LifecycleJobRepository(db)
   const op=await jobs.enqueue({sessionId:scope.sessionId,userId:scope.userId,action:'purge',
-    activityEpoch:scope.activityEpoch,policyVersion:'session-lifecycle-v3'})
+    activityEpoch:scope.activityEpoch,policyVersion:'session-lifecycle-v5'})
   if((await db.query('SELECT 1 FROM session_lifecycle_purge_progress WHERE operation_id=$1',[op.operationId])).rowCount)return
   await sealPurge(db,op,scope,options)
   await db.query(`UPDATE session_lifecycle_jobs SET state='partial',lease_token=NULL,lease_owner=NULL,lease_until=NULL,

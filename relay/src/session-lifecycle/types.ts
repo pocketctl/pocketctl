@@ -79,8 +79,6 @@ export interface LifecycleInput {
   staleSnapshot?: boolean
   /** Latest actual archive timestamp in the component, null while any member is unarchived. */
   archivedAt: string | null
-  detachedComponent?: boolean
-  latestMemberArchiveAt?: string | null
   archiveReason: 'manual' | 'inactivity' | null
   contentState: ContentState
   historical?: boolean

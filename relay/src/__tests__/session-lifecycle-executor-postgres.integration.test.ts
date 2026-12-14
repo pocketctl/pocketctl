@@ -69,7 +69,15 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
     expect((await pool.query('SELECT state,stages FROM session_lifecycle_results')).rows).toEqual([{state:'succeeded',stages:{archive:'succeeded',cool:'succeeded'}}])
     expect((await pool.query('SELECT count(*)::int AS n FROM attention_notifications')).rows[0].n).toBe(1)
   })
-  test('document version identity and exact content remain readable after actual cooling',async()=>{
+  test('rebinding a detached session during upload fences the publication',async()=>{
+    await pool.query("UPDATE sessions SET daemon_id=NULL WHERE session_id='root'")
+    onPut=async()=>{await pool.query("UPDATE sessions SET daemon_id='host' WHERE session_id='root'")}
+    expect(await executor.execute(await lease())).toBe('cancelled')
+    expect((await pool.query("SELECT 1 FROM session_archive_manifests WHERE state='published'")).rowCount).toBe(0)
+    expect((await pool.query("SELECT 1 FROM events WHERE body_storage='hot' AND payload IS NOT NULL")).rowCount).toBe(2)
+  })
+  test.each([true,false])('document version and exact bytes remain readable after cooling (detached=%s)',async detached=>{
+    if(detached)await pool.query("UPDATE sessions SET daemon_id=NULL WHERE session_id='root'")
     const bytes=Buffer.from('# 生命周期\n真实文档字节'),sha=createHash('sha256').update(bytes).digest('hex')
     await pool.query(`INSERT INTO session_documents(document_id,user_id,session_id,display_name,document_format,state,last_source_turn_id,last_source_event_id,captured_at)
       VALUES('doc',$1,'root','设计.md','markdown','available','turn','source',NOW())`,[userId])
