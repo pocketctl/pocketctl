@@ -1,14 +1,16 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
-import { shareViewerPage, unavailablePage } from './session-share/render.js';
+import { readSharePage } from './session-share/page.js';
+import { readerScript, readerIntegrity } from './session-share/reader.js';
+import { retryPage, shareDetail, shareFragment, shareViewerPage, unavailablePage } from './session-share/render.js';
 import { withSessionHistoryScope } from './session-history/postgres-reader.js';
 import {
+  signShareCursor, verifyShareCursor,
   signManagedSessionShareToken as defaultSignSessionShareToken,
   verifyAccessTokenWithRevocation as defaultVerifyAccessToken,
   verifyManagedSessionShareToken as defaultVerifySessionShareToken,
 } from './auth.js';
 import {
-  getSessionAllEvents as defaultGetSessionAllEvents,
   isSessionOwnedByUser as defaultIsSessionOwnedByUser,
 } from './db.js';
 
@@ -21,7 +23,7 @@ interface SessionShareRouteDependencies {
   store?: ShareStore;
   verifyAccessToken?: typeof defaultVerifyAccessToken;
   isSessionOwnedByUser?: typeof defaultIsSessionOwnedByUser;
-  getSessionAllEvents?: typeof defaultGetSessionAllEvents;
+  readPage?: typeof readSharePage;
   signSessionShareToken?: typeof defaultSignSessionShareToken;
   verifySessionShareToken?: typeof defaultVerifySessionShareToken;
 }
@@ -43,7 +45,7 @@ export function registerSessionShareRoutes(
   const publicIssuer = new URL(dependencies.publicIssuer).toString().replace(/\/$/, '');
   const verifyAccessToken = dependencies.verifyAccessToken ?? defaultVerifyAccessToken;
   const isSessionOwnedByUser = dependencies.isSessionOwnedByUser ?? defaultIsSessionOwnedByUser;
-  const getSessionAllEvents = dependencies.getSessionAllEvents ?? defaultGetSessionAllEvents;
+  const readPage = dependencies.readPage ?? readSharePage;
   const signSessionShareToken = dependencies.signSessionShareToken ?? defaultSignSessionShareToken;
   const verifySessionShareToken = dependencies.verifySessionShareToken ?? defaultVerifySessionShareToken;
 
@@ -102,6 +104,13 @@ export function registerSessionShareRoutes(
     return dto(record);
   });
 
+  app.get('/share/session/reader.js', { logLevel: 'silent' }, async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store').header('X-Content-Type-Options', 'nosniff');
+    return reply.type('text/javascript; charset=utf-8').send(readerScript);
+  });
+
+  // Bound concurrent history reads across all grants in this Relay process.
+  let reading = 0;
   // Fastify's default maxParamLength is 100, while a signed JWT is longer.
   // A terminal wildcard keeps the public URL shape without widening global routing limits.
   app.get('/share/session/*', { logLevel: 'silent' }, async (req, reply) => {
@@ -114,22 +123,57 @@ export function registerSessionShareRoutes(
     const share = verifySessionShareToken(token);
     if (!share) return unavailable();
 
+    const { page, detail } = req.query as {page?: unknown; detail?: unknown};
+    const cursor = page === undefined ? undefined : verifyShareCursor(share.shareId, page);
+    if (cursor === null || (detail !== undefined &&
+      (!cursor || typeof detail !== 'string' || !/^(raw|item)-\d{1,19}$/.test(detail)))) return unavailable();
+
+    const temporary = (stage: string) => {
+      // Fastify logging is disabled in production. Keep request URLs, bodies
+      // and exception messages out of operational logs.
+      console.warn('[session-share] read unavailable', {shareId: share.shareId, stage});
+      reply.code(503).header('Retry-After', '2');
+      return retryPage();
+    };
+    if (reading >= 4) return temporary('capacity');
+    reading++;
+    let stage = 'grant';
     try {
-      const record=await store.get(share.userId,share.shareId);
-      if(!record || !active(record) || record.session_id!==share.sessionId ||
-        Math.floor(record.created_at.getTime()/1000)!==share.iat || Math.floor(record.expires_at.getTime()/1000)!==share.exp) return unavailable();
-      const owned = await isSessionOwnedByUser(
-        dependencies.pool,
-        share.userId,
-        share.sessionId,
-      );
-      if (!owned) return unavailable();
-      const events = await withSessionHistoryScope({ userId: share.userId }, () => getSessionAllEvents(dependencies.pool, share.sessionId));
-      const current=await store.get(share.userId,share.shareId);
-      if(!current || !active(current))return unavailable();
-      return shareViewerPage(events, { expiresAt: record.expires_at });
-    } catch {
-      return unavailable();
+      const check = async () => {
+        const r = await store.get(share.userId, share.shareId);
+        return r && active(r) && r.session_id === share.sessionId &&
+          Math.floor(+r.created_at / 1000) === share.iat && Math.floor(+r.expires_at / 1000) === share.exp ? r : null;
+      };
+      const record = await check();
+      if (!record || !await isSessionOwnedByUser(dependencies.pool, share.userId, share.sessionId)) return unavailable();
+      stage = 'history';
+      const result = await withSessionHistoryScope({ userId: share.userId }, () =>
+        readPage(dependencies.pool, share.sessionId, cursor));
+      stage = 'recheck';
+      if (!await check()) return unavailable();
+
+      stage = 'render';
+      const options = {
+        cursor: signShareCursor(share.shareId, result.position),
+        next: result.next && signShareCursor(share.shareId, result.next),
+        continuation: result.position.after !== '0',
+        expiresAt: record.expires_at,
+      };
+      if (cursor) {
+        const html = typeof detail === 'string'
+          ? shareDetail(result.events, detail, options.continuation)
+          : shareFragment(result.events, options);
+        if (html === undefined) return unavailable();
+        return reply.type('application/json').send({html});
+      }
+      reply.header('Content-Security-Policy', SHARE_CSP + `; script-src '${readerIntegrity}'; connect-src 'self'`);
+      return shareViewerPage(result.events, options);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'session history not accessible') return unavailable();
+      return temporary(stage === 'history' && (error as {code?: string})?.code === '57014'
+        ? 'history-timeout' : stage);
+    } finally {
+      reading--;
     }
   });
 }

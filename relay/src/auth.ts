@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { randomBytes } from 'crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { isTokenRevoked, userExists } from './db.js';
 import type { Pool } from 'pg';
 
@@ -235,4 +235,18 @@ export function verifyManagedSessionShareToken(token: string): ManagedShareClaim
     if (typeof value.iat !== 'number' || typeof value.exp !== 'number' || !Number.isSafeInteger(value.iat) || !Number.isSafeInteger(value.exp) || value.exp - value.iat !== 900) return null;
     return { userId: value.userId, sessionId: value.sessionId, shareId: value.shareId, iat: value.iat!, exp: value.exp! };
   } catch { return null; }
+}
+
+// A page position is not an access token. Bind the opening high-water mark
+// and seek key to the original grant, which must still pass every access check.
+export function signShareCursor(shareId: string, position: {after: string; through: string}): string {
+  const keys = position.after + '.' + position.through
+  const mac = createHmac('sha256', JWT_SECRET).update('share-page-v1:' + shareId + ':' + keys).digest('base64url')
+  return keys + '.' + mac
+}
+export function verifyShareCursor(shareId: string, cursor: unknown) {
+  if (typeof cursor !== 'string' || !/^\d{1,19}\.\d{1,19}\.[\w-]{43}$/.test(cursor)) return null
+  const [after, through] = cursor.split('.')
+  const expected = signShareCursor(shareId, {after, through})
+  return timingSafeEqual(Buffer.from(cursor), Buffer.from(expected)) ? {after, through} : null
 }
