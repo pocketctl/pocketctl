@@ -16,17 +16,18 @@ import (
 
 // Account usage is private transient metadata, never conversation history.
 type CodexQuotaSnapshot struct {
-	CodexHomeID    string             `json:"codex_home_id"`
-	ResetSupported bool               `json:"reset_supported"`
-	Kind           string             `json:"kind"`
-	ScopeID        string             `json:"scope_id"`
-	ObservedAt     string             `json:"observed_at"`
-	Status         string             `json:"status"`
-	PlanType       string             `json:"plan_type"`
-	Exhausted      bool               `json:"exhausted"`
-	Buckets        []CodexQuotaBucket `json:"buckets"`
-	ResetCredits   *CodexResetCredits `json:"reset_credits"`
-	UsageNotice    *CodexQuotaWindow  `json:"usage_notice"`
+	historyIdentity [32]byte
+	CodexHomeID     string             `json:"codex_home_id"`
+	ResetSupported  bool               `json:"reset_supported"`
+	Kind            string             `json:"kind"`
+	ScopeID         string             `json:"scope_id"`
+	ObservedAt      string             `json:"observed_at"`
+	Status          string             `json:"status"`
+	PlanType        string             `json:"plan_type"`
+	Exhausted       bool               `json:"exhausted"`
+	Buckets         []CodexQuotaBucket `json:"buckets"`
+	ResetCredits    *CodexResetCredits `json:"reset_credits"`
+	UsageNotice     *CodexQuotaWindow  `json:"usage_notice"`
 }
 type CodexResetCredits struct {
 	AvailableCount int64              `json:"available_count"`
@@ -133,6 +134,7 @@ func readCodexQuota(ctx context.Context, client codexQuotaCaller, homeID string)
 		return nil, errors.New("quota_unavailable")
 	}
 	var account struct {
+		Email    string `json:"email"`
 		Type     string `json:"type"`
 		PlanType string `json:"planType"`
 	}
@@ -174,6 +176,7 @@ func readCodexQuota(ctx context.Context, client codexQuotaCaller, homeID string)
 	if string(before.Account) != string(after.Account) {
 		return nil, errors.New("quota_account_changed")
 	}
+	result.historyIdentity = historyIdentity(raw.AccountID, account.Email)
 	scope = sha256.Sum256([]byte(homeID + "\x00" + raw.AccountID + "\x00" + string(before.Account)))
 	result.ScopeID = hex.EncodeToString(scope[:16])
 	result.Exhausted = raw.OrdinaryUsageAllowed != nil && !*raw.OrdinaryUsageAllowed

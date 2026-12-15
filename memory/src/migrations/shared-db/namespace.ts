@@ -139,10 +139,35 @@ export async function provisionSharedDatabase(pool:pg.Pool,roles:SharedRoles,opt
    if(unsafe)throw new Error('shared_runtime_privilege_escalation')
   }
   if((await client.query("SELECT to_regclass('public.relay_schema_contract') IS NOT NULL AS present")).rows[0].present)await client.query(`REVOKE INSERT,UPDATE,DELETE ON public.relay_schema_contract FROM ${relay}`)
-  for(const table of ['native_source_publications','native_installation_starts','native_input_start_contract','native_team_semantic_publications'])if((await client.query('SELECT to_regclass($1) IS NOT NULL AS present',['public.'+table])).rows[0].present)await client.query(`REVOKE ALL ON public.${quoteIdentifier(table)} FROM PUBLIC,${memory},${relay}`)
+  for(const table of ['native_source_publications','native_installation_starts','native_input_start_contract','native_team_semantic_publications',
+    'native_relay_retired_bits','native_relay_retired_directory','native_retirement_shards','native_retirement_dirty','native_retirement_state','storage_maintenance_control','maintenance_job_progress'])if((await client.query('SELECT to_regclass($1) IS NOT NULL AS present',['public.'+table])).rows[0].present)await client.query(`REVOKE ALL ON public.${quoteIdentifier(table)} FROM PUBLIC,${memory},${relay}`)
   if((await client.query("SELECT to_regclass('public.native_team_semantic_publications') IS NOT NULL AS present")).rows[0].present)await client.query(`REVOKE ALL (source_kind,business_key_hash,original_business_key,team_id,team_session_id,call_id,submission_id,decision_id,binding_id,binding_revision,target_installation_id,target_owner_scope_kind,target_owner_scope_id,publication_xid,publication_order,retired) ON public.native_team_semantic_publications FROM PUBLIC,${memory},${relay}`)
   if((await client.query("SELECT to_regclass('public.native_input_start_contract') IS NOT NULL AS present")).rows[0].present)await client.query(`GRANT SELECT ON public.native_input_start_contract TO ${relay}`)
   if((await client.query("SELECT to_regclass('public.native_input_start_order') IS NOT NULL AS present")).rows[0].present)await client.query(`REVOKE ALL ON public.native_input_start_order FROM PUBLIC,${memory},${relay}`)
+  if((await client.query("SELECT to_regclass('public.native_relay_retired_bits') IS NOT NULL AS present")).rows[0].present){
+   for(const runtime of [roles.memoryRole,roles.relayRole]){
+    if((await client.query("SELECT pg_has_role($1,'pocketctl_retirement_definer','MEMBER') OR pg_has_role($1,'pocketctl_retirement_worker','MEMBER') AS unsafe",[runtime])).rows[0].unsafe)throw Error('runtime_role_escalation')
+   }
+   await client.query(`REVOKE ALL ON FUNCTION public.native_relay_bit_retired(text),public.native_retirement_ready() FROM PUBLIC,${memory},${relay};
+    GRANT EXECUTE ON FUNCTION public.native_relay_bit_retired(text) TO ${migrator};
+    GRANT EXECUTE ON FUNCTION public.native_retirement_ready() TO ${migrator},${relay}`)
+  }
+  if((await client.query("SELECT to_regclass('public.storage_maintenance_health') IS NOT NULL AS present")).rows[0].present)
+    await client.query(`REVOKE ALL ON public.storage_maintenance_health FROM PUBLIC,${memory},${relay};
+      GRANT SELECT ON public.storage_maintenance_health TO ${relay}`)
+  for(const table of ['usage_sync_sources','usage_sync_state']){
+   if((await client.query('SELECT to_regclass($1) IS NOT NULL AS present',['public.'+table])).rows[0].present){
+    await client.query(`REVOKE ALL ON public.${quoteIdentifier(table)} FROM PUBLIC,${memory},${relay};
+     GRANT SELECT, INSERT, UPDATE ON public.${quoteIdentifier(table)} TO ${relay}`)
+   }
+  }
+  // Daily facts are written only by the independent maintenance principal.
+  for(const table of ['usage_daily_enrollments','usage_daily_versions','usage_token_daily','usage_request_membership','usage_tool_daily','usage_skill_daily','usage_daily_observations']){
+   if((await client.query('SELECT to_regclass($1) IS NOT NULL AS present',['public.'+table])).rows[0].present){
+    await client.query(`REVOKE ALL ON public.${quoteIdentifier(table)} FROM PUBLIC,${memory},${relay};
+     GRANT SELECT ON public.${quoteIdentifier(table)} TO ${relay}`)
+   }
+  }
   // Explicit invoker helpers used by native guards/publishers and shared
   // definers. A repeat schema rebuild must not depend on PUBLIC defaults.
   for(const signature of ['public.native_session_alias_set(text[])','public.native_session_authority(text,integer,text)','public.native_event_authority(bigint,integer)','public.adopt_native_session_owner(text,integer,text)','public.session_event_body_header(jsonb)'])if((await client.query('SELECT to_regprocedure($1) IS NOT NULL AS present',[signature])).rows[0].present)await client.query(`GRANT EXECUTE ON FUNCTION ${signature} TO ${relay},${migrator}`)
@@ -227,9 +252,18 @@ const snapshotReaderBodies=snapshotReaders.map(([signature,definitions])=>{
  return ddl.split('AS $$')[1].slice(0,-2)
 })
 export async function assertSnapshotReaderContract(db:Pick<pg.PoolClient,'query'>){
+ const signatures=snapshotReaders.map(([signature])=>String(signature))
+ const bodies=[...snapshotReaderBodies]
+ if((await db.query("SELECT to_regclass('public.native_relay_retired_bits') IS NOT NULL AS installed")).rows[0]?.installed){
+  for(const signature of ['shared.memory_input_start_admission(uuid,text,text,text,text)','shared.memory_input_start_ready()']){
+   const sql=SHARED_INPUT_START_FUNCTIONS.find(s=>s.startsWith('CREATE OR REPLACE FUNCTION '+signature.split('(')[0]+'('))
+   if(!sql)throw Error('retirement_reader_definition_missing')
+   signatures.push(signature);bodies.push(sql.split('AS $$')[1].slice(0,-2))
+  }
+ }
  const {rows}=await db.query(`SELECT NOT EXISTS(SELECT 1 FROM unnest($1::text[],$2::text[]) e(signature,body)
   WHERE NOT EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=to_regprocedure(e.signature) AND p.prosrc=e.body)) AS ready`,
-  [snapshotReaders.map(([signature])=>signature),snapshotReaderBodies])
+  [signatures,bodies])
  if(!rows[0]?.ready)throw Error('snapshot_reader_migration_required')
 }
 

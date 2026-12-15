@@ -1,8 +1,11 @@
+import { withSessionHistoryScope } from '../session-history/postgres-reader.js'
 import {isHistoryEventAuthorityQuery, nativeAliasUnitResult} from './fixtures/native-alias-unit.js'
 import { describe, test, expect, vi, beforeEach } from 'vitest'
 import { Router } from '../router.js'
 import { replayPageBytes } from '../metrics.js'
 import { getCompleteBackwardReplayPage, getCompleteForwardReplayPage, getLatestAgentPlan, getLatestAgentTaskLists, getRecentEvents, getEventsBefore, getRecentSubagentEvents, getSubagentEventsBefore, listSessionsPageByDaemon } from '../db.js'
+
+const asOwner = <T>(read: () => T) => withSessionHistoryScope({ userId: 1 }, read)
 
 // Reusable mocks (mirror router.test.ts patterns)
 function createMockPool() {
@@ -54,7 +57,7 @@ describe('db - backward pagination queries (session-history-pagination 1.4)', ()
 
   test('getRecentEvents issues ORDER BY id DESC LIMIT with sessionId + limit', async () => {
     pool.query.mockResolvedValueOnce({ rows: [{ id: 5, payload: {} }, { id: 4, payload: {} }, { id: 3, payload: {} }] })
-    const result = await getRecentEvents(pool, 'sess-1', 3)
+    const result = await asOwner(() => getRecentEvents(pool, 'sess-1', 3))
     expect(pool.query).toHaveBeenCalledWith(
       expect.stringContaining('ORDER BY id DESC LIMIT $2'),
       ['sess-1', 3]
@@ -67,7 +70,7 @@ describe('db - backward pagination queries (session-history-pagination 1.4)', ()
 
   test('getEventsBefore issues id < cursor ORDER BY id DESC LIMIT', async () => {
     pool.query.mockResolvedValueOnce({ rows: [{ id: 5420, payload: {} }, { id: 5419, payload: {} }] })
-    const result = await getEventsBefore(pool, 'sess-1', 5424, 2)
+    const result = await asOwner(() => getEventsBefore(pool, 'sess-1', 5424, 2))
     expect(pool.query).toHaveBeenCalledWith(
       expect.stringContaining('id < $2'),
       ['sess-1', 5424, 2]
@@ -81,20 +84,20 @@ describe('db - backward pagination queries (session-history-pagination 1.4)', ()
 
   test('getEventsBefore with cursor = min id returns empty (no older rows)', async () => {
     pool.query.mockResolvedValueOnce({ rows: [] })
-    const result = await getEventsBefore(pool, 'sess-1', 1, 50)
+    const result = await asOwner(() => getEventsBefore(pool, 'sess-1', 1, 50))
     expect(result).toHaveLength(0)
   })
 
   test('getRecentEvents limit boundary (limit=1 returns single newest)', async () => {
     pool.query.mockResolvedValueOnce({ rows: [{ id: 99, payload: {} }] })
-    const result = await getRecentEvents(pool, 'sess-1', 1)
+    const result = await asOwner(() => getRecentEvents(pool, 'sess-1', 1))
     expect(result).toHaveLength(1)
     expect(result[0].id).toBe(99)
   })
 
   test('getRecentSubagentEvents filters by payload agent_id', async () => {
     pool.query.mockResolvedValueOnce({ rows: [{ id: 10, payload: { type: 'agent_text', agent_id: 'agent-a' } }] })
-    const result = await getRecentSubagentEvents(pool, 'sess-1', 'agent-a', 20)
+    const result = await asOwner(() => getRecentSubagentEvents(pool, 'sess-1', 'agent-a', 20))
     expect(pool.query).toHaveBeenCalledWith(
       expect.stringContaining("COALESCE(payload,body_header) ? 'agent_id' AND COALESCE(payload,body_header)->>'agent_id' = $2"),
       ['sess-1', 'agent-a', 20]
@@ -108,7 +111,7 @@ describe('db - backward pagination queries (session-history-pagination 1.4)', ()
 
   test('getSubagentEventsBefore filters by agent_id and cursor', async () => {
     pool.query.mockResolvedValueOnce({ rows: [{ id: 8, payload: { type: 'tool_call', agent_id: 'agent-a' } }] })
-    const result = await getSubagentEventsBefore(pool, 'sess-1', 'agent-a', 10, 20)
+    const result = await asOwner(() => getSubagentEventsBefore(pool, 'sess-1', 'agent-a', 10, 20))
     expect(pool.query).toHaveBeenCalledWith(
       expect.stringContaining('id < $3'),
       ['sess-1', 'agent-a', 10, 20]
@@ -186,7 +189,7 @@ describe('db - complete backward replay pages', () => {
       }),
     } as any
 
-    const page = await getCompleteBackwardReplayPage(pool, 'sess-1', undefined, 1)
+    const page = await asOwner(() => getCompleteBackwardReplayPage(pool, 'sess-1', undefined, 1))
 
     expect(page.events.map(event => event.payload.chunk_seq)).toEqual(Array.from({ length: 178 }, (_, i) => i))
     expect(page.oldestId).toBe(923)
@@ -219,7 +222,7 @@ describe('db - complete backward replay pages', () => {
   test('a negotiated small first page reads at most 24 ordinary heads for twelve items', async () => {
     const rows = Array.from({ length: 120 }, (_, i) => ({ id: 120 - i, payload: { type: 'user_text' } }))
     const { pool, limits } = backwardFixture(rows)
-    const page = await getCompleteBackwardReplayPage(pool, 's', undefined, 12, undefined, true)
+    const page = await asOwner(() => getCompleteBackwardReplayPage(pool, 's', undefined, 12, undefined, true))
     expect(limits).toEqual([24])
     expect(page).toMatchObject({oldestId:109,logicalCount:12,hasMore:true})
   })
@@ -228,14 +231,14 @@ describe('db - complete backward replay pages', () => {
     const chunks = streamRows(1989, 0)
     const older = Array.from({ length: 25 }, (_, i) => ({ id: 922 - i, payload: { type: 'user_text' } }))
     const { pool, limits } = backwardFixture([...chunks, ...older])
-    const page = await getCompleteBackwardReplayPage(pool, 's', undefined, 20)
+    const page = await asOwner(() => getCompleteBackwardReplayPage(pool, 's', undefined, 20))
     expect(limits[0]).toBe(100)
     expect(limits).toContain(256)
     expect(limits.length).toBeLessThan(12)
     expect(page.events.map(row => row.id)).toEqual([...chunks, ...older.slice(0, 19)].reverse().map(row => row.id))
     expect(page).toMatchObject({ logicalCount: 20, hasMore: true, oldestId: older[18].id })
     limits.length = 0
-    const previous = await getCompleteBackwardReplayPage(pool, 's', page.oldestId, 20)
+    const previous = await asOwner(() => getCompleteBackwardReplayPage(pool, 's', page.oldestId, 20))
     expect(limits).toEqual([100])
     expect(previous.events.map(row => row.id)).toEqual(older.slice(19).reverse().map(row => row.id))
   })
@@ -251,7 +254,7 @@ describe('db - complete backward replay pages', () => {
     )
     heads[250] = { ...heads[250], body_storage: 'cold', payload: null }
     const { pool, limits } = backwardFixture(heads)
-    const page = await getCompleteBackwardReplayPage(pool, 's', undefined, 1)
+    const page = await asOwner(() => getCompleteBackwardReplayPage(pool, 's', undefined, 1))
     expect(limits).toEqual([100, 256])
     expect(page).toMatchObject({ oldestId: 602, logicalCount: 2, hasMore: true })
     expect(page.events.map(row => row.id)).toEqual(heads.slice(0, 103).reverse().map(row => row.id))
@@ -263,7 +266,7 @@ describe('db - complete backward replay pages', () => {
     const heads: any[] = [...stream, { id: 922, payload: { ...stream[0].payload, chunk_seq: 0, byte_offset: 0 } }, ...older]
     heads[414] = { ...heads[414], body_storage: 'cold', payload: null }
     const { pool, limits } = backwardFixture(heads)
-    const page = await getCompleteBackwardReplayPage(pool, 's', undefined, 1)
+    const page = await asOwner(() => getCompleteBackwardReplayPage(pool, 's', undefined, 1))
     expect(limits).toEqual([100, 256, 256])
     expect(page.events).toHaveLength(357)
     expect(page).toMatchObject({ oldestId: 922, logicalCount: 1, hasMore: true })
@@ -274,7 +277,7 @@ describe('db - complete backward replay pages', () => {
       ...row, owner_retired: row.payload.chunk_seq > 500,
     }))
     const { pool } = backwardFixture(heads)
-    const page = await getCompleteBackwardReplayPage(pool, 's', undefined, 1)
+    const page = await asOwner(() => getCompleteBackwardReplayPage(pool, 's', undefined, 1))
     expect(page.events.map(row => row.payload.chunk_seq)).toEqual(Array.from({ length: 501 }, (_, i) => i))
     expect(page.hasMore).toBe(false)
   })
@@ -294,7 +297,7 @@ describe('db - complete backward replay pages', () => {
       }),
     } as any
 
-    const page = await getCompleteBackwardReplayPage(pool, 'sess-1', 9, 1, 'agent-a')
+    const page = await asOwner(() => getCompleteBackwardReplayPage(pool, 'sess-1', 9, 1, 'agent-a'))
 
     expect(page.events).toHaveLength(1)
     const eventQueries = pool.query.mock.calls.filter(([sql]: [string]) => sql.includes('FROM events') && !isHistoryEventAuthorityQuery(sql))
@@ -331,7 +334,7 @@ describe('db - complete forward replay pages', () => {
       }),
     } as any
 
-    const page = await getCompleteForwardReplayPage(pool, 'sess-1', 1_000, 1)
+    const page = await asOwner(() => getCompleteForwardReplayPage(pool, 'sess-1', 1_000, 1))
 
     expect(page.events.map(event => event.payload.chunk_seq)).toEqual(Array.from({ length: 178 }, (_, i) => i))
     expect(page.oldestId).toBe(1_001)
@@ -360,7 +363,7 @@ describe('db - complete forward replay pages', () => {
       }),
     } as any
 
-    const page = await getCompleteForwardReplayPage(pool, 'sess-1', 10, 1)
+    const page = await asOwner(() => getCompleteForwardReplayPage(pool, 'sess-1', 10, 1))
 
     expect(page.events.map(event => event.id)).toEqual([11])
     expect(page.oldestId).toBe(11)
@@ -384,7 +387,7 @@ describe('db - complete forward replay pages', () => {
       }),
     } as any
 
-    const page = await getCompleteForwardReplayPage(pool, 'sess-1', 20, 1, 'agent-a')
+    const page = await asOwner(() => getCompleteForwardReplayPage(pool, 'sess-1', 20, 1, 'agent-a'))
 
     expect(page.events).toHaveLength(1)
     const eventQueries = pool.query.mock.calls.filter(([sql]: [string]) => sql.includes('FROM events') && !isHistoryEventAuthorityQuery(sql))
@@ -398,7 +401,7 @@ describe('db - latest event by type', () => {
     const plan = { id: 17, event_type: 'agent_plan', payload: { type: 'agent_plan', revision: 3 } }
     pool._setLatestTypedRow(plan)
 
-    await expect(getLatestAgentPlan(pool, 'sess-1')).resolves.toEqual(plan)
+    await expect(asOwner(() => getLatestAgentPlan(pool, 'sess-1'))).resolves.toEqual(plan)
     expect(pool.query).toHaveBeenCalledWith(
       expect.stringContaining("event_type = 'agent_plan'"),
       ['sess-1'],
@@ -925,8 +928,8 @@ test('restores independent task sources and retains empty snapshots', async () =
     { id: 2, event_type: 'agent_plan', payload: { type: 'agent_plan', part_id: 'openspec:s:f', revision: 10 } },
     { id: 3, event_type: 'agent_todo', payload: { type: 'agent_todo', todos: [] } },
   ]
-  const pool = { query: vi.fn().mockResolvedValue({ rows }) } as any
-  expect(await getLatestAgentTaskLists(pool, 's')).toEqual(rows)
+  const pool = { query: vi.fn(async (sql: string, params: any[]) => nativeAliasUnitResult(sql, params) ?? { rows }) } as any
+  expect(await asOwner(() => getLatestAgentTaskLists(pool, 's'))).toEqual(rows)
   const sql = pool.query.mock.calls[0][0]
   expect(sql).toContain('DISTINCT ON')
   expect(sql).toContain("event_type IN ('agent_plan','agent_todo')")
@@ -935,8 +938,8 @@ test('restores independent task sources and retains empty snapshots', async () =
 })
 
 test('task source selection materializes winning IDs before loading any body', async () => {
-  const pool = { query: vi.fn().mockResolvedValue({ rows: [] }) } as any
-  await getLatestAgentTaskLists(pool, 's')
+  const pool = { query: vi.fn(async (sql: string, params: any[]) => nativeAliasUnitResult(sql, params) ?? { rows: [] }) } as any
+  await asOwner(() => getLatestAgentTaskLists(pool, 's'))
   const sql = pool.query.mock.calls[0][0]
   expect(sql).toContain('AS MATERIALIZED')
   expect(sql).toContain('JOIN latest_task_ids')

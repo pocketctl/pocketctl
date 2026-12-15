@@ -79,7 +79,7 @@ import { ConnectionAdmission } from './connection-admission.js';
 import { sessionLifecycleConfig } from './session-lifecycle/config.js';
 import { installConfiguredHistoryReader } from './session-history/runtime.js';
 import { enableSessionColdBodies,assertSessionColdBodiesEnabled } from './session-lifecycle/cold-schema.js';
-import { withSessionHistoryScope,invalidatePostgresHistoryBodies } from './session-history/postgres-reader.js';
+import { historySessionSQL, withSessionHistoryScope, invalidatePostgresHistoryBodies } from './session-history/postgres-reader.js';
 import { registerSessionLifecycleStatusRoutes } from './session-lifecycle/readiness.js';
 import { RegistrationDeadline } from './registration-deadline.js';
 import { canonicalClientAddress } from './remote-address.js';
@@ -1387,7 +1387,14 @@ async function main() {
     options: { maxPayload: runtimeConfig.maxEventBytes },
   });
   registerDaemonReleaseDownloads(app);
-  registerSessionShareRoutes(app, { pool, publicIssuer });
+  registerSessionShareRoutes(app, {
+    pool, publicIssuer,
+    async browserUser(cookie) {
+      const identity = verifyRefreshToken(parseCookie(cookie, REFRESH_COOKIE_NAME));
+      if (!identity?.jti || await isTokenRevoked(pool, identity.jti)) return null;
+      return (await getUserById(pool, identity.userId))?.id ?? null;
+    },
+  });
   registerTeamAccessGuard(app, {
     verifyAccessToken: token => verifyAccessTokenWithRevocation(token, pool),
     isTeamEnabled: userId => isTeamEnabled(pool, userId),
@@ -2252,18 +2259,29 @@ async function main() {
 
   // Export session record
   app.get('/api/sessions/:sessionId/export', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store, private');
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) { reply.code(401); return { error: 'authorization required' }; }
     const payload = await verifyAccessTokenWithRevocation(authHeader.slice(7), pool);
     if (!payload) { reply.code(401); return { error: 'invalid token' }; }
     const { sessionId } = req.params as any;
     const format = ((req.query as any).format || 'md') as string;
-    const owned = await isSessionOwnedByUser(pool, payload.userId, sessionId);
-    if (!owned) { reply.code(404); return { error: 'session not found or not owned' }; }
+    const missing = () => reply.code(404).send({ error: 'session not found or not owned' });
+    const readHeader = async () => (await pool.query<{ title: string | null }>(`SELECT s.title FROM sessions s
+      WHERE s.session_id = $1 AND ${historySessionSQL('s', '$2')}`, [sessionId, payload.userId])).rows[0];
+    if (!await readHeader()) return missing();
 
-    const events = await withSessionHistoryScope({ userId: payload.userId }, () => getSessionAllEvents(pool, sessionId));
-    const sessRow = await pool.query('SELECT title, agent_type, created_at FROM sessions WHERE session_id = $1', [sessionId]);
-    const rawTitle = sessRow.rows[0]?.title || sessionId.slice(0, 8);
+    // A host or session can change owners while a large export loads.
+    let events;
+    try {
+      events = await withSessionHistoryScope({ userId: payload.userId }, () => getSessionAllEvents(pool, sessionId));
+    } catch (error) {
+      if (!await readHeader()) return missing();
+      throw error;
+    }
+    const session = await readHeader();
+    if (!session) return missing();
+    const rawTitle = session.title || sessionId.slice(0, 8);
     // ASCII-safe filename (fallback) + RFC 5987 for unicode
     const asciiName = rawTitle.replace(/[^\w\-]/g, '_').slice(0, 40) || 'session';
     const utf8Name = encodeURIComponent(rawTitle);
@@ -2272,13 +2290,13 @@ async function main() {
     if (format === 'json') {
       reply.header('Content-Type', 'application/json');
       reply.header('Content-Disposition', makeDisposition('json'));
-      return { session_id: sessionId, title: sessRow.rows[0]?.title || '', exported_at: new Date().toISOString(), events: events.map(e => e.payload) };
+      return { session_id: sessionId, title: session.title || '', exported_at: new Date().toISOString(), events: events.map(e => e.payload) };
     }
 
     // Build markdown / text
     const lines: string[] = [];
     if (format === 'md') {
-      lines.push(`# ${sessRow.rows[0]?.title || sessionId.slice(0, 8)}`);
+      lines.push(`# ${rawTitle}`);
       lines.push('');
     }
     for (const e of events) {

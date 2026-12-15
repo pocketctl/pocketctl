@@ -373,6 +373,6 @@ describe('temporary session share links', () => {
   test('production server registers the route with the resolved public issuer', () => {
     const source = readFileSync(new URL('../server.ts', import.meta.url), 'utf8')
     expect(source).toContain("import { registerSessionShareRoutes } from './session-share-routes.js'")
-    expect(source).toContain('registerSessionShareRoutes(app, { pool, publicIssuer })')
+    expect(source).toMatch(/registerSessionShareRoutes\(app, \{\s*pool, publicIssuer,\s*async browserUser\(cookie\)/)
   })
 })

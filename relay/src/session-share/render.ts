@@ -61,6 +61,11 @@ function renderItems(items: ShareItem[], lazy: boolean): string {
 function document(body: string, interactive = false): string {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>共享会话 · PocketCtl</title><style>${shareStyles}${feedStyles}</style>${interactive ? `<script defer src="/share/session/reader.js" integrity="${readerIntegrity}"></script>` : ''}</head><body class="app"><div class="viewport"><header class="site-header"><a class="brand" href="#top">pocketctl</a><div class="header-actions"><span class="readonly">只读分享</span><details class="appearance"><summary>外观</summary><fieldset><legend>页面主题</legend><label><input type="radio" name="theme" id="theme-auto" checked>跟随系统</label><label><input type="radio" name="theme" id="theme-light">浅色</label><label><input type="radio" name="theme" id="theme-dark">深色</label></fieldset></details></div></header><main id="top">${body}</main><footer class="site-footer">通过 PocketCtl 分享 <span>·</span> 只读会话</footer></div></body></html>`;
 }
+export function ownerPage() {
+  return document(`<section class="empty-state" id="owner-check"><h2>本人查看</h2>
+    <p role="status">请用创建链接的 PocketCtl 账号登录，登录后返回此页刷新。</p>
+    <a href="/app/" rel="noopener noreferrer" target="_blank">前往登录</a> · <a href="">刷新</a></section>`, true);
+}
 export function unavailablePage(): string {
   return document('<section class="empty-state"><h1>分享链接不可用</h1><p>链接可能已过期、被修改，或对应会话已不可访问。</p><p class="subtle">请联系分享者获取新的链接。</p></section>');
 }
@@ -74,6 +79,7 @@ interface FeedOptions {
   continuation?: boolean;
   readAt?: Date;
   expiresAt?: Date;
+  settings?: {title:string;access:string;count:number;redacted:boolean};
 }
 
 function rawBody(records: ShareEvent[]): string {
@@ -104,10 +110,11 @@ export function shareFragment(events: ShareEvent[], options: FeedOptions): strin
 }
 
 export function shareViewerPage(events: ShareEvent[], options: FeedOptions = {}): string {
-  const intro = `<section class="intro"><div class="eyebrow">共享会话</div><h1>共享会话</h1>
-    <p class="description">按对话顺序阅读，执行过程可展开查看。</p>
+  const config = options.settings;
+  const intro = `<section class="intro"><div class="eyebrow">共享会话</div><h1>${safe(config?.title ?? '共享会话')}</h1>
+    <p class="description">${config ? `${config.access==='self'?'本人查看':'所有人查看'} · ${config.count} 轮 · ${config.redacted?'已脱敏':'未脱敏'}` : '按对话顺序阅读，执行过程可展开查看。'}</p>
     <div class="metadata"><span>读取于 ${safe(time(options.readAt ?? new Date(), true))}</span></div>
-    <div class="expiry"><span class="dot"></span>临时链接${options.expiresAt ? ' · ' + safe(time(options.expiresAt, true)) + ' 到期' : ''}<span class="expiry-note">内容截至本次打开时</span></div></section>`;
+    <div class="expiry"><span class="dot"></span>临时链接${options.expiresAt ? ' · ' + safe(time(options.expiresAt, true)) + ' 到期' : ''}<span class="expiry-note">${config ? '仅含创建时选定的内容' : '内容截至本次打开时'}</span></div></section>`;
   const fragment = shareFragment(events, options);
   if (!options.next && !fragment.includes('<section')) {
     return document(intro + '<section class="empty-state"><h2>暂无可显示的会话内容</h2><p>本次打开时没有可供阅读的消息。</p></section>');

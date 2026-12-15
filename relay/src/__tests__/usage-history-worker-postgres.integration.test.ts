@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { deleteUserAccount, initDB } from '../db.js'
+import { installMaintenance } from '../ops/storage-maintenance-schema.js'
+import { buildRevisionBase } from '../usage-analytics/revision.js'
 import { queueHistoryDays } from '../usage-analytics/history-backfill-main.js'
 import { assertHistorySchema } from '../usage-analytics/history-schema.js'
 import { createHistoryWorker, refreshHistoryDay, type HistoryDayKey } from '../usage-analytics/history-worker.js'
@@ -222,11 +224,47 @@ test('write source triggers work for a runtime role before cache privileges are 
   }
 })
 
+test('guarded builds yield to another maintenance transaction and recheck pause on a one-client pool', async () => {
+  const { owner, day } = await fixture()
+  await daily(day())
+  await installMaintenance(pool)
+  await pool.query('INSERT INTO usage_revision_dirty(owner_user_id,xid) VALUES($1,0) ON CONFLICT DO NOTHING', [owner])
+  const worker = new pg.Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 1000 })
+  const blocker = await pool.connect()
+  const healthy = () => pool.query(`UPDATE storage_maintenance_control SET paused=false,
+    last_sample=now(),healthy_since=now()-interval '10 minutes' WHERE singleton`)
+  const skipped = async () => {
+    await expect(refreshHistoryDay(worker, day(), false, true)).resolves.toBe(false)
+    await expect(buildRevisionBase(worker, owner, true)).resolves.toBeUndefined()
+    expect((await state(day())).built_revision).toBeNull()
+    expect((await pool.query('SELECT FROM usage_revision_dirty WHERE owner_user_id=$1', [owner])).rowCount).toBeGreaterThan(0)
+  }
+  try {
+    await healthy()
+    await blocker.query('BEGIN')
+    await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended('pctl.storage.maintenance',0))")
+    await skipped()
+    await blocker.query('UPDATE storage_maintenance_control SET paused=true WHERE singleton')
+    await blocker.query('COMMIT')
+    await skipped()
+    await healthy()
+    await expect(refreshHistoryDay(worker, day(), false, true)).resolves.toBe(true)
+    await expect(buildRevisionBase(worker, owner, true)).resolves.toBe(true)
+    expect(worker.idleCount).toBe(1)
+    expect((await pool.query("SELECT pg_try_advisory_xact_lock(hashtextextended('pctl.storage.maintenance',0)) AS held")).rows[0].held).toBe(true)
+  } finally {
+    await blocker.query('ROLLBACK')
+    blocker.release()
+    await worker.end()
+    await pool.query('UPDATE storage_maintenance_control SET paused=true,healthy_since=NULL,last_sample=NULL WHERE singleton')
+  }
+})
+
 test('background maintenance retains the active window, builds historical work and leaves today to live reads', async () => {
   const { owner, daemon, day } = await fixture()
   await pool.query(`INSERT INTO usage_history_days(owner_user_id,daemon_id,day)
     VALUES($1,$2,$3::date),($1,$2,$3::date-1),($1,$2,$3::date-364),($1,$2,$3::date-365)`, [owner, daemon, today])
-  const worker = createHistoryWorker(pool)
+  const worker = createHistoryWorker(pool,{online:0,history:0})
   try {
     worker.start()
     await vi.waitFor(async () => {

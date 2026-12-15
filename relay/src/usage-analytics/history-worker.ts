@@ -1,3 +1,4 @@
+import {initialDelay,claimHealthyMaintenance} from '../ops/storage-maintenance.js'
 import {buildRevisionBase} from './revision.js'
 import {reportSweep} from './reports.js'
 import type pg from 'pg'
@@ -9,7 +10,7 @@ const intervalMs = 5_000
 export function historyRetrySeconds(failures: number, random = Math.random()) {
   return Math.min(3600, Math.round(60 * 2 ** Math.min(6, failures) * (1 + random * 0.25)))
 }
-const batchSize = 8
+const batchSize = 1
 const retentionBatchSize = 64
 const utcToday = "(statement_timestamp() AT TIME ZONE 'UTC')::date"
 const dirty = "(built_revision IS DISTINCT FROM revision OR (tokens<>'[]'::jsonb AND token_composition_revision IS DISTINCT FROM revision))"
@@ -31,7 +32,7 @@ function errorCode(error: unknown): string | undefined {
 }
 
 /** Return false if the key is already built, skipped by another worker, or raced a source write. */
-export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourly = false): Promise<boolean> {
+export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourly = false, guarded = false): Promise<boolean> {
   const client = await pool.connect().catch(error=>{
     console.error('[usage-history] day refresh failed',{step:'connect',code:errorCode(error)})
     throw error
@@ -44,6 +45,10 @@ export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourl
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
     await client.query("SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='1s'")
+    if (guarded && !hourly && !await claimHealthyMaintenance(client)) {
+      await client.query('ROLLBACK')
+      return false
+    }
     // Only refreshers take this advisory lock. Source transactions can still
     // commit during the build, in which case REPEATABLE READ protects publish.
     const lock = await client.query<{ acquired: boolean }>(`
@@ -107,11 +112,36 @@ export async function refreshHistoryDay(pool: pg.Pool, day: HistoryDayKey, hourl
   }
 }
 
-async function pruneHistoryDays(pool: Pick<pg.Pool, 'query'>): Promise<void> {
-  await pool.query(`
+// The legacy path uses one autocommit statement. Keep every guarded scan
+// or prune on a single checked-out connection, even with a one-client pool.
+type QueryDB = Pick<pg.Pool, 'query'>
+async function historyBatch<T>(pool: pg.Pool, guarded: boolean, work: (db: QueryDB) => Promise<T>) {
+  if (!guarded) return work(pool)
+  const client = await pool.connect()
+  let discard = false
+  try {
+    await client.query('BEGIN')
+    await client.query("SET LOCAL statement_timeout='1s'; SET LOCAL lock_timeout='100ms'")
+    if (!await claimHealthyMaintenance(client)) {
+      await client.query('ROLLBACK')
+      return undefined
+    }
+    const result = await work(client)
+    await client.query('COMMIT')
+    return result
+  } catch (error) {
+    try { await client.query('ROLLBACK') } catch { discard = true }
+    throw error
+  } finally {
+    client.release(discard)
+  }
+}
+
+async function pruneHistoryDays(pool: QueryDB) {
+  return pool.query(`
     WITH expired AS (
       SELECT owner_user_id, daemon_id, day FROM public.usage_history_days
-      WHERE day < ${utcToday}-364
+      WHERE day < ((statement_timestamp()-interval '5 minutes') AT TIME ZONE 'UTC')::date-364
       ORDER BY day, owner_user_id, daemon_id LIMIT $1 FOR UPDATE SKIP LOCKED
     )
     DELETE FROM public.usage_history_days h USING expired e
@@ -119,20 +149,25 @@ async function pruneHistoryDays(pool: Pick<pg.Pool, 'query'>): Promise<void> {
   `, [retentionBatchSize])
 }
 
-export function createHistoryWorker(pool: pg.Pool) {
+export function createHistoryWorker(pool: pg.Pool, delay={online:initialDelay(), history:120000+Math.floor(Math.random()*60000)}) {
+  let generation=0
+  let draining: Promise<void>|undefined
+  let historyAfter = Infinity
   let running = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let active: Promise<void> | undefined
   let canBuildBase:boolean|undefined
   const sweep=reportSweep(pool)
   let nextPrune = 0
+  let nextReportPrune=0
   let nextHourlyRefresh = 0
 
   const reportError = (error: unknown): void => {
     console.error('[usage-history] refresh failed', { code: errorCode(error) })
   }
 
-  const run = async (): Promise<void> => {
+  const run = async (boot:number): Promise<void> => {
+    const live=()=>running&&generation===boot
     const candidates: Array<HistoryDayKey & { hourly: boolean }> = []
     const startedAt = Date.now()
     if (startedAt >= nextHourlyRefresh) {
@@ -146,25 +181,35 @@ export function createHistoryWorker(pool: pg.Pool) {
       // partial days within a minute, even without a new hour boundary.
       nextHourlyRefresh = due.rows.length === batchSize ? 0 : Math.min(startedAt + 60_000, (Math.floor(startedAt / 3_600_000) + 1) * 3_600_000)
     }
-    const daily = await pool.query<HistoryDayKey>(`
+    if(!live())return
+    const guarded=Boolean(process.env.PERSONAL_USAGE_DAILY_READ_OWNERS?.trim())||process.env.STORAGE_MAINTENANCE_GUARD==='1'
+    const daily = startedAt >= historyAfter ? await historyBatch(pool, guarded, db => db.query<HistoryDayKey>(`
       SELECT owner_user_id, daemon_id, to_char(day, 'YYYY-MM-DD') AS day FROM public.usage_history_days
       WHERE ${dirty} AND retry_at <= statement_timestamp()
         AND day BETWEEN ${utcToday}-364 AND ${utcToday}-1
       ORDER BY day DESC, owner_user_id, daemon_id LIMIT $1
-    `, [batchSize])
-    candidates.push(...daily.rows.map(day => ({ ...day, hourly: false })))
+    `, [batchSize])) : undefined
+    if (daily) candidates.push(...daily.rows.map(day => ({ ...day, hourly: false })))
     for (const day of candidates) {
-      if (!running) return
+      if (!live()) return
       try {
-        await refreshHistoryDay(pool, day, day.hourly)
+        await refreshHistoryDay(pool, day, day.hourly, guarded)
       } catch { /* refreshHistoryDay records the stage and retry count. */ }
     }
-    if (running && Date.now() >= nextPrune) {
+    if(live() && process.env.PERSONAL_USAGE_REPORT_WRITE==='true')await sweep()
+    if (!daily || !live()) return
+    if(process.env.PERSONAL_USAGE_REPORT_WRITE==='true' && Date.now()>=nextReportPrune){
+      const deleted=await historyBatch(pool, guarded, db => db.query("DELETE FROM usage_hourly_reports WHERE ctid IN (SELECT ctid FROM usage_hourly_reports WHERE as_of<now()-interval '4 hours' ORDER BY as_of LIMIT 64 FOR UPDATE SKIP LOCKED)"))
+      if (!deleted) return
+      nextReportPrune=deleted.rowCount===64?0:Date.now()+60_000
+    }
+    if (live() && Date.now() >= nextPrune) {
+      const pruned = await historyBatch(pool, guarded, pruneHistoryDays)
+      if (!pruned) return
       nextPrune = Date.now() + 60_000
-      await pruneHistoryDays(pool)
     }
     // A restricted history-only role remains usable during a rolling grant.
-    if (running && canBuildBase===undefined) {
+    if (live() && canBuildBase===undefined) {
       const access=await pool.query(`SELECT bool_and(coalesce(has_table_privilege(
         current_user,to_regclass('public.'||name),permission),false)) AS allowed
         FROM (VALUES ('usage_revision_bases','SELECT'),('usage_revision_bases','UPDATE'),
@@ -172,18 +217,18 @@ export function createHistoryWorker(pool: pg.Pool) {
           ('usage_revision_dirty','DELETE'),('usage_revision_dirty','UPDATE')) grants(name,permission)`)
       canBuildBase=access.rows[0].allowed
     }
-    if(running && canBuildBase)await buildRevisionBase(pool).catch(reportError)
-    if(running && process.env.PERSONAL_USAGE_REPORT_WRITE==='true')await sweep()
+    if(live() && canBuildBase)await buildRevisionBase(pool,undefined,guarded).catch(reportError)
 
   }
 
-  const schedule = (delay: number): void => {
-    if (!running) return
+  const schedule = (delay: number,boot:number): void => {
+    if (!running||boot!==generation) return
     timer = setTimeout(() => {
       timer = undefined
-      active = run().catch(reportError).finally(() => {
-        active = undefined
-        schedule(intervalMs)
+      if(!running||boot!==generation)return
+      active = run(boot).catch(reportError).finally(() => {
+        if(boot===generation)active = undefined
+        schedule(intervalMs,boot)
       })
     }, delay)
     timer.unref()
@@ -193,13 +238,20 @@ export function createHistoryWorker(pool: pg.Pool) {
     start(): void {
       if (running) return
       running = true
-      schedule(0)
+      historyAfter=Date.now()+delay.history
+      const boot=++generation
+      if(draining)void draining.then(()=>schedule(delay.online,boot))
+      else schedule(delay.online,boot)
     },
     async stop(): Promise<void> {
       running = false
+      generation++
       if (timer) clearTimeout(timer)
       timer = undefined
-      await active
+      const previous=draining=active??draining
+      await previous
+      if(draining===previous)draining=undefined
+      if(active===previous)active=undefined
     },
   }
 }

@@ -1,3 +1,4 @@
+import type { UsageSync } from './usage-sync.js'
 import { isTinyContinuation } from './live-continuation.js'
 import { buildDedupKey, classifyDaemonEvent, normalizeSessionId } from './event-policy.js'
 import { FairIngressQueue, type EnqueueResult } from './fair-queue.js'
@@ -70,6 +71,13 @@ export class IngressController {
   }
 
   start(): void { this.scheduleFlush(this.flushDelayMs); }
+
+  // No event seq, inbox materialization, team budget or token billing effects.
+  async acceptUsage(sync:UsageSync,frame:Record<string,unknown>) {
+    if (!this.accepting) return
+    const ack=await sync.receive(frame)
+    if (this.ackEnabled) return ack
+  }
 
   accept(
     connection: IngressConnection,

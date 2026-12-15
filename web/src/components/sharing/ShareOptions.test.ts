@@ -1,0 +1,126 @@
+import { mount, flushPromises } from '@vue/test-utils'
+import { beforeEach, afterEach, expect, test, vi } from 'vitest'
+import ShareOptions from './ShareOptions.vue'
+import { shareLinksAPI } from '../../services/shareLinks'
+import { useLocale } from '../../composables/useLocale'
+
+vi.mock('../../services/shareLinks',()=>({shareLinksAPI:{turns:vi.fn(),title:vi.fn()}}))
+const turns = Array.from({length:100},(_,i)=>({id:String(i+1),version:'x',time:'2026-01-01T00:00:00Z',question:'Prompt '+(i+1),answer:'Reply',tools:['tool '+i],matches:[]}))
+const props={sessionId:'s',title:'Example',blocked:false,existing:false,changed:false}
+beforeEach(()=>{
+  vi.useFakeTimers()
+  useLocale().setLocale('zh')
+  vi.mocked(shareLinksAPI.turns).mockResolvedValue(turns)
+  vi.mocked(shareLinksAPI.title).mockResolvedValue({title:props.title,matches:[]})
+  vi.spyOn(HTMLElement.prototype,'scrollIntoView').mockImplementation(()=>{})
+})
+afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks()})
+async function open(){
+  const view=mount(ShareOptions,{props})
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(220)
+  return view
+}
+test('default selection covers all completed turns and the only primary action creates a private redacted grant',async()=>{
+  const view=await open()
+  expect(view.text()).not.toContain('预览')
+  expect(view.get('.choose').text()).toContain('100 轮')
+  await view.get('footer .primary').trigger('click')
+  expect(view.emitted('submit')?.[0][0]).toMatchObject({title:'Example',access:'self',ttl_seconds:900,redact:true,turns:turns.map(({id,version})=>({id,version}))})
+  view.unmount()
+})
+test('range, exact search, additive selection and cancel retain noncontiguous choices',async()=>{
+  const view=await open()
+  await view.get('.choose').trigger('click')
+  await view.findAll('.filters button')[0].trigger('click')
+  expect(view.get('.filters').text()).toContain('已选 10 / 100')
+  await view.findAll('.filters button')[1].trigger('click')
+  const range=view.findAll('input[type=number]')
+  await range[0].setValue(81);await range[1].setValue(90)
+  await view.findAll('.filters button')[2].trigger('click')
+  await view.get('input[type=search]').setValue('100')
+  expect(view.findAll('.turn')).toHaveLength(1)
+  await view.get('.turn input').setValue(true)
+  await view.get('footer .primary').trigger('click')
+  await view.get('.choose').trigger('click')
+  await view.get('.filters input[type=checkbox]').trigger('change')
+  await view.get('.filters input[type=checkbox]').trigger('change')
+  expect(view.get('footer .primary').attributes('disabled')).toBeDefined()
+  await view.get('footer button').trigger('click')
+  await view.get('footer .primary').trigger('click')
+  expect(view.emitted('submit')?.[0][0]).toMatchObject({turns:[...turns.slice(80,90),turns[99]].map(({id})=>({id}))})
+  view.unmount()
+})
+test('raw confirmation is invalidated by editing title, selection or access',async()=>{
+  const view=await open()
+  await view.get('[role=switch]').trigger('click')
+  for(const selector of ['.share-segments button:nth-child(2)','#share-title','.choose']){
+    await view.get('.privacy input').setValue(true)
+    if(selector==='#share-title')await view.get(selector).setValue('new')
+    else await view.get(selector).trigger('click')
+    if(selector==='.choose'){
+      await view.get('.turn input').setValue(false)
+      await view.get('footer .primary').trigger('click')
+    }
+    expect(view.get('footer .primary').attributes('disabled')).toBeDefined()
+  }
+  view.unmount()
+})
+
+test('paging keeps global numbering, expanded rows and selections across pages and search',async()=>{
+  const view=await open()
+  await view.get('.choose').trigger('click')
+  const rows=()=>view.findAll('.turn').map(row=>Number(row.attributes('data-turn')))
+  expect(rows()).toEqual(Array.from({length:20},(_,i)=>i+1))
+  expect(view.get('.turn-pages button').attributes('disabled')).toBeDefined()
+  await view.get('.turn input').setValue(false)
+  await view.get('.turn button').trigger('click')
+  await view.get('.turn-pages button:last-child').trigger('click')
+  expect(rows()[0]).toBe(21)
+  await view.get('.turn input').setValue(false)
+  await view.get('.turn-pages select').setValue('5')
+  expect(rows().at(-1)).toBe(100)
+  expect(view.get('.turn-pages button:last-child').attributes('disabled')).toBeDefined()
+  await view.get('[data-turn="100"] input').setValue(false)
+  await view.get('.turn-pages button').trigger('click')
+  expect(rows()[0]).toBe(61)
+  await view.get('input[type=search]').setValue('Prompt')
+  expect(rows()[0]).toBe(1)
+  expect(view.find('.turn .detail').exists()).toBe(true)
+  await view.get('.turn-pages select').setValue('2')
+  expect((view.get('.turn input').element as HTMLInputElement).checked).toBe(false)
+  await view.get('input[type=search]').setValue('missing')
+  expect(view.find('.turn-pages').exists()).toBe(false)
+  expect(rows()).toEqual([])
+  await view.get('input[type=search]').setValue('100')
+  expect(rows()).toEqual([100])
+  expect((view.get('.turn input').element as HTMLInputElement).checked).toBe(false)
+  await view.get('footer .primary').trigger('click')
+  await view.get('footer .primary').trigger('click')
+  expect(view.emitted('submit')?.[0][0]).toMatchObject({turns:turns.filter(t=>!['1','21','100'].includes(t.id)).map(({id,version})=>({id,version}))})
+  view.unmount()
+})
+
+test('a short final page and range shortcuts target the first selected turn after search',async()=>{
+  vi.mocked(shareLinksAPI.turns).mockResolvedValue(turns.slice(0,43))
+  const view=await open()
+  await view.get('.choose').trigger('click')
+  await view.get('.turn-pages select').setValue('3')
+  expect(view.findAll('.turn')).toHaveLength(3)
+  await view.get('input[type=search]').setValue('1')
+  await view.get('.filters button').trigger('click')
+  expect(view.get('.turn').attributes('data-turn')).toBe('21')
+  expect(view.find('[data-turn="34"] input:checked').exists()).toBe(true)
+  await view.get('.filters input[type=checkbox]').trigger('change')
+  expect(view.get('.filters').text()).toContain('已选 43 / 43')
+  view.unmount()
+})
+
+test('no pagination for exactly one page',async()=>{
+  vi.mocked(shareLinksAPI.turns).mockResolvedValue(turns.slice(0,20))
+  const view=await open()
+  await view.get('.choose').trigger('click')
+  expect(view.find('.turn-pages').exists()).toBe(false)
+  expect(view.findAll('.turn')).toHaveLength(20)
+  view.unmount()
+})

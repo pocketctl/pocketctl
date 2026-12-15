@@ -5,7 +5,7 @@ import { useShareLinks } from '../useShareLinks'
 import { shareLinksAPI } from '../../services/shareLinks'
 vi.mock('../useAuth',()=>({useAuth:()=>({user:ref({id:7})})}))
 vi.mock('../useEnv',()=>({getRelayOrigin:()=> 'https://relay.test'}))
-vi.mock('../../services/shareLinks',()=>({shareLinksAPI:{list:vi.fn(),create:vi.fn(),get:vi.fn(),url:vi.fn(),revoke:vi.fn()},ShareAPIError:class extends Error{constructor(public status:number){super()}}}))
+vi.mock('../../services/shareLinks',()=>({shareLinksAPI:{list:vi.fn(),create:vi.fn(),configure:vi.fn(),lookup:vi.fn(),get:vi.fn(),url:vi.fn(),revoke:vi.fn()},ShareAPIError:class extends Error{constructor(public status:number){super()}}}))
 const expiry=new Date(Date.now()+900000).toISOString()
 const link={id:'11111111-1111-4111-8111-111111111111',session_id:'s1',title:'Example',created_at:new Date().toISOString(),expires_at:expiry,status:'active' as const,server_time:new Date().toISOString()}
 const wrappers:ReturnType<typeof mount>[]=[]
@@ -34,4 +34,21 @@ test('server time removes expired links even when the device clock is behind',as
 test('an in-flight response cannot replace another session or write to its pending storage',async()=>{
  const {state,session}=setup();await flushPromises();let finish!:(value:typeof link)=>void;vi.mocked(shareLinksAPI.create).mockImplementation(()=>new Promise(resolve=>{finish=resolve}));const operation=state.mutate('create');session.value='s2';await flushPromises();finish(link);await operation
  expect(state.pending.value).toBeNull();expect(localStorage.getItem('pocketctl:pending-share:https://relay.test:7:s1')).not.toBeNull();expect(localStorage.getItem('pocketctl:pending-share:https://relay.test:7:s2')).toBeNull()
+})
+test('a lost configured response can only be looked up by UUID without persisting content',async()=>{
+  const {state,wrapper}=setup()
+  await flushPromises()
+  vi.mocked(shareLinksAPI.configure).mockRejectedValueOnce(new Error('timeout'))
+  await state.mutate('configure',undefined,{title:'private caption',access:'self',ttl_seconds:86400,redact:true,confirmed:false,turns:[{id:'5',version:'version'}]})
+  const pending=state.pending.value!
+  expect(JSON.parse(localStorage.getItem('pocketctl:pending-share:https://relay.test:7:s1')!)).toEqual({kind:'configure',id:pending.id})
+  wrapper.unmount()
+  const other=setup().state
+  await flushPromises()
+  vi.mocked(shareLinksAPI.lookup).mockResolvedValueOnce(link)
+  await other.reconcile()
+  expect(shareLinksAPI.lookup).toHaveBeenCalledWith('s1',pending.id)
+  expect(shareLinksAPI.configure).toHaveBeenCalledTimes(1)
+  expect(shareLinksAPI.create).not.toHaveBeenCalled()
+  expect(other.pending.value).toBeNull()
 })

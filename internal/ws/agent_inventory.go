@@ -47,6 +47,11 @@ func (c *Client) agentRegisterMessage() protocol.RegisterMessage {
 	c.agentMu.RLock()
 	defer c.agentMu.RUnlock()
 	capabilities := []string{protocol.CodexSessionAdoptionCapability, protocol.CapabilityTeamDispatchV1, protocol.CapabilityTeamContextV1, protocol.CapabilityTeamReconcileV1, protocol.CapabilityTeamPrivateInteractionsV2}
+	var store string
+	if c.usageAvailable() && c.startedAt > 0 {
+		capabilities = append(capabilities, protocol.UsageSyncCapability)
+		store = c.spool.daily.StoreID
+	}
 	if c.UpdateInstance != "" {
 		capabilities = append(capabilities, "daemon_update_v1")
 	}
@@ -81,7 +86,7 @@ func (c *Client) agentRegisterMessage() protocol.RegisterMessage {
 		}
 	}
 	return protocol.RegisterMessage{
-		UpdateInstance: c.UpdateInstance, Type: "register", DaemonID: c.daemonID, Hostname: c.hostname,
+		UsageStore: store, UpdateInstance: c.UpdateInstance, Type: "register", DaemonID: c.daemonID, Hostname: c.hostname,
 		Agents: agents, AgentVersions: maps.Clone(c.agentVersions),
 		AgentLatests: maps.Clone(c.agentLatests), AgentManageable: manageable,
 		OS: c.osName, IP: c.localIP, Arch: c.arch, Version: c.version, StartedAt: c.startedAt,

@@ -14,6 +14,7 @@ vi.mock('../db.js', async (importOriginal) => {
     setDaemonOnline: vi.fn().mockResolvedValue(undefined),
     getDaemonAlias: vi.fn().mockResolvedValue(null),
     getDaemonOwner: vi.fn().mockResolvedValue(null),
+    activateDaemonRegistration: vi.fn().mockResolvedValue(null),
     // The functions under test — spied via the module, not the mock factory,
     // so the router code path calls the real export which is the spy.
     upsertSubagent: actual.upsertSubagent,
@@ -43,13 +44,11 @@ import { Router } from '../router.js'
 
 // Minimal pool: satisfies Router constructor's type but never used for real queries.
 function createMockPool(): any {
-  return {
-    query: vi.fn(async (sql: string) => {
-      // Daemon-session ownership probe: treat every session as owned.
-      if (sql.includes('session_allowed')) return { rows: [{ session_exists: true, session_allowed: true }], rowCount: 1 }
-      return { rows: [], rowCount: 0 }
-    }),
-  }
+  const query = vi.fn(async (sql: string) => {
+    if (sql.includes('session_allowed')) return { rows: [{ session_exists: true, session_allowed: true }], rowCount: 1 }
+    return { rows: [], rowCount: 0 }
+  })
+  return { query, connect: async () => ({ query, release: vi.fn() }) }
 }
 
 function createMockWs(): any {
@@ -64,16 +63,17 @@ function createMockWs(): any {
 
 /**
  * Register a daemon and return its daemonId and ws.
- * Uses userId=null so registerDaemon skips the getUserPlanAndWhitelist path.
+ * The daemon and the subscribed client belong to the same account.
  */
 async function setupDaemon(router: Router, daemonId = 'd1') {
   const ws = createMockWs()
-  await router.registerDaemon(ws, {
+  const registered = await router.registerDaemon(ws, {
     type: 'register',
     daemon_id: daemonId,
     hostname: 'h',
     agents: [],
-  }, null)
+  }, 1)
+  expect(registered).toBe(true)
   return { ws, daemonId }
 }
 

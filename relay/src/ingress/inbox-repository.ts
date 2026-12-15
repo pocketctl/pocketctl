@@ -711,3 +711,16 @@ export class InboxRepository {
     return result.rowCount ?? 0
   }
 }
+
+// A seeded high watermark alone is not evidence of a particular source. The
+// shadow writer must also find the original canonical receipt in this scope.
+export async function hasUsageReceipt(db: Pick<pg.PoolClient,'query'>,owner:number,daemon:string,
+  session:string,generation:number,seq:number):Promise<boolean>{
+  const result = await db.query(`SELECT 1 FROM public.event_inbox_receipt r
+    JOIN public.daemon_ack_checkpoint c USING(daemon_id,daemon_generation)
+    JOIN public.event_inbox i ON i.inbox_id=r.inbox_id
+    WHERE r.daemon_id=$1 AND r.daemon_generation=$2 AND r.seq=$3 AND c.ack_seq>=r.seq
+      AND i.user_id=$4 AND i.daemon_id=r.daemon_id AND i.session_id=$5
+      AND i.event_type IN ('agent_text','tool_call','tool_result')`,[daemon,generation,seq,owner,session])
+  return result.rowCount===1
+}

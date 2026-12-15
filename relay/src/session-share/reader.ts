@@ -3,7 +3,26 @@ import { createHash } from 'node:crypto'
 // Served as a fixed same-origin asset. No token, markup or event data is
 // interpolated into executable code. Only the server renderer produces HTML.
 export const readerScript = String.raw`
-(() => {
+(async () => {
+  const owner = document.querySelector('#owner-check')
+  const accountRead = (page,detail) => fetch('/api/auth/share-view', {
+    method:'POST', credentials:'same-origin', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({token:location.pathname.split('/').pop(),page,detail})
+  })
+  if (owner) {
+    try {
+      const response = await accountRead()
+      if (response.status === 404) return
+      if (!response.ok) throw Error()
+      const main = new DOMParser().parseFromString(await response.text(),'text/html').querySelector('main')
+      if (!main) throw Error()
+      owner.closest('main').replaceWith(main)
+    } catch {
+      owner.querySelector('p').textContent = '暂时无法加载，请刷新重试。'
+      return
+    }
+  }
   const feed = document.querySelector('#feed')
   if (!feed) return
   const older = document.querySelector('#older')
@@ -26,7 +45,7 @@ export const readerScript = String.raw`
     const url = new URL(location.pathname, location.origin)
     url.searchParams.set('page', cursor)
     if (detail) url.searchParams.set('detail', detail)
-    const response = await fetch(url, {credentials:'omit', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer'})
+    const response = owner ? await accountRead(cursor,detail) : await fetch(url, {credentials:'omit', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer'})
     if (response.status === 404) {
       stopped = true
       status.textContent = '分享链接已不可用，无法继续读取。'

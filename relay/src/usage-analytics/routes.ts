@@ -1,3 +1,4 @@
+import {dailyEnabled,activateDailyRead} from './daily-query.js'
 import {usageRevision} from './revision.js'
 import {readReport} from './reports.js'
 import { completedHour } from '../reporting-hour.js'
@@ -70,6 +71,10 @@ export async function personalUsageQuery(
   if(snapshot&&snapshot.revision!==revision)throw new UsageError('snapshot_changed',409)
   if(report && (report.authority!==scope.reportAuthority || report.revision!==revision)){
    throw new UsageError(snapshot?'snapshot_changed':'usage_report_preparing',snapshot?409:503)
+  }
+  if(dailyEnabled(actor)){
+   if(!history||!historyComponents)throw new UsageError('usage_schema_not_ready',503)
+   await activateDailyRead(client,scope,scopeWindow)
   }
   // Only read-service SQL uses this adapter; existing pool query overloads stay
   // available to callers. Timing counts every query, including a failed one.

@@ -181,3 +181,52 @@ describe('quota reset owner commands',()=>{
   expect(d.sent).toHaveLength(0);router.unregisterClient(a)
  })
 })
+
+describe('private reset history', () => {
+  const scope = 'a'.repeat(32)
+  const request = { type: 'read_codex_reset_history', daemon_id: 'd', request_id: 'h', quota_scope_id: scope, codex_home_id: 'codex-home-'+'b'.repeat(24) }
+  test('only sends the selected home and scope, strips provider data and replies to one tab', async () => {
+    const {router,a,b,d} = fixture()
+    await router.handleClientMessage(a,{...request,token:'secret',cursor:'invalid',url:'invalid'})
+    expect(d.sent[0]).toEqual({type: request.type,request_id:expect.any(String),codex_home_id:request.codex_home_id,quota_scope_id:scope})
+    const event = {kind:'used',occurred_at:1780000000}
+    router.handleDaemonMessage('d',{type:'invocation_result',request_id:d.sent[0].request_id,invocation:{
+      kind:'codex_reset_history',scope_id:scope,events:[{...event,id:'private'}],next_cursor:'private'
+    }})
+    expect(a.sent.at(-1)?.invocation).toEqual({kind:'codex_reset_history',scope_id:scope,events:[event]})
+    expect(b.sent).toHaveLength(0)
+    router.unregisterClient(a)
+  })
+  test('rejects other owners, sessions and malformed scope or home',async()=>{
+    const {router,a,d}=fixture(), foreign=socket()
+    router.registerClient(foreign,8)
+    await router.handleClientMessage(foreign,request)
+    expect(foreign.sent.at(-1)?.error).toBe('forbidden')
+    for (const bad of [{quota_scope_id:''},{codex_home_id:'../'},{session_id:'s'}]) {
+      await router.handleClientMessage(a,{...request,...bad})
+      expect(a.sent.at(-1)?.error).toBe('invalid_request')
+    }
+    expect(d.sent).toHaveLength(0)
+    router.unregisterClient(foreign)
+  })
+  test.each([
+    {scope_id:'b'.repeat(32),events:[]},
+    {scope_id:scope,events:[{kind:'unknown',occurred_at:1780000000}]},
+    {scope_id:scope,events:[{kind:'granted',occurred_at:1780000000000}]},
+  ])('drops mismatched scope and invalid history rows',async bad=>{
+    const {router,a,d}=fixture()
+    await router.handleClientMessage(a,request)
+    router.handleDaemonMessage('d',{type:'invocation_result',request_id:d.sent[0].request_id,
+      invocation:{kind:'codex_reset_history',...bad}})
+    expect(a.sent.at(-1)?.invocation).toBeNull()
+    router.unregisterClient(a)
+  })
+  test('only forwards the ZCode last-use projection',async()=>{
+    const {router,a,d}=fixture()
+    await router.handleClientMessage(a,{type:'read_zcode_quota',daemon_id:'d',request_id:'q'})
+    const row={kind:'WEEK',occurred_at:1780000000}
+    router.handleDaemonMessage('d',{type:'invocation_result',request_id:d.sent[0].request_id,invocation:{kind:'zcode_quota',reset_cards:{status:'ok',cards:[],recent_uses:[{...row,secret:true}]}}})
+    expect(a.sent.at(-1)?.invocation.reset_cards.recent_uses).toEqual([row])
+    router.unregisterClient(a)
+  })
+})

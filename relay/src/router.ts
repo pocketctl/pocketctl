@@ -49,6 +49,7 @@ import type { AckCheckpoint } from './ingress/types.js';
 import { BoundedExecutor, ExecutorOverloadedError } from './ingress/bounded-executor.js';
 import { AuthLeaseManager } from './ingress/auth-lease.js';
 import type { AuthLeaseOptions } from './ingress/auth-lease.js';
+import { negotiateUsageSync, usageCapability, type UsageSync } from './ingress/usage-sync.js';
 import { InboxRepository } from './ingress/inbox-repository.js';
 import { IngressController, type IngressTarget } from './ingress/controller.js';
 import { createTeamEventProjector } from './team/event-projector.js';
@@ -104,7 +105,7 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
 
 import { applyReceipt, latestJob, uuid as updateUUID } from './daemon-update/jobs.js';
 
-interface DaemonConnection { supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
+interface DaemonConnection { usageSync?:UsageSync; supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
 interface SessionListStatus {
   type: 'session_status'
   session_id: string
@@ -379,7 +380,11 @@ export class Router {
   private taskSnapshotReads = new Map<string, Promise<any[]>>();
 
   private sessionToDaemon = new Map<string, string>();
-  private invocationRequests = new Map<string, { client: WebSocket; daemonId: string; daemonWs: WebSocket; sessionId: string; requestId: string; fingerprint: string; hostQuotaKind?: 'zcode'|'codex'|'reset'; reply?: any; timer: ReturnType<typeof setTimeout> }>();
+  private invocationRequests = new Map<string, {
+    client: WebSocket; daemonId: string; daemonWs: WebSocket; sessionId: string;
+    requestId: string; fingerprint: string; hostQuotaKind?: 'zcode'|'codex'|'reset'|'history';
+    historyScope?: string; reply?: any; timer: ReturnType<typeof setTimeout>;
+  }>();
   private documentResolveLimiter = new SessionDocumentReadLimiter(20, 10);
   // Rollback stops remote acquisition only. Host-local CLI and inspection of
   // existing operations (including cancel) remain available.
@@ -921,7 +926,8 @@ export class Router {
       }
       const selected = delivery.audience === 'user'
         ? this.sameUser(client.userId, delivery.userId)
-        : client.subscribedSessions.has(delivery.sessionId ?? '');
+        : delivery.userId != null && client.userId === delivery.userId
+          && client.subscribedSessions.has(delivery.sessionId ?? '');
       if (!selected) continue;
       if (delivery.type === 'session_created' && delivery.sessionId) {
         client.subscribedSessions.add(delivery.sessionId);
@@ -1498,7 +1504,11 @@ export class Router {
     const supportsSessionAdoption = Array.isArray(msg.capabilities) && msg.capabilities.includes('codex_session_adoption_v1');
     if (previousDaemon?.updatePoll) clearTimeout(previousDaemon.updatePoll);
     const supportsDaemonUpdate = updateUUID.test(msg.update_instance ?? '') && Array.isArray(msg.capabilities) && msg.capabilities.includes('daemon_update_v1');
-    this.daemons.set(daemonId, { updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
+    const usageSync = durableIngressEnabled && tokenJti && process.env.RELAY_USAGE_SYNC_SHADOW_DAEMONS && Number.isSafeInteger(daemonStartedAt) && daemonStartedAt>0
+      ? await negotiateUsageSync(this.ingestPool, {userId,daemonId,registrationId,tokenJti,store:msg.usage_store},msg.capabilities)
+        .catch(() => { console.warn('[usage-sync] shadow unavailable'); return undefined })
+      : undefined;
+    this.daemons.set(daemonId, { usageSync, updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
     if (tokenJti) this.authLeases.confirm(registrationId);
     console.log('[ws] daemon registered', daemonId, 'agents:', JSON.stringify(agents), 'userId:', userId);
     if (previousDaemon && previousDaemon.ws !== ws) {
@@ -1522,7 +1532,8 @@ export class Router {
     this.send(ws, durableIngressEnabled
       ? {
         type: 'register_ack', status: 'ok', connection_id: daemonId, supports_event_ack: true,
-        capabilities: ['durable_inbox', 'ack_watermark', 'flow_control', 'tool_output_stream_v1', ...documentCapabilities, ...adoptionCapabilities],
+        usage_epoch: usageSync ? registrationId : undefined,
+        capabilities: [...(usageSync ? [usageCapability] : []), 'durable_inbox', 'ack_watermark', 'flow_control', 'tool_output_stream_v1', ...documentCapabilities, ...adoptionCapabilities],
         event_window: this.durableIngressEventWindow,
         daemon_generation: Math.max(0, Number(daemonStartedAt) || 0),
         ...streamTransport,
@@ -2321,6 +2332,15 @@ export class Router {
         return;
       }
     }
+    if (msg.type === 'usage_sync_chunk') {
+      const sync=originDaemon?.usageSync
+      if (sync && originWs) {
+        void this.durableIngress.acceptUsage(sync,msg).then(ack=>{
+          if (ack && this.daemons.get(daemonId)?.usageSync===sync) this.send(originWs,ack)
+        }).catch(() => console.warn('[usage-sync] shadow replacement withheld'))
+      }
+      return
+    }
     if (msg.type === 'daemon_update_status') {
       const terminal = msg.phase === 'succeeded' || msg.phase === 'rolled_back';
       const proof = originDaemon?.updateProof;
@@ -2491,7 +2511,10 @@ export class Router {
         this.sessionHistoryReadBroker,
         { userId: daemon.userId, daemonId },
         msg,
-        (payload) => { if (originWs.readyState === originWs.OPEN) originWs.send(payload); },
+        (payload) => {
+          if (this.daemons.get(daemonId) === daemon && originWs.readyState === originWs.OPEN
+            && (!daemon.tokenJti || this.authLeases.isUsable(daemon.registrationId))) originWs.send(payload);
+        },
       ).catch((error) => this.logBestEffortFailure?.('session_history_read', error));
       return;
     }
@@ -2642,7 +2665,8 @@ export class Router {
           pending.reply = pending.sessionId === ''
             ? { type: 'invocation_result', daemon_id: daemonId, request_id: pending.requestId,
                 ...(msg.error ? {error: ['quota_unavailable','quota_credentials_unavailable','quota_authentication_required','quota_account_changed','busy','invalid_request','request_id_conflict','quota_reset_unavailable','quota_reset_unknown','quota_reset_unsupported'].includes(msg.error) ? msg.error : 'quota_unavailable'} : {
-                  invocation: pending.hostQuotaKind === 'reset' ? sanitizeQuotaReset(msg.invocation) : pending.hostQuotaKind === 'codex' ? sanitizeCodexQuota(msg.invocation) : { kind: msg.invocation?.kind, scope_id: msg.invocation?.scope_id,
+                  invocation: pending.hostQuotaKind === 'history' ? sanitizeCodexHistory(msg.invocation, pending.historyScope) :
+                    pending.hostQuotaKind === 'reset' ? sanitizeQuotaReset(msg.invocation) : pending.hostQuotaKind === 'codex' ? sanitizeCodexQuota(msg.invocation) : { kind: msg.invocation?.kind, scope_id: msg.invocation?.scope_id,
                     ...(msg.invocation?.status === 'unsupported' && msg.invocation?.binding_required === true ? {binding_required:true} : {}),
                     observed_at: msg.invocation?.observed_at, status: msg.invocation?.status, level: msg.invocation?.level, reset_supported:msg.invocation?.reset_supported===true,reset_cards:sanitizeZcodeResetCards(msg.invocation?.reset_cards),
                     windows: Array.isArray(msg.invocation?.windows) ? msg.invocation.windows.slice(0,2).map((w:any)=>({id:w.id,remaining_percent:w.remaining_percent,resets_at:w.resets_at})) : [] },
@@ -2851,9 +2875,10 @@ export class Router {
 
     if (adoptionCommands.has(msg.type)) return this.routeAdoption(clientWs, client.userId, msg);
     if (msg.type === 'session_adoption_result') return;
-    if (['read_zcode_quota','read_codex_host_rate_limits','consume_codex_reset_credit','consume_selected_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type)) {
- const resetCommand=['consume_codex_reset_credit','consume_selected_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type);
- const codexCommand=['read_codex_host_rate_limits','consume_codex_reset_credit','consume_selected_codex_reset_credit'].includes(msg.type);
+    if (['read_zcode_quota','read_codex_reset_history','read_codex_host_rate_limits','consume_codex_reset_credit','consume_selected_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type)) {
+      const resetCommand=['consume_codex_reset_credit','consume_selected_codex_reset_credit','consume_zcode_reset_credit','read_quota_reset_result'].includes(msg.type);
+      const history = msg.type === 'read_codex_reset_history';
+      const codexCommand = history || ['read_codex_host_rate_limits','consume_codex_reset_credit','consume_selected_codex_reset_credit'].includes(msg.type);
       const reject = (error:string) => this.send(clientWs, {type:'invocation_result',request_id:msg.request_id,daemon_id:msg.daemon_id,error});
       if (client.userId == null) { reject('forbidden'); return; }
       if (typeof msg.daemon_id !== 'string' || !msg.daemon_id || msg.daemon_id.length > 256
@@ -2861,6 +2886,9 @@ export class Router {
         || msg.session_id != null || (codexCommand && msg.codex_home_id != null && (typeof msg.codex_home_id !== 'string' || (msg.codex_home_id !== '' && !/^codex-home-[a-f0-9]{24}$/.test(msg.codex_home_id))))) { reject('invalid_request'); return; }
       const targeted = msg.type === "consume_selected_codex_reset_credit";
       if (targeted && (typeof msg.card_ref !== "string" || !/^[a-f0-9]{64}$/.test(msg.card_ref))) { reject("invalid_request"); return; }
+      if (history && (typeof msg.quota_scope_id !== 'string' || !/^[a-f0-9]{32}$/.test(msg.quota_scope_id))) {
+        reject('invalid_request'); return;
+      }
       if(resetCommand&&(typeof msg.quota_scope_id!=='string'||!/^[a-f0-9]{32}$/.test(msg.quota_scope_id)||typeof msg.idempotency_key!=='string'||!/^[A-Za-z0-9_-]{16,64}$/.test(msg.idempotency_key)||(msg.type==='consume_zcode_reset_credit'&&!['FIVE_HOUR','WEEK'].includes(msg.reset_type)))){reject('invalid_request');return;}
       const daemon=this.daemons.get(msg.daemon_id);
       if (!daemon) { reject('daemon_unreachable'); return; }
@@ -2872,8 +2900,20 @@ export class Router {
       if(this.invocationRequests.size>=2048||[...this.invocationRequests.values()].filter(p=>p.client===clientWs&&!p.reply).length>=4){reject('busy');return;}
       const id=randomUUID();
       const timer=setTimeout(()=>{this.invocationRequests.delete(id);reject(resetCommand?'quota_reset_unknown':'quota_unavailable');},20_000);timer.unref?.();
-      this.invocationRequests.set(id,{client:clientWs,daemonId:msg.daemon_id,daemonWs:daemon.ws,sessionId:'',requestId:msg.request_id,fingerprint,hostQuotaKind:resetCommand?'reset':codexCommand?'codex':'zcode',timer});
-      this.send(daemon.ws,{type:msg.type,request_id:id,...(targeted ? {card_ref:msg.card_ref} : {}),...(codexCommand ? {codex_home_id:msg.codex_home_id ?? ''} : {}),...(resetCommand?{quota_scope_id:msg.quota_scope_id,idempotency_key:msg.idempotency_key,...(msg.type==='consume_zcode_reset_credit'?{reset_type:msg.reset_type}:{})}:{})});
+      this.invocationRequests.set(id, {
+        client: clientWs, daemonId: msg.daemon_id, daemonWs: daemon.ws, sessionId: '',
+        requestId: msg.request_id, fingerprint, timer,
+        historyScope: history ? msg.quota_scope_id : undefined,
+        hostQuotaKind: history ? 'history' : resetCommand ? 'reset' : codexCommand ? 'codex' : 'zcode',
+      });
+      this.send(daemon.ws, {
+        type: msg.type, request_id: id,
+        ...(targeted ? {card_ref: msg.card_ref} : {}),
+        ...(codexCommand ? {codex_home_id: msg.codex_home_id ?? ''} : {}),
+        ...(history || resetCommand ? {quota_scope_id: msg.quota_scope_id} : {}),
+        ...(resetCommand ? {idempotency_key: msg.idempotency_key} : {}),
+        ...(msg.type === 'consume_zcode_reset_credit' ? {reset_type: msg.reset_type} : {}),
+      });
       return;
     }
     if (msg.type === 'message_queue') {
@@ -3011,6 +3051,11 @@ export class Router {
     // command and the generic fall-through route checked nothing at all.
     // Subscription is also deferred until after the check, so a non-owner can't
     // silently attach to another user's live event stream.
+    if (['replay', 'replay_task_snapshot', 'replay_subagent', 'get_session_meta'].includes(msg.type)
+      && (!normalizeSessionId(msg.session_id) || msg.session_id.includes('\0'))) {
+      this.send(clientWs, { type: 'error', error: 'session not found or not owned' });
+      return;
+    }
     if (msg.session_id) {
       if (client.userId == null) {
         // Anonymous/API-key connections (userId=null) may not act on a specific
@@ -3022,9 +3067,11 @@ export class Router {
       sessionRuntimePolicy = sessionRuntimePolicy ?? await db.getSessionRuntimePolicy(
         this.pool, msg.session_id, client.userId,
       ).catch(() => null);
+      if (this.clients.get(clientWs) !== client) return;
       if (!sessionRuntimePolicy) {
         if (msg.type === 'replay' || msg.type === 'get_session_meta') {
           const renamed = await readOwnedSessionRename(this.pool, client.userId, msg.session_id);
+          if (this.clients.get(clientWs) !== client) return;
           if (renamed) {
             this.send(clientWs, { type: 'session_id_changed', old_session_id: msg.session_id, ...renamed });
             return;
@@ -3534,7 +3581,7 @@ export class Router {
       if (daemonId) {
         this.messageRequestLog.route(msg.session_id, daemonId);
         const daemon = this.daemons.get(daemonId);
-        if (daemon && daemon.ws.readyState === 1) {
+        if (daemon && daemon.ws.readyState === 1 && daemon.userId === client.userId) {
           let outbound = msg;
           if (msg.type === 'user_message' && client.userId !== null) {
             if (await isCollaborationManagedSession(this.pool, client.userId, msg.session_id)) {
@@ -3982,10 +4029,12 @@ export class Router {
   }
 
   private async handleReplaySubagent(clientWs: WebSocket, sessionId: string, agentId: string, lastSeq?: number, reqId?: number, limit?: number, direction?: string): Promise<void> {
+    const client = this.clients.get(clientWs);
+    if (client?.userId == null) return;
     const withReq = (obj: any) => reqId !== undefined ? { ...obj, req_id: reqId } : obj;
     const lim = limit && limit > 0 ? limit : 100;
     const isPagedForward = direction === 'forward' && limit !== undefined && limit > 0;
-    if (!agentId) {
+    if (typeof agentId !== 'string' || !agentId || agentId.includes('\0')) {
       this.send(clientWs, withReq({ type: 'replay_end', session_id: sessionId, agent_id: agentId, count: 0, logical_count: 0, last_seq: lastSeq ?? 0, newest_seq: lastSeq ?? 0, has_more: false }));
       return;
     }
@@ -3995,7 +4044,7 @@ export class Router {
       // filtering the parent's bucket by payload agent_id (which would return
       // nothing). Content events are agent_id-tagged so the web routes them
       // into the subagent bucket; lifecycle noise is dropped.
-      const independentChild = await db.isIndependentChildSession(this.pool, sessionId, agentId);
+      const independentChild = await db.isIndependentChildSession(this.pool, sessionId, agentId, client.userId);
       const querySessionId = independentChild ? agentId : sessionId;
       const queryAgentId = independentChild ? undefined : agentId;
       const page = isPagedForward
@@ -4007,6 +4056,7 @@ export class Router {
             lim,
             queryAgentId,
           );
+      if (this.clients.get(clientWs) !== client) return;
       let events = page.events;
       if (independentChild) {
         events = events
@@ -4606,7 +4656,25 @@ function sanitizeQuotaReset(value:any):any{
  if(value?.kind!=='quota_reset'||typeof value.scope_id!=='string'||!/^[a-f0-9]{32}$/.test(value.scope_id)||!['reset','alreadyRedeemed','nothingToReset','noCredit','unknown','notFound','unsupported'].includes(value.outcome))return null;
  return {kind:'quota_reset',scope_id:value.scope_id,outcome:value.outcome};
 }
+function resetEvents(rows: unknown, codex: boolean) {
+  const kinds = codex ? ['granted', 'used'] : ['FIVE_HOUR', 'WEEK'];
+  if (!Array.isArray(rows) || rows.length > (codex ? 512 : 2)) return undefined;
+  const events: {kind:string; occurred_at:number}[] = [];
+  for (const row of rows) {
+    if (!kinds.includes(row?.kind) || !Number.isSafeInteger(row.occurred_at)
+        || row.occurred_at <= 0 || row.occurred_at > 253402300799) return undefined;
+    if (!codex && events.some(event => event.kind === row.kind)) return undefined;
+    events.push({kind: row.kind, occurred_at: row.occurred_at});
+  }
+  return events;
+}
+function sanitizeCodexHistory(value: any, scope: string | undefined) {
+  if (!scope || value?.kind !== 'codex_reset_history' || value.scope_id !== scope) return null;
+  const events = resetEvents(value.events, true);
+  return events ? {kind: 'codex_reset_history', scope_id: scope, events} : null;
+}
 function sanitizeZcodeResetCards(value:any):any{
  if(!value||!['ok','unavailable','authentication_required'].includes(value.status))return null;
- return {status:value.status,cards:value.status==='ok'&&Array.isArray(value.cards)?value.cards.slice(0,2).map((c:any)=>({reset_type:c.reset_type,available_count:c.available_count,expires_at:Array.isArray(c.expires_at)?c.expires_at.slice(0,64):[]})):null};
+ const recent = value.status === 'ok' ? resetEvents(value.recent_uses, false) : undefined;
+ return {status:value.status,...(recent ? {recent_uses:recent} : {}),cards:value.status==='ok'&&Array.isArray(value.cards)?value.cards.slice(0,2).map((c:any)=>({reset_type:c.reset_type,available_count:c.available_count,expires_at:Array.isArray(c.expires_at)?c.expires_at.slice(0,64):[]})):null};
 }

@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+
+	"github.com/pocketctl/pocketctl/internal/usageanalytics"
 )
 
 // spool persists the daemon's unacked outbound events to a local file so a
@@ -25,6 +28,9 @@ import (
 // All spool methods are nil-safe: when spooling is disabled (c.spool == nil) the
 // client degrades to the previous in-memory-only behaviour.
 type spool struct {
+	// Account- and daemon-scoped sidecar, never truncated by transport ACKs.
+	daily        *usageanalytics.Daily
+	usageStopped atomic.Bool
 	mu           sync.Mutex
 	path         string
 	f            *os.File
@@ -249,6 +255,9 @@ func (s *spool) Close() error {
 		return nil
 	}
 	err := s.f.Close()
+	if s.daily != nil {
+		err = errors.Join(err, s.daily.Close())
+	}
 	s.f = nil
 	return err
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -181,5 +182,37 @@ func TestZcodeResetRejectsChangedAccountBeforePOST(t *testing.T) {
 	_, err = r.ConsumeReset(context.Background(), credential.scope, "WEEK", "operation-account-01", quotareset.New(t.TempDir()))
 	if err == nil || err.Error() != "quota_account_changed" || calls.Load() != 0 {
 		t.Fatalf("changed account reached reset API: calls=%d error=%v", calls.Load(), err)
+	}
+}
+
+func TestZcodeRecentResets(t *testing.T) {
+	empty := json.RawMessage("null")
+	five := json.RawMessage(`{"used_at":1780000000123}`)
+	week := json.RawMessage(`{"used_at":1780000010000}`)
+	if recentResets(nil, week) != nil || recentResets(json.RawMessage(`{}`), week) != nil {
+		t.Fatal("missing history must be unknown")
+	}
+	if got := recentResets(empty, empty); got == nil || len(*got) != 0 {
+		t.Fatal("expected no history")
+	}
+	if got := recentResets(five, week); got == nil || len(*got) != 2 || (*got)[0].Kind != "WEEK" || (*got)[1].OccurredAt != 1780000000 {
+		t.Fatal("bad recent history")
+	}
+}
+
+func TestZcodeRecentHistoryReadOnly(t *testing.T) {
+	calls := 0
+	r := quotaFixture(t, func(w http.ResponseWriter, q *http.Request) {
+		calls++
+		if q.Method != "GET" || q.URL.Path != "/status" {
+			t.Error("unexpected reset operation")
+		}
+		w.Write([]byte(`{"code":0,"data":{"available_five_hour_resets":[],"available_week_resets":[],"latest_five_hour_reset_history":null,"latest_week_reset_history":{"used_at":1780000000123,"id":"private"},"has_unread_history":true}}`))
+	})
+	c := resetCredentialFixture(t, r)
+	cards := r.readResetCards(context.Background(), c)
+	b, _ := json.Marshal(cards)
+	if calls != 1 || cards.RecentUses == nil || len(*cards.RecentUses) != 1 || (*cards.RecentUses)[0] != (RecentReset{"WEEK", 1780000000}) || strings.Contains(string(b), "private") || strings.Contains(string(b), "unread") {
+		t.Fatalf("unexpected projection %s", b)
 	}
 }

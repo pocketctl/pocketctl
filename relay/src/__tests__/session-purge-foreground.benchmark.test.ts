@@ -1,3 +1,4 @@
+import { withSessionHistoryScope } from '../session-history/postgres-reader.js'
 import { writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -66,7 +67,7 @@ test.skipIf(process.env.RUN_PURGE_FOREGROUND_BENCHMARK!=='1')('compare foregroun
         for(let i=0;i<Math.ceil(n/3);i++){
           await sleep(Math.max(0,start+i*200-performance.now()))
           const when=performance.now()
-          await getRecentEvents(pool,live,20)
+          await withSessionHistoryScope({ userId: owner }, () => getRecentEvents(pool,live,20))
           reads.push(performance.now()-when)
           depths.push(Number((await pool.query('SELECT count(*) AS n FROM event_inbox WHERE daemon_id=$1 AND status IN(0,1)',[host])).rows[0].n))
         }

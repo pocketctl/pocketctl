@@ -634,7 +634,27 @@ func ValidateQuestionAnswers(questions []QuestionInfo, answers [][]string) error
 }
 
 // Control messages
+const UsageSyncCapability = "usage_daily_shadow_v1"
+
+type UsageSyncChunk struct {
+	Type   string `json:"type"`
+	Epoch  string `json:"epoch"`
+	Digest string `json:"digest"`
+	Bytes  int    `json:"bytes"`
+	Count  int    `json:"count"`
+	Index  int    `json:"index"`
+	Data   []byte `json:"data"`
+}
+type UsageSyncAck struct {
+	Epoch    string `json:"epoch"`
+	Digest   string `json:"digest"`
+	Session  string `json:"session"`
+	Shard    int    `json:"shard"`
+	Revision int64  `json:"revision"`
+}
+
 type RegisterMessage struct {
+	UsageStore       string                             `json:"usage_store,omitempty"`
 	UpdateInstance   string                             `json:"update_instance,omitempty"`
 	TeamAgentConfigs map[string]*TeamConfigCapabilities `json:"team_agent_configs,omitempty"`
 	Type             string                             `json:"type"`
@@ -722,6 +742,7 @@ type QuotaGrant struct {
 }
 
 type RegisterAckMessage struct {
+	UsageEpoch   string `json:"usage_epoch,omitempty"`
 	Type         string `json:"type"`
 	Status       string `json:"status"`
 	ConnectionID string `json:"connection_id"`

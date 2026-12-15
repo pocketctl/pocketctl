@@ -1,3 +1,4 @@
+import {assertRetiredEventBits} from './retired-event-bits.js'
 import {assertNativeTeamSemanticCompatible,installNativeTeamSemanticPublication} from './team-semantic-publication.js'
 import type pg from 'pg'
 
@@ -19,8 +20,9 @@ export async function assertNativeInputStartCompatible(db:Pick<pg.Pool,'query'>)
   if(partial)throw Error('native_input_start_history_missing')
   return
  }
- const rows=(await db.query('SELECT version FROM public.native_input_start_contract')).rows
+ const rows=(await db.query('SELECT version,COALESCE(to_jsonb(c)->>\'retirement_format\',\'0\') AS retirement_format FROM public.native_input_start_contract c')).rows
  if(rows.length!==1||rows[0].version!==1)throw Error('unsupported_native_input_start_contract')
+ await assertRetiredEventBits(db,rows[0].retirement_format)
  const ready=(await db.query(`SELECT to_regclass('public.native_source_publications') IS NOT NULL
   AND to_regclass('public.native_installation_starts') IS NOT NULL
   AND EXISTS(SELECT 1 FROM pg_class WHERE oid=to_regclass('public.native_input_start_order') AND relkind='S')
@@ -34,7 +36,7 @@ export async function assertNativeInputStartCompatible(db:Pick<pg.Pool,'query'>)
     AND a.atttypid=to_regtype(expected.column_type) AND a.attnum>0 AND NOT a.attisdropped))
   AND NOT EXISTS(SELECT 1 FROM(VALUES ${NATIVE_INPUT_START_EXPECTED}) expected(relation,trigger_name,function_name,trigger_type)
    WHERE NOT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid=to_regclass(expected.relation)
-    AND t.tgname=expected.trigger_name AND t.tgfoid=to_regprocedure(expected.function_name) AND t.tgtype=expected.trigger_type
+    AND t.tgname=CASE WHEN expected.trigger_name='native_input_event' AND to_regclass('public.native_relay_retired_bits') IS NOT NULL THEN 'native_input_event_bits' ELSE expected.trigger_name END AND t.tgfoid=to_regprocedure(expected.function_name) AND t.tgtype=expected.trigger_type
     AND t.tgenabled IN('O','A') AND p.prosecdef
     AND EXISTS(SELECT 1 FROM unnest(p.proconfig) setting WHERE replace(setting,' ','')='search_path=pg_catalog,public'))) AS ready`)).rows[0]?.ready
  if(!ready)throw Error('native_input_start_history_missing')
@@ -61,7 +63,7 @@ export async function assertNativeInputStartSchema(db:Pick<pg.Pool,'query'>):Pro
  await assertNativeInputStartCompatible(db)
  const ready=(await db.query(`SELECT to_regclass('public.native_input_start_contract') IS NOT NULL
   AND NOT EXISTS(SELECT 1 FROM(VALUES ${NATIVE_INPUT_START_EXPECTED}) expected(relation,trigger_name,function_name,trigger_type)
-   WHERE NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=to_regclass(expected.relation) AND t.tgname=expected.trigger_name
+   WHERE NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=to_regclass(expected.relation) AND t.tgname=CASE WHEN expected.trigger_name='native_input_event' AND to_regclass('public.native_relay_retired_bits') IS NOT NULL THEN 'native_input_event_bits' ELSE expected.trigger_name END
     AND t.tgfoid=to_regprocedure(expected.function_name) AND t.tgtype=expected.trigger_type AND t.tgenabled IN('O','A'))) AS ready`)).rows[0]?.ready
  if(!ready)throw Error('native_input_start_contract_required')
 }
@@ -69,6 +71,9 @@ export async function assertNativeInputStartSchema(db:Pick<pg.Pool,'query'>):Pro
  * no current-XID backfill, no body copy, and no installation fan-out. */
 export async function installNativeInputStart(db:Pick<pg.Pool,'query'>):Promise<void>{
  await assertNativeInputStartCompatible(db)
+ // The additive retirement migration installs the complete contract atomically.
+ // Never recreate the legacy trigger alongside it, even with the flag removed.
+ if((await db.query("SELECT to_regclass('public.native_relay_retired_bits') IS NOT NULL AS installed")).rows[0]?.installed)return
  await db.query(`
  CREATE TABLE IF NOT EXISTS public.native_input_start_contract(singleton boolean PRIMARY KEY DEFAULT TRUE CHECK(singleton),version int NOT NULL CHECK(version>0));
  INSERT INTO public.native_input_start_contract(singleton,version) VALUES(TRUE,1) ON CONFLICT DO NOTHING;
@@ -88,6 +93,19 @@ export async function installNativeInputStart(db:Pick<pg.Pool,'query'>):Promise<
 
  CREATE OR REPLACE FUNCTION public.guard_native_input_fact() RETURNS trigger
  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN
+  IF TG_OP='DELETE' AND TG_TABLE_NAME='native_source_publications' AND to_regclass('public.native_relay_retired_bits') IS NOT NULL THEN
+   -- A second, SECURITY INVOKER guard checks the effective deleting role.
+   -- This guard independently checks a non-forgeable, transaction-local proof.
+   IF OLD.source_kind='relay_event' AND OLD.retired AND OLD.owner_key IS NULL AND OLD.source_session_id IS NULL
+      AND OLD.publication_xid IS NULL AND OLD.publication_order IS NULL AND public.native_relay_bit_retired(OLD.source_key)
+      AND EXISTS(SELECT 1 FROM public.native_retirement_state WHERE singleton AND phase='enabled'
+                  AND deleting_xid=txid_current() AND deleting_segment=OLD.source_key::bigint/8192) THEN RETURN OLD;END IF;
+  END IF;
+  IF TG_OP='UPDATE' AND TG_TABLE_NAME='native_input_start_contract'
+   AND COALESCE(to_jsonb(OLD)->>'retirement_format','0')='0' AND to_jsonb(NEW)->>'retirement_format'='1'
+   AND (to_jsonb(NEW)-'retirement_format') IS NOT DISTINCT FROM (to_jsonb(OLD)-'retirement_format')
+   AND pg_has_role(session_user,(SELECT relowner FROM pg_class WHERE oid='public.native_input_start_contract'::regclass),'MEMBER')
+   AND to_regclass('public.native_relay_retired_bits') IS NOT NULL THEN RETURN NEW;END IF;
   IF TG_OP='UPDATE' AND TG_TABLE_NAME='native_source_publications' THEN
    IF NOT OLD.retired AND NEW.retired AND NEW.source_kind=OLD.source_kind AND NEW.source_key=OLD.source_key
     AND NEW.owner_key IS NULL AND NEW.source_session_id IS NULL AND NEW.publication_xid IS NULL AND NEW.publication_order IS NULL THEN RETURN NEW;END IF;
@@ -140,7 +158,7 @@ export async function installNativeInputStart(db:Pick<pg.Pool,'query'>):Promise<
  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ DECLARE old_eligible boolean;already_retired boolean;BEGIN
   -- An eligible historical row may be updated, cooled or enter pending again.
   -- Its first observed update freezes UNKNOWN, never a new publication XID.
-  IF TG_OP IN('UPDATE','DELETE') THEN
+  IF TG_OP='UPDATE' AND NOT NEW.owner_retired AND OLD.id=NEW.id THEN
    old_eligible=OLD.effect_status IN('none','completed') AND OLD.user_id IS NOT NULL AND NOT OLD.owner_retired;
    IF old_eligible THEN
     INSERT INTO public.native_source_publications(source_kind,source_key,owner_key,source_session_id)
@@ -150,12 +168,19 @@ export async function installNativeInputStart(db:Pick<pg.Pool,'query'>):Promise<
   IF TG_OP='UPDATE' AND OLD.id IS DISTINCT FROM NEW.id THEN
    INSERT INTO public.native_source_publications(source_kind,source_key,owner_key,source_session_id) VALUES('relay_event',NEW.id::text,NEW.user_id::text,NEW.logical_source_session_id) ON CONFLICT DO NOTHING;
   END IF;
-  IF TG_OP='DELETE' OR(TG_OP='UPDATE' AND NEW.owner_retired) THEN
+  IF TG_OP='DELETE' OR(TG_OP='UPDATE' AND (NEW.owner_retired OR OLD.id IS DISTINCT FROM NEW.id)) THEN
    -- Lock this event's identity by its complete primary key. Filtering by
    -- retirement in the lookup can scan the partial owner index once per event
    -- when the estimated fraction of live publications is very small.
    SELECT retired INTO already_retired FROM public.native_source_publications
     WHERE source_kind='relay_event' AND source_key=OLD.id::text FOR UPDATE;
+   IF NOT FOUND THEN
+    -- Historical, pending and manually removed events also consume their IDs.
+    INSERT INTO public.native_source_publications(source_kind,source_key,retired)
+     VALUES('relay_event',OLD.id::text,TRUE) ON CONFLICT DO NOTHING;
+    SELECT retired INTO already_retired FROM public.native_source_publications
+     WHERE source_kind='relay_event' AND source_key=OLD.id::text FOR UPDATE;
+   END IF;
    IF already_retired IS FALSE THEN
     UPDATE public.native_source_publications SET retired=TRUE,owner_key=NULL,source_session_id=NULL,publication_xid=NULL,publication_order=NULL
      WHERE source_kind='relay_event' AND source_key=OLD.id::text;

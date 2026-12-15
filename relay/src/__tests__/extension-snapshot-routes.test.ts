@@ -40,6 +40,14 @@ function makeApp(deps: Partial<SnapshotRouteDeps> = {}) {
   return app
 }
 
+function snapshotQueryFixture(queries: string[]) {
+  return { query: vi.fn(async (sql: string) => {
+    if (sql.includes('JOIN extension_providers') || sql.includes('AS history_access')) return { rows: [{}] }
+    queries.push(sql)
+    return { rows: [] }
+  }) }
+}
+
 const apps: Array<FastifyInstance> = []
 
 describe('extension snapshot routes', () => {
@@ -57,7 +65,7 @@ describe('extension snapshot routes', () => {
       '../extensions/snapshot-repository.js',
     )
     const queries: string[] = []
-    const pool = { query: vi.fn(async (sql: string) => { queries.push(sql); return { rows: [] } }) }
+    const pool = snapshotQueryFixture(queries)
     await actual.listInventorySessions(pool as never, {
       installationId: INSTALLATION, providerId: 'pocketctl-memory', ownerUserId: 1, eventFilter: {},
     }, { afterSessionRowId: 0, limit: 10 })
@@ -127,7 +135,7 @@ describe('extension snapshot routes', () => {
       '../extensions/snapshot-repository.js',
     )
     const queries: string[] = []
-    const pool = { query: vi.fn(async (sql: string) => { queries.push(sql); return { rows: [] } }) }
+    const pool = snapshotQueryFixture(queries)
     const scope = {
       installationId: INSTALLATION, providerId: 'pocketctl-memory', ownerUserId: 1, eventFilter: {},
     }

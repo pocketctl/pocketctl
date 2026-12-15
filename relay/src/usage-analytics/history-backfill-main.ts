@@ -8,18 +8,20 @@ function validScope(owner: number, days: number): boolean {
     && Number.isInteger(days) && days >= 1 && days <= 364
 }
 
-async function queueInTransaction(
+export async function queueInTransaction(
   db: pg.PoolClient,
   owner: number,
   days: number,
   apply: boolean,
+  lockSeed = false,
 ) {
   const user = await db.query('SELECT id FROM public.users WHERE id=$1', [owner])
   if (!user.rowCount) throw new Error('owner_not_found')
-  if (apply) {
+  if (apply || lockSeed) {
     const enrollment = await db.query(`
       SELECT owner_user_id FROM public.usage_history_owners WHERE owner_user_id=$1 FOR KEY SHARE
     `, [owner])
+    if (!enrollment.rowCount && lockSeed) throw new Error('history_seed_required')
     if (!enrollment.rowCount) {
       // A source transaction that has already checked the enrollment gate
       // may still be open. Drain such writes before enumerating and seeding
@@ -56,7 +58,18 @@ async function queueInTransaction(
     count(*) FILTER (WHERE day = $3::date)::int AS current_day
   `
   type Counts = { history: number; current_day: number }
-  const missing = await db.query<Counts>(`
+  // The daily enrollment must remain valid through commit. Count only rows
+  // successfully locked, so an overlapping DELETE cannot slip past the
+  // invalidation trigger before the new enrollment becomes visible.
+  const missing = await db.query<Counts>(lockSeed ? `
+    SELECT $4::int*cardinality($2::text[]) - (count(*) FILTER (WHERE day < $3::date))::int AS history,
+           cardinality($2::text[]) - (count(*) FILTER (WHERE day = $3::date))::int AS current_day
+    FROM (
+      SELECT day FROM public.usage_history_days
+      WHERE owner_user_id=$1 AND daemon_id=ANY($2::text[]) AND day BETWEEN $3::date-$4::int AND $3::date
+      ORDER BY daemon_id, day FOR KEY SHARE
+    ) locked
+  ` : `
     SELECT ${counts} FROM (${keys}) k
     WHERE NOT EXISTS (
       SELECT 1 FROM public.usage_history_days h

@@ -275,3 +275,70 @@ suite('real native publication/start admission through least-privilege Memory SQ
   await expect(reader.resolveBodies(scope,root,page.heads,page.version)).rejects.toThrow()
  })
 })
+
+suite('segmented retirement under runtime roles',()=>{
+ let f:InputStartFixture
+ beforeAll(async()=>{f=await inputStartFixture(url!,true)},90000)
+ afterAll(async()=>{await f?.close()})
+ test('automatic and explicit retained dialogue inputs deny a compressed ID across owners',async()=>{
+  expect((await f.runtime.query('SELECT shared.memory_input_start_ready() ok')).rows[0].ok).toBe(true)
+  for(const db of [f.publisher,f.runtime]){
+   await expect(db.query('SELECT * FROM public.native_relay_retired_bits')).rejects.toMatchObject({code:'42501'})
+   await expect(db.query('SELECT public.native_retirement_batch(1,true)')).rejects.toMatchObject({code:'42501'})
+   await expect(db.query('DELETE FROM public.native_source_publications')).rejects.toMatchObject({code:'42501'})
+  }
+  await f.pool.query('SELECT public.native_retirement_enable(generation,false) FROM public.native_retirement_state')
+  await f.pool.query('SELECT public.native_retirement_enable(generation,true) FROM public.native_retirement_state')
+  const s=await f.source(),other=await f.source(),{inst,scope}=await f.install(s,'retained_history')
+  await f.pool.query('UPDATE shared.memory_source_contract SET activation_ready=true')
+  await f.pool.query("SELECT shared.transition_memory_source_mode($1,2,'shared-active')",[inst.installation_id])
+  await f.pool.query('INSERT INTO shared.memory_dialogue_installations(installation_id) VALUES($1) ON CONFLICT DO NOTHING',[inst.installation_id])
+  const payload={text:'same',turn_id:'abc',actor_scope:'root',message_phase:'final_answer'}
+  const id=await f.event(s,{payload}),keep=await f.event(s,{payload}),original=await f.proof(keep)
+  const read=async()=> (await f.runtime.query("SELECT row->>'id' id FROM shared.read_memory_dialogue_sources($1,$2,'abc',$3) row",[{...scope,modeGeneration:'3'},f.root(s),[id,keep]])).rows.map(row=>row.id)
+  expect(await read()).toEqual([id,keep])
+  await f.publisher.query('DELETE FROM public.events WHERE id=$1',[id])
+  expect((await f.proof(id)).retired).toBe(true)
+  const compact=await f.admin.connect()
+  const writers=await Promise.all([f.pool.connect(),f.pool.connect()])
+  try{
+   await compact.query('BEGIN; SET LOCAL ROLE pocketctl_retirement_worker')
+   expect((await compact.query('SELECT public.native_retirement_batch(128,true) page')).rows[0].page.removed).toBe(1)
+   expect((await f.proof(id)).retired).toBe(true)
+   const pids=await Promise.all(writers.map(async(w,i)=>{
+    await w.query(i?'BEGIN ISOLATION LEVEL REPEATABLE READ':'BEGIN')
+    await w.query("SET LOCAL lock_timeout='5s'")
+    return (await w.query('SELECT pg_backend_pid() AS pid')).rows[0].pid
+   }))
+   const attempts=writers.map((w,i)=>w.query(`INSERT INTO public.native_source_publications
+     (source_kind,source_key,owner_key,source_session_id) VALUES('relay_event',$1,$2,$3)`,
+     [String(id),String(i?other.owner:s.owner),i?other.session:s.session])
+      .then(r=>String(r.rowCount),err=>String(err.code)))
+   let blocked=0
+   for(let i=0;i<100&&blocked<2;i++){
+    blocked=(await f.pool.query('SELECT count(*)::int AS n FROM unnest($1::int[]) pid WHERE cardinality(pg_blocking_pids(pid))>0',[pids])).rows[0].n
+   }
+   expect(blocked).toBe(2)
+   // The reader still sees the original tombstone while both competing
+   // publishers wait on the compactor. Neither can issue a new proof.
+   expect(await read()).toEqual([keep])
+   await compact.query('COMMIT')
+   expect(await Promise.all(attempts)).toEqual(['40001','40001'])
+  }finally{
+   await compact.query('ROLLBACK');compact.release()
+   await Promise.all(writers.map(async w=>{await w.query('ROLLBACK');w.release()}))
+  }
+  expect(await f.proof(id)).toBeUndefined()
+  await f.event(s,{id,payload,journal:false})
+  expect(await read()).toEqual([keep])
+  expect(await f.proof(id)).toBeUndefined()
+  expect(await f.proof(keep)).toEqual(original)
+  await f.publisher.query('DELETE FROM public.events WHERE id=$1',[id])
+  await f.event(other,{id,payload,journal:false})
+  const second=await f.install(other,'retained_history')
+  for(const explicit of [false,true])expect((await f.pool.query('SELECT shared.memory_relay_input_admitted($1,$2,$3) ok',[second.scope,id,explicit])).rows[0].ok).toBe(false)
+  expect(await f.proof(id)).toBeUndefined()
+  await f.pool.query("UPDATE public.extension_installations SET status='revoked',authorization_epoch=authorization_epoch+1 WHERE installation_id=$1",[inst.installation_id])
+  await expect(read()).rejects.toThrow('source_revoked')
+ })
+})

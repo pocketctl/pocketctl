@@ -58,11 +58,15 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
     return (await executor.jobs.claim('fixture-worker',300000))!
   }
   test('real automatic archive publishes exact event bodies and a durable completed notification',async()=>{
+    const identities=async()=> (await pool.query(`SELECT p.* FROM events e JOIN native_source_publications p
+      ON p.source_kind='relay_event' AND p.source_key=e.id::text WHERE e.session_id='root' ORDER BY e.id`)).rows
+    const originals=await identities()
     const before=await withSessionHistoryScope({userId},()=>getSessionAllEvents(pool,'root'))
     const result=await executor.execute(await lease())
     expect({result,error:result==='succeeded'?null:String(lastError)}).toEqual({result:'succeeded',error:null})
     const row=(await pool.query("SELECT archive_reason,content_state,last_activity_at FROM sessions WHERE session_id='root'")).rows[0]
     expect(row).toMatchObject({archive_reason:'inactivity',content_state:'cold'})
+    expect(await identities()).toEqual(originals)
     expect((await pool.query('SELECT payload FROM events')).rows.every(row=>row.payload===null)).toBe(true)
     const after=await withSessionHistoryScope({userId},()=>getSessionAllEvents(pool,'root'))
     expect(after.map(row=>row.payload)).toEqual(before.map(row=>row.payload))
@@ -327,7 +331,12 @@ suite('actual archive, cooling and business resume PostgreSQL + private objects'
       await runAcceptedPurge(pool,claimed)
     }
     expect((await pool.query("SELECT 1 FROM events WHERE session_id='root'")).rowCount).toBe(0)
-    expect((await pool.query(`SELECT count(*)::int AS n ${publications} WHERE p.retired AND p.owner_key IS NULL AND p.source_session_id IS NULL`,[range.first,range.last])).rows[0].n).toBe(84606)
+    expect((await pool.query(`SELECT count(*)::int AS n ${publications} WHERE p.retired AND p.owner_key IS NULL
+      AND p.source_session_id IS NULL AND p.publication_xid IS NULL AND p.publication_order IS NULL`,[range.first,range.last])).rows[0].n).toBe(84606)
+    const lookup=(await pool.query(`EXPLAIN SELECT retired FROM native_source_publications
+      WHERE source_kind='relay_event' AND source_key=$1 FOR UPDATE`,[range.first])).rows.map(r=>r['QUERY PLAN']).join(' ')
+    expect(lookup).toContain('native_source_publications_pkey')
+    expect(lookup).not.toContain('native_source_publications_personal_owner')
     expect((await pool.query("SELECT operation_id FROM session_lifecycle_deletions WHERE session_id='root'")).rows[0].operation_id).toBe(previous.operationId)
   },600000)
   test('bounded passes publish a prefix and retry remaining bodies without rewriting published objects',async()=>{
