@@ -1,3 +1,4 @@
+import {dailyWindows,dailyCalls} from './daily-query.js'
 import {createHash} from 'node:crypto'
 import type pg from 'pg'
 import {UsageError,type AuthorizedUsageScope,type UsageRange,type Window} from './contracts.js'
@@ -17,9 +18,9 @@ async function readCallRows(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,
   COALESCE(sum(n) FILTER(WHERE outcome='failure' AND has_start),0)::text AS failure,
   COALESCE(sum(n) FILTER(WHERE outcome='unknown' OR NOT has_start),0)::text AS unknown`:''
  return (await db.query(`
- WITH ${callWindowsSQL(history)}, source_rows AS MATERIALIZED (
+ WITH ${scope.daily?dailyWindows:callWindowsSQL(history)}, source_rows AS MATERIALIZED (
   SELECT owner_user_id,daemon_id,day,${columns},SUM(n) AS n
-  FROM (${callSourceSQL(kind,history)}) raw
+  FROM (${scope.daily?dailyCalls(kind==='skills'):callSourceSQL(kind,history)}) raw
   GROUP BY owner_user_id,daemon_id,day,${columns}
  ),
  ${candidateAuthoritySQL('source_rows')}
@@ -38,8 +39,8 @@ export async function resolveCallObject(db:Pick<pg.Pool,'query'>,scope:Authorize
  const skills=kind==='skills'
  const dimensions=skills?'skill_key AS name,NULL::text AS server,NULL::text AS tool_kind':'tool_name AS name,mcp_server AS server,tool_kind'
  const rows=(await db.query(`
- WITH ${callWindowsSQL(history)}
- SELECT DISTINCT ${dimensions} FROM (${callSourceSQL(skills?'skills':'calls',history)}) f
+ WITH ${scope.daily?dailyWindows:callWindowsSQL(history)}
+ SELECT DISTINCT ${dimensions} FROM (${scope.daily?dailyCalls(skills):callSourceSQL(skills?'skills':'calls',history)}) f
  ${kind==='mcp'?"WHERE tool_kind='mcp'":''}
  `,historyParams(scope,w))).rows
  const result=rows.find(row=>objectId(kind,row.name,row.server,row.tool_kind)===id);if(!result)throw new UsageError('object_not_found',404);return {kind,...result} as {kind:string;name:string;server:string|null;tool_kind:string|null}

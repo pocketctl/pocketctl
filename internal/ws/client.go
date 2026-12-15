@@ -335,7 +335,8 @@ type Client struct {
 	maxOutBytes   int
 	// spool durably mirrors outBuf to disk so a daemon process crash doesn't lose
 	// unacked events. nil when spooling is disabled (in-memory-only fallback).
-	spool *spool
+	spool      *spool
+	usageEpoch string // guarded by outMu, scoped to the current registration
 }
 
 func NewClient(relayURL, token, daemonID string, agents []string, agentVersions map[string]string, agentLatests map[string]string, outputCh <-chan protocol.DaemonEvent, logger *slog.Logger) *Client {
@@ -395,6 +396,7 @@ func (c *Client) InitSpool(path string) error {
 		return err
 	}
 	c.spool = s
+	c.initUsageSync()
 	if len(restored) > 0 {
 		c.outBuf = restored
 		var bytesN int
@@ -720,6 +722,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	// Reset per-connection ack capability: re-determined by this connection's
 	// register_ack. Until then we buffer (don't trim on write).
 	c.outMu.Lock()
+	c.usageEpoch = ""
 	c.ackKnown = false
 	c.ackSupported = false
 	c.flowControlSupported = false
@@ -811,6 +814,9 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	// historical status in the backlog can overwrite the fresh resync state.
 	if err := c.requireHostAwake(); err != nil {
 		return err
+	}
+	if c.usageAvailable() {
+		go c.usagePump(refreshCtx, conn)
 	}
 	if c.OnReconnected != nil {
 		c.OnReconnected()
@@ -924,6 +930,12 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 		// Transport-level delivery control (not session commands): handle here
 		// and don't forward to CommandCh.
 		switch base.Type {
+		case "usage_sync_ack":
+			var ack protocol.UsageSyncAck
+			if json.Unmarshal(msg, &ack) == nil {
+				c.ackUsage(ack)
+			}
+			continue
 		case "event_ack":
 			var ack protocol.EventAckMessage
 			if json.Unmarshal(msg, &ack) == nil {
@@ -1569,6 +1581,10 @@ func (c *Client) onRegisterAck(msg protocol.RegisterAckMessage) {
 	c.authRejectCount.Store(0)
 	c.notifyState(true)
 	c.outMu.Lock()
+	c.usageEpoch = ""
+	if c.usageAvailable() && msg.Status == "ok" && msg.SupportsEventAck && msg.DaemonGeneration == c.startedAt && c.startedAt > 0 && containsCapability(msg.Capabilities, protocol.UsageSyncCapability) {
+		c.usageEpoch = msg.UsageEpoch
+	}
 	c.ackSupported = msg.SupportsEventAck
 	c.ackKnown = true
 	c.flowControlSupported = containsCapability(msg.Capabilities, "flow_control")
@@ -1641,6 +1657,13 @@ func (c *Client) handleEventAck(msg protocol.EventAckMessage) {
 	previousWindow := c.eventWindow
 	if msg.UpToSeq > c.ackedSeq {
 		c.lastACKAt = time.Now().UTC()
+	}
+	if c.usageEpoch != "" {
+		if err := c.captureUsageLocked(msg.UpToSeq); err != nil {
+			// Relay already owns the primary event. Preserve this failed
+			// shadow batch separately before releasing the transport window.
+			c.stopUsageLocked(msg.UpToSeq, err)
+		}
 	}
 	ackFacts := c.replayACKs.acknowledged(c.outBuf, msg.UpToSeq)
 	eventIDs := c.trimOutboundLocked(msg.UpToSeq)

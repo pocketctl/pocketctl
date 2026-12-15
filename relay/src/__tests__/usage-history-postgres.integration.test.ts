@@ -1,5 +1,13 @@
 import {afterAll,beforeAll,expect,it,vi} from 'vitest'
 import pg from 'pg'
+import {installDailySchema} from '../usage-analytics/daily-schema.js'
+import {discardRevokedVersion,dueDays,reconcileDaily} from '../usage-analytics/daily-reconcile.js'
+import {dailyBackfill} from '../usage-analytics/daily-backfill-main.js'
+import {installMaintenance} from '../ops/storage-maintenance-schema.js'
+import {maintenanceMain} from '../ops/storage-maintenance-main.js'
+import {publishDaily} from '../usage-analytics/daily-writer.js'
+import {requireDailyReady} from '../usage-analytics/daily-query.js'
+import {readUsageCoverage} from '../usage-analytics/coverage.js'
 import {initDB,renameOwnedDaemonSession} from '../db.js'
 import {getPersonalCalls} from '../usage-analytics/call-service.js'
 import {DAY,rangeWindow} from '../usage-analytics/range.js'
@@ -87,6 +95,196 @@ afterAll(async()=>{
  }
  await pool.end()
 })
+
+suite('daily cells reproduce exact cross-day identities, calls, links, coverage and residuals',async()=>{
+ vi.stubEnv('USAGE_DAILY_KEY','test-fixture-random-only-at-least-32-bytes')
+ await installDailySchema(pool)
+ const all=await readScope()
+ const daily={...all,daily:true}
+ await expect(requireDailyReady(pool,daily,rangeWindow('all',asOf))).rejects.toThrow('usage_report_preparing')
+ const db=await pool.connect()
+ try {
+   await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
+   for(const [daemon,age] of [[host,2],[host,1],[host,0],[historical,2]] as const) {
+     const key={owner_user_id:owner,daemon_id:daemon,day:day(age)}
+     expect(await publishDaily(db,key,age===0?asOf:undefined)).toBe(true)
+     expect(await publishDaily(db,key,age===0?asOf:undefined)).toBe(false)
+   }
+   await db.query('COMMIT')
+ }catch(e){await db.query('ROLLBACK');throw e}finally{db.release()}
+ await requireDailyReady(pool,daily,rangeWindow('all',asOf))
+ for(const range of ['today','7d','14d','30d','all'] satisfies UsageRange[]){
+  expect(await getPersonalDashboard(pool,daily,range,asOf,true)).toEqual(await getPersonalDashboard(pool,all,range,asOf))
+  expect(await getPersonalSessions(pool,daily,range,asOf,{},undefined,true)).toEqual(await getPersonalSessions(pool,all,range,asOf,{}))
+ }
+ const w=rangeWindow('all',asOf)
+ const cov=async(scope:typeof all)=>(await readUsageCoverage(pool,scope,w)).map(x=>JSON.stringify(x)).sort()
+ expect(await cov(daily)).toEqual(await cov(all))
+ for(const category of ['tools','mcp','skills']){
+  const expected=await getPersonalCalls(pool,all,'all',asOf,{category})
+  expect(await getPersonalCalls(pool,daily,'all',asOf,{category},undefined,true)).toEqual(expected)
+  const id=expected.ranking![0].object_id
+  const q=category==='skills'?{skill_object_id:id}:{call_object_id:id}
+  expect(await getPersonalSessions(pool,daily,'all',asOf,q,undefined,true)).toEqual(await getPersonalSessions(pool,all,'all',asOf,q))
+ }
+ const stored=await pool.query(`SELECT encode(m.digest,'hex') AS digest FROM usage_request_membership m JOIN usage_token_daily t USING(cell_id) JOIN usage_daily_versions v USING(version_id) WHERE v.owner_user_id=$1`,[owner])
+ expect(stored.rows).toHaveLength(3)
+ expect(new Set(stored.rows.map(x=>x.digest)).size).toBe(1)
+ expect(stored.rows[0].digest).toMatch(/^[a-f0-9]{64}$/)
+ const later=new Date(+asOf+3600000)
+ await expect(requireDailyReady(pool,{...await readScope('all',later),daily:true},rangeWindow('all',later))).rejects.toThrow('usage_report_preparing')
+},60000)
+
+suite('requires enrollment, rejects wrong identities, and reads the exact published hour through the API',async()=>{
+ const url=new URL(process.env.TEST_DATABASE_URL!)
+ const database=url.pathname.slice(1)
+ vi.stubEnv('STORAGE_MAINTENANCE_DATABASE_URL',url.href)
+ vi.stubEnv('STORAGE_MAINTENANCE_ROLE',url.username)
+ vi.stubEnv('PERSONAL_USAGE_HISTORY_READ','true')
+ vi.stubEnv('PERSONAL_USAGE_HISTORY_READ_OWNERS',String(owner))
+ const req={contract:'personal-v1',range:'all'}
+ const expected=await personalUsageQuery(pool,owner,req,'dashboard')
+ vi.stubEnv('PERSONAL_USAGE_DAILY_READ_OWNERS',String(owner))
+ const args=['--db',database,'--owner',String(owner),'--days','365','--batch','128']
+ try{
+  await installMaintenance(pool)
+  await expect(maintenanceMain(['status','--db','wrong_database'])).rejects.toThrow('unexpected_database_or_role')
+  await expect(personalUsageQuery(pool,owner,req,'dashboard')).rejects.toThrow('usage_report_preparing')
+  const dry=await dailyBackfill([...args,'--dry-run'])
+  expect(dry.missing).toBeGreaterThan(0)
+  await expect(dailyBackfill([...args,'--apply','--generation','fixture'])).rejects.toThrow('history_seed_required')
+  expect((await pool.query('SELECT 1 FROM usage_daily_enrollments WHERE owner_user_id=$1',[owner])).rowCount).toBe(0)
+  // Here the fixture is known complete by construction. Avoid seeding 730
+  // empty keys that would alter later tests of the legacy history queue.
+  await pool.query('INSERT INTO usage_daily_enrollments(owner_user_id) VALUES($1)',[owner])
+  const through=new Date()
+  through.setUTCMinutes(0,0,0)
+  const c=await pool.connect()
+  try{
+   await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
+   const job={job_kind:'usage' as const,scope_key:String(owner),generation:'fixture',page_size:128,cursor:{days:365},cutoff:through,attempts:0}
+   for(let i=0;i<5;i++){
+    if(!(await dueDays(c,owner,through,365,1)).length)break
+    expect((await reconcileDaily(c,job)).count).toBe(1)
+   }
+   expect(await dueDays(c,owner,through,365,1)).toHaveLength(0)
+   await c.query('COMMIT')
+  }catch(err){await c.query('ROLLBACK');throw err}finally{c.release()}
+  const result=await personalUsageQuery(pool,owner,req,'dashboard')
+  expect(result.heatmap).toEqual(expected.heatmap)
+  expect(result.overview).toEqual(expected.overview)
+  await expect(personalUsageQuery(pool,owner,{...req,snapshot_token:expected.meta.snapshot_token},'dashboard')).rejects.toThrow('snapshot_authorization_changed')
+  vi.stubEnv('USAGE_DAILY_KEY','changed-fixture-key-needs-new-versions')
+  await expect(personalUsageQuery(pool,owner,req,'dashboard')).rejects.toThrow('usage_report_preparing')
+ }finally{
+  vi.stubEnv('USAGE_DAILY_KEY','test-fixture-random-only-at-least-32-bytes')
+  vi.stubEnv('PERSONAL_USAGE_DAILY_READ_OWNERS','')
+  vi.stubEnv('PERSONAL_USAGE_HISTORY_READ','false')
+ }
+},60000)
+
+suite('revocation removes every frozen association and retains anonymous amounts without a joinable digest',async()=>{
+ const db=await pool.connect()
+ try{
+  await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
+  const key={owner_user_id:owner,daemon_id:host,day:today}
+  await publishDaily(db,key,new Date(+asOf+3600000))
+  const digest=(await db.query(`SELECT encode(m.digest,'hex') AS digest FROM usage_request_membership m JOIN usage_token_daily t USING(cell_id)
+    JOIN usage_daily_versions v USING(version_id) WHERE v.owner_user_id=$1 LIMIT 1`,[owner])).rows[0].digest
+  await db.query("INSERT INTO session_usage_revocations(source_session,scope_owner,include_facts) VALUES($1,$2,true)",[source,owner])
+  for(let i=0;i<10;i++)if(!await discardRevokedVersion(db,owner))break
+  expect((await db.query('SELECT 1 FROM usage_token_daily WHERE source_session=$1',[source])).rowCount).toBe(0)
+  await publishDaily(db,key,asOf)
+  const anonymous=await db.query(`SELECT t.total::text,t.source_session,t.parent_session_id,t.child_agent_id,encode(m.digest,'hex') AS digest
+    FROM usage_token_daily t JOIN usage_daily_versions v USING(version_id)
+    JOIN usage_request_membership m USING(cell_id) WHERE v.owner_user_id=$1 AND v.day=$2`,[owner,today])
+  expect(anonymous.rows).toEqual([{total:'5',source_session:null,parent_session_id:null,child_agent_id:null,digest:expect.not.stringMatching(digest)}])
+  await db.query("DELETE FROM usage_history_days WHERE owner_user_id=$1 AND daemon_id=$2 AND day=$3",[owner,host,today])
+  expect((await db.query("SELECT FROM usage_daily_enrollments WHERE owner_user_id=$1",[owner])).rowCount).toBe(0)
+ }finally{await db.query('ROLLBACK');db.release()}
+},60000)
+
+suite('streams a multi-page request set once and keeps the independently authorized child when only the parent is revoked',async()=>{
+ const db=await pool.connect()
+ try{
+  await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
+  const key={owner_user_id:owner,daemon_id:host,day:today}
+  await db.query("INSERT INTO session_usage_revocations(source_session,scope_owner,include_facts) VALUES($1,$2,true)",[parent,owner])
+  await db.query(`INSERT INTO usage_token_projection
+   (owner_user_id,daemon_id,source_session,parent_session_id,child_agent_id,logical_usage_id,source_fact_key,
+    agent_type,model,occurred_at,received_at,time_basis,input,output,cache_read,cache_create,total,quality,request_id)
+   SELECT $1,$2,$3,$4,'child','page-'||i,'page-'||i,'claude-code','m',$5,now(),'source',1,0,0,0,1,'normalized','page-'||i
+   FROM generate_series(1,11) i`,[owner,host,source,parent,today+'T11:10:00Z'])
+  const cutoff=new Date(+asOf+7200000)
+  await publishDaily(db,key,cutoff,2)
+  const cells=await db.query(`SELECT t.total::text,t.source_session,t.parent_session_id,
+    (SELECT count(*)::int FROM usage_request_membership m WHERE m.cell_id=t.cell_id) AS n
+    FROM usage_token_daily t JOIN usage_daily_versions v USING(version_id) WHERE v.owner_user_id=$1 AND v.through=$2`,[owner,cutoff])
+  expect(cells.rows).toEqual([{total:'16',source_session:source,parent_session_id:null,n:12}])
+ }finally{await db.query('ROLLBACK');db.release()}
+},60000)
+
+suite('cannot activate daily coverage while a concurrent delete has passed the enrollment trigger',async()=>{
+ const url=new URL(process.env.TEST_DATABASE_URL!)
+ vi.stubEnv('STORAGE_MAINTENANCE_DATABASE_URL',url.href)
+ vi.stubEnv('STORAGE_MAINTENANCE_ROLE',url.username)
+ vi.stubEnv('USAGE_DAILY_KEY','test-fixture-random-only-at-least-32-bytes')
+ await installDailySchema(pool)
+ await installMaintenance(pool)
+ const gen='race-'+other
+ const args=['--db',url.pathname.slice(1),'--generation',gen,'--apply','--owner',String(other),'--days','365','--batch','8']
+ const {queueHistoryDays}=await import('../usage-analytics/history-backfill-main.js')
+ const writer=await pool.connect()
+ try{
+  await queueHistoryDays(pool,other,364,true)
+  await writer.query('BEGIN')
+  const removed=await writer.query('DELETE FROM usage_history_days WHERE owner_user_id=$1 AND daemon_id=$2 AND day=$3',[other,foreign,day(364)])
+  expect(removed.rowCount).toBe(1)
+  await expect(dailyBackfill(args)).rejects.toMatchObject({code:'55P03'})
+  await writer.query('COMMIT')
+  await expect(dailyBackfill(args)).rejects.toThrow('history_seed_required')
+  expect((await pool.query('SELECT FROM usage_daily_enrollments WHERE owner_user_id=$1',[other])).rowCount).toBe(0)
+  expect((await pool.query('SELECT FROM maintenance_job_progress WHERE generation=$1',[gen])).rowCount).toBe(0)
+  await queueHistoryDays(pool,other,364,true)
+  await expect(dailyBackfill(args)).resolves.toMatchObject({missing:0,status:'paused'})
+  expect((await pool.query('SELECT FROM usage_daily_enrollments WHERE owner_user_id=$1',[other])).rowCount).toBe(1)
+ }finally{
+  await writer.query('ROLLBACK')
+  writer.release()
+  await pool.query('DELETE FROM maintenance_job_progress WHERE generation=$1',[gen])
+  await pool.query('DELETE FROM usage_history_owners WHERE owner_user_id=$1',[other])
+ }
+},60000)
+
+suite('queues a seeded one-day scope paused, explicitly starts it and stops without advancing',async()=>{
+ const url=new URL(process.env.TEST_DATABASE_URL!)
+ const database=url.pathname.slice(1)
+ const gen='queue-'+owner
+ const opts=['--db',database,'--generation',gen,'--apply']
+ const scope=['--kind','usage','--scope',String(owner)]
+ const hr=await import('../usage-analytics/history-backfill-main.js')
+ const admin=await pool.connect()
+ try{
+  await admin.query('BEGIN')
+  const report=await hr.queueInTransaction(admin,owner,1,true)
+  await admin.query('COMMIT')
+  expect(report.hosts).toBeGreaterThan(0)
+  vi.stubEnv('STORAGE_MAINTENANCE_DATABASE_URL',url.href)
+  vi.stubEnv('STORAGE_MAINTENANCE_ROLE',url.username)
+  const queued=await dailyBackfill([...opts,'--owner',String(owner),'--days','1','--batch','8'])
+  expect(queued).toMatchObject({status:'paused',missing:0})
+  expect(await maintenanceMain(['start',...opts,...scope])).toEqual({status:'ready'})
+  expect(await maintenanceMain(['run-once',...opts,'--kind','usage'])).toBe('paused')
+  expect(await maintenanceMain(['stop',...opts,...scope])).toEqual({status:'paused'})
+  const state=await pool.query('SELECT status,verified_count FROM maintenance_job_progress WHERE generation=$1',[gen])
+  expect(state.rows).toEqual([{status:'paused',verified_count:'0'}])
+ }finally{
+  await admin.query('ROLLBACK')
+  await admin.query("DELETE FROM maintenance_job_progress WHERE generation=$1",[gen])
+  await admin.query(`DELETE FROM usage_history_days WHERE owner_user_id=$1 AND daemon_id=$2 AND day>=$3`,[owner,historical,day(1)])
+  admin.release()
+ }
+},60000)
 
 suite('historical and live rows reproduce every dashboard, session and call view',async()=>{
  const all=await readScope()

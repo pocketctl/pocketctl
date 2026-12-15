@@ -358,7 +358,17 @@ export async function main(): Promise<void> {
   const teamRunWorker = teamConfig.autorun === 'on'
     ? createTeamRunWorker(pool, { workerId: `${workerId}:team-run`, externalEnabledForTeam: teamId => teamExternalExecutorEnabled(teamConfig, teamId) })
     : undefined
-  const usageHistoryWorker = process.env.PERSONAL_USAGE_HISTORY_WRITE === 'true' ? createHistoryWorker(pool) : undefined
+  const usageHistoryWorker = process.env.PERSONAL_USAGE_HISTORY_WRITE === 'true' ? (() => {
+    // A slow background query cannot consume the inbox worker's last client.
+    const historyPool = createPool(parseDBUrl(databaseUrl), {
+      name:'usage-history', max:1, connectionTimeoutMillis:1000, statementTimeoutMillis:2000,
+    })
+    const history = createHistoryWorker(historyPool)
+    return {
+      start: history.start,
+      async stop(){try{await history.stop()}finally{await historyPool.end()}},
+    }
+  })() : undefined
   let stopStatistics = () => {}
   const runtime = createWorkerRuntime({
     observability: process.env.RELAY_WORKER_METRICS_PORT

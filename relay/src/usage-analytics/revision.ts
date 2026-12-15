@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import {claimHealthyMaintenance} from '../ops/storage-maintenance.js'
 import type {AuthorizedUsageScope, Window} from './contracts.js'
 
 type DB = Pick<pg.Pool,'query'>
@@ -55,12 +56,17 @@ export const revisionSchemaSQL = `
    ) ON CONFLICT DO NOTHING;
 `
 
-export async function buildRevisionBase(pool: pg.Pool, owner?: number) {
+export async function buildRevisionBase(pool: pg.Pool, owner?: number, bounded=false) {
  const client=await pool.connect()
+ let discard=false
  let id: number|undefined
  try {
   await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
-  await client.query("SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='500ms'")
+  await client.query(bounded?"SET LOCAL statement_timeout='1s'; SET LOCAL lock_timeout='100ms'":"SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='500ms'")
+  if(bounded&&!await claimHealthyMaintenance(client)){
+   await client.query('ROLLBACK')
+   return
+  }
   id=(await client.query(`
     SELECT owner_user_id FROM usage_revision_dirty WHERE retry_at<=now()
       AND ($1::int IS NULL OR owner_user_id=$1)
@@ -90,11 +96,11 @@ export async function buildRevisionBase(pool: pg.Pool, owner?: number) {
   await client.query('COMMIT')
   return id!==undefined
  } catch(error) {
-  await client.query('ROLLBACK')
+  try { await client.query('ROLLBACK') } catch { discard=true; throw error }
   if(id!==undefined && (error as {code?:string}).code!=='40001')await client.query(`UPDATE usage_revision_dirty SET retry_at=now()+interval '10 minutes'
     WHERE owner_user_id=$1`,[id])
   throw error
- } finally { client.release() }
+ } finally { client.release(discard) }
 }
 
 // Resolve all selected host marks together. The rollup and the new hourly

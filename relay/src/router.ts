@@ -49,6 +49,7 @@ import type { AckCheckpoint } from './ingress/types.js';
 import { BoundedExecutor, ExecutorOverloadedError } from './ingress/bounded-executor.js';
 import { AuthLeaseManager } from './ingress/auth-lease.js';
 import type { AuthLeaseOptions } from './ingress/auth-lease.js';
+import { negotiateUsageSync, usageCapability, type UsageSync } from './ingress/usage-sync.js';
 import { InboxRepository } from './ingress/inbox-repository.js';
 import { IngressController, type IngressTarget } from './ingress/controller.js';
 import { createTeamEventProjector } from './team/event-projector.js';
@@ -104,7 +105,7 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
 
 import { applyReceipt, latestJob, uuid as updateUUID } from './daemon-update/jobs.js';
 
-interface DaemonConnection { supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
+interface DaemonConnection { usageSync?:UsageSync; supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
 interface SessionListStatus {
   type: 'session_status'
   session_id: string
@@ -1503,7 +1504,11 @@ export class Router {
     const supportsSessionAdoption = Array.isArray(msg.capabilities) && msg.capabilities.includes('codex_session_adoption_v1');
     if (previousDaemon?.updatePoll) clearTimeout(previousDaemon.updatePoll);
     const supportsDaemonUpdate = updateUUID.test(msg.update_instance ?? '') && Array.isArray(msg.capabilities) && msg.capabilities.includes('daemon_update_v1');
-    this.daemons.set(daemonId, { updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
+    const usageSync = durableIngressEnabled && tokenJti && process.env.RELAY_USAGE_SYNC_SHADOW_DAEMONS && Number.isSafeInteger(daemonStartedAt) && daemonStartedAt>0
+      ? await negotiateUsageSync(this.ingestPool, {userId,daemonId,registrationId,tokenJti,store:msg.usage_store},msg.capabilities)
+        .catch(() => { console.warn('[usage-sync] shadow unavailable'); return undefined })
+      : undefined;
+    this.daemons.set(daemonId, { usageSync, updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
     if (tokenJti) this.authLeases.confirm(registrationId);
     console.log('[ws] daemon registered', daemonId, 'agents:', JSON.stringify(agents), 'userId:', userId);
     if (previousDaemon && previousDaemon.ws !== ws) {
@@ -1527,7 +1532,8 @@ export class Router {
     this.send(ws, durableIngressEnabled
       ? {
         type: 'register_ack', status: 'ok', connection_id: daemonId, supports_event_ack: true,
-        capabilities: ['durable_inbox', 'ack_watermark', 'flow_control', 'tool_output_stream_v1', ...documentCapabilities, ...adoptionCapabilities],
+        usage_epoch: usageSync ? registrationId : undefined,
+        capabilities: [...(usageSync ? [usageCapability] : []), 'durable_inbox', 'ack_watermark', 'flow_control', 'tool_output_stream_v1', ...documentCapabilities, ...adoptionCapabilities],
         event_window: this.durableIngressEventWindow,
         daemon_generation: Math.max(0, Number(daemonStartedAt) || 0),
         ...streamTransport,
@@ -2325,6 +2331,15 @@ export class Router {
         );
         return;
       }
+    }
+    if (msg.type === 'usage_sync_chunk') {
+      const sync=originDaemon?.usageSync
+      if (sync && originWs) {
+        void this.durableIngress.acceptUsage(sync,msg).then(ack=>{
+          if (ack && this.daemons.get(daemonId)?.usageSync===sync) this.send(originWs,ack)
+        }).catch(() => console.warn('[usage-sync] shadow replacement withheld'))
+      }
+      return
     }
     if (msg.type === 'daemon_update_status') {
       const terminal = msg.phase === 'succeeded' || msg.phase === 'rolled_back';

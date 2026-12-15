@@ -1,3 +1,4 @@
+import {dailyEnabled,activateDailyRead} from './daily-query.js'
 import type pg from 'pg'
 import {completedHour} from '../reporting-hour.js'
 import {UsageError, type UsageRange} from './contracts.js'
@@ -37,16 +38,17 @@ export async function publishReports(pool:pg.Pool, owner:number, now=new Date())
   await client.query("SET LOCAL statement_timeout='12s'; SET LOCAL lock_timeout='500ms'")
   const eligible=await client.query(`
    SELECT pg_try_advisory_xact_lock(hashtextextended('usage-report:'||o.owner_user_id::text,0)) AS locked
-   FROM usage_history_owners o WHERE owner_user_id=$1 AND NOT EXISTS (
+   FROM usage_history_owners o WHERE owner_user_id=$1 AND ($4::boolean OR NOT EXISTS (
      SELECT 1 FROM usage_history_days h WHERE h.owner_user_id=o.owner_user_id
        AND h.day >= ($2::timestamptz AT TIME ZONE 'UTC')::date
        AND h.day < ($3::timestamptz AT TIME ZONE 'UTC')::date
        AND (built_revision IS DISTINCT FROM revision OR
          (tokens<>'[]'::jsonb AND token_composition_revision IS DISTINCT FROM revision))
-   )
-  `,[owner,window.from,asOf])
+   ))
+  `,[owner,window.from,asOf,dailyEnabled(owner)])
   if(!eligible.rows[0]?.locked){await client.query('ROLLBACK');return false}
   const scope=await resolvePersonalUsageScope(client,owner,'all',window,true)
+  if(dailyEnabled(owner))await activateDailyRead(client,scope,window)
   const {revision,byHost}=await usageRevisions(client,scope,window,true,true)
   const cached=await client.query(`SELECT 1 FROM usage_hourly_reports
     WHERE owner_user_id=$1 AND daemon_id='all' AND as_of=$2 AND revision=$3 AND authority=$4`,
@@ -104,17 +106,17 @@ export function reportSweep(pool:pg.Pool){
  return async()=>{
   if(Date.now()<due)return
   const batch=await pool.query(`SELECT owner_user_id FROM usage_history_owners
-    WHERE owner_user_id>$1 ORDER BY owner_user_id LIMIT 4`,[cursor])
+    WHERE owner_user_id>$1 ORDER BY owner_user_id LIMIT 1`,[cursor])
   for(const {owner_user_id} of batch.rows){
    cursor=owner_user_id
    try{await publishReports(pool,owner_user_id)}
    catch(error){console.error('[usage-history] report failed',{code:(error as {code?:string}).code})}
   }
-  if(batch.rows.length<4){
+  if(!batch.rows.length){
    cursor=0
    const now=Date.now()
    due=Math.min(now+60_000,Math.floor(now/hour)*hour+hour)
-   await pool.query("DELETE FROM usage_hourly_reports WHERE as_of<now()-interval '4 hours'")
+
   }
  }
 }

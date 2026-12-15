@@ -1,3 +1,7 @@
+import {installUsageSyncSchema} from './ingress/usage-sync.js'
+import {installDailySchema} from './usage-analytics/daily-schema.js'
+import {installMaintenance} from './ops/storage-maintenance-schema.js'
+import {installRetiredEventBits} from './shared-source/retired-event-bits.js'
 import {upgradeEventCapture} from './shared-source/upgrade-event-capture.js'
 import {ensurePlatformStatisticsSchema} from './platform-statistics/schema.js'
 import pg from 'pg'
@@ -31,6 +35,10 @@ export async function migrateRelay(args=process.argv.slice(2)):Promise<number>{
    await applyRelayControlCapture(pool)
   }
   if(process.env.RELAY_MIGRATION_ENABLE_COLD_BODIES==='1')await enableSessionColdBodies(pool)
+  if(process.env.USAGE_DAILY_MIGRATE==='1')await installDailySchema(pool)
+  if(process.env.USAGE_SYNC_MIGRATE==='1')await installUsageSyncSchema(pool)
+  if(process.env.NATIVE_RETIREMENT_ENABLED==='1')await installRetiredEventBits(pool)
+  if(process.env.USAGE_DAILY_MIGRATE==='1'||process.env.NATIVE_RETIREMENT_ENABLED==='1')await installMaintenance(pool)
   console.log('relay_schema_migrated');return 0
  }catch(e){const code=(e as {code?:string}).code;console.error(code&&/^[A-Z0-9]{5}$/.test(code)?'postgres_'+code:'relay_schema_migration_failed');return 2}finally{await pool.end()}
 }

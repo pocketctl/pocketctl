@@ -138,29 +138,38 @@ const nativeStructure=`to_regclass('public.native_source_publications') IS NOT N
     AND NOT EXISTS(SELECT 1 FROM(VALUES ${nativeColumns}) expected(relation,column_name,column_type) WHERE NOT EXISTS(SELECT 1 FROM pg_attribute a
      WHERE a.attrelid=to_regclass(expected.relation) AND a.attname=expected.column_name AND a.atttypid=to_regtype(expected.column_type) AND a.attnum>0 AND NOT a.attisdropped))
     AND NOT EXISTS(SELECT 1 FROM(VALUES ${nativeTriggers}     ) expected(relation,trigger_name,function_name,trigger_type) WHERE NOT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
-      WHERE t.tgrelid=to_regclass(expected.relation) AND t.tgname=expected.trigger_name AND t.tgfoid=to_regprocedure(expected.function_name)
+      WHERE t.tgrelid=to_regclass(expected.relation) AND t.tgname=CASE WHEN expected.trigger_name='native_input_event' AND to_regclass('public.native_relay_retired_bits') IS NOT NULL
+        THEN 'native_input_event_bits' ELSE expected.trigger_name END AND t.tgfoid=to_regprocedure(expected.function_name)
        AND t.tgtype=expected.trigger_type AND t.tgenabled IN('O','A') AND p.prosecdef
        AND EXISTS(SELECT 1 FROM unnest(p.proconfig) setting WHERE replace(setting,' ','')='search_path=pg_catalog,public')))`
 export async function assertNativeInputStartCompatible(db:Pick<pg.Pool,'query'>):Promise<void>{
  await assertNativeTeamSemanticCompatible(db)
- let sharedDeclared=false
+ let sharedDeclared=false,sharedRetirement=false
  if((await db.query("SELECT to_regclass('shared.memory_source_contract') IS NOT NULL AS present")).rows[0]?.present){
-  const shared=(await db.query("SELECT version,COALESCE(to_jsonb(contract)->>'input_start_version','0') AS input_start_version FROM shared.memory_source_contract contract")).rows
+  const shared=(await db.query("SELECT version,COALESCE(to_jsonb(contract)->>'retirement_format','0') AS retirement_format,COALESCE(to_jsonb(contract)->>'input_start_version','0') AS input_start_version FROM shared.memory_source_contract contract")).rows
   if(shared.length!==1||shared[0].version!==1)throw Error('unsupported_shared_source_contract')
   if(!['0','1'].includes(shared[0].input_start_version))throw Error('unsupported_shared_input_start_contract')
   sharedDeclared=shared[0].input_start_version==='1'
+  if(!['0','1'].includes(shared[0].retirement_format))throw Error('unsupported_shared_retirement_format')
+  sharedRetirement=shared[0].retirement_format==='1'
  }
  if(!(await db.query("SELECT to_regclass('public.native_input_start_contract') IS NOT NULL AS present")).rows[0]?.present){
   if(sharedDeclared)throw Error('native_input_start_history_missing')
   if((await db.query("SELECT to_regclass('public.native_source_publications') IS NOT NULL OR to_regclass('public.native_installation_starts') IS NOT NULL OR to_regclass('public.native_input_start_order') IS NOT NULL OR to_regprocedure('public.capture_native_installation_start()') IS NOT NULL AS present")).rows[0]?.present)throw Error('native_input_start_history_missing')
   return
  }
- const versions=(await db.query('SELECT version FROM public.native_input_start_contract')).rows
+ const versions=(await db.query("SELECT version,COALESCE(to_jsonb(c)->>'retirement_format','0') AS retirement_format FROM public.native_input_start_contract c")).rows
  if(versions.length!==1||versions[0].version!==1)throw Error('unsupported_native_input_start_contract')
+ const fmt=versions[0].retirement_format
+ if(!['0','1'].includes(fmt))throw Error('unsupported_native_retirement_format')
+ if(fmt==='1'){
+  if(!(await db.query('SELECT public.native_retirement_ready() AS ready')).rows[0]?.ready)throw Error('native_retirement_history_missing')
+ }else if(sharedRetirement||(await db.query("SELECT to_regclass('public.native_relay_retired_bits') IS NOT NULL OR to_regprocedure('public.native_retirement_ready()') IS NOT NULL AS present")).rows[0]?.present)throw Error('native_retirement_history_missing')
  if(!(await db.query(`SELECT ${nativeStructure} AS ready`)).rows[0]?.ready)throw Error('native_input_start_history_missing')
 }
 export const SHARED_INPUT_START_FUNCTIONS=[
  `ALTER TABLE shared.memory_source_contract ADD COLUMN IF NOT EXISTS input_start_version INT NOT NULL DEFAULT 0`,
+ `ALTER TABLE shared.memory_source_contract ADD COLUMN IF NOT EXISTS retirement_format INT NOT NULL DEFAULT 0`,
  `CREATE OR REPLACE FUNCTION shared.memory_installation_input_ready(p_installation uuid) RETURNS boolean
   LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,shared AS $$ DECLARE i record;b record;BEGIN
    IF to_regclass('public.extension_installations') IS NULL OR to_regclass('public.extension_providers') IS NULL THEN RETURN FALSE;END IF;
@@ -186,6 +195,20 @@ export const SHARED_INPUT_START_FUNCTIONS=[
   RETURNS text LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,shared AS $$ DECLARE i record;b record;p record;BEGIN
    SELECT * INTO i FROM public.extension_installations WHERE installation_id=p_installation;
    IF NOT FOUND THEN RETURN 'denied';END IF;
+   IF p_kind='relay_event' THEN
+    IF to_regclass('public.native_input_start_contract') IS NULL THEN
+     IF EXISTS(SELECT FROM shared.memory_source_contract c WHERE c.retirement_format<>0) OR to_regclass('public.native_relay_retired_bits') IS NOT NULL THEN
+      RAISE EXCEPTION 'native_retirement_history_missing';
+     END IF;
+    ELSIF EXISTS(SELECT FROM public.native_input_start_contract c WHERE to_jsonb(c)->>'retirement_format'='1') THEN
+     -- Explicit retained references and automatic readers share this denial.
+     IF public.native_relay_bit_retired(p_key) IS NOT FALSE THEN RETURN 'denied'; END IF;
+    ELSIF to_regclass('public.native_relay_retired_bits') IS NOT NULL OR
+      EXISTS(SELECT FROM shared.memory_source_contract c WHERE c.retirement_format<>0) OR
+      EXISTS(SELECT FROM public.native_input_start_contract c WHERE COALESCE(to_jsonb(c)->>'retirement_format','0')<>'0') THEN
+     RAISE EXCEPTION 'native_retirement_history_missing';
+    END IF;
+   END IF;
    IF to_regclass('public.native_source_publications') IS NOT NULL THEN
     SELECT * INTO p FROM public.native_source_publications WHERE source_kind=p_kind AND source_key=p_key;
     IF FOUND AND(p.retired IS DISTINCT FROM FALSE OR(p.owner_key,p.source_session_id) IS DISTINCT FROM(p_owner,p_session)) THEN RETURN 'denied';END IF;
@@ -248,9 +271,15 @@ export const SHARED_INPUT_START_FUNCTIONS=[
   LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,shared AS $$ BEGIN
    IF NOT EXISTS(SELECT 1 FROM shared.memory_source_contract WHERE singleton AND input_start_version=1) THEN RETURN FALSE;END IF;
    IF to_regclass('public.native_input_start_contract') IS NULL THEN RETURN FALSE;END IF;
+   IF EXISTS(SELECT FROM public.native_input_start_contract c WHERE to_jsonb(c)->>'retirement_format'='1') THEN
+    IF NOT EXISTS(SELECT FROM shared.memory_source_contract WHERE singleton AND retirement_format=1)
+       OR public.native_retirement_ready() IS NOT TRUE THEN RETURN FALSE; END IF;
+   ELSIF EXISTS(SELECT FROM shared.memory_source_contract WHERE retirement_format<>0)
+      OR to_regclass('public.native_relay_retired_bits') IS NOT NULL THEN RETURN FALSE;
+   END IF;
    RETURN (SELECT count(*)=1 AND min(version)=1 AND max(version)=1 FROM public.native_input_start_contract)
     AND ${nativeStructure};
   END $$`,
  `REVOKE ALL ON FUNCTION shared.memory_installation_input_ready(uuid),shared.memory_input_start_admission(uuid,text,text,text,text),shared.memory_relay_input_admitted(jsonb,bigint,boolean),shared.memory_team_input_admitted(jsonb,text,text,jsonb),shared.memory_input_start_ready() FROM PUBLIC`,
- `UPDATE shared.memory_source_contract SET input_start_version=1 WHERE singleton`,
+ `UPDATE shared.memory_source_contract SET input_start_version=1,retirement_format=CASE WHEN to_regclass('public.native_relay_retired_bits') IS NULL THEN 0 ELSE 1 END WHERE singleton`,
 ] as const

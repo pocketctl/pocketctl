@@ -1,6 +1,8 @@
 import { chatIndexesReady } from './team/chat-schema.js'
 import {approvalIndexesReady} from './team/approval-history-indexes.js'
 import {teamPrivateInteractionsFlag} from './team/config.js'
+import {assertDailySchema} from './usage-analytics/daily-schema.js'
+import {dailyDigest} from './usage-analytics/daily-query.js'
 import {assertHistorySchema} from './usage-analytics/history-schema.js'
 import {assertUsageAnalyticsSchema} from './usage-analytics/schema.js'
 import {assertNativeInputStartSchema} from './shared-source/input-start.js'
@@ -135,6 +137,10 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
     FROM public.session_lifecycle_purge_control WHERE singleton`)
   if(!gate.rows[0]?.writable)throw Error('session_purge_control_migrator_required')
   if(process.env.PERSONAL_USAGE_ENABLED==='true'||process.env.PERSONAL_USAGE_WRITE==='true')await assertUsageAnalyticsSchema(c as unknown as pg.Pool)
+  if(process.env.PERSONAL_USAGE_DAILY_READ_OWNERS?.trim()){
+    dailyDigest('key-version')
+    await assertDailySchema(c,false)
+  }
   if(process.env.PERSONAL_USAGE_HISTORY_READ==='true')await assertHistorySchema(c)
   await assertNativeSessionAliasSchema(c as unknown as pg.Pool)
   const updateAccess = await c.query(`SELECT has_table_privilege('public.daemon_update_jobs','SELECT')

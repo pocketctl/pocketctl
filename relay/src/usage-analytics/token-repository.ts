@@ -1,3 +1,4 @@
+import {dailyWindows,dailyProjection} from './daily-query.js'
 import type pg from 'pg'
 import type {AuthorizedUsageScope,Window} from './contracts.js'
 import {mergeWindows} from './scope.js'
@@ -73,6 +74,30 @@ export const adoptedTokenSQL=`WITH windows AS(SELECT * FROM jsonb_to_recordset($
  adopted AS(SELECT owner_user_id,daemon_id,current_session AS source_session,agent_type,model,day::timestamp AT TIME ZONE 'UTC' AS occurred_at,input,output,cache_read,cache_create,total,request_id,verified,(attribution_revoked OR identity_revoked) AS attribution_revoked,current_parent AS parent_session_id,child_agent_id FROM p
  UNION ALL SELECT owner_user_id,daemon_id,NULL,'unknown','unknown',occurred_at,NULL,NULL,NULL,NULL,total,NULL,FALSE,TRUE,NULL,NULL FROM residual WHERE total>0)
 `
+const adoptedProjection=` adopted AS (
+  SELECT p.owner_user_id,p.daemon_id,v.current_session AS source_session,p.agent_type,p.model,
+    p.day::timestamp AT TIME ZONE 'UTC' AS occurred_at,p.input,p.output,p.cache_read,p.cache_create,
+    p.total,p.request_id,p.verified,
+    (p.attribution_revoked OR COALESCE(parent.current_session,v.current_session) IS NULL OR session_usage_revoked(p.owner_user_id,p.source_session)) AS attribution_revoked,
+    parent.current_session AS parent_session_id,p.child_agent_id
+  FROM projected p
+  LEFT JOIN authority v ON v.owner_user_id=p.owner_user_id AND v.daemon_id=p.daemon_id AND v.source_session=p.source_session
+  -- Keep the parent join on the complete identity. Separate owner/host
+  -- equalities can choose a merge join that pairs nearly every host's rows.
+  LEFT JOIN authority parent
+    ON ARRAY[parent.owner_user_id::text,parent.daemon_id,parent.source_session]
+       = CASE WHEN p.parent_session_id IS NOT NULL
+           THEN ARRAY[p.owner_user_id::text,p.daemon_id,p.parent_session_id]
+         END
+  UNION ALL
+  SELECT owner_user_id,daemon_id,NULL,'unknown','unknown',day::timestamp AT TIME ZONE 'UTC',
+    NULL,NULL,NULL,NULL,total,NULL,FALSE,TRUE,NULL,NULL FROM residual_days
+ )`
+export const dailyAdoptedTokenSQL=`WITH ${dailyWindows},${dailyProjection},
+ ${candidateAuthoritySQL('projected',true)},
+ residual_days AS (
+   SELECT owner_user_id,daemon_id,day,residual AS total FROM daily_versions WHERE residual>0
+ ), ${adoptedProjection}`
 export const historyAdoptedTokenSQL=`WITH ${historyWindowQuery(true)},${historyResidualSQL},
  projected AS MATERIALIZED (
   SELECT w.owner AS owner_user_id,w.daemon AS daemon_id,${tokenSourceColumns},
@@ -100,25 +125,7 @@ export const historyAdoptedTokenSQL=`WITH ${historyWindowQuery(true)},${historyR
   FROM history_days h JOIN usage_history_days d USING(owner_user_id,daemon_id,day)
   CROSS JOIN LATERAL jsonb_to_recordset(CASE WHEN h.hourly THEN '[]'::jsonb ELSE d.residual END) AS r(total numeric)
  ),
- adopted AS (
-  SELECT p.owner_user_id,p.daemon_id,v.current_session AS source_session,p.agent_type,p.model,
-    p.day::timestamp AT TIME ZONE 'UTC' AS occurred_at,p.input,p.output,p.cache_read,p.cache_create,
-    p.total,p.request_id,p.verified,
-    (p.attribution_revoked OR COALESCE(parent.current_session,v.current_session) IS NULL OR session_usage_revoked(p.owner_user_id,p.source_session)) AS attribution_revoked,
-    parent.current_session AS parent_session_id,p.child_agent_id
-  FROM projected p
-  LEFT JOIN authority v ON v.owner_user_id=p.owner_user_id AND v.daemon_id=p.daemon_id AND v.source_session=p.source_session
-  -- Keep the parent join on the complete identity. Separate owner/host
-  -- equalities can choose a merge join that pairs nearly every host's rows.
-  LEFT JOIN authority parent
-    ON ARRAY[parent.owner_user_id::text,parent.daemon_id,parent.source_session]
-       = CASE WHEN p.parent_session_id IS NOT NULL
-           THEN ARRAY[p.owner_user_id::text,p.daemon_id,p.parent_session_id]
-         END
-  UNION ALL
-  SELECT owner_user_id,daemon_id,NULL,'unknown','unknown',day::timestamp AT TIME ZONE 'UTC',
-    NULL,NULL,NULL,NULL,total,NULL,FALSE,TRUE,NULL,NULL FROM residual_days
- )
+ ${adoptedProjection}
 `
 
 export function historyParams(scope: AuthorizedUsageScope,w: Window): [string,string,string] {
@@ -159,7 +166,7 @@ export function aggregateSelectedTokensSQL(aggregate: boolean): string {
 }
 
 export async function readTokenRows(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,w:Window,options:{aggregate?:boolean;sessionIds?:string[];history?:boolean}={}){
- const adopted=options.history?historyAdoptedTokenSQL:adoptedTokenSQL
+ const adopted=scope.daily?dailyAdoptedTokenSQL:options.history?historyAdoptedTokenSQL:adoptedTokenSQL
  const params=tokenQueryParams(scope,w,options.history??false)
  return (await db.query<TokenRow>(adopted+`,selected AS(
   SELECT * FROM adopted WHERE ($6::text[] IS NULL OR source_session=ANY($6) OR parent_session_id=ANY($6))

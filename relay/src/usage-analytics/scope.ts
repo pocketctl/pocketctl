@@ -1,3 +1,4 @@
+import {dailyEnabled,dailyDigest} from './daily-query.js'
 import {createHash} from 'node:crypto'
 import type pg from 'pg'
 import {UsageError,type AuthorizedWindow,type AuthorizedUsageScope,type Window} from './contracts.js'
@@ -49,6 +50,7 @@ export async function resolvePersonalUsageScope(db:Pick<pg.Pool,'query'>,owner:n
   FROM session_aliases WHERE owner_user_id=$1
  `,[owner])).rows[0]
  const identity=[authority?.aliases??'[]',authority?.deletions??'0']
+ if(dailyEnabled(owner))identity.push('daily-v1',dailyDigest('key-version'))
  let reportAuthority:string|undefined
  if(report){
   // Recheck actual attribution, including global revocations, tombstones and

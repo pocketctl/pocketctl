@@ -8,7 +8,7 @@ import {applySharedSourceContract} from '../../migrations/shared-db/contract.js'
 import {provisionSharedDatabase} from '../../migrations/shared-db/namespace.js'
 import {createMemoryPool} from '../../db.js'
 import type {SourceScope} from '@pocketctl/session-source'
-export async function inputStartFixture(url:string){
+export async function inputStartFixture(url:string,retirement=false){
  const u=new URL(url)
  if(u.search||u.hash||u.pathname!=='/shared_input_start_memory_test'||u.username!=='shared_input_start_memory_test'||!['127.0.0.1','localhost','host.docker.internal'].includes(u.hostname))throw Error('dedicated_input_start_memory_fixture_required')
  const pool=new pg.Pool({connectionString:url,max:8,statement_timeout:10000,lock_timeout:1000})
@@ -32,7 +32,7 @@ export async function inputStartFixture(url:string){
  await admin.query('GRANT shared_input_start_memory_definer TO shared_input_start_memory_test')
  await admin.query('DROP SCHEMA IF EXISTS memory CASCADE;DROP SCHEMA IF EXISTS shared CASCADE;DROP SCHEMA public CASCADE;CREATE SCHEMA public AUTHORIZATION shared_input_start_memory_test')
  const hash=createHash('sha256')
- for(const name of ['db','schema-runtime','shared-source/input-start','shared-source/capture','extensions/installation-repository','extensions/journal','team/delivery-service','team/delivery-memory-projector','team/dispatch-repository','__tests__/fixtures/accepted-delivery-transaction']){
+ for(const name of ['db','schema-runtime','shared-source/retired-event-bits','shared-source/retirement-batch','shared-source/input-start','shared-source/capture','extensions/installation-repository','extensions/journal','team/delivery-service','team/delivery-memory-projector','team/dispatch-repository','__tests__/fixtures/accepted-delivery-transaction']){
   const src=resolve('../relay/src/'+name+'.ts'),built=resolve('../relay/dist/'+name+'.js')
   const [ss,bs]=await Promise.all([stat(src),stat(built)])
   if(ss.mtimeMs>bs.mtimeMs)throw Error('input_start_relay_build_stale:'+name)
@@ -41,7 +41,16 @@ export async function inputStartFixture(url:string){
  console.info('input_start_relay_source_and_build_sha256='+hash.digest('hex'))
  const load=(name:string)=>import(pathToFileURL(resolve('../relay/dist/'+name+'.js')).href)
  const relay=await load('db'),capture=await load('shared-source/capture'),native=await load('shared-source/input-start'),journal=await load('extensions/journal'),repository=await load('extensions/installation-repository')
- await relay.initDB(pool);await applyMemorySchema(pool,{namespace:'memory'});await applySharedSourceContract(pool);await capture.applyRelaySourceCapture(pool)
+ await relay.initDB(pool)
+ if(retirement){
+  await admin.query(`DO $$ BEGIN
+   IF to_regrole('pocketctl_retirement_definer') IS NULL THEN CREATE ROLE pocketctl_retirement_definer NOLOGIN; END IF;
+   IF to_regrole('pocketctl_retirement_worker') IS NULL THEN CREATE ROLE pocketctl_retirement_worker NOLOGIN; END IF;
+   END $$; GRANT pg_read_all_stats,pocketctl_retirement_definer TO shared_input_start_memory_test`)
+  const {installRetiredEventBits}=await load('shared-source/retired-event-bits')
+  await installRetiredEventBits(pool)
+ }
+ await applyMemorySchema(pool,{namespace:'memory'});await applySharedSourceContract(pool);await capture.applyRelaySourceCapture(pool)
  const teamCapture=await load('shared-source/team-capture');await teamCapture.applyRelayTeamSourceCapture(pool)
  await pool.query("INSERT INTO public.extension_providers(provider_id,manifest_version,manifest,status) VALUES('pocketctl-memory',1,'{}','enabled') ON CONFLICT(provider_id) DO UPDATE SET status='enabled'")
  await provisionSharedDatabase(admin,{memoryRole:'shared_input_start_memory_reader',relayRole:'shared_input_start_memory_relay',migratorRole:'shared_input_start_memory_definer'})

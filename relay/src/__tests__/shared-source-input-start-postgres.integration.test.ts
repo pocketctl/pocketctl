@@ -170,6 +170,15 @@ suite('native durable publication and original installation boundaries',()=>{
  test('deleting canonical source scrubs its associations and reusing its ID cannot publish again',async()=>{
   const s=await source(),id=await event(s);await pool.query('DELETE FROM public.events WHERE id=$1',[id]);expect(await fact(id)).toMatchObject({retired:true,owner_key:null,source_session_id:null,publication_xid:null,publication_order:null});await pool.query("INSERT INTO public.events(id,session_id,event_type,payload,event_hash,effect_status,user_id) VALUES($1,$2,'agent_text','{}',$3,'completed',$4)",[id,s.session,randomUUID().replaceAll('-',''),s.owner]);expect((await fact(id)).retired).toBe(true)
  })
+ test('pending or historical deletion consumes the ID even without an eligible first publication',async()=>{
+  const s=await source(),other=await source(),id=await event(s,'pending')
+  expect(await fact(id)).toBeUndefined()
+  await pool.query('DELETE FROM public.events WHERE id=$1',[id])
+  expect(await fact(id)).toMatchObject({retired:true,owner_key:null,source_session_id:null,publication_xid:null,publication_order:null})
+  const installation=await install(other)
+  await pool.query("INSERT INTO public.events(id,session_id,event_type,payload,event_hash,effect_status,user_id) VALUES($1,$2,'agent_text','{}',$3,'completed',$4)",[id,other.session,randomUUID().replaceAll('-',''),other.owner])
+  expect(await admission(installation.installation_id,other,id)).toBe('denied')
+ })
  test('deleting installation scrubs association while retaining a non-reusable UUID tombstone',async()=>{
   const s=await source(),i=await install(s);await pool.query('DELETE FROM public.extension_installations WHERE installation_id=$1',[i.installation_id]);expect((await pool.query('SELECT retired,provider_id,owner_user_id,owner_scope_kind,owner_scope_id FROM public.native_installation_starts WHERE installation_id=$1',[i.installation_id])).rows[0]).toEqual({retired:true,provider_id:null,owner_user_id:null,owner_scope_kind:null,owner_scope_id:null});await expect(pool.query("INSERT INTO public.extension_installations(installation_id,provider_id,owner_user_id,status,granted_scopes,subscriptions,enabled_services,start_policy) VALUES($1,'pocketctl-memory',$2,'pending','{}','{}','{}','from_now')",[i.installation_id,s.owner])).rejects.toMatchObject({code:'23505'})
  })
