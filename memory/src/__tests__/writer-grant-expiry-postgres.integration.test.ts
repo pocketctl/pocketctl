@@ -51,14 +51,23 @@ suite('all writer signed Grant expiry fences',()=>{
   let pending:Promise<unknown>|undefined,app:ReturnType<typeof Fastify>|undefined
   try{
    await locker.query('BEGIN');await locker.query('SELECT wiki_id FROM memory_wiki_manual_section_heads WHERE installation_id=$1 FOR UPDATE',[f.installationId])
-   const expiresAt=Number((await pool.query('SELECT extract(epoch FROM clock_timestamp())::float8 AS now')).rows[0].now)+0.7
+   const expiresAt=Number((await pool.query('SELECT extract(epoch FROM clock_timestamp())::float8 AS now')).rows[0].now)+2
    if(path==='v1_http'){
     app=Fastify()
     registerWikiRoutes(app,{pool:hooked,wikiMode:'enabled',cursorSigningKey:'isolated-wiki-clock',guard:{guardMcp:async()=>({installationId:f.installationId,configVersion:'1',expiresAt,services:['memory.manage'],callerType:'web'})} as never})
     pending=app.inject({method:'PUT',url:`/api/v1/memory/wikis/${f.wikiId}/manual-sections/notes`,payload:{markdown:'Must roll back',expected_lock_version:1}}).then((response:{statusCode:number})=>({httpStatus:response.statusCode}))
    }else pending=createWikiManualService(hooked).edit({...input,grant:{...f.grant,expiresAt},markdown:'Must roll back',expectedLockVersion:1})
    const outcome=pending!.then(value=>({value}),error=>({error}))
-   await blocked
+   // Surface an early rejection instead of leaving the locker in an open
+   // transaction and blocking every subsequent TRUNCATE on this test DB.
+   let timer: ReturnType<typeof setTimeout> | undefined
+   try {
+    await Promise.race([
+     blocked,
+     outcome.then(() => { throw new Error('wiki edit finished before reaching the locked section') }),
+     new Promise<never>((_,reject) => { timer=setTimeout(() => reject(new Error('wiki section lock was not reached')), 5000) }),
+    ])
+   } finally { clearTimeout(timer) }
    await pool.query('SELECT pg_sleep(GREATEST(0,$1-extract(epoch FROM clock_timestamp()))::float8)',[expiresAt+0.01])
    await locker.query('COMMIT')
    expect(await outcome).toMatchObject(path==='v1_http'?{value:{httpStatus:403}}:{error:{code:'forbidden'}})

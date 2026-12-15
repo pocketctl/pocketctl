@@ -8,6 +8,12 @@ export async function gitExportFixture(pool: pg.Pool, published = true) {
   const actor = await skill.actor(['scope_administrator'], ['read','contribute','review','publish','scope_admin'])
   const f = { installationId: skill.installationId, repositoryId: skill.repositoryId, scopeId: skill.installationId,
     membershipId: actor.membershipId!, grant: actor.grant }
+  // The team governance fixture intentionally replaces the private episode's
+  // session with a shared identity. Export requires that exact source to exist.
+  await pool.query(`INSERT INTO source_sessions(installation_id, session_id, first_recorded_at, last_recorded_at)
+    SELECT installation_id, session_id, now(), now() FROM work_episodes
+    WHERE installation_id = $1 AND episode_id = $2
+    ON CONFLICT (installation_id, session_id) DO NOTHING`, [f.installationId, skill.episodeId])
   const connectionId = await insertGitConnection(pool, f)
   const source = (await pool.query('SELECT claim_id,version_id FROM knowledge_versions WHERE installation_id=$1', [f.installationId])).rows[0]
   const rule = await gitClaimFixture(pool, f, { claimType: 'test_invariant', noVersionRepository: true, scopeKey: skill.repositoryId })

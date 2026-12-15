@@ -101,6 +101,7 @@ services:
       FREE_MAX_BOUND_DAEMONS: "${FREE_MAX_BOUND_DAEMONS:-2}"
       FREE_MAX_CONCURRENT_SESSIONS: "${FREE_MAX_CONCURRENT_SESSIONS:-2}"
       DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      RELAY_EXTERNAL_TITLES: "${RELAY_EXTERNAL_TITLES-true}"
       MIMO_API_KEY: "${MIMO_API_KEY:-}"
       # Tencent Cloud SES (real email sending). Keys come from project .env
       # (gitignored). Without these, /api/auth/email/send returns an error.

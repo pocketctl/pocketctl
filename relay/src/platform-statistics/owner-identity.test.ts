@@ -26,7 +26,18 @@ async function checkDenied(app:ReturnType<typeof Fastify>){
  }
 }
 describe('single designated statistics account',()=>{
- it('allows the designated current database email without a user-id pin',async()=>{
+ it('requires a stable account ID as well as the current email in production', async () => {
+  for (const pin of [undefined, '', '0', 'invalid', '43']) {
+   const { app } = fixture(email, { NODE_ENV:'production', PLATFORM_STATS_OWNER_USER_ID:pin })
+   try { await checkDenied(app) } finally { await app.close() }
+  }
+  const { app } = fixture(email, { NODE_ENV:'production', PLATFORM_STATS_OWNER_USER_ID:'42' })
+  try {
+   const response = await app.inject({url:paths[0],headers:{authorization:'Bearer valid'}})
+   expect(response.json()).toEqual({allowed:true})
+  } finally { await app.close() }
+ })
+ it('allows the designated current database email without a user-id pin in development',async()=>{
   const {app,query}=fixture();try{const response=await app.inject({url:paths[0],headers:{authorization:'Bearer valid'}});expect(response.json()).toEqual({allowed:true});expect(query).toHaveBeenCalledTimes(1)}finally{await app.close()}
  })
  it('normalizes existing account email case and whitespace only',async()=>{

@@ -684,13 +684,13 @@ export class Router {
     const userMessage = typeof input.payload.user_message === 'string' ? input.payload.user_message : '';
     const assistantMessage = typeof input.payload.assistant_message === 'string' ? input.payload.assistant_message : '';
     if (!userMessage || !assistantMessage || !await db.hasDefaultTitle(this.pool, sessionId)) {
-      console.info('[title] skipped', { sessionId, reason: !userMessage || !assistantMessage ? 'missing_content' : 'title_already_present' });
+      console.info('[title] skipped', { reason: !userMessage || !assistantMessage ? 'missing_content' : 'title_already_present' });
       return null;
     }
-    const title = await generateTitle(userMessage, assistantMessage, this.ownerLocale(sessionId), sessionId);
-    if (!title) { console.warn('[title] generation failed', { sessionId }); return null; }
-    if (!await db.updateTitleIfDefault(this.pool, sessionId, title)) { console.info('[title] update superseded', { sessionId }); return null; }
-    console.info('[title] generated and saved', { sessionId });
+    const title = await generateTitle(userMessage, assistantMessage, this.ownerLocale(sessionId));
+    if (!title) { console.warn('[title] generation failed'); return null; }
+    if (!await db.updateTitleIfDefault(this.pool, sessionId, title)) { console.info('[title] update superseded'); return null; }
+    console.info('[title] generated and saved');
     return { type: 'session_title_update', session_id: sessionId, title };
   }
 

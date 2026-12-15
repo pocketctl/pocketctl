@@ -19,6 +19,7 @@ RestartSec=5
 
 NoNewPrivileges=true
 ProtectSystem=strict
+InaccessiblePaths=-/opt/pocketctl/memory
 StateDirectory=pocketctl/session-archive
 StateDirectoryMode=0700
 ProtectHome=true

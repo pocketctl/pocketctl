@@ -1,4 +1,4 @@
-# Optional overlay. Explicit enablement is required; account ID is an optional extra pin.
+# Optional overlay. Explicit enablement is required; production reads additionally require the designated account ID.
 # Server code restricts access to the single designated current account email.
 services:
   relay:

@@ -150,11 +150,14 @@ describeWithDatabase('memory MCP endpoint (PostgreSQL + real grants)', () => {
     expect((body.result as { protocolVersion: string }).protocolVersion).toBeTruthy()
   })
 
-  test('tools/list exposes exactly the sixteen read-only tools', async () => {
+  test('tools/list exposes the exact read-only tool catalog', async () => {
     const response = await post(rpc('tools/list', {}))
     expect(response.statusCode).toBe(200)
     const parsed = parseRpc(response)
     const names = ((parsed.result as { tools: Array<{ name: string }> }).tools).map(tool => tool.name).sort()
+    expect((parsed.result as {tools: unknown[]}).tools).toContainEqual(expect.objectContaining({
+      name: 'memory_list_scenes', annotations: expect.objectContaining({readOnlyHint: true, destructiveHint: false}),
+    }))
     expect(names).toEqual([
       'memory_analyze_change_impact',
       'memory_find_related_episodes',
@@ -167,6 +170,7 @@ describeWithDatabase('memory MCP endpoint (PostgreSQL + real grants)', () => {
       'memory_get_wiki_page',
       'memory_git_diff',
       'memory_git_status',
+      'memory_list_scenes',
       'memory_list_skills',
       'memory_read_evidence_content',
       'memory_recall',

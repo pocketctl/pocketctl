@@ -2,6 +2,8 @@ module github.com/pocketctl/pocketctl
 
 go 1.25.0
 
+toolchain go1.26.12
+
 require (
 	github.com/Microsoft/go-winio v0.6.2
 	github.com/creack/pty v1.1.24

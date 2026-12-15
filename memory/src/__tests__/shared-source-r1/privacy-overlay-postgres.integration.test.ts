@@ -43,6 +43,7 @@ suite('current target restrictive privacy overlay',()=>{
    CREATE TABLE public.team_artifact_revocations(submission_id uuid,artifact_id text);
    CREATE TABLE public.canonical_sentinel(id bigint PRIMARY KEY,body text);INSERT INTO public.canonical_sentinel VALUES(9007199254740993,'canonical body');`)
   // The native transport trigger must bind an existing Relay relation.
+  await installNativeAliasFixture(pool)
   await applySharedSourceContract(pool)
   await pool.query(`INSERT INTO public.extension_installations(installation_id,provider_id,owner_user_id,owner_scope_kind,owner_scope_id,status,authorization_epoch,config_version,granted_scopes,subscriptions,enabled_services,event_filter) VALUES($1,'pocketctl-memory',1,'personal',$1,'active',1,1,'{}','{}','{}','{}')`,[installation])
   await pool.query(`INSERT INTO memory.memory_installations(installation_id,provider_id,relay_status,local_status,config_version) VALUES($1,'pocketctl-memory','active','ready',1)`,[installation])
@@ -57,7 +58,6 @@ suite('current target restrictive privacy overlay',()=>{
   sentinel=JSON.stringify((await pool.query('TABLE public.canonical_sentinel')).rows)
   const expected=(await pool.query(`SELECT current_database() AS database,current_user AS role,d.oid::text AS "databaseOid",inet_server_addr()::text AS "serverAddress",inet_server_port()::text AS "serverPort" FROM pg_database d WHERE datname=current_database()`)).rows[0]
   config={database:{url,expected},installationIds:[installation],units:{api:'synthetic-api.service',worker:'synthetic-worker.service',freshInstall:false}}
-  await installNativeAliasFixture(pool)
   await pool.end()
  },60000)
  afterAll(async()=>{})
@@ -142,7 +142,7 @@ suite('current target restrictive privacy overlay',()=>{
   await sql("INSERT INTO public.extension_installations(installation_id,provider_id,owner_user_id,owner_scope_kind,owner_scope_id,status,authorization_epoch,config_version,granted_scopes,subscriptions,enabled_services,event_filter) VALUES($1,'pocketctl-memory',1,'personal',$1,'active',1,1,'{}','{}','{}','{}')",[retainedInstallation])
   await sql("INSERT INTO memory.memory_installations(installation_id,provider_id,relay_status,local_status,config_version) VALUES($1,'pocketctl-memory','active','ready',1)",[retainedInstallation])
   await sql("INSERT INTO memory.memory_owner_scopes(installation_id,owner_scope_kind,owner_scope_id) VALUES($1,'personal',$1);",[retainedInstallation])
-  await sql("INSERT INTO shared.memory_source_modes(installation_id,mode) VALUES($1,'legacy-feed')",[retainedInstallation])
+  await sql("INSERT INTO shared.memory_source_modes(installation_id,mode,generation) VALUES($1,'legacy-feed',1)",[retainedInstallation])
   await sql("INSERT INTO memory.knowledge_claims(claim_id,installation_id,claim_type,scope_kind,scope_key,normalized_key,state) VALUES($1,$2::uuid,'test_invariant','installation',$2::text,'retained-linked','active')",[claim,retainedInstallation])
   await sql("INSERT INTO memory.knowledge_versions(version_id,installation_id,claim_id,version_number,statement,authority,confidence) VALUES($1,$2,$3,1,'linked accepted result','user_accepted',1)",[version,retainedInstallation,claim])
   await sql('UPDATE memory.knowledge_claims SET current_version_id=$2 WHERE claim_id=$1',[claim,version])
@@ -150,7 +150,28 @@ suite('current target restrictive privacy overlay',()=>{
   await sql("INSERT INTO memory.knowledge_evidence(evidence_id,installation_id,version_id,capsule_id,ordinal,evidence_kind,excerpt,excerpt_hash,occurred_at,locator) VALUES($1,$2,$3,$4,0,'accepted_excerpt','retained independent excerpt',sha256(convert_to('retained independent excerpt','UTF8')),now(),$5)",[evidence,retainedInstallation,version,cap,{nested:{session_id:'retained-native'}}])
   await sql("INSERT INTO public.sessions VALUES('retained-native',1,'daemon','codex','hot','codex');INSERT INTO memory.source_sessions(installation_id,session_id,first_recorded_at,last_recorded_at) VALUES('"+retainedInstallation+"','retained-native',now(),now())")
   const scoped={...config,installationIds:[retainedInstallation]}
-  const read=async()=>{const runtime=createMemoryPool({databaseUrl:url!,databaseNamespace:'memory',dbPoolMax:1});try{return await retainedSourceRead(runtime,{installationId:retainedInstallation,authorityGrant:{installationId:retainedInstallation,configVersion:'1',userId:1}},async db=>{await guardRetainedVersions(db,retainedInstallation,[version],{requireAvailable:true,requireCurrent:true});return true})}finally{await runtime.end()}}
+  // A migration operates on a closed target. Only reopen this fixture while
+  // exercising the runtime read, including the denial after withdrawal.
+  const read = async () => {
+    const mode = async (value: 'shared-active' | 'legacy-feed') => {
+      const result = await sql('UPDATE shared.memory_source_modes SET mode=$2 WHERE installation_id=$1', [retainedInstallation, value])
+      expect(result.rowCount).toBe(1)
+    }
+    const runtime = createMemoryPool({databaseUrl:url!, databaseNamespace:'memory', dbPoolMax:1})
+    await mode('shared-active')
+    try {
+      return await retainedSourceRead(runtime, {
+        installationId: retainedInstallation,
+        authorityGrant: {installationId:retainedInstallation, configVersion:'1', userId:1},
+      }, async db => {
+        await guardRetainedVersions(db,retainedInstallation,[version],{requireAvailable:true,requireCurrent:true})
+        return true
+      })
+    } finally {
+      await runtime.end()
+      await mode('legacy-feed')
+    }
+  }
   expect(await read()).toBe(true)
   const copyPlan=await planPrivacyOverlay(scoped,options)
   await sql('DELETE FROM memory.source_sessions WHERE installation_id=$1',[retainedInstallation]);await sql("INSERT INTO public.deleted_sessions VALUES('retained-native')")

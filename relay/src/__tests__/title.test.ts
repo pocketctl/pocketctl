@@ -132,3 +132,35 @@ describe('generateTitle - 失败语义与重试', () => {
     expect(title.length).toBeLessThanOrEqual(15)
   })
 })
+
+describe('title data minimization', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+  })
+
+  test('disabled or invalid external-title setting prevents both kinds of model calls', async () => {
+    vi.stubEnv('MIMO_API_KEY', 'test-only')
+    vi.stubEnv('DEEPSEEK_API_KEY', 'test-only')
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    for (const value of ['false', 'invalid', '']) {
+      vi.stubEnv('RELAY_EXTERNAL_TITLES', value)
+      expect(await generateTitle('private', 'private')).toBe('')
+      expect(await generateSubagentTitle('private', 'codex')).toBe('')
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test('limits provider inputs and masks sensitive values and echoed output', async () => {
+    vi.stubEnv('MIMO_API_KEY', 'test-only')
+    const fetchMock = vi.fn().mockResolvedValue(ok('token=private-value'))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await generateTitle('dev@example.test token=private-value', 'x'.repeat(8000))
+    const text = JSON.parse(fetchMock.mock.calls[0][1].body).messages[1].content
+    expect(text.length).toBeLessThanOrEqual(4096)
+    expect(text).not.toContain('private-value')
+    expect(text).not.toContain('dev@example.test')
+    expect(result).not.toContain('private-value')
+  })
+})

@@ -51,6 +51,18 @@ test('range, exact search, additive selection and cancel retain noncontiguous ch
   expect(view.emitted('submit')?.[0][0]).toMatchObject({turns:[...turns.slice(80,90),turns[99]].map(({id})=>({id}))})
   view.unmount()
 })
+test('public sharing warns about forwarding and saved copies even for a seven-day link',async()=>{
+  const view=await open()
+  const [access,expiry]=view.findAll('.share-segments')
+  expect(view.text()).not.toContain('无需登录')
+  await access.findAll('button')[1].trigger('click')
+  await expiry.findAll('button')[2].trigger('click')
+  expect(view.text()).toContain('无需登录即可阅读和转发')
+  expect(view.text()).toContain('撤销无法收回已保存的内容')
+  await access.findAll('button')[0].trigger('click')
+  expect(view.text()).not.toContain('无需登录')
+  view.unmount()
+})
 test('raw confirmation is invalidated by editing title, selection or access',async()=>{
   const view=await open()
   await view.get('[role=switch]').trigger('click')
