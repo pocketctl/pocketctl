@@ -23,9 +23,37 @@ type ResetCard struct {
 	AvailableCount int     `json:"available_count"`
 	ExpiresAt      []int64 `json:"expires_at"`
 }
+type RecentReset struct {
+	Kind       string `json:"kind"`
+	OccurredAt int64  `json:"occurred_at"`
+}
+
+// A null entry means no use. A missing or invalid field means history
+// is unavailable and must not invalidate the card inventory.
+func recentResets(five, week json.RawMessage) *[]RecentReset {
+	rows := []RecentReset{}
+	for i, raw := range []json.RawMessage{five, week} {
+		if string(raw) == "null" {
+			continue
+		}
+		var item struct {
+			UsedAt int64 `json:"used_at"`
+		}
+		if json.Unmarshal(raw, &item) != nil || item.UsedAt < 1000000000000 || item.UsedAt > 253402300799999 {
+			return nil
+		}
+		rows = append(rows, RecentReset{[]string{"FIVE_HOUR", "WEEK"}[i], item.UsedAt / 1000})
+	}
+	if len(rows) == 2 && rows[0].OccurredAt < rows[1].OccurredAt {
+		rows[0], rows[1] = rows[1], rows[0]
+	}
+	return &rows
+}
+
 type ResetCards struct {
-	Status string      `json:"status"`
-	Cards  []ResetCard `json:"cards"`
+	RecentUses *[]RecentReset `json:"recent_uses,omitempty"`
+	Status     string         `json:"status"`
+	Cards      []ResetCard    `json:"cards"`
 }
 
 func (r *QuotaReader) resetCredentialStamp() (string, error) {
@@ -136,7 +164,9 @@ func (r *QuotaReader) resetRequest(ctx context.Context, c quotaCredential, metho
 func (r *QuotaReader) readResetCards(ctx context.Context, c quotaCredential) *ResetCards {
 	result := &ResetCards{Status: "unavailable"}
 	var raw struct {
-		Five *[]struct {
+		LatestFive json.RawMessage `json:"latest_five_hour_reset_history"`
+		LatestWeek json.RawMessage `json:"latest_week_reset_history"`
+		Five       *[]struct {
 			ExpireAt int64 `json:"expire_at"`
 		} `json:"available_five_hour_resets"`
 		Week *[]struct {
@@ -180,6 +210,7 @@ func (r *QuotaReader) readResetCards(ctx context.Context, c quotaCredential) *Re
 		}
 		result.Cards = append(result.Cards, card)
 	}
+	result.RecentUses = recentResets(raw.LatestFive, raw.LatestWeek)
 	return result
 }
 func (r *QuotaReader) ConsumeReset(ctx context.Context, scope, kind, key string, store *quotareset.Store) (*quotareset.Result, error) {

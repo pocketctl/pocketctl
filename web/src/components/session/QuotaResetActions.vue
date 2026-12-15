@@ -25,6 +25,9 @@
     <p v-if="choices.length" class="reset-note">{{ t('quota_reset.manual_note') }}</p>
     <button v-if="provider==='codex'&&reset.phase.value==='unknown'" class="reset-use" :disabled="!canRecover" @click="chooseRetry">{{ t('quota_reset.retry_original') }}</button>
     <button v-if="reset.locked.value&&reset.phase.value!=='submitting'" class="reset-use" :disabled="!online||reset.phase.value==='checking'" @click="reset.reconcile">{{ t('quota_reset.reconcile') }}</button>
+    <QuotaResetHistory v-if="/^[a-f0-9]{32}$/.test(scopeId) && (provider==='codex' || recent)"
+      :provider="provider" :daemon-id="daemonId" :scope-id="scopeId" :home-id="homeId"
+      :online="online" :stale="stale" :recent="recent" :phase="reset.phase.value" />
   </div>
   <Teleport to="body">
     <div v-if="selected" class="reset-confirm-backdrop" @click.self="selected=null" @keydown.esc.stop.prevent="selected=null">
@@ -38,10 +41,12 @@
 </template>
 <script setup lang="ts">
 import {computed,ref,watch,onBeforeUnmount,nextTick} from 'vue'
+import QuotaResetHistory from './QuotaResetHistory.vue'
+import type {RecentReset} from '../../composables/useZcodeQuota'
 import {useQuotaReset} from '../../composables/useQuotaReset'
 import {useLocale} from '../../composables/useLocale'
 export interface ResetChoice {cardRef?:string;type:string;label:string;count:number;expires?:number[]}
-const props=withDefaults(defineProps<{provider:'codex'|'zcode';daemonId:string;scopeId:string;homeId?:string;hostname?:string;accountLabel:string;supported:boolean;online:boolean;stale:boolean;choices:ResetChoice[];showCounts?:boolean;cardsStatus?:string}>(),{cardsStatus:'ok'})
+const props=withDefaults(defineProps<{provider:'codex'|'zcode';daemonId:string;scopeId:string;homeId?:string;hostname?:string;accountLabel:string;supported:boolean;online:boolean;stale:boolean;choices:ResetChoice[];showCounts?:boolean;recent?:RecentReset[];cardsStatus?:string}>(),{cardsStatus:'ok'})
 const emit=defineEmits<{refresh:[];locked:[value:boolean]}>()
 const {t,locale}=useLocale()
 const reset=useQuotaReset(computed(()=>({provider:props.provider,daemonId:props.daemonId,scopeId:props.scopeId,homeId:props.homeId,enabled:props.supported&&props.online&&!props.stale&&props.choices.some(c=>c.count>0),recoverable:props.supported&&props.online&&!props.stale,online:props.online})))

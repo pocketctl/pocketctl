@@ -54,3 +54,13 @@ test('distinguishes a protected login awaiting a key from other unsupported plan
   expect(guide.querySelector('input')).toBeNull()
   expect(parseZcodeQuota({...pending, binding_required:false})?.binding_required).toBe(false)
 })
+
+test('last use can be empty or unavailable independently of zero inventory',()=>{
+  const cards = ['WEEK','FIVE_HOUR'].map(reset_type=>({reset_type,available_count:0,expires_at:[]}))
+  const parse=(recent_uses:unknown)=>parseZcodeQuota({...payload(),reset_cards:{status:'ok',cards,recent_uses}})?.reset_cards
+  const row={kind:'WEEK',occurred_at:1780000000}
+  expect(parse([{...row,id:'private'}])?.recent_uses).toEqual([row])
+  expect(parse([])?.recent_uses).toEqual([])
+  expect(parse([row,row])?.recent_uses).toBeUndefined()
+  expect(parse(undefined)?.cards).toEqual(cards)
+})

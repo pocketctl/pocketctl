@@ -18,7 +18,7 @@
           <small class="zq-reset">{{ resetLabel(w.resets_at) }}</small>
         </section></div>
         <p class="zq-note">{{ t('zcode_quota.shared_note') }}</p>
-        <QuotaResetActions provider="zcode" show-counts :daemon-id="daemonId" :scope-id="snapshot?.scope_id??''" :hostname="hostname" :account-label="t('zcode_quota.current_account')" :supported="snapshot?.reset_supported===true" :online="online===true" :stale="stale===true||loading" :cards-status="snapshot?.reset_cards?.status??'unavailable'" :choices="resetChoices" @refresh="refresh(true)" />
+        <QuotaResetActions provider="zcode" :recent="snapshot?.reset_cards?.recent_uses" show-counts :daemon-id="daemonId" :scope-id="snapshot?.scope_id??''" :hostname="hostname" :account-label="t('zcode_quota.current_account')" :supported="snapshot?.reset_supported===true" :online="online===true" :stale="stale===true||loading" :cards-status="snapshot?.reset_cards?.status??'unavailable'" :choices="resetChoices" @refresh="refresh(true)" />
         <h3>{{ t('codex_quota.source') }}</h3><dl class="zq-group"><div><dt>{{ t('codex_quota.host') }}</dt><dd>{{ hostname || daemonId }}</dd></div><div><dt>{{ t('zcode_quota.account') }}</dt><dd>{{ t('zcode_quota.current_account') }}</dd></div><div><dt>{{ t('zcode_quota.source') }}</dt><dd>{{ t('zcode_quota.official') }}</dd></div></dl>
         <p class="zq-note">{{ t('zcode_quota.reset_note') }}</p>
         <button class="zq-refresh" :disabled="loading||!online" @click="refresh()">{{ t(!online?'codex_quota.offline':loading?'codex_quota.loading':(snapshot?.reset_cards?.status!=='ok'||resetChoices.length)?'codex_quota.refresh_with_cards':'codex_quota.refresh') }}</button>

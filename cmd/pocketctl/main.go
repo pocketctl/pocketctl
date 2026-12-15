@@ -4454,7 +4454,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					client.SendMsg(protocol.DaemonEvent{Type: "invocation_result", RequestID: cmd.RequestID, Error: "busy"})
 				}
 
-			case "read_zcode_quota":
+			case "read_zcode_quota", "read_codex_reset_history":
 				select {
 				case quotaReadSlots <- struct{}{}:
 					go func(cmd protocol.ClientMessage) {
@@ -4464,6 +4464,14 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 						event := protocol.DaemonEvent{Type: "invocation_result", RequestID: cmd.RequestID}
 						if cmd.SessionID != "" {
 							event.Error = "quota_unavailable"
+						} else if cmd.Type == "read_codex_reset_history" {
+							history, err := sm.ReadCodexResetHistory(readCtx, cmd.CodexHomeID, cmd.QuotaScopeID)
+							if err != nil {
+								event.Error = err.Error()
+							} else {
+								raw, _ := json.Marshal(history)
+								_ = json.Unmarshal(raw, &event.Invocation)
+							}
 						} else if snapshot, err := zcodeQuotaReader.Read(readCtx); err != nil {
 							event.Error = err.Error()
 						} else {
