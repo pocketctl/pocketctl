@@ -13,7 +13,7 @@ export const PAGE_BYTES = 128 * 1024
 
 // id is bigint. Never round a cursor through a JS number. Bound the scan
 // before inspecting JSON, including for sessions with retired or private rows.
-export async function readSharePage(pool: Pool, sessionId: string, cursor?: Position): Promise<SharePage> {
+export async function readSharePage(pool: Pool, sessionId: string, cursor?: Position, only?: string[]): Promise<SharePage> {
   const position = cursor ?? {
     after: '0',
     through: (await pool.query(
@@ -25,7 +25,8 @@ export async function readSharePage(pool: Pool, sessionId: string, cursor?: Posi
     SELECT id::text AS key, event_type, octet_length(payload::text) AS bytes,
            body_manifest_id, body_chunk_ordinal
     FROM events WHERE session_id=$1 AND id>$2::bigint AND id<=$3::bigint
-    ORDER BY id ASC LIMIT $4`, [sessionId, position.after, position.through, PAGE_ROWS + 1])
+      ${only ? 'AND id=ANY($5::bigint[])' : ''}
+    ORDER BY id ASC LIMIT $4`, [sessionId, position.after, position.through, PAGE_ROWS + 1, ...(only ? [only] : [])])
 
   let bytes = 0
   let chunk: string | undefined

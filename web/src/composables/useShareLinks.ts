@@ -1,16 +1,16 @@
 import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import { useAuth } from './useAuth'
 import { getRelayOrigin } from './useEnv'
-import { shareLinksAPI, ShareAPIError, type ShareLink } from '../services/shareLinks'
+import { shareLinksAPI, ShareAPIError, type ShareLink, type ShareSettings } from '../services/shareLinks'
 export function useShareLinks(sessionId:Ref<string|undefined>){
   const {user}=useAuth()
   const scope=computed(()=>`${getRelayOrigin()}:${user.value?.id}:${sessionId.value||'all'}`)
   const records=ref<ShareLink[]>([]), selectedId=ref(''), loading=ref(false), busy=ref(false), error=ref(''), message=ref(''), loaded=ref(false)
   const now=ref(Date.now()),offset=ref(0)
-  const pending=ref<{kind:'create'|'revoke';id:string}|null>(null)
+  const pending=ref<{kind:'create'|'revoke'|'configure';id:string}|null>(null)
   const links=computed(()=>records.value.filter(x=>x.status==='active'&&Date.parse(x.expires_at)>now.value))
   const selected=computed(()=>links.value.find(x=>x.id===selectedId.value)||links.value[0])
-  const groups=computed(()=>Object.values(links.value.reduce((groups,r)=>{(groups[r.session_id]??={title:r.title,rows:[]}).rows.push(r);return groups},Object.create(null) as Record<string,{title:string;rows:ShareLink[]}>)))
+  const groups=computed(()=>Object.values(links.value.reduce((groups,r)=>{(groups[r.session_id]??={title:r.session_title||r.title,rows:[]}).rows.push(r);return groups},Object.create(null) as Record<string,{title:string;rows:ShareLink[]}>)))
   const sync=(time:string)=>{offset.value=Date.parse(time)-Date.now();now.value=Date.now()+offset.value}
   const key=()=>`pocketctl:pending-share:${scope.value}`
   function savePending(value:typeof pending.value){pending.value=value;try{value?localStorage.setItem(key(),JSON.stringify(value)):localStorage.removeItem(key())}catch{/* in-memory recovery remains available */}}
@@ -20,22 +20,24 @@ export function useShareLinks(sessionId:Ref<string|undefined>){
     catch{if(rev===revision){error.value='load';loaded.value=false}}
     finally{if(rev===revision)loading.value=false}
   }
-  async function mutate(kind:'create'|'revoke',id?:string){
+  async function mutate(kind:'create'|'revoke'|'configure',id?:string,settings?:ShareSettings){
     if(busy.value)return
     const operation=pending.value||{kind,id:id||crypto.randomUUID()},identity=scope.value
-    if(operation.kind==='create'&&!sessionId.value)return
+    if(operation.kind!=='revoke'&&!sessionId.value)return
     savePending(operation);busy.value=true;error.value='';message.value=''
     try{
-      const result=operation.kind==='create'?await shareLinksAPI.create(sessionId.value!,operation.id):await shareLinksAPI.revoke(operation.id)
+      const result=operation.kind==='configure'
+        ? settings ? await shareLinksAPI.configure(sessionId.value!,operation.id,settings) : await shareLinksAPI.lookup(sessionId.value!,operation.id)
+        : operation.kind==='create' ? await shareLinksAPI.create(sessionId.value!,operation.id) : await shareLinksAPI.revoke(operation.id)
       if((disposed||identity!==scope.value))return
-      savePending(null);sync(result.server_time);selectedId.value=result.id;message.value=result.status==='active'?'created':'revoked';await load()
+      savePending(null);sync(result.server_time);selectedId.value=result.id;message.value=result.status==='active'?'created':'revoked';await load();return result
     }catch(e){if((disposed||identity!==scope.value))return
       // Definite rejection made no mutation; ambiguous/network failures keep the exact intent.
-      if(e instanceof ShareAPIError&&[400,401,403,404,409,429].includes(e.status)){savePending(null);error.value=e.status===429?'limit':'rejected'}else error.value='unknown'
+      if(e instanceof ShareAPIError&&[400,401,403,404,409,413,429].includes(e.status)){savePending(null);error.value=e.status===429?'limit':e.status===409?'changed':'rejected'}else error.value='unknown'
     }finally{if((!disposed&&identity===scope.value))busy.value=false}
   }
   async function reconcile(){if(!pending.value||busy.value)return
-    if(pending.value.kind==='create'){await mutate('create');return}
+    if(pending.value.kind!=='revoke')return mutate(pending.value.kind)
     const identity=scope.value;busy.value=true
     try{const result=await shareLinksAPI.get(pending.value.id);if((disposed||identity!==scope.value))return;sync(result.server_time)
       if(result.status!=='active'){savePending(null);message.value='revoked';await load()}else{error.value='stillActive';savePending(null)}
@@ -54,9 +56,9 @@ export function useShareLinks(sessionId:Ref<string|undefined>){
   const timer=setInterval(()=>{now.value=Date.now()+offset.value},1000)
   document.addEventListener('visibilitychange',resume);window.addEventListener('focus',resume)
   watch(scope,()=>{revision++;records.value=[];loaded.value=false;busy.value=false;selectedId.value='';pending.value=null;message.value=''
-    try{const item=JSON.parse(localStorage.getItem(key())||'null');if(item&&['create','revoke'].includes(item.kind)&&typeof item.id==='string')pending.value=item}catch{}
+    try{const item=JSON.parse(localStorage.getItem(key())||'null');if(item&&['create','revoke','configure'].includes(item.kind)&&typeof item.id==='string')pending.value=item}catch{}
     void load()
   },{immediate:true})
   onBeforeUnmount(()=>{disposed=true;revision++;clearInterval(timer);document.removeEventListener('visibilitychange',resume);window.removeEventListener('focus',resume)})
-  return {links,selected,selectedId,groups,loading,loaded,busy,error,message,pending,now,load,mutate,reconcile,copy}
+  return {scope,links,selected,selectedId,groups,loading,loaded,busy,error,message,pending,now,load,mutate,reconcile,copy}
 }

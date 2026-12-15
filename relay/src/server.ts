@@ -1387,7 +1387,14 @@ async function main() {
     options: { maxPayload: runtimeConfig.maxEventBytes },
   });
   registerDaemonReleaseDownloads(app);
-  registerSessionShareRoutes(app, { pool, publicIssuer });
+  registerSessionShareRoutes(app, {
+    pool, publicIssuer,
+    async browserUser(cookie) {
+      const identity = verifyRefreshToken(parseCookie(cookie, REFRESH_COOKIE_NAME));
+      if (!identity?.jti || await isTokenRevoked(pool, identity.jti)) return null;
+      return (await getUserById(pool, identity.userId))?.id ?? null;
+    },
+  });
   registerTeamAccessGuard(app, {
     verifyAccessToken: token => verifyAccessTokenWithRevocation(token, pool),
     isTeamEnabled: userId => isTeamEnabled(pool, userId),
