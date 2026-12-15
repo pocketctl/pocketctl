@@ -2586,6 +2586,8 @@
   "sharing.count": "{{n}} 轮",
   "sharing.details_turn": "展开或收起详情",
   "sharing.tools": "工具记录",
+  "sharing.on_demand": "按需核对脱敏内容",
+  "sharing.loading_page": "正在读取内容…",
   "sharing.turn_pages": "轮次分页",
   "sharing.previous": "上一页",
   "sharing.next": "下一页",

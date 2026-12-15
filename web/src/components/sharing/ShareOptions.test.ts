@@ -4,7 +4,7 @@ import ShareOptions from './ShareOptions.vue'
 import { shareLinksAPI } from '../../services/shareLinks'
 import { useLocale } from '../../composables/useLocale'
 
-vi.mock('../../services/shareLinks',()=>({shareLinksAPI:{turns:vi.fn(),title:vi.fn()}}))
+vi.mock('../../services/shareLinks',()=>({shareLinksAPI:{turns:vi.fn(),title:vi.fn(),turnPage:vi.fn(),scan:vi.fn()}}))
 const turns = Array.from({length:100},(_,i)=>({id:String(i+1),version:'x',time:'2026-01-01T00:00:00Z',question:'Prompt '+(i+1),answer:'Reply',tools:['tool '+i],matches:[]}))
 const props={sessionId:'s',title:'Example',blocked:false,existing:false,changed:false}
 beforeEach(()=>{
@@ -134,5 +134,54 @@ test('no pagination for exactly one page',async()=>{
   await view.get('.choose').trigger('click')
   expect(view.find('.turn-pages').exists()).toBe(false)
   expect(view.findAll('.turn')).toHaveLength(20)
+  view.unmount()
+})
+
+test('an index only requests visible prompts, and advances details, search and review independently',async()=>{
+  const index=turns.map(t=>({...t,deferred:true,question:'',answer:'',tools:[]}))
+  vi.mocked(shareLinksAPI.turns).mockResolvedValue(index)
+  const request=vi.mocked(shareLinksAPI.turnPage)
+  request.mockImplementation(async (_,refs,mode,_signal,cursor)=>{
+    if(mode==='preview')return {turns:refs.map(t=>turns[Number(t.id)-1])}
+    return {turns:[{...refs[0],answer:cursor?'last fragment':'first fragment'}],next:cursor?undefined:'token'}
+  })
+  vi.mocked(shareLinksAPI.scan).mockImplementation(async(_,refs,mode)=>{
+    if(mode==='search')return new Map([['92',[]]])
+    return new Map(refs.map(t=>[t.id,t.id==='92'?[{original:'x@y.org',replacement:'hidden'}]:[]]))
+  })
+  const view=await open()
+  expect(view.text()).toContain('按需核对')
+  expect(request).not.toHaveBeenCalled()
+  expect(shareLinksAPI.scan).not.toHaveBeenCalled()
+  await view.get('.choose').trigger('click')
+  await flushPromises()
+  expect(request.mock.calls[0][1]).toHaveLength(20)
+  expect(request.mock.calls[0][2]).toBe('preview')
+  expect(view.text()).toContain('Prompt 20')
+  await view.get('.turn-pages select').setValue('5')
+  await flushPromises()
+  expect(request.mock.calls[1][1][0].id).toBe('81')
+  await view.get('.turn button').trigger('click')
+  await flushPromises()
+  expect(view.get('.detail').text()).toContain('first fragment')
+  await view.get('.detail button').trigger('click')
+  await flushPromises()
+  expect(request.mock.calls[3][4]).toBe('token')
+  expect(view.get('.detail').text()).toContain('last fragment')
+  await view.get('.detail button').trigger('click')
+  await flushPromises()
+  expect(view.get('.detail').text()).toContain('first fragment')
+  await view.get('input[type=search]').setValue('keyword')
+  await vi.advanceTimersByTimeAsync(300)
+  await flushPromises()
+  expect(view.get('.turn').attributes('data-turn')).toBe('92')
+  await view.get('footer .primary').trigger('click')
+  await view.get('.privacy .line button').trigger('click')
+  await vi.advanceTimersByTimeAsync(5)
+  await flushPromises()
+  expect(view.text()).toContain('x@y.org')
+  await view.get('footer button').trigger('click')
+  await view.get('footer .primary').trigger('click')
+  expect(view.emitted('submit')?.[0][0]).toMatchObject({turns:turns.map(({id,version})=>({id,version}))})
   view.unmount()
 })

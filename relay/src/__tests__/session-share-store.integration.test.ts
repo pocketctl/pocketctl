@@ -1,6 +1,7 @@
 import { vi, afterAll, beforeAll, expect, test } from 'vitest'
 import { Pool } from 'pg'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { projectSelection } from '../session-share/selection.js'
 import { initSessionShareSchema, postgresShareStore, ShareConflict, ShareLimit } from '../session-share/store.js'
 // Dedicated disposable database only. Never point this at a business database.
 const connectionString=process.env.SHARE_TEST_DATABASE_URL
@@ -41,7 +42,7 @@ beforeAll(async()=>{
   await store!.revoke(7,legacy.id)
 })
 afterAll(async()=>{await pool?.end()})
-test.skipIf(!connectionString)('configured links freeze all 100 turns, enforce owner access and reject stale content',async()=>{
+async function shareFixture() {
   const db=pool!
   const {default: Fastify}=await import('fastify')
   const {registerSessionShareRoutes}=await import('../session-share-routes.js')
@@ -51,8 +52,7 @@ test.skipIf(!connectionString)('configured links freeze all 100 turns, enforce o
     browserUser:async cookie=>cookie==='account=owner'?7:8,
     isSessionOwnedByUser:async(_,owner,id)=>owner===7&&id==='s1'})
   const send=(action:string,payload:Record<string,unknown>={})=>app.inject({method:'POST',url:'/api/sessions/s1/share-'+action,headers:{authorization:'Bearer 7'},payload})
-  try {
-    await db.query(`
+  await db.query(`
       DROP TABLE IF EXISTS events;
       CREATE TABLE events(id bigint PRIMARY KEY,session_id text DEFAULT 's1',logical_source_session_id text DEFAULT 's1',
         user_id int DEFAULT 7,owner_retired boolean DEFAULT false,body_header jsonb DEFAULT '{}',created_at timestamptz DEFAULT now(),
@@ -65,6 +65,95 @@ test.skipIf(!connectionString)('configured links freeze all 100 turns, enforce o
         'turn_status',CASE WHEN n>100 THEN 'running' ELSE 'completed' END)
       FROM generate_series(1,101) n CROSS JOIN unnest(ARRAY['user_text','agent_text','turn_status']) WITH ORDINALITY AS e(t,i);
     `)
+  return {app,db,send}
+}
+
+test.skipIf(!connectionString)('a 5149-event turn uses a compact index, lazy redacted pages and checked detail cursors',async()=>{
+  const {app,db,send}=await shareFixture()
+  try {
+    // Same shape as the incident: one completed turn, 5,149 rows and
+    // >8 MiB of mostly invisible envelopes. Split a credential across IO batches.
+    await db.query(`
+      INSERT INTO events(id,event_type,payload)
+      SELECT n, CASE WHEN n=1 THEN 'user_text' WHEN n=5149 THEN 'turn_status'
+        WHEN n<=4950 THEN 'agent_text' ELSE 'tool_result' END,
+        jsonb_build_object('turn_id','giant','turn_status','completed','noise',repeat('z',1900)) ||
+        CASE WHEN n=1 THEN '{"text":"giant question"}'::jsonb
+          WHEN n<=4950 THEN jsonb_build_object('stream_id','one','chunk_seq',n-2,'byte_offset',(n-2)*5,
+            'text',CASE n WHEN 257 THEN 'sk-12' WHEN 258 THEN '34567' ELSE ' abc ' END,'final',n=4950)
+          ELSE jsonb_build_object('call_id',n::text,'output','output-'||n) END
+      FROM generate_series(1,5149) n
+    `)
+    const spy=vi.spyOn(db,'query')
+    const directory=await send('turns',{mode:'index'})
+    expect(spy).toHaveBeenCalledTimes(1)
+    spy.mockRestore()
+    expect(directory.statusCode).toBe(200)
+    expect(directory.json().refs).toHaveLength(101)
+    expect(directory.body).not.toMatch(/giant question|output-|sk-12/)
+    const giant=directory.json().refs[0]
+    const preview=await send('turns',{mode:'preview',refs:[giant]})
+    expect(preview.json().turns[0].question).toBe('giant question')
+    expect(preview.body).not.toMatch(/output-|sk-12/)
+    expect((await send('turns',{mode:'preview',refs:directory.json().refs.slice(0,21)})).statusCode).toBe(400)
+    const legacyPage=await send('turns')
+    expect(legacyPage.statusCode).toBe(200)
+    expect(legacyPage.json().turns[0].question).toBe('giant question')
+    const detail=await send('turns',{mode:'detail',refs:[giant]})
+    expect(detail.json().turns[0].answer).toBe('')
+    const token=detail.json().next
+    expect(token).toBeTruthy()
+    const switched=await send('turns',{mode:'review',refs:[giant],cursor:token})
+    expect(switched.statusCode).toBe(400)
+    const reverse={version:giant.version,id:giant.id}
+    const second=await send('turns',{mode:'detail',refs:[reverse],cursor:token})
+    expect(second.json().turns[0].answer).toContain('sk-1234567')
+    expect(second.json().turns[0].masked.answer).toContain('[密钥已隐藏]')
+    const review=await send('turns',{mode:'review',refs:[giant]})
+    const reviewNext=await send('turns',{mode:'review',refs:[giant],cursor:review.json().next})
+    expect(reviewNext.json().turns[0]).toMatchObject({answer:'',tools:[],matches:[{original:'sk-1234567'}]})
+    const search=await send('turns',{mode:'search',refs:[giant],query:'GIANT QUESTION'})
+    expect(search.json().turns[0].found).toBe(true)
+    expect(search.body).not.toContain('giant question')
+    const published=await send('options',{request_id:randomUUID(),title:'Paged',access:'public',redact:true,
+      ttl_seconds:900,turns:[giant]})
+    expect(published.statusCode).toBe(200)
+    const giantPath=new URL(published.json().url).pathname
+    const reads=vi.spyOn(db,'query')
+    const giantFirst=await app.inject(giantPath)
+    const bodyReads=reads.mock.calls.filter(c=>String(c[0]).includes('e.event_type,e.payload,e.created_at'))
+    expect(bodyReads).toHaveLength(1)
+    expect(bodyReads[0][1]).toEqual(['s1',['1']])
+    reads.mockRestore()
+    expect(giantFirst.statusCode).toBe(200)
+    expect(giantFirst.body).toContain('giant question')
+    expect(giantFirst.body).not.toMatch(/output-5148|sk-12|34567/)
+    let fragment=giantFirst.body, pages=1
+    while(/data-next="[^"]+"/.test(fragment)) {
+      const token=fragment.match(/data-next="([^"]+)"/)![1]
+      const more=await app.inject(giantPath+'?page='+token)
+      expect(more.statusCode).toBe(200)
+      fragment=more.json().html
+      expect(fragment).not.toMatch(/sk-12|34567/)
+      if (++pages===2) expect(fragment).toContain('密钥已隐藏')
+      expect(pages).toBeLessThan(20)
+    }
+    expect(pages).toBeGreaterThan(2)
+    const lastCursor=fragment.match(/data-cursor="([^"]+)"/)![1]
+    expect((await app.inject(giantPath+'?page='+lastCursor+'&detail=item-5148')).json().html).toContain('output-5148')
+    await db.query(`UPDATE events SET payload=payload||'{"output":"unexpected edit"}' WHERE id=5148`)
+    expect((await app.inject(giantPath+'?page='+lastCursor+'&detail=item-5148')).statusCode).toBe(404)
+    await db.query('DELETE FROM events WHERE id<=5149')
+    expect((await app.inject(giantPath)).statusCode).toBe(404)
+  } finally {
+    await app.close()
+    await db.query('DELETE FROM session_share_links')
+  }
+},60000)
+
+test.skipIf(!connectionString)('configured links freeze all 100 turns, enforce owner access and reject stale content',async()=>{
+  const {app,db,send}=await shareFixture()
+  try {
     const turns=[]
     let cursor
     do {
@@ -117,6 +206,28 @@ test.skipIf(!connectionString)('configured links freeze all 100 turns, enforce o
     expect((await send('options',{...intent,request_id:randomUUID(),turns:intent.turns.slice(-1)})).statusCode).toBe(409)
     await store!.revoke(7,link.id)
     expect((await read('account=owner',next)).statusCode).toBe(404)
+  } finally {
+    await app.close()
+    await db.query('DELETE FROM session_share_links')
+  }
+},60000)
+
+test.skipIf(!connectionString)('configured links issued before page manifests keep their original projection hash',async()=>{
+  const {app,db}=await shareFixture()
+  try {
+    const rows=(await db.query('SELECT * FROM events ORDER BY id LIMIT 3')).rows
+    const ids=rows.map(r=>String(r.id))
+    const version=createHash('sha256').update(JSON.stringify([ids,projectSelection(rows,false)])).digest('hex')
+    const link=await store!.create(7,'s1',randomUUID(),{title:'Previous grant',access:'public',redact:true,
+      ttl_seconds:900,fingerprint:'old',entries:[{ids,version}]})
+    const token=await app.inject({url:'/api/share-links/'+link.id+'/url',headers:{authorization:'Bearer 7'}})
+    const path=new URL(token.json().url).pathname
+    const page=await app.inject(path)
+    expect(page.statusCode).toBe(200)
+    expect(page.body).toContain('user_text #1')
+    expect(page.body).not.toContain('x@example')
+    await db.query("UPDATE events SET payload=payload||'{\"text\":\"edited\"}' WHERE id=$1",[ids[0]])
+    expect((await app.inject(path)).statusCode).toBe(404)
   } finally {
     await app.close()
     await db.query('DELETE FROM session_share_links')

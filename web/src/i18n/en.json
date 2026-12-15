@@ -2586,6 +2586,8 @@
   "sharing.count": "{{n}} turns",
   "sharing.details_turn": "Toggle details",
   "sharing.tools": "Tool records",
+  "sharing.on_demand": "Review masking on demand",
+  "sharing.loading_page": "Loading content…",
   "sharing.turn_pages": "Turn pages",
   "sharing.previous": "Previous",
   "sharing.next": "Next",

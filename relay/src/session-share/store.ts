@@ -51,6 +51,7 @@ export async function initSessionShareSchema(pool: Pick<Pool, 'query'>): Promise
       ordinal integer NOT NULL, ids bigint[] NOT NULL, version text NOT NULL,
       PRIMARY KEY(share_id,ordinal)
     );
+    ALTER TABLE session_share_turns ADD COLUMN IF NOT EXISTS pages jsonb;
     CREATE INDEX IF NOT EXISTS session_share_active ON session_share_links(user_id, expires_at DESC);
   `);
 }
@@ -100,8 +101,8 @@ export function postgresShareStore(pool: Pool): ShareStore {
             settings?.entries.length,settings?.redact,settings?.fingerprint]);
         if (!result.rows[0]) throw new ShareConflict();
         if (settings) {
-          await client.query(`INSERT INTO session_share_turns(share_id,ordinal,ids,version)
-            SELECT $1,n,ARRAY(SELECT jsonb_array_elements_text(entry->'ids')::bigint),entry->>'version'
+          await client.query(`INSERT INTO session_share_turns(share_id,ordinal,ids,version,pages)
+            SELECT $1,n,ARRAY(SELECT jsonb_array_elements_text(entry->'ids')::bigint),entry->>'version',entry->'pages'
             FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS items(entry,n)`,[id,JSON.stringify(settings.entries)]);
         }
         await client.query('COMMIT');

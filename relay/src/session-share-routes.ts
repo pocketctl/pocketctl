@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
-import { fingerprint, parseSettings, prepareShare, redact, selectedPage, turnCatalog, type Match } from './session-share/selection.js';
+import { fingerprint, inspectTurns, turnIndex, validRefs, parseSettings, prepareShare, redact, selectedPage, turnCatalog, type Match } from './session-share/selection.js';
 import { readSharePage } from './session-share/page.js';
 import { readerScript, readerIntegrity } from './session-share/reader.js';
 import { ownerPage, retryPage, shareDetail, shareFragment, shareViewerPage, unavailablePage } from './session-share/render.js';
@@ -90,12 +90,26 @@ export function registerSessionShareRoutes(
       reading++;
       try {
         if (action === 'share-turns') {
-          const binding = `catalog:${owner}:${sessionId}`;
-          const cursor = body.cursor === undefined ? undefined : verifyShareCursor(binding,body.cursor);
-          if (cursor === null) return reply.code(400).send({error:'invalid cursor'});
-          const page = await withSessionHistoryScope({userId:owner}, () => turnCatalog(dependencies.pool,sessionId,owner,cursor));
-          if (!await owned()) return reply.code(404).send({error:'session not found'});
-          return {turns:page.turns,next:page.next && signShareCursor(binding,page.next)};
+          const {mode,refs}=body
+          if (mode==='index') {
+            const result=await withSessionHistoryScope({userId:owner},()=>turnIndex(dependencies.pool,sessionId,owner))
+            if (!await owned()) return reply.code(404).send({error:'session not found'})
+            return result
+          }
+          const query=typeof body.query==='string'?body.query.trim():''
+          const keys=validRefs(refs)?refs.map(({id,version})=>[id,version]):[]
+          const binding = `catalog:${owner}:${sessionId}` + (mode===undefined?'':JSON.stringify([mode,keys,query]))
+          const cursor = body.cursor === undefined ? undefined : verifyShareCursor(binding,body.cursor)
+          if (cursor===null || (mode==='preview' && cursor)) return reply.code(400).send({error:'invalid cursor'})
+          let page
+          if (mode===undefined) {
+            page=await withSessionHistoryScope({userId:owner},()=>turnCatalog(dependencies.pool,sessionId,owner,cursor))
+          } else if ((mode==='preview'||mode==='detail'||mode==='search'||mode==='review') && validRefs(refs) &&
+            (mode!=='search'||query.length>0)) {
+            page=await withSessionHistoryScope({userId:owner},()=>inspectTurns(dependencies.pool,sessionId,owner,refs,mode,query,cursor))
+          } else return reply.code(400).send({error:'invalid turn page'})
+          if (!await owned()) return reply.code(404).send({error:'session not found'})
+          return {turns:page.turns,next:page.next && signShareCursor(binding,page.next)}
         }
         const requestId = body.request_id;
         if (typeof requestId !== 'string' || !uuid.test(requestId)) return reply.code(400).send({error:'request_id UUID required'});
