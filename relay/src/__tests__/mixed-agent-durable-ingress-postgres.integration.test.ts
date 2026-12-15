@@ -1,3 +1,4 @@
+import { withSessionHistoryScope } from '../session-history/postgres-reader.js'
 import pg from 'pg'
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { initDB } from '../db.js'
@@ -271,7 +272,7 @@ describeWithDatabase('mixed-Agent durable ingress PostgreSQL release gate', () =
       { type: 'agent_text', sessionId: 'mixed-codex-session', payload: codexReplaySentinel },
     ]))
 
-    const sessionVisibleReplay = await getRecentEvents(pool, 'mixed-codex-session', 100)
+    const sessionVisibleReplay = await withSessionHistoryScope({ userId }, () => getRecentEvents(pool, 'mixed-codex-session', 100))
     expect(sessionVisibleReplay).toEqual(expect.arrayContaining([
       expect.objectContaining({
         event_type: 'agent_text',
@@ -514,7 +515,7 @@ describeWithDatabase('mixed-Agent durable ingress PostgreSQL release gate', () =
     })
     expect(new Date(list.sessions[0].last_activity_at).toISOString()).toBe(sourceActivity)
 
-    const replay = (await getRecentEvents(pool, sessionId, 100)).reverse()
+    const replay = (await withSessionHistoryScope({ userId }, () => getRecentEvents(pool, sessionId, 100))).reverse()
     expect(replay).toHaveLength(history.length)
     expect(replay.filter((row) => row.payload.event_id).map((row) => row.payload.event_id)).toEqual(
       history.filter((event) => event.event_id).map((event) => event.event_id),

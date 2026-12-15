@@ -11,6 +11,26 @@ export function withSessionHistoryScope<T>(scope: HistoryScope, work: () => T): 
   return scopeContext.run(scope, work)
 }
 type Queryable = Pick<pg.Pool, 'query'>
+
+/** Only a current personal session can supply history. A detached archive
+ * retains its owner even after its daemon has been removed. */
+export function historySessionSQL(alias: 's' | 'source' | 'target' | 'child' | 'parent', owner: '$1' | '$2' | '$3'): string {
+  return `${alias}.user_id = ${owner}
+    AND ${alias}.session_id NOT LIKE 'pending-%'
+    AND ${alias}.content_state NOT IN ('deleting','deleted')
+    AND (EXISTS (SELECT 1 FROM daemons d WHERE d.daemon_id = ${alias}.daemon_id AND d.user_id = ${owner})
+         OR (${alias}.daemon_id IS NULL AND ${alias}.archived_at IS NOT NULL AND ${alias}.archive_reason IS NOT NULL))
+    AND public.native_session_authority(${alias}.session_id, ${owner}, NULL)->>'state' = 'current'`
+}
+
+async function authorizeHistory(db: Queryable, userId: number, sessionId: string): Promise<boolean> {
+  const scope = scopeContext.getStore()
+  if (!scope || scope.userId !== userId || (scope.authorize && !await scope.authorize())) return false
+  const result = await db.query(`SELECT 1 AS history_access FROM sessions s
+    WHERE s.session_id = $1 AND ${historySessionSQL('s', '$2')}`, [sessionId, userId])
+  return result.rows.length === 1
+}
+
 const readers = new WeakMap<Queryable, SessionHistoryBodyReader>()
 const readerConfigs = new WeakMap<Queryable, {storage: ArchiveStorage; limits: ArchiveLimits}>()
 /** Bind archive authorization/manifest queries to the caller's fence client.
@@ -28,17 +48,7 @@ export function invalidatePostgresHistoryBodies(db:Queryable,userId:number,sessi
 export function installPostgresHistoryBodyReader(db: Queryable, storage: ArchiveStorage, limits: ArchiveLimits): SessionHistoryBodyReader {
   const reader = new SessionHistoryBodyReader({
     storage, limits, cacheBytes: 16 * 1024 * 1024, cacheTtlMs: 30_000,
-    async authorize(userId, sessionId) {
-      const context = scopeContext.getStore()
-      if (context && (context.userId !== userId || (context.authorize && !await context.authorize()))) return false
-      const result = await db.query(`SELECT 1 FROM sessions s LEFT JOIN daemons d ON d.daemon_id=s.daemon_id
-        WHERE s.session_id=$1 AND s.user_id=$2
-          AND (d.user_id=$2 OR (s.daemon_id IS NULL AND s.archived_at IS NOT NULL AND s.archive_reason IS NOT NULL))
-          AND s.content_state NOT IN ('deleting','deleted')
-          AND public.native_session_authority(s.session_id,$2,NULL)->>'state'='current'
-          AND NOT EXISTS (SELECT 1 FROM deleted_sessions t WHERE t.session_id=s.session_id)`, [sessionId,userId])
-      return result.rows.length === 1
-    },
+    authorize: (userId, sessionId) => authorizeHistory(db, userId, sessionId),
     async loadManifest(userId, sessionId, manifestId, ordinal) {
       const result = await db.query(`SELECT m.user_id,m.session_id,m.activity_epoch::text,m.manifest_id::text,m.schema_version,m.codec,m.state,m.storage_namespace,
         c.ordinal,c.object_key,c.first_event_id::text,c.last_event_id::text,c.event_count,c.raw_bytes::text,c.compressed_bytes::text,
@@ -69,12 +79,16 @@ export function installPostgresHistoryBodyReader(db: Queryable, storage: Archive
 /** All SQL pagination/filtering remains on stable event heads. No fabricated
  * empty object is returned when cold configuration or a referenced object fails. */
 export async function hydratePostgresEventRows<T extends Record<string, any>>(db: Queryable, sessionId: string, rows: T[]): Promise<T[]> {
+  const scope = scopeContext.getStore()
+  if (!scope || !Number.isSafeInteger(scope.userId) || scope.userId < 1) throw new Error('authenticated history scope required')
   const reader = readers.get(db)
-  // Native ownership transfer cannot turn an earlier owner's event into a
-  // new owner's history. NULL-owner legacy/anonymous rows keep native policy.
-  const currentOwner=(await db.query('SELECT user_id FROM sessions WHERE session_id=$1',[sessionId])).rows[0]?.user_id
-  if(currentOwner===undefined&&rows.some(row=>row.user_id!=null))throw new Error('session history not accessible')
-  rows=rows.filter(row=>!row.owner_retired&&(row.user_id==null||row.user_id===currentOwner))
+  // A database row cannot supply the caller's identity. Legacy rows without
+  // their own user_id still need a current session owned by this caller.
+  rows = rows.filter(row => !row.owner_retired && (row.user_id == null || row.user_id === scope.userId))
+  for (const row of rows) {
+    if (row.session_id !== undefined && row.session_id !== sessionId) throw new Error('history header scope mismatch')
+    if (row.body_storage === 'cold' && row.body_owner_user_id !== scope.userId) throw new Error('session history not accessible')
+  }
   const assertExactCurrent = async () => {
     const ids = rows.map(row => String(row.id ?? row.event_id))
     for (let offset = 0; offset < ids.length; offset += 256) {
@@ -97,23 +111,18 @@ export async function hydratePostgresEventRows<T extends Record<string, any>>(db
         UNION ALL
         SELECT e.id::text FROM selected_events e
         WHERE e.user_id IS NULL AND EXISTS (
-          SELECT 1 FROM sessions s WHERE s.session_id = $3
-            AND public.native_session_authority(s.session_id, s.user_id, s.daemon_id)->>'state' = 'current'
-        )`, [selected, currentOwner ?? null, sessionId])
+          SELECT 1 FROM sessions s WHERE s.session_id = $3 AND s.user_id = $2
+            AND public.native_session_authority(s.session_id, $2, NULL)->>'state' = 'current'
+        )`, [selected, scope.userId, sessionId])
       if (fresh.rows.length !== new Set(selected).size) throw new Error('session history not accessible')
     }
   }
   await assertExactCurrent()
   if (!reader) {
+    if (!await authorizeHistory(db, scope.userId, sessionId)) throw new Error('session history not accessible')
     if (rows.some(row => row.body_storage === 'cold' || row.payload == null)) throw new Error('history body reader not configured')
     await assertExactCurrent()
     return rows
-  }
-  const scope = scopeContext.getStore()
-  if (!scope || !Number.isSafeInteger(scope.userId) || scope.userId < 1) throw new Error('authenticated history scope required')
-  for (const row of rows) {
-    if (row.session_id !== undefined && row.session_id !== sessionId) throw new Error('history header scope mismatch')
-    if (row.body_storage === 'cold' && row.body_owner_user_id !== scope.userId) throw new Error('session history not accessible')
   }
   const result: T[] = []
   // Keep per-reader bounds even for legacy all-event callers. Their response

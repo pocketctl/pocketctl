@@ -921,7 +921,8 @@ export class Router {
       }
       const selected = delivery.audience === 'user'
         ? this.sameUser(client.userId, delivery.userId)
-        : client.subscribedSessions.has(delivery.sessionId ?? '');
+        : delivery.userId != null && client.userId === delivery.userId
+          && client.subscribedSessions.has(delivery.sessionId ?? '');
       if (!selected) continue;
       if (delivery.type === 'session_created' && delivery.sessionId) {
         client.subscribedSessions.add(delivery.sessionId);
@@ -2491,7 +2492,10 @@ export class Router {
         this.sessionHistoryReadBroker,
         { userId: daemon.userId, daemonId },
         msg,
-        (payload) => { if (originWs.readyState === originWs.OPEN) originWs.send(payload); },
+        (payload) => {
+          if (this.daemons.get(daemonId) === daemon && originWs.readyState === originWs.OPEN
+            && (!daemon.tokenJti || this.authLeases.isUsable(daemon.registrationId))) originWs.send(payload);
+        },
       ).catch((error) => this.logBestEffortFailure?.('session_history_read', error));
       return;
     }
@@ -3011,6 +3015,11 @@ export class Router {
     // command and the generic fall-through route checked nothing at all.
     // Subscription is also deferred until after the check, so a non-owner can't
     // silently attach to another user's live event stream.
+    if (['replay', 'replay_task_snapshot', 'replay_subagent', 'get_session_meta'].includes(msg.type)
+      && (!normalizeSessionId(msg.session_id) || msg.session_id.includes('\0'))) {
+      this.send(clientWs, { type: 'error', error: 'session not found or not owned' });
+      return;
+    }
     if (msg.session_id) {
       if (client.userId == null) {
         // Anonymous/API-key connections (userId=null) may not act on a specific
@@ -3022,9 +3031,11 @@ export class Router {
       sessionRuntimePolicy = sessionRuntimePolicy ?? await db.getSessionRuntimePolicy(
         this.pool, msg.session_id, client.userId,
       ).catch(() => null);
+      if (this.clients.get(clientWs) !== client) return;
       if (!sessionRuntimePolicy) {
         if (msg.type === 'replay' || msg.type === 'get_session_meta') {
           const renamed = await readOwnedSessionRename(this.pool, client.userId, msg.session_id);
+          if (this.clients.get(clientWs) !== client) return;
           if (renamed) {
             this.send(clientWs, { type: 'session_id_changed', old_session_id: msg.session_id, ...renamed });
             return;
@@ -3534,7 +3545,7 @@ export class Router {
       if (daemonId) {
         this.messageRequestLog.route(msg.session_id, daemonId);
         const daemon = this.daemons.get(daemonId);
-        if (daemon && daemon.ws.readyState === 1) {
+        if (daemon && daemon.ws.readyState === 1 && daemon.userId === client.userId) {
           let outbound = msg;
           if (msg.type === 'user_message' && client.userId !== null) {
             if (await isCollaborationManagedSession(this.pool, client.userId, msg.session_id)) {
@@ -3982,10 +3993,12 @@ export class Router {
   }
 
   private async handleReplaySubagent(clientWs: WebSocket, sessionId: string, agentId: string, lastSeq?: number, reqId?: number, limit?: number, direction?: string): Promise<void> {
+    const client = this.clients.get(clientWs);
+    if (client?.userId == null) return;
     const withReq = (obj: any) => reqId !== undefined ? { ...obj, req_id: reqId } : obj;
     const lim = limit && limit > 0 ? limit : 100;
     const isPagedForward = direction === 'forward' && limit !== undefined && limit > 0;
-    if (!agentId) {
+    if (typeof agentId !== 'string' || !agentId || agentId.includes('\0')) {
       this.send(clientWs, withReq({ type: 'replay_end', session_id: sessionId, agent_id: agentId, count: 0, logical_count: 0, last_seq: lastSeq ?? 0, newest_seq: lastSeq ?? 0, has_more: false }));
       return;
     }
@@ -3995,7 +4008,7 @@ export class Router {
       // filtering the parent's bucket by payload agent_id (which would return
       // nothing). Content events are agent_id-tagged so the web routes them
       // into the subagent bucket; lifecycle noise is dropped.
-      const independentChild = await db.isIndependentChildSession(this.pool, sessionId, agentId);
+      const independentChild = await db.isIndependentChildSession(this.pool, sessionId, agentId, client.userId);
       const querySessionId = independentChild ? agentId : sessionId;
       const queryAgentId = independentChild ? undefined : agentId;
       const page = isPagedForward
@@ -4007,6 +4020,7 @@ export class Router {
             lim,
             queryAgentId,
           );
+      if (this.clients.get(clientWs) !== client) return;
       let events = page.events;
       if (independentChild) {
         events = events

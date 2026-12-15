@@ -27,7 +27,7 @@ import { initSessionOrganizationSchema } from './session-organization/schema.js'
 import { initSessionLifecycleSchema } from './session-lifecycle/schema.js';
 import { initSessionHistoryBodySchema } from './session-history/schema.js';
 import { observeReplayScan } from './metrics.js';
-import { EVENT_BODY_COLUMNS, hydratePostgresEventRows } from './session-history/postgres-reader.js';
+import { EVENT_BODY_COLUMNS, historySessionSQL, hydratePostgresEventRows } from './session-history/postgres-reader.js';
 import { initArchiveObjectJobSchema } from './session-archive/object-job-schema.js';
 import { initSessionDocumentBodySchema } from './session-documents/body-schema.js';
 import { initSessionUsageRetentionSchema, retainSessionUsageInTransaction, revokeOrDeferSessionUsage, captureUsageBeforePurge, retainedUsageDaysSQL } from './session-lifecycle/usage-retention.js';
@@ -2542,11 +2542,13 @@ export async function isIndependentChildSession(
   pool: pg.Pool,
   parentSessionId: string,
   agentId: string,
+  userId: number,
 ): Promise<boolean> {
   const result = await pool.query(
-    `SELECT session_id FROM sessions
-     WHERE session_id = $1 AND is_subagent = true AND parent_session_id = $2 LIMIT 1`,
-    [agentId, parentSessionId]
+    `SELECT child.session_id FROM sessions child JOIN sessions parent ON parent.session_id = child.parent_session_id
+     WHERE child.session_id = $1 AND child.is_subagent AND parent.session_id = $2
+       AND ${historySessionSQL('child', '$3')} AND ${historySessionSQL('parent', '$3')}`,
+    [agentId, parentSessionId, userId]
   )
   return (result.rowCount ?? 0) > 0
 }
@@ -3382,9 +3384,13 @@ export async function reconcileSubagentInTransaction(
     );
   } else {
     await client.query(
-      `UPDATE sessions
+      `UPDATE sessions AS child
        SET is_subagent = true, parent_session_id = $1, root_session_id = $2, updated_at = NOW()
-       WHERE session_id = $3`,
+       FROM sessions AS parent
+       WHERE child.session_id = $3 AND parent.session_id = $1
+         AND child.session_id <> parent.session_id
+         AND child.user_id IS NOT DISTINCT FROM parent.user_id
+         AND child.daemon_id = parent.daemon_id`,
       [relation.parentSessionId, relation.rootSessionId, relation.agentId]
     );
   }

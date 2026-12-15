@@ -1,6 +1,14 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type pg from 'pg'
-import { EVENT_BODY_COLUMNS, hydratePostgresEventRows, withSessionHistoryScope } from './session-history/postgres-reader.js'
+import { EVENT_BODY_COLUMNS, historySessionSQL, hydratePostgresEventRows, withSessionHistoryScope } from './session-history/postgres-reader.js'
+
+const authorizedSessions = `
+  SELECT target.session_id, target.status
+  FROM sessions AS source
+  JOIN sessions AS target ON target.session_id = $3
+  WHERE source.session_id = $2 AND source.daemon_id = $4
+    AND ${historySessionSQL('source', '$1')}
+    AND ${historySessionSQL('target', '$1')}`
 
 const DEFAULT_PAGE_MAX_BYTES = 256 * 1024
 const FETCH_BATCH_SIZE = 256
@@ -226,7 +234,8 @@ export function createSessionHistoryReadBroker(options: SessionHistoryReadBroker
 
   return {
     async read(identity: SessionHistoryReadIdentity, request: SessionHistoryReadInput): Promise<SessionHistoryReadResponse> {
-      if (!Number.isInteger(identity.userId) || Number(identity.userId) <= 0 || !identity.daemonId) {
+      const userId = identity.userId
+      if (userId == null || !Number.isSafeInteger(userId) || userId <= 0 || !identity.daemonId) {
         return { type: 'session_history_read_error', code: 'unauthenticated' }
       }
       if (!SESSION_ID_PATTERN.test(request.sourceSessionId)
@@ -242,38 +251,30 @@ export function createSessionHistoryReadBroker(options: SessionHistoryReadBroker
         }
       }
 
-      const authorized = await options.pool.query<AuthorizedSnapshotRow>(`
-        WITH authorized AS (
-          SELECT target.session_id, target.status
-          FROM sessions AS source
-          JOIN sessions AS target ON target.session_id = $3
-          WHERE source.session_id = $2
-            AND source.user_id = $1
-            AND source.daemon_id = $4
-            AND target.user_id = $1
-        )
-        SELECT
-          COALESCE((SELECT MAX(event.id) FROM events AS event
-                    JOIN authorized ON authorized.session_id = event.session_id), 0)::text
-            AS snapshot_max_event_id,
-          (SELECT MAX(event.created_at) FROM events AS event
-           JOIN authorized ON authorized.session_id = event.session_id) AS synced_through_at,
-          authorized.status AS target_status
-        FROM authorized
-      `, [identity.userId, request.sourceSessionId, request.targetSessionId, identity.daemonId])
-      if (authorized.rows.length !== 1) {
+      const params = [userId, request.sourceSessionId, request.targetSessionId, identity.daemonId]
+      const authorize = async () => (await options.pool.query(authorizedSessions, params)).rows.length === 1
+      const denied = async (): Promise<SessionHistoryReadError> => {
         await audit({ identity, request, outcome: 'denied' })
         return { type: 'session_history_read_error', code: 'not_found_or_not_owned' }
       }
+      const authorized = await options.pool.query<AuthorizedSnapshotRow>(`
+        WITH authorized AS (${authorizedSessions})
+        SELECT
+          COALESCE((SELECT MAX(event.id) FROM events AS event
+                    JOIN authorized ON authorized.session_id = event.session_id
+                    WHERE NOT event.owner_retired AND (event.user_id = $1 OR event.user_id IS NULL)), 0)::text
+            AS snapshot_max_event_id,
+          (SELECT MAX(event.created_at) FROM events AS event
+           JOIN authorized ON authorized.session_id = event.session_id
+           WHERE NOT event.owner_retired AND (event.user_id = $1 OR event.user_id IS NULL)) AS synced_through_at,
+          authorized.status AS target_status
+        FROM authorized
+      `, params)
+      if (authorized.rows.length !== 1) return denied()
 
       const authorization = authorized.rows[0]
-      const hydrateRows = (rows: EventRow[]) => withSessionHistoryScope({ userId: identity.userId!, authorize: async () => {
-        const current = await options.pool.query(`SELECT 1 FROM sessions source JOIN sessions target ON target.session_id=$3
-          WHERE source.session_id=$2 AND source.user_id=$1 AND source.daemon_id=$4 AND target.user_id=$1
-            AND source.content_state NOT IN ('deleting','deleted') AND target.content_state NOT IN ('deleting','deleted')`,
-          [identity.userId,request.sourceSessionId,request.targetSessionId,identity.daemonId])
-        return current.rows.length===1
-      } }, () => hydratePostgresEventRows(options.pool, request.targetSessionId, rows))
+      const hydrateRows = (rows: EventRow[]) => withSessionHistoryScope({ userId, authorize },
+        () => hydratePostgresEventRows(options.pool, request.targetSessionId, rows))
       const currentSnapshot = String(authorization.snapshot_max_event_id ?? '0')
       const snapshot = cursor?.snapshot ?? currentSnapshot
       if (BigInt(snapshot) > BigInt(currentSnapshot)) {
@@ -288,14 +289,17 @@ export function createSessionHistoryReadBroker(options: SessionHistoryReadBroker
       let exhausted = false
       let nextCursor: CursorPayload | undefined
 
-      while (!exhausted && !nextCursor) {
-        const rows = await options.pool.query<EventRow>(`
-          SELECT id::text, event_type, payload, created_at, ${EVENT_BODY_COLUMNS}
+      const readBatch = () => options.pool.query<EventRow>(`
+          SELECT id::text, session_id, event_type, payload, created_at, ${EVENT_BODY_COLUMNS}
           FROM events
           WHERE session_id = $1 AND id > $2::bigint AND id <= $3::bigint
-          ORDER BY id ASC
+            AND NOT owner_retired AND (user_id = $5 OR user_id IS NULL)
+          ORDER BY events.id ASC
           LIMIT $4
-        `, [request.targetSessionId, after, snapshot, FETCH_BATCH_SIZE])
+        `, [request.targetSessionId, after, snapshot, FETCH_BATCH_SIZE, userId])
+
+      while (!exhausted && !nextCursor) {
+        const rows = await readBatch()
         if (rows.rows.length === 0) {
           exhausted = true
           break
@@ -369,13 +373,7 @@ export function createSessionHistoryReadBroker(options: SessionHistoryReadBroker
       if (!nextCursor && BigInt(after) < BigInt(snapshot)) {
         // Remaining rows may all be hidden event types. Probe through them on
         // this request so has_more describes visible transcript content only.
-        const probe = await options.pool.query<EventRow>(`
-          SELECT id::text, event_type, payload, created_at, ${EVENT_BODY_COLUMNS}
-          FROM events
-          WHERE session_id = $1 AND id > $2::bigint AND id <= $3::bigint
-          ORDER BY id ASC
-          LIMIT $4
-        `, [request.targetSessionId, after, snapshot, FETCH_BATCH_SIZE])
+        const probe = await readBatch()
         const bodies = await hydrateRows(probe.rows)
         const visible = bodies.find((row) => normalizedEvent(row) !== null)
         if (visible) {
@@ -383,6 +381,8 @@ export function createSessionHistoryReadBroker(options: SessionHistoryReadBroker
         }
       }
 
+      // Even an empty page can reveal status and high-water marks.
+      if (!await authorize()) return denied()
       const syncedThroughAt = authorization.synced_through_at instanceof Date
         ? authorization.synced_through_at.toISOString()
         : authorization.synced_through_at ? String(authorization.synced_through_at) : null

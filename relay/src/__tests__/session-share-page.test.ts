@@ -1,3 +1,4 @@
+import { withSessionHistoryScope } from '../session-history/postgres-reader.js'
 import type { Pool } from 'pg'
 import { describe, expect, test, vi } from 'vitest'
 import { PAGE_BYTES, PAGE_ROWS, readSharePage } from '../session-share/page.js'
@@ -19,7 +20,7 @@ function database(sizes: number[]) {
       expect(args[3]).toBe(PAGE_ROWS+1)
       return {rows:rows.filter(r=>BigInt(r.key)>BigInt(args[1]) && BigInt(r.key)<=BigInt(args[2])).slice(0,args[3])}
     }
-    if (sql.includes('SELECT user_id FROM sessions')) return {rows:[{user_id:7}]}
+    if (sql.includes('SELECT 1 AS history_access FROM sessions')) return {rows:[{history_access:1}]}
     if (sql.includes('WITH selected_events')) return {rows:args[0].map((id:string)=>({id}))}
     expect(sql).toContain('id=ANY($2::bigint[])')
     expect(sql).toContain('LIMIT $3')
@@ -33,21 +34,21 @@ describe('public share pagination', () => {
   test('caps rows, stays below the opening ceiling and prefers a turn boundary', async () => {
     const {pool, rows} = database(Array(81).fill(20))
     rows[51].event_type = 'user_text'
-    const first = await readSharePage(pool, 'session')
+    const first = await withSessionHistoryScope({ userId: 7 }, () => readSharePage(pool, 'session'))
     expect(first.events).toHaveLength(51)
     expect(first.next).toEqual({after:key(50),through:key(80)})
     rows.push({...rows[80],key:key(81),id:key(81)})
-    const second = await readSharePage(pool, 'session', first.next)
+    const second = await withSessionHistoryScope({ userId: 7 }, () => readSharePage(pool, 'session', first.next))
     expect(second.next).toBeUndefined()
     expect([...first.events,...second.events].map(r=>r.id)).toEqual(rows.slice(0,81).map(r=>r.id))
   })
   test('limits payload bytes and advances past a single oversize event', async () => {
     const {pool} = database([PAGE_BYTES/2,PAGE_BYTES/2,PAGE_BYTES+1,100])
-    const first = await readSharePage(pool,'session')
+    const first = await withSessionHistoryScope({ userId: 7 }, () => readSharePage(pool,'session'))
     expect(first.events).toHaveLength(2)
-    const second = await readSharePage(pool,'session',first.next)
+    const second = await withSessionHistoryScope({ userId: 7 }, () => readSharePage(pool,'session',first.next))
     expect(second.events.map(r=>r.id)).toEqual([key(2)])
-    expect((await readSharePage(pool,'session',second.next)).events.map(r=>r.id)).toEqual([key(3)])
+    expect((await withSessionHistoryScope({ userId: 7 }, () => readSharePage(pool,'session',second.next))).events.map(r=>r.id)).toEqual([key(3)])
   })
   test('keeps a UTF-8 stream suffix visible across a hard page split', () => {
     const html = shareFragment([{id:key(12),event_type:'agent_text',payload:{

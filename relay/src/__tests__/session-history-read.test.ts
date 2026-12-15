@@ -13,7 +13,7 @@ function poolFor(input: {
 }) {
   const query = vi.fn(async (sql: string, params?: unknown[]) => {
       const native=nativeAliasUnitResult(sql,params??[]);if(native)return native
-    if(sql==='SELECT user_id FROM sessions WHERE session_id=$1')return {rows:[{user_id:7}]}
+    if (sql.includes('SELECT target.session_id') && !sql.includes('WITH authorized')) return { rows: [{}] }
     if (sql.includes('WITH authorized')) {
       return input.authorized === false
         ? { rows: [] }
