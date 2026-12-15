@@ -7,7 +7,7 @@ import {
   type PacketSourceArtifact,
   type PacketSourceEvent,
 } from '../episodes/packet.js'
-import { redactSecrets, sanitizeText, describeEvent, basenameOnly } from '../episodes/content-policy.js'
+import { redactSecrets, sanitizeText, sanitizeSharedEvidenceExcerpt, describeEvent, basenameOnly } from '../episodes/content-policy.js'
 import { resolvePacketEvidence } from '../claims/evidence-resolver.js'
 
 function event(index: number, type: string, payload: Record<string, unknown>, at = index): PacketSourceEvent {
@@ -431,6 +431,28 @@ describe('content policy primitives', () => {
     expect(result.text).toBe('a b c')
     expect(result.truncated).toBe(false)
     expect(result.originalLength).toBe('a\n\n  b\t\tc'.length)
+  })
+
+  test('redacts separate, nested and unfinished private key blocks before excerpting', () => {
+    const begin = '-----BEGIN PRIVATE KEY-----'
+    const end = '-----END PRIVATE KEY-----'
+    const block = begin + '\nfixture\n' + end
+    expect(redactSecrets('one ' + block + ' two ' + block + ' three'))
+      .toBe('one [redacted] two [redacted] three')
+    expect(redactSecrets(begin + block + ' hidden ' + end + ' visible')).toBe('[redacted] visible')
+    expect(sanitizeText('before ' + begin + ' hidden', 100).text).toBe('before [redacted]')
+    expect(redactSecrets('-----BEGIN RSA PRIVATE KEY-----\nfixture\n-----END RSA PRIVATE KEY-----'))
+      .toBe('[redacted]')
+  })
+
+  test('omits over-budget fields as a whole without retaining a prefix or hashing raw data', () => {
+    const limit = 256_000
+    expect(sanitizeText('x'.repeat(limit), 4).text).toBe('xxx…')
+    const text = 'a'.repeat(limit + 1)
+    const omitted = sanitizeText(text, 100)
+    expect(omitted).toMatchObject({ text: '', truncated: true, originalLength: text.length })
+    expect(omitted.originalHash).toBe(sanitizeText('b'.repeat(limit + 1), 100).originalHash)
+    expect(sanitizeSharedEvidenceExcerpt(text)).toBeNull()
   })
 
   test('manifest digests do not distinguish different redacted secret values', () => {

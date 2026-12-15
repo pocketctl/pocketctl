@@ -1,5 +1,6 @@
 import pg from 'pg'
-import {lstat,readFile,writeFile} from 'node:fs/promises'
+import {writeFile} from 'node:fs/promises'
+import {readPrivateJson} from '../migrations/shared-source/private-input.js'
 import {planUsageRepair,applyUsageRepair} from './usage-repair.js'
 const help=`Usage accounting only: no model calls and no source replay.
   plan --ids PRIVATE_JSON --output NEW_JSON
@@ -20,9 +21,7 @@ if(args.length===0||args[0]==='--help'){console.log(help)}else{
   for(let i=0;i<raw.length;i+=2){if(!['--ids','--manifest','--output'].includes(raw[i])||!raw[i+1]||flags[raw[i]])throw Error('invalid_arguments');flags[raw[i]]=raw[i+1]}
   const file=flags[action==='plan'?'--ids':'--manifest']
   if(!file||!flags['--output']||flags[action==='plan'?'--manifest':'--ids'])throw Error('invalid_arguments')
-  const stat=await lstat(file)
-  if(!stat.isFile()||stat.isSymbolicLink()||stat.mode&0o077||stat.size>128*1024)throw Error('private_manifest_required')
-  const input=JSON.parse(await readFile(file,'utf8'))
+  const input=await readPrivateJson(file,128*1024,'private_manifest_required')
   const schema=process.env.MEMORY_USAGE_REPAIR_SCHEMA??'memory'
   if(!['memory','public'].includes(schema)||!process.env.MEMORY_USAGE_REPAIR_URL||!process.env.RELAY_USAGE_REPAIR_URL)throw Error('repair_configuration_required')
   // Reserve the private output before any mutation; no overwriting receipts.

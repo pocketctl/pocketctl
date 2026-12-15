@@ -14,6 +14,9 @@ async function fixture(failHealth:boolean,policy:string|undefined='forward-only'
  await mkdir(bin);await mkdir(join(root,'memory'));await mkdir(join(root,'relay'));await mkdir(join(root,'deploy/systemd'),{recursive:true})
  const sha='1'.padStart(40,'0'),prepared=join(root,'.git/pocketctl-memory-release/ready')
  await mkdir(join(prepared,'dist'),{recursive:true});await mkdir(join(prepared,'node_modules'))
+ const digest='a'.repeat(64)
+ await writeFile(join(prepared,'verified'),digest+'\n')
+ await writeFile(join(prepared,'dist/api-main.js'),'target-api')
  await writeFile(join(prepared,'release'),(staleRelease?'0'.repeat(40):sha)+' '+process.version+'\n');await writeFile(join(prepared,'dist/worker-main.js'),'target-worker')
  await mkdir(join(root,'memory/dist'));await writeFile(join(root,'memory/dist/worker-main.js'),'live-worker')
  await writeFile(join(root,'relay/.env'),'PLATFORM_STATS_ENABLED=false\n')
@@ -28,10 +31,23 @@ case "$name" in
   for arg in "$@"; do case "$arg" in "$TEST_ROOT"/*) last=$arg;; esac; done
   case "$last" in *.env.new) /bin/cp "$TEST_STAGED" "$last";; esac;;
  git) printf '%040d\\n' 1;;
+ id)
+  case "$*" in
+   '-u pocketctl-memory') echo 10002;;
+   '-u pocketctl') echo 10001;;
+   '-Gn pocketctl-memory'|'-Gn pocketctl') echo "$2";;
+   *) exit 1;;
+  esac;;
+ runuser)
+  case "$*" in
+   "-u pocketctl-memory -- test ! -r $TEST_ROOT/relay/.env"|"-u pocketctl -- test ! -r $TEST_ROOT/memory/.env") ;;
+   "-u pocketctl-memory -- test -x $TEST_ROOT/memory"|"-u pocketctl-memory -- test -r $TEST_ROOT/memory/dist/"*) shift 3; "$@" || exit 1;;
+   *) exit 1;;
+  esac;;
  curl)
   if [ "$TEST_FAIL_HEALTH" = 1 ]; then exit 22; fi
   case "$*" in *metrics*) printf '403';; *ready*) printf '{"readiness":"ready"}';; *) printf '{"status":"ok"}';; esac;;
- systemctl) case "$*" in *LoadState*) printf 'loaded';; *ActiveState*) if [ "$TEST_FAIL_DRAIN" = 1 ]; then printf 'active'; else printf 'inactive'; fi;; *MainPID*|*NRestarts*) printf '0';; esac;;
+ systemctl) case "$*" in *LoadState*) printf 'loaded';; *ActiveState*) if [ "$TEST_FAIL_DRAIN" = 1 ]; then printf 'active'; else printf 'inactive'; fi;; *MainPID*|*NRestarts*) printf '0';; *'-p User '*|*'-p Group '*) printf 'pocketctl-memory';; esac;;
  node)
   if [ "$1" = --input-type=module ] || [ "$1" = --version ]; then exec "$TEST_NODE" "$@"; fi
   case "$*" in *cleanup-production-backups*) exit 78;; esac
@@ -39,8 +55,8 @@ case "$name" in
 esac
 exit 0
 `
- for(const name of ['install','git','flock','npm','systemd-analyze','systemctl','nginx','node','curl','sleep','journalctl','pg_dump','pg_restore']){const path=join(bin,name);await writeFile(path,stub);await chmod(path,0o700)}
- const run=spawnSync('/bin/bash',[script,root,staged,policy||'',sha],{env:{...process.env,PATH:bin+':'+process.env.PATH,TEST_ROOT:root,TEST_NODE:process.execPath,TEST_LOG:log,TEST_STAGED:staged,TEST_FAIL_HEALTH:failHealth?'1':'0',TEST_FAIL_DRAIN:failDrain?'1':'0',TEST_FAIL_POSTFLIGHT:failPostflight?'1':'0'},encoding:'utf8'})
+ for(const name of ['install','git','flock','npm','systemd-analyze','systemd-sysusers','id','runuser','systemctl','nginx','node','curl','sleep','journalctl','pg_dump','pg_restore']){const path=join(bin,name);await writeFile(path,stub);await chmod(path,0o700)}
+ const run=spawnSync('/bin/bash',[script,root,staged,policy||'',sha,digest],{env:{...process.env,PATH:bin+':'+process.env.PATH,TEST_ROOT:root,TEST_NODE:process.execPath,TEST_LOG:log,TEST_STAGED:staged,TEST_FAIL_HEALTH:failHealth?'1':'0',TEST_FAIL_DRAIN:failDrain?'1':'0',TEST_FAIL_POSTFLIGHT:failPostflight?'1':'0'},encoding:'utf8'})
  return {run,worker:await readFile(join(root,'memory/dist/worker-main.js'),'utf8'),commands:await readFile(log,'utf8'),env:await readFile(join(root,'memory/.env'),'utf8')}
 }
 test('forward-only deployment performs no data/config backup, backup cleanup or rollback',async()=>{
@@ -51,7 +67,10 @@ test('forward-only deployment performs no data/config backup, backup cleanup or 
  expect(commands).not.toMatch(/pg_dump|pg_restore|cleanup-production-backups|\/var\/backups/)
  expect(commands).not.toContain('node --env-file')
  expect(env).toContain('new_authority')
- expect(commands.indexOf('systemctl stop pocketctl-memory-api.service')).toBeLessThan(commands.indexOf('install -o root -g pocketctl -m 0640'))
+ expect(commands).toContain('runuser -u pocketctl-memory -- test ! -r ')
+ expect(commands).toContain('runuser -u pocketctl -- test ! -r ')
+ expect(commands).toContain('systemctl stop pocketctl-memory-api.service')
+ expect(commands.indexOf('systemctl stop pocketctl-memory-api.service')).toBeLessThan(commands.indexOf('install -o root -g root -m 0600'))
 })
 test('a changed prepared release fails before either running unit is stopped',async()=>{
  const {run,commands,env,worker}=await fixture(false,'forward-only',false,true)
@@ -65,7 +84,7 @@ test('an API or Worker that did not drain stops before installing the new author
  expect(worker).toBe('live-worker')
  expect(run.status).not.toBe(0)
  expect(env).toContain('old_authority');expect(env).not.toContain('new_authority')
- expect(commands).not.toContain('install -o root -g pocketctl -m 0640')
+ expect(commands).not.toContain('install -o root -g root -m 0600')
  expect(run.stderr).toContain('did not drain')
 })
 test('ordinary apply and the remote default use the same no-backup forward policy',async()=>{

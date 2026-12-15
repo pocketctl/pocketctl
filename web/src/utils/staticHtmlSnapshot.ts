@@ -1,3 +1,5 @@
+import { defaultTreeAdapter, parseFragment, serialize, type DefaultTreeAdapterTypes } from 'parse5'
+
 export const STATIC_DOCUMENT_CSP = [
   "default-src 'none'",
   "style-src 'unsafe-inline'",
@@ -12,11 +14,23 @@ export const STATIC_DOCUMENT_CSP = [
 ].join('; ')
 
 export function removeStaticDocumentChildFrames(source: string): string {
-  const withoutFrameTags = source.replace(/<\s*\/?\s*(?:iframe|frame)\b[^>]*>/gi, '')
-  const template = document.createElement('template')
-  template.innerHTML = withoutFrameTags
-  for (const element of template.content.querySelectorAll('iframe,frame')) element.remove()
-  return template.innerHTML
+  const fragment = parseFragment(source)
+  const pending: DefaultTreeAdapterTypes.ParentNode[] = [fragment]
+  while (pending.length) {
+    const parent = pending.pop()!
+    for (const child of [...parent.childNodes]) {
+      if (!defaultTreeAdapter.isElementNode(child)) continue
+      if (['iframe', 'frame', 'frameset', 'noscript'].includes(child.tagName.toLowerCase())) {
+        defaultTreeAdapter.detachNode(child)
+      } else {
+        pending.push(child)
+        if (child.tagName === 'template' && 'content' in child) {
+          pending.push((child as DefaultTreeAdapterTypes.Template).content)
+        }
+      }
+    }
+  }
+  return serialize(fragment)
 }
 
 export function buildStaticDocumentSrcdoc(source: string): string {

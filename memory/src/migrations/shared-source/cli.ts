@@ -1,4 +1,4 @@
-import { readFile, stat } from 'node:fs/promises'
+import {readPrivateJson} from './private-input.js'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { randomUUID } from 'node:crypto'
@@ -20,8 +20,7 @@ with the same reviewed maintenanceWindowId bound to --snapshot-id. It creates no
 Exit 0: report completed without tool blockers; 2: invalid/failed; 3: report completed with blockers; 130/143: interrupted.
 No command authorizes migration, cutover, or deletion. Two DB snapshots are independent.`
 async function readJson(path:string):Promise<any> {
-  if((await stat(path)).size>8*1024*1024)throw new Error('input_file_limit')
-  return JSON.parse(await readFile(path,'utf8'))
+  return readPrivateJson(path,8*1024*1024,'input_file_limit')
 }
 export async function main(argv=process.argv.slice(2)):Promise<number> {
   if(argv.length===0 || argv[0]==='--help'){process.stdout.write(HELP+'\n');return 0}

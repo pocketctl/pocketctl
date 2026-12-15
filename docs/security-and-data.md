@@ -42,3 +42,9 @@ Maintenance starts daily at 03:00 Asia/Shanghai. Protections cover Team sessions
 
 Review the current [Privacy Policy](https://www.pocketctl.me/privacy.html) before
 using the hosted service or connecting sensitive repositories.
+
+## Persisted deduplication digests
+
+Relay events, child-agent usage and Memory Context runs support new SHA-256-derived keys. Existing rows keep their stored key and ID. Writers check both formats for prior rows, and replay and cleanup tools recognize both formats.
+
+Upgrade the relevant Relay and Memory services and maintenance tools first. After old writers have exited, pause writes briefly and set `POCKETCTL_PERSISTED_DIGEST_V2=true` on all writers before resuming. Docker Compose passes through the same setting. The default keeps legacy writes enabled during rollout. After activation, use versions that can read both formats for replay and maintenance. Activation requires neither a schema change nor a backfill.

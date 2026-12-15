@@ -3,7 +3,7 @@ import {canonicalPayloadHash} from '../../inbox/canonical-json.js'
 import type {Snapshot} from './database.js'
 import type {Source} from './mapping.js'
 import {matchRetainedInboxEnvelope} from './retained-inbox-envelope.js'
-import {originalIngressEventHash} from './ingress-key.js'
+import {matchesOriginalIngressEventHash} from './ingress-key.js'
 const hash=(value:unknown)=>canonicalPayloadHash(value).toString('hex')
 const absent=(value:any,key:string)=>value!==null&&typeof value==='object'&&!Object.hasOwn(value,key)
 interface FrozenScopeFacts {local:Record<string,any>[];current:Record<string,any>[];sessions:Record<string,any>[]}
@@ -55,7 +55,7 @@ export async function proveRetainedFeedIdentity(memory:Snapshot,relay:Snapshot,r
  if(!ingress&&(i.source_kind!=='canonical_event'||i.source_id!==key||i.session_id!==source.sessionId||i.turn_id!==source.turnId||i.event_type!==source.eventType))return
  const inboxOnly=!f&&!ingress
  if(ingress){
-  if(feed.length||inbox.length||!/^[a-f0-9]{64}$/.test(ingress.definitionHash)||originalIngressEventHash(row)!==ingress.eventHash||event.event_hash!==ingress.eventHash||event.payload?.event_id!==row.payload?.event_id)return
+  if(feed.length||inbox.length||!/^[a-f0-9]{64}$/.test(ingress.definitionHash)||!matchesOriginalIngressEventHash(row,ingress.eventHash)||event.event_hash!==ingress.eventHash||event.payload?.event_id!==row.payload?.event_id)return
  }else if(inboxOnly){
   if(i.feed_id!==row.origin_position||!matchRetainedInboxEnvelope(i,row.payload,row.classification))return
  }else if(f.source_kind!=='canonical_event'||f.source_id!==key||f.owner_user_id!==owner||f.session_id!==source.sessionId

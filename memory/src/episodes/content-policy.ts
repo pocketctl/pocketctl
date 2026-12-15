@@ -8,7 +8,9 @@
 
 import { createHash } from 'crypto'
 
-export const PACKET_POLICY_VERSION = 'episode-packet-policy-v4'
+export const PACKET_POLICY_VERSION = 'episode-packet-policy-v5'
+// Bound packet work before normalization. A prefix can end inside a secret.
+const MAX_PACKET_FIELD_CHARS = 256_000
 /** ADR-P3-06: per-item cap for re-redacted shared evidence copies. */
 export const SHARED_EVIDENCE_MAX_CHARS = 4000
 
@@ -20,7 +22,6 @@ export interface SanitizedText {
 }
 
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\b(sk|pk|rk)-[A-Za-z0-9]{20,}\b/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g,
@@ -28,9 +29,29 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /["']?\b(?:password|passwd|secret|token|api[_-]?key|auth[_-]?code|authorization)\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}&]{4,})/gi,
 ]
 
+// Scan each delimiter once. Nested or unfinished blocks stay hidden through
+// the matching outer end marker or the end of the input.
+function redactPrivateKeys(text: string): string {
+  const parts: string[] = []
+  let depth = 0
+  let start = 0
+  for (const marker of text.matchAll(/-----(BEGIN|END) [A-Z ]*PRIVATE KEY-----/g)) {
+    if (marker[1] === 'BEGIN') {
+      if (depth === 0) parts.push(text.slice(start, marker.index), '[redacted]')
+      depth++
+    } else if (depth > 0) {
+      depth--
+      if (depth === 0) start = marker.index + marker[0].length
+    }
+  }
+  if (parts.length === 0) return text
+  if (depth === 0) parts.push(text.slice(start))
+  return parts.join('')
+}
+
 /** Redact known secret/token shapes; never log or echo the original. */
 export function redactSecrets(text: string): string {
-  let redacted = text
+  let redacted = redactPrivateKeys(text)
   for (const pattern of SECRET_PATTERNS) {
     redacted = redacted.replace(pattern, match => {
       const name = /\b(password|passwd|secret|token|api[_-]?key|auth[_-]?code|authorization)\b/i.exec(match)
@@ -41,6 +62,14 @@ export function redactSecrets(text: string): string {
 }
 
 export function sanitizeText(raw: string, maxChars: number): SanitizedText {
+  if (raw.length > MAX_PACKET_FIELD_CHARS) {
+    return {
+      text: '',
+      truncated: true,
+      originalLength: raw.length,
+      originalHash: createHash('sha256').update('').digest('hex').slice(0, 16),
+    }
+  }
   const collapsed = raw.replace(/\s+/g, ' ').trim()
   const redacted = minimizeAbsolutePaths(redactSecrets(collapsed))
   // This digest leaves PocketCtl in evidence manifests and handles. Hash the

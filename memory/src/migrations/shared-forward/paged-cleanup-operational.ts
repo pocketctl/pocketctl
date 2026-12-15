@@ -6,7 +6,7 @@ import type {PagedCatalog} from './paged-cleanup-catalog.js'
 import type {PagedRoot} from './paged-cleanup-authority.js'
 import {selectPagedRows,tableShape} from './paged-cleanup-state.js'
 import {bindPagedAccounting} from './paged-cleanup-accounting.js'
-export const contextGenerationPredicate=(alias='t')=>`${alias}.installation_id=$1 AND ${alias}.operation='compile_context' AND ${alias}.subject_kind='session' AND ${alias}.subject_key_hash=decode(md5($2),'hex')`
+export const contextGenerationPredicate=(alias='t')=>`${alias}.installation_id=$1 AND ${alias}.operation='compile_context' AND ${alias}.subject_kind='session' AND ${alias}.subject_key_hash IN (decode(md5($2),'hex'),sha256(convert_to($2,'UTF8')))`
 export async function pagedContextGenerationRows(c:pg.Client,catalog:PagedCatalog,root:PagedRoot,cursor:Record<string,string|null>|null,limit=128){
  const rows=await selectPagedRows(c,tableShape(catalog,'memory_generation_runs'),contextGenerationPredicate(),[root.installationId,root.sessionId],cursor,limit)
  if(!rows.length)return {rows,records:[] as PagedCleanupRecord[]}

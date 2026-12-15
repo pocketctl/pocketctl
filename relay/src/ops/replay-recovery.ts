@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type pg from 'pg'
-import { canonicalPayloadHash, canonicalSourceClassification } from '@pocketctl/session-source'
+import { eventIngressDigests, canonicalPayloadHash, canonicalSourceClassification } from '@pocketctl/session-source'
 import { assertDaemonSessionAccess, getSessionRuntimePolicy, lockSessionMaterializationFence, nativeSessionFenceSet } from '../db.js'
 import { inheritPostgresHistoryBodyReader } from '../session-history/postgres-reader.js'
 import { loadReplayCanonical } from '../materialization/replay-compatibility.js'
@@ -41,15 +40,17 @@ async function candidate(db: DB, scope: RecoveryScope, id: string, lock: boolean
     || row.status !== 3 || !['materialization_failed','canonical_source_header_mismatch','replay_provenance_conflict'].includes(row.last_error)
     || row.claimed_by !== null || row.claimed_at !== null || row.materialized_event_id !== null) throw Error('ineligible_dead_letter')
   if(row.payload?.resync !== true)throw Error('replay_marker_required')
-  const stableId = row.payload?.event_id, requestId = row.payload?.request_id
-  if (!row.session_id || !(typeof stableId === 'string' && stableId || typeof requestId === 'string' && requestId)) throw Error('stable_identity_required')
+  const stableId = typeof row.payload?.event_id === 'string' ? row.payload.event_id : ''
+  const requestId = typeof row.payload?.request_id === 'string' ? row.payload.request_id : ''
+  if (!row.session_id || !(stableId || requestId)) throw Error('stable_identity_required')
   // Recovery deliberately excludes alias rerouting; it needs a separately
   // reviewed manifest. Runtime materialization still follows native authority.
   if ((await db.query('SELECT 1 FROM session_aliases WHERE old_session_id=$1',[row.session_id])).rowCount) throw Error('alias_requires_review')
   await assertDaemonSessionAccess(db as pg.Pool,{sessionId:row.session_id,daemonId:scope.daemonId,userId:scope.ownerId,policy:'must_exist'})
-  const eventHash = createHash('md5').update(`${row.session_id}:${row.event_type}:${stableId?'event:'+stableId:'request:'+requestId}`).digest('hex').slice(0,16)
-  const event = (await db.query(`SELECT e.id::text,e.effect_status,e.source_header_version,e.source_sequence::text,e.source_classification
-    FROM events e WHERE e.session_id=$1 AND e.event_hash=$2`,[row.session_id,eventHash])).rows[0]
+  const eventHash = eventIngressDigests(`${row.session_id}:${row.event_type}:${stableId?'event:'+stableId:'request:'+requestId}`)
+  const events = (await db.query(`SELECT e.id::text,e.effect_status,e.source_header_version,e.source_sequence::text,e.source_classification
+    FROM events e WHERE e.session_id=$1 AND e.event_hash=ANY($2::text[])`,[row.session_id,eventHash])).rows
+  const event = events.length === 1 ? events[0] : undefined
   if (!event || !['completed','none'].includes(event.effect_status)) throw Error('completed_canonical_required')
   let comparable = row.payload
   // EventMaterializer.normalizeObserverPolicy supplies these server-owned

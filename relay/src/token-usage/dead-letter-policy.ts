@@ -14,7 +14,8 @@ export const sameStableEvent = `e.session_id=i.session_id AND e.user_id=i.user_i
   AND e.event_type=i.event_type AND NOT e.owner_retired AND e.effect_status IN ('none','completed')
   AND i.payload->>'type'=i.event_type AND i.payload->>'session_id'=i.session_id
   AND jsonb_typeof(i.payload->'event_id')='string' AND i.payload->>'event_id'<>''
-  AND e.event_hash=left(md5(i.session_id||':'||i.event_type||':event:'||(i.payload->>'event_id')),16)
+  AND e.event_hash IN (left(md5(i.session_id||':'||i.event_type||':event:'||(i.payload->>'event_id')),16),
+    left(encode(sha256(convert_to(i.session_id||':'||i.event_type||':event:'||(i.payload->>'event_id'),'UTF8')),'hex'),32))
   AND (CASE e.body_storage WHEN 'hot' THEN e.payload WHEN 'cold' THEN e.body_header END)->'event_id'=i.payload->'event_id'`
 
 const components = {

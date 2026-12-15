@@ -53,15 +53,22 @@ func persistCollaborationNative(binding collaborationNativeBinding, cwd string) 
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err := os.CreateTemp(filepath.Dir(p), ".binding-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if _, err = f.Write(data); err != nil {
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return err
 	}
-	return f.Sync()
+	// Publish the finished file without replacing a concurrent binding.
+	return os.Link(f.Name(), p)
 }
 
 func (sm *SessionManager) restoreCollaborationClaude(auth *protocol.CollaborationAuthorization, id string, ps *ProcessState, policy *CwdPolicy) *ProcessState {

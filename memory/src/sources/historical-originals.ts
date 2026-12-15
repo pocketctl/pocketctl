@@ -1,7 +1,6 @@
-import {createHash} from 'node:crypto'
 import type pg from 'pg'
-import {canonicalJsonString,canonicalPayloadHash,canonicalSourceClassification,parseMemorySourceProvenance,type SourceHead,type SourceScope,type SourceVersion} from '@pocketctl/session-source'
-import {originalIngressEventHash,readIngressKeyIndex} from '../migrations/shared-source/ingress-key.js'
+import {canonicalJsonString,canonicalPayloadHash,eventIngressDigests,canonicalSourceClassification,parseMemorySourceProvenance,type SourceHead,type SourceScope,type SourceVersion} from '@pocketctl/session-source'
+import {matchesOriginalIngressEventHash,readIngressKeyIndex} from '../migrations/shared-source/ingress-key.js'
 import {matchRetainedInboxEnvelopeHeader} from '../migrations/shared-source/retained-inbox-envelope.js'
 
 type Queryable=Pick<pg.PoolClient,'query'>
@@ -26,14 +25,13 @@ interface Original {
 const same=(a:unknown,b:unknown)=>canonicalJsonString(a)===canonicalJsonString(b)
 const mappingError=(reason:string)=>Error('historical_projection_original_'+reason)
 
-function literalIngressHash(row:Original){
- const event=originalIngressEventHash(row)
- if(event)return event
+function matchesLiteralIngressHash(row:Original){
+ if(matchesOriginalIngressEventHash(row,row.native_ingress))return true
  const request=row.payload?.request_id
  if(row.payload?.event_id||typeof request!=='string'||!request||Buffer.byteLength(request)>4096)return
  // This is Relay's persisted request-id key. An exact body, subject and
  // timestamp are also required. Content-only dedup keys are insufficient.
- return createHash('md5').update(`${row.session_id}:${row.event_type}:request:${request}`).digest('hex').slice(0,16)
+ return eventIngressDigests(`${row.session_id}:${row.event_type}:request:${request}`).includes(row.native_ingress)
 }
 
 /** Rebind only a matching retained Feed UUID. The caller owns the source
@@ -108,7 +106,7 @@ export async function bindHistoricalOriginals(client:Queryable,scope:SourceScope
   if(row.receipt){
    if(!row.current_receipt||!matchRetainedInboxEnvelopeHeader(row.receipt,payload,row.classification))throw mappingError('receipt_changed')
   }else{
-   if(!validIndex||literalIngressHash(row)!==row.native_ingress)throw mappingError('ingress_changed')
+   if(!validIndex||!matchesLiteralIngressHash(row))throw mappingError('ingress_changed')
   }
  }
  const bindings=found.rows.map(row=>({id:row.source_event_id,canonical_key:row.canonical_key}))

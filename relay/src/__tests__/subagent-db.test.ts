@@ -46,7 +46,7 @@ describe('db subagent layer', () => {
     expect(calls[0].sql).toBe('BEGIN')
     expect(calls.at(-1)?.sql).toBe('COMMIT')
     expect(calls.find((c) => /subagent_usage_seen/i.test(c.sql))?.params).toEqual([
-      'd1', expect.any(String), 7, 'child',
+      'd1', expect.any(String), 7, 'child', expect.stringMatching(/^~[A-Za-z0-9_-]{15}$/),
     ])
     expect(calls.some((c) => /token_in = subagents\.token_in \+ \$3/i.test(c.sql))).toBe(true)
     expect(client.release).toHaveBeenCalledOnce()

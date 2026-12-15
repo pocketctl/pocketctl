@@ -1766,17 +1766,18 @@ export class Router {
   }
 
   private async setDaemonOfflineWithRetry(daemonId: string, registrationId: string): Promise<boolean> {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         return await db.setDaemonOfflineWithTimeout(
           this.controlPool, daemonId, registrationId, this.offlineWriteTimeoutMs,
         );
-      } catch (e) {
-        console.error('setDaemonOffline:', e);
-        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+      } catch {
+        if (attempt < maxAttempts) await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
       }
     }
-    console.error(`[router] generation-bound offline failed permanently: daemon=${daemonId} registration=${registrationId}`);
+    // Keep the terminal event bounded. Database errors can include request data.
+    console.error(JSON.stringify({ event: 'daemon_offline_write_failed', attempts: maxAttempts }));
     return false;
   }
 

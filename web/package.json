@@ -16,6 +16,7 @@
     "dompurify": "^3.5.1",
     "highlight.js": "^11.11.1",
     "markdown-it": "^14.3.3",
+    "parse5": "7.3.0",
     "qrcode": "^1.5.4",
     "vue": "^3.5.47",
     "vue-router": "^4.4.0"

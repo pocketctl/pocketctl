@@ -425,10 +425,10 @@ const mobileProjectMenu = ref<any>(null)
 const deletingProject = ref<SessionProject | null>(null)
 const renamingProject = ref<SessionProject | null>(null)
 const listRoot = ref<HTMLElement>()
-const hostLimits = ref<Record<string, number>>({})
+const hostLimits = ref(new Map<string, number>())
 const hostScrolls = new Map<string, number>()
 const loadingHost = ref('')
-const mobileHostCursors = ref<Record<string, Record<string, string | null>>>({})
+const mobileHostCursors = ref(new Map<string, Map<string, string | null>>())
 function listScroller(): HTMLElement | null {
   let parent = listRoot.value?.parentElement
   while (parent) {
@@ -548,7 +548,7 @@ const ordinaryEntries = computed<any[]>(() => {
     if (!hostId.value) result.push({kind:'host',id:daemonId,name:daemon.daemon_alias || daemon.hostname || daemonId,online:daemon.daemon_online === true})
     const add = (item: any) => result.push({ ...item, daemonId, nested:true })
     if (daemon.daemon_online === false) add({kind:'hostNote',id:daemonId})
-    const shown = hostRows.slice(0, mobileFiltering.value ? undefined : hostLimits.value[daemonId] || 3)
+    const shown = hostRows.slice(0, mobileFiltering.value ? undefined : hostLimits.value.get(daemonId) ?? 3)
     for (const project of projects.value) {
       const projectRows = shown.filter(item => item.project_id === project.id)
       const count = hostRows.filter(item => item.project_id === project.id).length
@@ -565,7 +565,7 @@ const ordinaryEntries = computed<any[]>(() => {
       ungrouped.forEach(item => add({...item,kind:'session'}))
     }
     if (!hostRows.length && !projects.value.some(project => !project.count)) add({kind:'hostEmpty',id:daemonId})
-    if (hostRows.length > shown.length || Object.values(mobileHostCursors.value[daemonId] || {}).some(Boolean)) add({kind:'hostMore',id:daemonId,remaining:hostRows.length-shown.length})
+    if (hostRows.length > shown.length || Array.from(mobileHostCursors.value.get(daemonId)?.values() ?? []).some(Boolean)) add({kind:'hostMore',id:daemonId,remaining:hostRows.length-shown.length})
     if (result.length) result[result.length-1].hostEnd = true
   }
   if (hasSearchQuery.value && serverSearchCursor.value) result.push({kind:'loadMore',id:'search'})
@@ -621,12 +621,13 @@ function progressLocation(row: any) {
 }
 async function loadMoreHost(daemonId: string) {
   if (loadingHost.value) return
-  hostLimits.value[daemonId] = (hostLimits.value[daemonId] || 3) + 3
-  if (hostLimits.value[daemonId] <= mobileMatchingSessions.value.filter(item => item.daemon_id === daemonId).length || !Object.values(mobileHostCursors.value[daemonId] || {}).some(Boolean)) return
+  const limit = (hostLimits.value.get(daemonId) ?? 3) + 3
+  hostLimits.value.set(daemonId, limit)
+  if (limit <= mobileMatchingSessions.value.filter(item => item.daemon_id === daemonId).length || !Array.from(mobileHostCursors.value.get(daemonId)?.values() ?? []).some(Boolean)) return
   loadingHost.value = daemonId
   const generation = organizationGeneration
   try {
-    for (const [bucket,cursor] of Object.entries(mobileHostCursors.value[daemonId] || {})) {
+    for (const [bucket,cursor] of mobileHostCursors.value.get(daemonId) ?? []) {
       if (generation !== organizationGeneration) return
       if (cursor) await loadMobileBucket(bucket,daemonId,cursor,generation)
     }
@@ -657,7 +658,9 @@ async function loadMobileBucket(bucket: string, daemonId: string, cursor?: strin
   const rows = page.sessions.filter(item => !item.archived_at && item.daemon_id === daemonId && !removedIds.value.has(item.session_id)).map(item => ({ ...item, agent: item.agent_type || item.agent }))
   const previous = bucketSessions.value[bucket] || []
   bucketSessions.value[bucket] = [...new Map([...previous.filter(item => cursor || item.daemon_id !== daemonId), ...rows].map(item => [item.session_id,item])).values()]
-  mobileHostCursors.value[daemonId] = { ...mobileHostCursors.value[daemonId], [bucket]: page.next_cursor }
+  const cursors = mobileHostCursors.value.get(daemonId)
+  if (cursors) cursors.set(bucket, page.next_cursor)
+  else mobileHostCursors.value.set(daemonId, new Map([[bucket, page.next_cursor]]))
 }
 // A newer invalidation supersedes the pending snapshot. Run just one trailing
 // request, even if multiple deletion pages arrive before this request settles.
@@ -1309,7 +1312,7 @@ watch([stableScope, () => !!accessToken.value], () => {
   allRoots.value = null
   snapshotFresh.value = false
   sessions.value = []; bucketSessions.value = {}; archivedSessions.value = []; serverSearchResults.value = []
-  archivedCursor.value = null; bucketCursors.value = {}; mobileHostCursors.value = {}
+  archivedCursor.value = null; bucketCursors.value = {}; mobileHostCursors.value.clear(); hostLimits.value.clear()
   daemons.value = []; projects.value = []; archivedCount.value = 0
   hasLoadedSessions.value = false; organizationReady.value = false; archiveReady.value = false
   for (const sheet of rowSheets) sheet.value = null

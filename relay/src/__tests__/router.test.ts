@@ -2516,7 +2516,7 @@ describe('Router - event delivery dedup + ack', () => {
     expect(firstClient._sent).toContainEqual(expect.objectContaining({ type: 'daemon_status', status: 'offline' }))
     transient.mockRestore()
 
-    const permanent = vi.spyOn(dbModule, 'setDaemonOfflineWithTimeout').mockRejectedValue(new Error('down'))
+    const permanent = vi.spyOn(dbModule, 'setDaemonOfflineWithTimeout').mockRejectedValue(new Error('private database detail'))
     const second = new Router(createMockPool())
     const secondWs = createMockWs()
     const secondClient = createMockWs()
@@ -2526,10 +2526,16 @@ describe('Router - event delivery dedup + ack', () => {
     }, 1)
     const capturedSecond = (second as any).daemons.get('daemon-2')
     secondClient._sent.length = 0
-    await (second as any).finalizeDaemonOffline('daemon-2', capturedSecond)
-    expect(permanent).toHaveBeenCalledTimes(3)
-    expect(secondClient._sent).not.toContainEqual(expect.objectContaining({ type: 'daemon_status', status: 'offline' }))
-    permanent.mockRestore()
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await (second as any).finalizeDaemonOffline('daemon-2', capturedSecond)
+      expect(permanent).toHaveBeenCalledTimes(3)
+      expect(secondClient._sent).not.toContainEqual(expect.objectContaining({ type: 'daemon_status', status: 'offline' }))
+      expect(log.mock.calls).toEqual([[JSON.stringify({ event: 'daemon_offline_write_failed', attempts: 3 })]])
+    } finally {
+      log.mockRestore()
+      permanent.mockRestore()
+    }
   })
 
   test('withholds token-event ack while the session is missing, then retries exactly once', async () => {

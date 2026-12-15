@@ -132,7 +132,7 @@ func (s *spool) trim(acked, live int, events []bufferedEvent) {
 // confirmed payload but leaves its final newline and the entire suffix intact,
 // even on a short write. A previous crash, skipped corrupt line or failed append
 // can invalidate offsets. In that case rebuild from the authoritative outBuf.
-func (s *spool) blankPrefix(acked, live int) bool {
+func (s *spool) blankPrefix(acked, live int) (cleared bool) {
 	if s.f == nil {
 		return false
 	}
@@ -144,7 +144,11 @@ func (s *spool) blankPrefix(acked, live int) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil {
+			cleared = false
+		}
+	}()
 	info, err := f.Stat()
 	if err != nil || !os.SameFile(current, info) {
 		return false

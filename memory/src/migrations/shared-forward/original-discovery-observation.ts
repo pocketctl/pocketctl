@@ -1,6 +1,6 @@
 import type pg from 'pg'
 import {canonicalPayloadHash,canonicalSourceClassification,createPostgresSharedSourceReader,type SourceScope,type SourceRoot} from '@pocketctl/session-source'
-import {originalIngressEventHash,readIngressKeyIndex} from '../shared-source/ingress-key.js'
+import {matchesOriginalIngressEventHash,readIngressKeyIndex} from '../shared-source/ingress-key.js'
 import {matchRetainedInboxEnvelope} from '../shared-source/retained-inbox-envelope.js'
 const digest=(v:unknown)=>canonicalPayloadHash(v).toString('hex')
 /** A recurring discovery or terminal ID can retain distinct observations. A
@@ -9,14 +9,14 @@ const digest=(v:unknown)=>canonicalPayloadHash(v).toString('hex')
 export async function prepareOriginalDiscoveryObservation(source:pg.Client,target:pg.Client,scope:SourceScope,root:SourceRoot,row:Record<string,any>,payload:Record<string,any>,canonicalKey:string,archive?:Parameters<typeof createPostgresSharedSourceReader>[1],eventType:'session_discovered'|'turn_status'='session_discovered'){
  const fail=()=>{throw Error('necessary_original_discovery_unproven')}
  const recurring=eventType==='turn_status',turn=row.turn_id
- const eventHash=originalIngressEventHash({...row,payload}),index=await readIngressKeyIndex(target)
- if(!['session_discovered','turn_status'].includes(eventType)||!eventHash||!index||row.event_type!==eventType
+ const index=await readIngressKeyIndex(target)
+ if(!['session_discovered','turn_status'].includes(eventType)||!index||row.event_type!==eventType
   ||(recurring?typeof turn!=='string'||!turn||turn.length>512:turn!==null)||(payload.turn_id??payload.source_turn_id??null)!==turn||Object.hasOwn(payload,'memory_source'))fail()
  const reader=createPostgresSharedSourceReader({query:(sql,args)=>target.query(sql,args),async connect(){throw Error('necessary_original_external_io_forbidden')}},archive)
  const page=await reader.getHeads(scope,root,[canonicalKey]),bodies=await reader.resolveBodies(scope,root,page.heads,page.version),body=bodies[0]
  if(bodies.length!==1||!body)fail()
  const h=body.head,p=body.payload as Record<string,any>,e=(await target.query('SELECT xmin::text AS row_version,user_id::text,session_id,event_hash FROM public.events WHERE id=$1',[canonicalKey])).rows[0]
- if(!e||e.user_id!==scope.principalUserId||e.session_id!==row.session_id||e.event_hash!==eventHash||h.sessionKey!==row.session_id||h.eventType!==eventType
+ if(!e||e.user_id!==scope.principalUserId||e.session_id!==row.session_id||!matchesOriginalIngressEventHash({...row,payload},e.event_hash)||h.sessionKey!==row.session_id||h.eventType!==eventType
   ||!['hot','cold'].includes(h.storage)||h.provenance.state!=='unknown'||h.sourceSequence!==undefined
   // Legacy Relay heads omit turnKey; the actual hydrated body below must
   // still match the original stored turn. Reject any conflicting head turn.
@@ -44,7 +44,7 @@ export async function prepareOriginalDiscoveryObservation(source:pg.Client,targe
  }
  const feedFacts=feed.map(({payload,...metadata})=>({...metadata,envelopeHash:digest(payload)}))
  const manifest={schemaVersion:1,kind:recurring?'original-recurring-turn-status-observation':'original-session-discovery-observation',canonicalKey,canonicalRowVersion:e.row_version,canonicalSourceVersion:page.version,
-  ingressIndexHash:index!.definitionHash,ingressEventHash:eventHash,sourceIngressKeyHash:digest(row.canonical_event_key),canonicalContentHash:h.contentHash,
+  ingressIndexHash:index!.definitionHash,ingressEventHash:e.event_hash,sourceIngressKeyHash:digest(row.canonical_event_key),canonicalContentHash:h.contentHash,
   canonicalOccurredAt:h.occurredAt,originalOccurredAt:new Date(row.occurred_at).toISOString(),canonicalStorage:h.storage,
   inbox:inbox.map(({data,classification,...metadata})=>({...metadata,classificationHash:digest(classification)})),feed:feedFacts,
   canonicalWitnessIsReplacement:false,canonicalIdentityResolved:false,canonicalAbsenceProven:false,sourceSequence:null,provenanceState:'unknown'}

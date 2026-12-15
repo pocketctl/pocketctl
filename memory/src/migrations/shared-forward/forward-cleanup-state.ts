@@ -58,7 +58,7 @@ export async function cleanupState(c:pg.Client,d:CleanupDependencies,locked=fals
   if(['memory_context_pack_items','memory_context_pack_evidence','memory_context_injections','memory_context_feedback','memory_context_evidence_reads'].includes(table))predicate='t.pack_id=ANY($7::uuid[])'
   if(table==='memory_context_feedback')predicate='t.pack_id=ANY($7::uuid[]) OR t.injection_id=ANY($9::uuid[])'
   if(table==='memory_feedback')predicate=`t.installation_id=ANY($2::uuid[]) AND(t.details->>'session_id'=ANY(ARRAY(SELECT r."sessionId" FROM jsonb_to_recordset($1::jsonb) r("sessionId" text))) OR t.candidate_id=ANY($6::uuid[]))`
-  if(table==='memory_generation_runs')predicate=`t.installation_id=ANY($2::uuid[]) AND((operation='compile_context' AND subject_kind='session' AND subject_key_hash=ANY(ARRAY(SELECT decode(md5(r."sessionId"),'hex') FROM jsonb_to_recordset($1::jsonb) r("sessionId" text)))) OR t.installation_id=ANY($3::uuid[]))`
+  if(table==='memory_generation_runs')predicate=`t.installation_id=ANY($2::uuid[]) AND((operation='compile_context' AND subject_kind='session' AND subject_key_hash=ANY(ARRAY(SELECT h.digest FROM jsonb_to_recordset($1::jsonb) r("sessionId" text) CROSS JOIN LATERAL (VALUES (decode(md5(r."sessionId"),'hex')), (sha256(convert_to(r."sessionId",'UTF8')))) h(digest)))) OR t.installation_id=ANY($3::uuid[]))`
   if(['memory_installations','memory_owner_scopes','memory_scope_memberships','memory_scope_consumption_generations'].includes(table))predicate='t.installation_id=ANY($2::uuid[])'
   // Config/member/lifecycle effects are wider, but only their actual native
   // Skill/Git/Context operational surface is admitted, with a hard row bound.
