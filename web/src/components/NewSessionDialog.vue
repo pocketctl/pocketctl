@@ -16,6 +16,8 @@
           <button v-if="quotaLoadFailed" class="quota-retry" :disabled="quotaLoading" @click="refreshQuota">{{ t('directory.retry') }}</button>
           <span v-if="sessionQuotaReached">{{ t('quota.session_reached_hint') }}</span>
         </div>
+      <!-- Keep Teleport anchors out of the sibling list Vue patches when the form is replaced. -->
+      <div ref="menuHost" class="creation-menu-host"></div>
       <div v-if="currentRequestId" class="modal-body" role="status">
         <h3>{{ t(creating ? (checking ? 'new_session.checking' : 'new_session.creating') : 'new_session.result_pending') }}</h3>
         <p>{{ selectedDaemonName }} · {{ t('new_session.result_hint') }}</p>
@@ -25,6 +27,31 @@
         </div>
       </div>
       <div v-else class="modal-body">
+        <div v-if="failure" ref="failurePanel" class="modal-error visible" role="alert" tabindex="-1">
+          <svg class="err-icon" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>
+          <div class="err-body">
+            <div class="err-title">{{ t('new_session.error_title', { host: selectedDaemonName }) }}</div>
+            <div class="err-desc">{{ t('new_session.failed_' + failure.kind + '_desc', failure.params) }}</div>
+            <div class="err-advice">
+              {{ t('new_session.advice_' + failure.kind) }}
+              <span v-if="cwdInUse && supportsWorktree">{{ t('new_session.suggest_worktree') }}</span>
+            </div>
+            <label v-if="cwdInUse" class="advanced-option cwd-in-use-confirm">
+              <input type="checkbox" v-model="form.force" />
+              <span class="option-text">
+                <span class="option-label">{{ t('new_session.force_create_label') }}</span>
+                <span class="option-hint">{{ t('new_session.force_create_hint') }}</span>
+              </span>
+            </label>
+            <details v-if="failure.detail" :key="failure.detail" class="err-detail">
+              <summary>{{ t('new_session.failure_detail') }}</summary>
+              <div>{{ failure.detail }}</div>
+            </details>
+          </div>
+          <button type="button" class="err-close" :aria-label="t('common.close')" @click="hideError">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
         <div v-if="recoveryChoices.length" class="form-group">
           <div class="field-label">{{ t('new_session.result_pending') }}</div>
           <button v-for="choice in recoveryChoices" :key="choice.key" type="button" class="btn" @click="selectRecovery(choice)">
@@ -44,7 +71,7 @@
         </div>
         <div class="mobile-create-project">
           <div class="field-label">{{ t('mobile.new_session_project') }}</div>
-          <ActionSelect><select v-model="selectedProjectId" :disabled="creating" :aria-label="t('mobile.new_session_project')">
+          <ActionSelect :teleport-to="menuHost"><select v-model="selectedProjectId" :disabled="creating" :aria-label="t('mobile.new_session_project')">
             <option value="">{{ t('workspace.ungrouped') }}</option>
             <option v-if="selectedProjectId && !availableProjects.some(project => project.id === selectedProjectId)" :value="selectedProjectId">{{ t('mobile.new_session_current_project') }}</option>
             <option v-for="project in availableProjects" :key="project.id" :value="project.id">{{ project.name }}</option>
@@ -96,7 +123,7 @@
 
         <div v-if="form.agent === 'codex' && codexHomes.length > 1" class="form-group">
           <div class="field-label">{{ t('new_session.codex_account_label') }}</div>
-          <ActionSelect><select v-model="form.codexHomeId" class="input-field" @change="selectCodexHome">
+          <ActionSelect :teleport-to="menuHost"><select v-model="form.codexHomeId" class="input-field" @change="selectCodexHome">
             <option v-for="home in codexHomes" :key="home.id" :value="home.id">
               {{ home.label }}{{ home.primary ? ` · ${t('new_session.codex_account_primary')}` : '' }}
             </option>
@@ -119,7 +146,7 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
             {{ t('new_session.model_label') }}
           </div>
-          <ActionSelect><select v-model="form.model" class="model-select">
+          <ActionSelect :teleport-to="menuHost"><select v-model="form.model" class="model-select">
             <option value="">{{ !modelsLoaded ? t('new_session.model_loading') : (models.length ? t('new_session.model_default') : t('new_session.model_none')) }}</option>
             <option v-for="m in models" :key="m.alias" :value="m.alias">{{ m.name }}</option>
           </select></ActionSelect>
@@ -127,7 +154,7 @@
 
         <div v-if="form.agent === 'codex'" class="form-group codex-effort-field">
           <div class="field-label">{{ t('session.effort_level') }}</div>
-          <ActionSelect><select v-model="form.effort" class="input-field" :disabled="!effortOptions.length" :aria-label="t('session.effort_level')">
+          <ActionSelect :teleport-to="menuHost"><select v-model="form.effort" class="input-field" :disabled="!effortOptions.length" :aria-label="t('session.effort_level')">
             <option value="">{{ t('workspace.follow_host_effort') }}</option>
             <option v-for="effort in effortOptions" :key="effort" :value="effort">{{ effortLabel(effort) }}</option>
           </select></ActionSelect>
@@ -153,16 +180,16 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             {{ t('new_session.permission_label') }}
           </div>
-          <ActionSelect><select v-model="permissionValue" class="input-field">
+          <ActionSelect :teleport-to="menuHost"><select v-model="permissionValue" class="input-field">
             <option v-for="option in creationPermissionOptions" :key="option.value" :value="option.value" :disabled="option.disabled">
               {{ t(option.titleKey) }} — {{ t(option.descriptionKey) }}
             </option>
           </select></ActionSelect>
           <div v-if="codexPermission?.preset === 'custom'" class="permission-custom-grid">
-            <ActionSelect><select v-model="codexPermission.approval_policy" class="input-field">
+            <ActionSelect :teleport-to="menuHost"><select v-model="codexPermission.approval_policy" class="input-field">
               <option v-for="policy in creationCapabilities?.approval_policies || ['on-request','untrusted','never']" :key="policy" :value="policy">{{ policy }}</option>
             </select></ActionSelect>
-            <ActionSelect><select v-model="codexPermission.sandbox_mode" class="input-field">
+            <ActionSelect :teleport-to="menuHost"><select v-model="codexPermission.sandbox_mode" class="input-field">
               <option v-for="sandbox in creationCapabilities?.sandbox_modes || ['read-only','workspace-write','danger-full-access']" :key="sandbox" :value="sandbox">{{ sandbox }}</option>
             </select></ActionSelect>
           </div>
@@ -200,36 +227,13 @@
               </span>
             </label>
             <label class="advanced-option">
-              <input type="checkbox" v-model="form.worktree" :disabled="form.agent === 'opencode' || form.agent === 'dsh'" />
+              <input type="checkbox" v-model="form.worktree" :disabled="!supportsWorktree" />
               <span class="option-text">
                 <span class="option-label">{{ t('new_session.option_worktree') }}</span>
                 <span class="option-hint">{{ t('new_session.option_worktree_hint') }}</span>
               </span>
             </label>
           </div>
-        </div>
-
-        <!-- cwd_in_use confirmation (Scheme A) -->
-        <div v-if="cwdInUse" class="cwd-in-use-confirm">
-          <label class="advanced-option">
-            <input type="checkbox" v-model="form.force" />
-            <span class="option-text">
-              <span class="option-label">{{ t('new_session.force_create_label') }}</span>
-              <span class="option-hint">{{ t('new_session.force_create_hint') }}</span>
-            </span>
-          </label>
-        </div>
-
-        <!-- Error Banner (设计稿 .modal-error) -->
-        <div v-if="errorTitle" class="modal-error visible">
-          <svg class="err-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>
-          <div class="err-body">
-            <div class="err-title">{{ errorTitle }}</div>
-            <div v-if="errorDesc" class="err-desc">{{ errorDesc }}</div>
-          </div>
-          <button class="err-close" @click="hideError">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-          </button>
         </div>
 
         <!-- Footer Actions -->
@@ -253,7 +257,7 @@ import DSHCreationSettings from './DSHCreationSettings.vue'
 import { listProjects, type SessionProject } from '../services/sessionOrganization'
 import { useResponsiveLayout } from '../composables/useResponsiveLayout'
 import ActionSelect from './ActionSelect.vue'
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { usePanelFocus } from '../composables/usePanelFocus'
 const { panel, trapFocus } = usePanelFocus()
 import DirectoryPicker from './DirectoryPicker.vue'
@@ -263,6 +267,7 @@ import { useWebSocket } from '../composables/useWebSocket'
 import { useLocale } from '../composables/useLocale'
 import { useQuota } from '../composables/useQuota'
 import { getRelayWs } from '../composables/useEnv'
+import { agentDisplayName } from '../utils/agentDisplay'
 import { createClientId } from '../utils/clientId'
 import { defaultPermission, expandCodexPreset, permissionOptions, type AgentType, type ClaudeMode, type CodexPreset, type PermissionConfig } from '../types/permission'
 
@@ -311,6 +316,7 @@ const form = reactive({
   worktree: false,       // Git worktree 隔离（默认关）
   force: false,          // 明知 cwd 被占用仍强制创建（cwd_in_use 错误后出现）
 })
+const supportsWorktree = computed(() => !['opencode', 'dsh'].includes(form.agent))
 const showDirectory = ref(false)
 const showHosts = ref(false)
 const selectedHostOnline = computed(() => !!props.daemons?.find(d => d.daemon_id === form.daemonId && d.daemon_online))
@@ -340,7 +346,10 @@ function selectCodexHome() {
   requestModels()
 }
 const showAdvanced = ref(false)  // 高级选项折叠状态
-const cwdInUse = ref(false)      // 是否处于 cwd_in_use 确认状态
+const menuHost = ref<HTMLElement>()
+const failurePanel = ref<HTMLElement>()
+const failure = ref<{ kind: string; params: Record<string, string>; detail: string }>()
+const cwdInUse = computed(() => failure.value?.kind === 'cwd_in_use')
 // Available models for the selected host (populated by list_models → model_list)
 const models = ref<Array<{ alias: string; name: string; is_default?: boolean; supported_reasoning_efforts?: string[]; default_reasoning_effort?: string }>>([])
 type CreationCapabilities={version:number;supported:boolean;managed_runtime:boolean;default_model?:string;permission_presets:string[];approval_policies:string[];sandbox_modes:string[];reason?:string}
@@ -364,12 +373,10 @@ function effortLabel(effort: string) { const key = `session.effort.${effort}`; c
 watch([() => form.model, () => form.agent, () => form.codexHomeId], () => { form.effort = '' }, {flush:'sync'})
 const modelsLoaded = ref(false)  // true once model_list response received (even if empty)
 const creating = ref(false)
-const errorTitle = ref('')
-const errorDesc = ref('')
 const charCount = ref(0)
 const selectedDaemonName = computed(() => {
   const d = props.daemons?.find((x: any) => x.daemon_id === form.daemonId)
-  return d?.daemon_alias || d?.hostname || t('nav.hosts')
+  return d?.daemon_alias || d?.hostname || form.daemonId || t('nav.hosts')
 })
 
 const CREATE_CAPABLE_AGENTS = new Set<AgentType>(['claude-code', 'codex', 'opencode', 'zcode-managed', 'dsh'])
@@ -377,7 +384,8 @@ function isCreateCapableAgent(agent: string): agent is AgentType {
   return CREATE_CAPABLE_AGENTS.has(agent as AgentType)
 }
 
-const canStart = computed(() => selectedHostOnline.value && isCreateCapableAgent(form.agent)
+const canStart = computed(() => (!cwdInUse.value || form.force)
+  && selectedHostOnline.value && isCreateCapableAgent(form.agent)
   && (form.agent !== 'dsh' || (modelsLoaded.value && !dshCreationHint.value))
   && (form.agent !== 'codex' || (codexHomesLoaded.value && !!form.codexHomeId && creationCapabilities.value?.supported!==false && !codexConfigUnavailable.value)))
 const creationPermissionOptions = computed(() => permissionOptions(form.agent as AgentType, true).map(option=>({...option,disabled:form.agent==='codex' && !!creationCapabilities.value && !creationCapabilities.value.permission_presets.includes(option.value)})))
@@ -421,29 +429,52 @@ function updateCharCount() {
 }
 
 function hideError() {
-  errorTitle.value = ''
-  errorDesc.value = ''
+  failure.value = undefined
+  form.force = false
 }
 
-function showError(reason: string, err?: string) {
-  const host = selectedDaemonName.value
-  const map: Record<string, { title: string; desc: string }> = {
-    ...Object.fromEntries(['unsupported_effort','remote_permission_denied','codex_managed_required','invalid_permission'].map(code=>[code,{title:t('new_session.error_title',{host}),desc:t('new_session.'+code)}])),
-    no_cli: { title: t('new_session.error_title', { host }), desc: t('new_session.failed_no_cli_desc') },
-    bad_cwd: { title: t('new_session.error_title', { host }), desc: err ? `${t('new_session.failed_bad_cwd_desc', { cwd: form.cwd || '/' })}\n${err}` : t('new_session.failed_bad_cwd_desc', { cwd: form.cwd || '/' }) },
-    cwd_in_use: { title: t('new_session.error_title', { host }), desc: err || t('new_session.failed_cwd_in_use_desc', { cwd: form.cwd || '/' }) },
-    start_fail: { title: t('new_session.error_title', { host }), desc: t('new_session.failed_start_desc', { error: err || t('dashboard.unknown_error') }) },
-    daemon_offline: { title: t('new_session.error_title', { host }), desc: t('new_session.failed_offline_desc') },
-    concurrent_session_quota_exceeded: { title: t('quota.session_reached_title'), desc: t('quota.session_reached_desc') },
-    cwd_not_authorized: { title: t('new_session.error_title', { host }), desc: t('new_session.failed_cwd_not_authorized_desc') },
+// A recovered request only has an ID and a host/project scope. Never offer to
+// override a directory conflict using a different draft's working directory.
+let submittedRequestId = ''
+const failureKinds = new Map([
+  ['no_cli', 'no_cli'],
+  ['bad_cwd', 'bad_cwd'],
+  ['cwd_in_use', 'cwd_in_use'],
+  ['cwd_not_authorized', 'cwd_not_authorized'],
+  ['start_fail', 'start'],
+  ['daemon_offline', 'offline'],
+  ['connection_unavailable', 'connection'],
+  ['concurrent_session_quota_exceeded', 'quota'],
+  ['unsupported_effort', 'effort'],
+  ['remote_permission_denied', 'permission'],
+  ['invalid_permission', 'permission'],
+  ['codex_managed_required', 'managed'],
+  ['codex_project_skills_invalid', 'skills'],
+  ['unsupported_agent', 'agent'],
+  ['observer_read_only', 'read_only'],
+  ['demo_read_only', 'read_only'],
+  ['invalid_project', 'project'],
+  ['quota_grant_invalid', 'grant'],
+  ['quota_reservation_binding_conflict', 'binding'],
+  ['session_unavailable', 'unavailable'],
+])
+function showError(reason: string, err?: string, recovered = false) {
+  let kind = failureKinds.get(reason) ?? 'unknown'
+  if (recovered && kind === 'cwd_in_use') kind = 'previous_cwd'
+  if (kind === 'bad_cwd' && form.worktree && !recovered) kind = 'worktree'
+  const params = {
+    agent: recovered ? t('new_session.agent_label') : agentDisplayName(form.agent),
+    cwd: form.cwd || '~/',
   }
-  // Scheme A: cwd_in_use 进入"确认覆盖"状态，用户可勾选强制创建后重试
-  if (reason === 'cwd_in_use') {
-    cwdInUse.value = true
-  }
-  const e = map[reason] || { title: t('new_session.failed'), desc: err || t('dashboard.unknown_error') }
-  errorTitle.value = e.title
-  errorDesc.value = e.desc
+  const detail = typeof err === 'string' ? err.trim() : ''
+  failure.value = { kind, params, detail: detail || (kind === 'unknown' ? reason : '') }
+  form.force = false
+  nextTick(() => {
+    const panel = failurePanel.value
+    if (!panel) return
+    if (panel.parentElement) panel.parentElement.scrollTop = 0
+    panel.focus({ preventScroll: true })
+  })
 }
 
 let cleanupFns: (() => void)[] = []
@@ -494,6 +525,7 @@ function waitForResult() {
 function forgetRequest() {
   if (requestScope && localStorage.getItem(requestScope) === currentRequestId.value) localStorage.removeItem(requestScope)
   stopWaiting()
+  submittedRequestId = ''
   currentRequestId.value = requestScope = pendingSessionId = ''
   findRecoveries()
 }
@@ -527,10 +559,11 @@ function startSession() {
   if (sessionQuotaReached.value) { showError('concurrent_session_quota_exceeded'); return }
   requestScope = scopeKey()
   checking.value = false
-  currentRequestId.value = createClientId()
+  submittedRequestId = createClientId()
+  currentRequestId.value = submittedRequestId
   localStorage.setItem(requestScope, currentRequestId.value)
+  const force = cwdInUse.value && form.force
   hideError()
-  cwdInUse.value = false
   if (form.cwd) localStorage.setItem(cwdKey(form.daemonId, form.agent), form.cwd)
   waitForResult()
   const sent = send({
@@ -545,14 +578,14 @@ function startSession() {
     model: form.model || (form.agent === 'dsh' && form.effort ? models.value.find(m => m.is_default)?.alias : undefined),
     effort: ['codex','dsh'].includes(form.agent) && effortOptions.value.includes(form.effort) ? form.effort : undefined,
     codex_home_id: form.agent === 'codex' ? form.codexHomeId : undefined,
-    worktree: !['opencode','dsh'].includes(form.agent) && form.worktree || undefined,
+    worktree: supportsWorktree.value && form.worktree || undefined,
     auto_create_dir: form.autoCreateDir || undefined,
-    force: form.force || undefined,
+    force: force || undefined,
   })
 
   if (sent === false) {
     forgetRequest()
-    showError('daemon_offline')
+    showError('connection_unavailable')
   }
 }
 
@@ -574,8 +607,11 @@ watch([() => props.daemons, () => props.preSelectedDaemonId], ([daemons, preId])
   if (online.length === 1) { form.daemonId = online[0].daemon_id; autoSelectDone = true }
 }, { immediate: true })
 
+// Consent only applies to the rejected destination. Reset before any new receipt arrives.
+watch(() => [user.value?.id, form.daemonId, form.agent, form.cwd, form.worktree, form.codexHomeId, project.value],
+  hideError, { flush: 'sync' })
+
 // Fetch available models whenever the selected host changes
-watch(() => form.cwd, () => { form.force = false; cwdInUse.value = false })
 watch(() => form.daemonId, (id) => {
   showDirectory.value = false
   form.cwd = localStorage.getItem(cwdKey(id, form.agent)) || '~/'
@@ -599,8 +635,9 @@ onMounted(() => {
   cleanupFns.push(onEvent('session_create_failed', (msg: any) => {
     if (!matchesRequest(msg)) return
     if (msg.dispatched !== false && ['timeout', 'daemon_offline', 'quota_request_already_finalized', 'native_session_create_uncertain', 'duplicate_request'].includes(msg.reason)) { stopWaiting(); return }
+    const recovered = currentRequestId.value !== submittedRequestId
     forgetRequest()
-    showError(msg.reason || 'start_fail', msg.error)
+    showError(msg.reason || '', msg.error, recovered)
   }))
   const recoverOnOpen = () => {
     findRecoveries()
@@ -822,19 +859,22 @@ onUnmounted(() => {
 .option-text { display: flex; flex-direction: column; gap: 2px; }
 .option-label { font-size: 13px; font-weight: 500; color: var(--fg); }
 .option-hint { font-size: 11px; color: var(--fg-tertiary); line-height: 1.4; }
-.cwd-in-use-confirm {
-  margin-bottom: 16px; padding: 12px 14px;
-  background: rgba(210,153,34,0.08); border: 1px solid rgba(210,153,34,0.3);
-  border-radius: var(--radius-md);
-}
+.creation-menu-host { display: contents; }
+.cwd-in-use-confirm { margin-top: 10px; }
+.cwd-in-use-confirm .option-hint { color: var(--fg-secondary); }
 
 /* Error Banner (设计稿 .modal-error) */
 .modal-error { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: var(--radius-md); background: rgba(248,81,73,0.1); border: 1px solid rgba(248,81,73,0.35); margin-bottom: 12px; animation: fade-in 0.2s ease; }
 [data-theme="light"] .modal-error { background: var(--error-bg); border-color: rgba(207,34,46,0.3); }
 .modal-error .err-icon { color: var(--error); margin-top: 1px; flex-shrink: 0; }
-.modal-error .err-body { flex: 1; min-width: 0; }
+.modal-error .err-body { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; }
 .modal-error .err-title { font-size: 13px; font-weight: 600; color: var(--error); }
-.modal-error .err-desc { font-size: 12px; color: var(--fg-secondary); margin-top: 3px; line-height: 1.5; }
+.modal-error .err-desc { margin-top: 4px; color: var(--fg); }
+.modal-error .err-advice { margin-top: 4px; color: var(--fg-secondary); }
+.modal-error .err-detail { margin-top: 8px; color: var(--fg-secondary); font-size: 12px; }
+.modal-error .err-detail summary { cursor: pointer; color: var(--accent); }
+.modal-error .err-detail div { margin-top: 4px; white-space: pre-wrap; }
+.modal-error:focus { outline: none; }
 .modal-error .err-close { background: none; border: none; color: var(--fg-tertiary); cursor: pointer; padding: 2px; flex-shrink: 0; }
 .modal-error .err-close:hover { color: var(--fg); }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }

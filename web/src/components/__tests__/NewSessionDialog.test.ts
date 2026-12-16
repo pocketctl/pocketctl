@@ -2,6 +2,8 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import NewSessionDialog from '../NewSessionDialog.vue'
+import zh from '../../i18n/zh.json'
+import en from '../../i18n/en.json'
 
 const mobile = vi.hoisted(() => ({ enabled: false }))
 vi.mock('../../composables/useResponsiveLayout', () => ({ useResponsiveLayout: () => ({ isMobile: { value: mobile.enabled } }) }))
@@ -148,6 +150,127 @@ describe('NewSessionDialog permission serialization', () => {
   })
 
   afterEach(() => vi.unstubAllGlobals())
+
+  test.each(['model-field', 'codex-effort-field', 'permission-field'])(
+    'retains the dialog and requires explicit consent after using the %s menu',
+    async field => {
+      const wrapper = mount(NewSessionDialog, {
+        attachTo: document.body,
+        props: { daemons: [{ daemon_id: 'mac', daemon_online: true, hostname: 'macmini' }] },
+      })
+      try {
+        await wrapper.findAll('.agent-pill')[1]!.trigger('click')
+        ws.handlers.get('codex_home_list')?.({ daemon_id: 'mac', codex_homes: [{ id: 'primary', primary: true }] })
+        ws.handlers.get('model_list')?.({ daemon_id: 'mac', agent: 'codex',
+          models: [{ alias: 'reasoning', name: 'Reasoning', is_default: true, supported_reasoning_efforts: ['high'] }] })
+        await flushPromises()
+        await wrapper.get('textarea').setValue('keep this draft')
+        await wrapper.get('.' + field + ' .action-select-trigger').trigger('click')
+        const menu = wrapper.get('[role="listbox"]')
+        expect(menu.element.parentElement).not.toBe(wrapper.get('.modal-dialog').element)
+        await menu.findAll('[role="option"]')[1]!.trigger('click')
+        const creates = () => ws.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'session_create')
+        await wrapper.get('.btn-start').trigger('click')
+        expect(wrapper.get('.modal-body[role="status"]').text()).toContain('new_session.creating')
+        expect(creates()).toHaveLength(1)
+        expect(creates()[0].force).toBeUndefined()
+        ws.handlers.get('session_create_failed')?.({ request_id: creates()[0].request_id,
+          daemon_id: 'mac', reason: 'cwd_in_use', error: 'directory already in use' })
+        await nextTick()
+        const alert = wrapper.get('.modal-error[role="alert"]')
+        expect(alert.text()).toContain('new_session.failed_cwd_in_use_desc')
+        expect(alert.text()).toContain('new_session.advice_cwd_in_use')
+        expect(alert.get('details').text()).toContain('directory already in use')
+        expect(wrapper.get('textarea').element.value).toBe('keep this draft')
+        expect(wrapper.get('.btn-start').attributes('disabled')).toBeDefined()
+        await wrapper.get('.cwd-in-use-confirm input').setValue(true)
+        expect(creates()).toHaveLength(1)
+        await wrapper.get('.btn-start').trigger('click')
+        expect(creates()).toHaveLength(2)
+        expect(creates()[1]).toMatchObject({ agent: 'codex', force: true, prompt: 'keep this draft' })
+        ws.handlers.get('session_created')?.({ request_id: creates()[1].request_id, daemon_id: 'mac', session_id: 'done' })
+        expect(wrapper.emitted('close')).toHaveLength(1)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  test.each(['cwd', 'host', 'worktree', 'agent', 'dismiss'])('does not reuse force consent after changing %s', async change => {
+    const daemons = ['one', 'two'].map(daemon_id => ({ daemon_id, daemon_online: true }))
+    const w = mount(NewSessionDialog, { props: { daemons, preSelectedDaemonId: 'one' } })
+    await w.get('.btn-start').trigger('click')
+    ws.handlers.get('session_create_failed')?.({ request_id: 'request-1', reason: 'cwd_in_use' })
+    await nextTick()
+    await w.get('.cwd-in-use-confirm input').setValue(true)
+    if (change === 'cwd') await w.get('.dir-input input').setValue('/new')
+    if (change === 'host') await w.findAll('.host-option')[1]!.trigger('click')
+    if (change === 'agent') await w.findAll('.agent-pill')[2]!.trigger('click')
+    if (change === 'dismiss') await w.get('.err-close').trigger('click')
+    if (change === 'worktree') {
+      await w.get('.advanced-toggle').trigger('click')
+      await w.findAll('.advanced-body input')[1]!.setValue(true)
+    }
+    expect(w.find('.modal-error').exists()).toBe(false)
+    expect(w.find('.cwd-in-use-confirm').exists()).toBe(false)
+    await w.get('.btn-start').trigger('click')
+    const commands = ws.send.mock.calls.map(([m]) => m).filter(m => m.type === 'session_create')
+    expect(commands).toHaveLength(2)
+    expect(commands[1].force).toBeUndefined()
+    w.unmount()
+  })
+
+  test.each(['no_cli', 'bad_cwd', 'cwd_not_authorized', 'invalid_permission', 'unsupported_effort',
+    'start_fail', 'concurrent_session_quota_exceeded', 'invalid_project', 'codex_managed_required',
+    'codex_project_skills_invalid', 'remote_permission_denied', 'unsupported_agent', 'observer_read_only',
+    'demo_read_only', 'quota_grant_invalid', 'quota_reservation_binding_conflict', 'session_unavailable', 'unrecognized'])(
+    'shows a reason and a suggested correction for %s without resending', async reason => {
+      const w = mount(NewSessionDialog, { props: { daemons: [{ daemon_id: 'one', daemon_online: true }] } })
+      await w.get('.btn-start').trigger('click')
+      ws.handlers.get('session_create_failed')?.({ request_id: 'request-1', reason, error: '<b>diagnostic</b>' })
+      await nextTick()
+      const alert = w.get('.modal-error[role="alert"]')
+      for (const selector of ['.err-desc', '.err-advice']) {
+        const key = alert.get(selector).text()
+        expect(key.includes('_unknown')).toBe(reason === 'unrecognized')
+        for (const copy of [zh, en]) expect((copy as Record<string, string>)[key]).toBeTruthy()
+      }
+      expect(alert.get('details').text()).toContain('<b>diagnostic</b>')
+      expect(alert.find('b').exists()).toBe(false)
+      expect(w.find('.cwd-in-use-confirm').exists()).toBe(false)
+      expect(ws.send.mock.calls.filter(([msg]) => msg.type === 'session_create')).toHaveLength(1)
+      w.unmount()
+    },
+  )
+
+  test('does not bind a previous directory conflict to the default draft on reopen', async () => {
+    const props = { daemons: [{ daemon_id: 'mac', daemon_online: true }] }
+    let w = mount(NewSessionDialog, { props })
+    await w.get('.dir-input input').setValue('/original')
+    await w.get('.btn-start').trigger('click')
+    w.unmount()
+    localStorage.setItem('pocketctl_cwd:mac:claude-code', '/other')
+    w = mount(NewSessionDialog, { props })
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'session_create_status', request_id: 'request-1' }))
+    ws.handlers.get('session_create_failed')?.({ request_id: 'request-1', reason: 'cwd_in_use' })
+    await nextTick()
+    expect(w.get('.err-desc').text()).toBe('new_session.failed_previous_cwd_desc')
+    expect(w.find('.cwd-in-use-confirm').exists()).toBe(false)
+    expect(w.find('.err-detail').exists()).toBe(false)
+    expect(ws.send.mock.calls.filter(([m]) => m.type === 'session_create')).toHaveLength(1)
+    w.unmount()
+  })
+
+  test('keeps the draft and explains a failed send without claiming that the host is offline', async () => {
+    const w = mount(NewSessionDialog, { props: { daemons: [{ daemon_id: 'mac', daemon_online: true }] } })
+    await w.get('textarea').setValue('draft')
+    ws.send.mockReturnValueOnce(false)
+    await w.get('.btn-start').trigger('click')
+    expect(w.get('.err-desc').text()).toBe('new_session.failed_connection_desc')
+    expect(w.get('textarea').element.value).toBe('draft')
+    expect(w.get('.btn-start').attributes('disabled')).toBeUndefined()
+    w.unmount()
+  })
 
   test('keeps the original request after timeout and dialog reopen, and ignores unrelated receipts', async () => {
     vi.useFakeTimers()
