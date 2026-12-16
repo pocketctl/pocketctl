@@ -27,7 +27,17 @@ self.addEventListener('activate', event => {
 })
 
 self.addEventListener('message', event => {
-  if (event.data?.type === 'SKIP_WAITING') self.skipWaiting()
+  if (event.data?.type !== 'SKIP_WAITING' || event.origin !== self.location.origin ||
+      event.source?.type !== 'window' || typeof event.source.id !== 'string') return
+  event.waitUntil((async () => {
+    const client = await self.clients.get(event.source.id)
+    if (client?.type !== 'window') return
+    const url = new URL(client.url)
+    const scope = new URL(self.registration.scope)
+    if (url.origin === scope.origin && url.pathname.startsWith(scope.pathname)) {
+      await self.skipWaiting()
+    }
+  })())
 })
 
 async function cacheFirst(request) {

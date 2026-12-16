@@ -1,4 +1,4 @@
-import {readFile,stat} from 'node:fs/promises'
+import {readPrivateJson} from '../shared-source/private-input.js'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {retainNecessaryOriginalPersonalReferencePage} from './necessary-original-custody.js'
@@ -45,8 +45,7 @@ export async function main(argv=process.argv.slice(2)){
  const controller=new AbortController(),interrupt=(code:number)=>{interrupted=code;controller.abort();void source?.close().catch(()=>{});void target?.close().catch(()=>{})},sigint=()=>interrupt(130),sigterm=()=>interrupt(143)
  process.once('SIGINT',sigint);process.once('SIGTERM',sigterm)
  try{
-  if((await stat(flags['--input'])).size>8*1024*1024)throw Error('input_file_limit')
-  const input=JSON.parse(await readFile(flags['--input'],'utf8'))
+  const input=await readPrivateJson(flags['--input'],8*1024*1024,'input_file_limit')
   if(!process.env.SHARED_FORWARD_SOURCE_URL||!process.env.SHARED_FORWARD_TARGET_URL)throw Error('dedicated_forward_urls_required')
   bundle=await ReportBundle.create(flags['--output'])
   source=await connectMaintenance({url:process.env.SHARED_FORWARD_SOURCE_URL,expected:input.source},true)

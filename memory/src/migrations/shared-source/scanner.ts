@@ -7,7 +7,7 @@ import { ArchiveVerifier, type ArchiveOptions } from './archive.js'
 import { mapSource,MAPPING_STATES, type Candidate, type Link, type MappingResult, type Source } from './mapping.js'
 import {proveInPlaceLegacyCustody} from './legacy-custody.js'
 import {proveRetainedFeedIdentity} from './retained-feed-identity.js'
-import {originalIngressEventHash,readIngressKeyIndex} from './ingress-key.js'
+import {originalIngressEventHashes,readIngressKeyIndex} from './ingress-key.js'
 import { resolveTeamSource } from './team.js'
 const MAX_BODY=32*1024*1024
 const hash=(v:unknown)=>canonicalPayloadHash(v).toString('hex')
@@ -189,10 +189,10 @@ export async function scanMapping(memory:Snapshot,relay:Snapshot,options:ScanOpt
         // Recover only the original persisted business key through the actual
         // unique ingress index. Never search canonical bodies or infer IDs
         // from Feed positions, equal text or hashes alone.
-        const ingressHash=originalIngressEventHash(row)
-        if(ingressIndex&&ingressHash&&source.provenance==='unknown'&&!links.length&&!retainedFeed.length&&!retainedInbox.length&&!forcedReason){
-          const hits=(await relay.client.query('SELECT id::text FROM public.events WHERE session_id=$1 AND event_hash=$2 LIMIT 2',[row.session_id,ingressHash])).rows
-          if(hits.length===1){link(hits[0].id,'ingress');retainedIngress={...ingressIndex,eventHash:ingressHash}}
+        const ingressHashes=originalIngressEventHashes(row)
+        if(ingressIndex&&ingressHashes&&source.provenance==='unknown'&&!links.length&&!retainedFeed.length&&!retainedInbox.length&&!forcedReason){
+          const hits=(await relay.client.query('SELECT id::text,event_hash FROM public.events WHERE session_id=$1 AND event_hash=ANY($2::text[]) LIMIT 2',[row.session_id,ingressHashes])).rows
+          if(hits.length===1){link(hits[0].id,'ingress');retainedIngress={...ingressIndex,eventHash:hits[0].event_hash}}
         }
         source.links=links
         for(const id of new Set(links.map(l=>l.id))){

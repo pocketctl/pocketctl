@@ -282,7 +282,9 @@ export function registerTeamRoutes(app: FastifyInstance, dependencies: TeamRoute
     if ('error' in parsed) return parsed.error
     if (parsed.body.role !== undefined && (typeof parsed.body.role !== 'string' || !['admin', 'member', 'viewer'].includes(parsed.body.role))) return failure(reply, 400, 'invalid_request', 'invalid role')
     const email = typeof parsed.body.email === 'string' ? parsed.body.email.trim() : ''
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 255) return failure(reply, 400, 'invalid_request', 'valid email is required')
+    if (email.length > 255 || !/^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/.test(email)) {
+      return failure(reply, 400, 'invalid_request', 'valid email is required')
+    }
     try {
       const invitation = await dependencies.service.invite({ teamId: pathId(request.params, 'teamId'), actorUserId: actor.userId, email, ...(parsed.body.role !== undefined ? { role: parsed.body.role as TeamRole } : {}), expectedRevision: parsed.expectedRevision, requestId: parsed.requestId })
       reply.code(201)

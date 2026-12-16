@@ -41,7 +41,10 @@ export function registerPlatformStatisticsRoutes(app: FastifyInstance, dependenc
       reply.code(401).send({ error: 'Authentication required', code: 'unauthorized' }); return null
     }
     const config = platformStatisticsConfig(dependencies.env)
-    const ownerPin = (dependencies.env ?? process.env).PLATFORM_STATS_OWNER_USER_ID
+    const environment = dependencies.env ?? process.env
+    const ownerPin = environment.PLATFORM_STATS_OWNER_USER_ID
+    // Restrict the interactive admin surface only. Collection stays independent.
+    if (environment.NODE_ENV === 'production' && config.ownerUserId === null) return false
     if (!config.enabled || !config.valid || (ownerPin && config.ownerUserId === null)
       || (config.ownerUserId !== null && identity.userId !== config.ownerUserId)) return false
     // Token email can become stale after an account email change. Bind the

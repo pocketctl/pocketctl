@@ -15,6 +15,7 @@ export function createGenerationRunRepository(pool: pg.Pool) {
       operation: 'extract_candidates' | 'compile_context' | 'compress_context_shadow' | 'build_wiki' | 'extract_skill_candidate'
       subjectKind: string
       subjectKeyHash: Buffer
+      legacySubjectKeyHash?: Buffer
       inputDigest: Buffer
       effectivePolicyHash: Buffer
       state?: 'queued' | 'running'
@@ -27,12 +28,22 @@ export function createGenerationRunRepository(pool: pg.Pool) {
 		outputId: string | null
 	}> {
       const runId = randomUUID()
+      const [subjectHash, alternateHash] = input.legacySubjectKeyHash
+        && process.env.POCKETCTL_PERSISTED_DIGEST_V2 !== 'true'
+        ? [input.legacySubjectKeyHash, input.subjectKeyHash]
+        : [input.subjectKeyHash, input.legacySubjectKeyHash ?? null]
       const inserted = await pool.query<{ run_id: string }>(`
         WITH run AS (
           INSERT INTO memory_generation_runs
             (run_id, installation_id, operation, subject_kind, subject_key_hash,
              input_digest, effective_policy_hash, state)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          SELECT $1, $2, $3, $4, $5, $6, $7, $8
+          WHERE NOT EXISTS (
+            SELECT 1 FROM memory_generation_runs
+            WHERE installation_id=$2 AND operation=$3 AND subject_kind=$4
+              AND subject_key_hash=$10 AND input_digest=$6 AND effective_policy_hash=$7
+              AND state IN ('queued','running','succeeded','quarantined')
+          )
           ON CONFLICT DO NOTHING
           RETURNING run_id
         ), policies AS (
@@ -43,8 +54,8 @@ export function createGenerationRunRepository(pool: pg.Pool) {
         )
         SELECT run_id::text FROM run
       `, [runId, input.installationId, input.operation, input.subjectKind,
-        input.subjectKeyHash, input.inputDigest, input.effectivePolicyHash,
-        input.state ?? 'running', input.policyVersionIds ?? []])
+        subjectHash, input.inputDigest, input.effectivePolicyHash,
+        input.state ?? 'running', input.policyVersionIds ?? [], alternateHash])
       if (inserted.rows[0]) return {
 		runId: inserted.rows[0].run_id, owner: true,
 		state: input.state ?? 'running', outputKind: null, outputId: null,
@@ -54,10 +65,11 @@ export function createGenerationRunRepository(pool: pg.Pool) {
 	  }>(`
         SELECT run_id::text, state, output_kind, output_id::text FROM memory_generation_runs
         WHERE installation_id = $1 AND operation = $2 AND subject_kind = $3
-          AND subject_key_hash = $4 AND input_digest = $5 AND effective_policy_hash = $6
+          AND subject_key_hash IN ($4,$7) AND input_digest = $5 AND effective_policy_hash = $6
           AND state IN ('queued','running','succeeded','quarantined')
+        ORDER BY (subject_key_hash=$4) DESC LIMIT 1
       `, [input.installationId, input.operation, input.subjectKind,
-        input.subjectKeyHash, input.inputDigest, input.effectivePolicyHash])
+        subjectHash, input.inputDigest, input.effectivePolicyHash, alternateHash])
 	  const row = existing.rows[0]
       return {
 		runId: row?.run_id ?? runId, owner: false,

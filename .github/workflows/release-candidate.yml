@@ -29,37 +29,52 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
+      # Resolve trust before checkout. Never execute a helper from a ref
+      # supplied by the dispatch caller, even during identity validation.
+      - name: Require dispatch at the current public master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/master || "$CANDIDATE_SHA" != "$GITHUB_SHA" ]]; then
+            echo 'Candidate must match a master dispatch.' >&2
+            exit 1
+          fi
+          master_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha') || exit 1
+          if [[ "$master_sha" != "$GITHUB_SHA" ]]; then
+            echo 'Public master no longer matches the dispatch commit.' >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate_sha }}
-          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Validate exact public master and version identity
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           CANDIDATE_VERSION: ${{ inputs.version }}
         run: |
-          git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master
           CHECKOUT_SHA=$(git rev-parse HEAD)
-          PUBLIC_MASTER_SHA=$(git rev-parse refs/remotes/origin/master)
           SOURCE_VERSION=$(sed -n 's/.*var version = "\([^"]*\)".*/\1/p' cmd/pocketctl/main.go)
           source scripts/lib/release-contract.sh
           require_release_candidate_identity \
             "$CANDIDATE_SHA" \
             "$CANDIDATE_VERSION" \
             "$CHECKOUT_SHA" \
-            "$PUBLIC_MASTER_SHA" \
+            "$GITHUB_SHA" \
             "$SOURCE_VERSION"
 
       - name: Verify master run and its four immutable build artifacts
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.master_run_id }}
-          SHA: ${{ inputs.candidate_sha }}
           VERSION: ${{ inputs.version }}
         run: |
           source scripts/lib/release-contract.sh
-          require_master_build_artifacts "$GITHUB_REPOSITORY" "$RUN_ID" "$SHA" "$VERSION"
+          require_master_build_artifacts "$GITHUB_REPOSITORY" "$RUN_ID" "$GITHUB_SHA" "$VERSION"
 
   package:
     needs: validate
@@ -67,7 +82,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate_sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -75,21 +91,23 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ inputs.master_run_id }}
-          pattern: gate-${{ inputs.version }}-${{ inputs.candidate_sha }}-pocketctl_*
+          pattern: gate-${{ inputs.version }}-${{ github.sha }}-pocketctl_*
 
       - name: Prepare checksummed release candidate bundle
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           bash scripts/package-release-candidate.sh \
             --input artifacts \
             --output candidate \
-            --version "${{ inputs.version }}" \
-            --sha "${{ inputs.candidate_sha }}" \
-            --repository "${{ github.repository }}" \
-            --run-id "${{ github.run_id }}"
+            --version "$VERSION" \
+            --sha "$GITHUB_SHA" \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-candidate-${{ inputs.version }}-${{ inputs.candidate_sha }}
+          name: release-candidate-${{ inputs.version }}-${{ github.sha }}
           path: candidate
           if-no-files-found: error
           retention-days: 14

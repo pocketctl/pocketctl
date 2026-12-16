@@ -94,8 +94,8 @@ export async function sendEmailCode(toEmail: string, code: string, lang: 'zh' | 
 
   const res = await getClient().SendEmail(params);
   if (res.MessageId) {
-    console.log(`[email] sent to ${toEmail} (${lang}), template: ${templateId}, messageId: ${res.MessageId}`);
+    console.log(JSON.stringify({ event: 'verification_email_sent', templateId }));
   } else {
-    throw new Error(`Email send failed: ${res.RequestId}`);
+    throw new Error('Email send failed: missing MessageId');
   }
 }

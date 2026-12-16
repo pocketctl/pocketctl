@@ -92,6 +92,11 @@ grep -Fq 'proxy_redirect off;' <<< "$release_location" \
 
 # --- systemd units keep the non-root hardened baseline ------------------------
 
+grep -q '^u pocketctl-memory ' "$repo_root/deploy/systemd/pocketctl-memory.sysusers.conf" \
+  || fail "Memory requires its own system account"
+grep -q 'root:root and mode 0600' "$repo_root/deploy/memory.env.example" \
+  || fail "the Memory environment file must be private to root"
+
 for unit in "$repo_root/deploy/systemd/pocketctl-relay.service" \
             "$repo_root/deploy/systemd/pocketctl-relay-worker.service" \
             "$repo_root/deploy/systemd/pocketctl-memory-api.service" \
@@ -104,7 +109,13 @@ for unit in "$repo_root/deploy/systemd/pocketctl-relay.service" \
     || fail "$unit must configure StartLimitIntervalSec in [Unit]"
   ! echo "$service_section" | grep -q '^StartLimit' \
     || fail "$unit must not put StartLimit directives in [Service]"
-  grep -q 'User=pocketctl' "$unit" || fail "$unit must run as the dedicated user"
+  case "$unit" in
+    */pocketctl-memory-*) service_user=pocketctl-memory; peer=relay ;;
+    *) service_user=pocketctl; peer=memory ;;
+  esac
+  grep -Fxq "User=$service_user" "$unit" || fail "$unit must run as $service_user"
+  grep -Fxq "Group=$service_user" "$unit" || fail "$unit must use its own service group"
+  grep -Fxq "InaccessiblePaths=-/opt/pocketctl/$peer" "$unit" || fail "$unit must hide $peer files"
   grep -q '^Environment=PATH=/usr/bin:/bin$' "$unit" \
     || fail "$unit must pin the executable lookup path"
   grep -q '^ExecStart=/usr/bin/env node ' "$unit" \

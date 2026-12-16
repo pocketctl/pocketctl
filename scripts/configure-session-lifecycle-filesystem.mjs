@@ -19,9 +19,30 @@ try {
   const relay = values['relay-root'] ?? path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), 'relay')
   const envFile = values['env-file'] ?? path.join(relay, '.env')
   for (const file of [relay, envFile, values['backup-dir']]) if (!path.isAbsolute(file) || /[\r\n\0]/.test(file)) throw new Error('invalid_configuration_path')
-  const envStat = fs.lstatSync(envFile)
-  if (!envStat.isFile() || envStat.isSymbolicLink()) throw new Error('invalid_environment_file')
-  const original = fs.readFileSync(envFile, 'utf8'), env = {}
+  const fd = fs.openSync(envFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  let envStat, original
+  try {
+    envStat = fs.fstatSync(fd, { bigint: true })
+    const uid = BigInt(process.getuid())
+    if (!envStat.isFile() || envStat.size > 1024n * 1024n ||
+      (envStat.uid !== uid && envStat.uid !== 0n) || (envStat.mode & 0o022n) !== 0n) {
+      throw new Error('invalid_environment_file')
+    }
+    const bytes = Buffer.alloc(Number(envStat.size) + 1)
+    let size = 0
+    while (size < bytes.length) {
+      const n = fs.readSync(fd, bytes, size, bytes.length - size, size)
+      if (!n) break
+      size += n
+    }
+    const after = fs.fstatSync(fd, { bigint: true })
+    if (size !== Number(envStat.size) || after.size !== envStat.size ||
+      after.mtimeNs !== envStat.mtimeNs || after.ctimeNs !== envStat.ctimeNs) throw new Error('invalid_environment_file')
+    original = bytes.toString('utf8', 0, size)
+  } finally {
+    fs.closeSync(fd)
+  }
+  const env = {}
   for (const line of original.split(/\r?\n/)) {
     const match = line.match(/^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*)$/)
     if (match) env[match[1]] = match[2].replace(/^['"]|['"]$/g, '')
@@ -94,7 +115,13 @@ try {
       fs.writeFileSync(backup, original, { flag: 'wx', mode: 0o600 })
       summary.environment_backup = backup
     }
-    if (changed) atomicWrite(envFile, updated, 0o600, envStat.uid, envStat.gid)
+    if (changed) {
+      const current = fs.lstatSync(envFile, { bigint: true })
+      if (current.dev !== envStat.dev || current.ino !== envStat.ino || current.ctimeNs !== envStat.ctimeNs) {
+        throw new Error('invalid_environment_file')
+      }
+      atomicWrite(envFile, updated, 0o600, Number(envStat.uid), Number(envStat.gid))
+    }
   }
   console.log(JSON.stringify(summary))
 } catch (error) {

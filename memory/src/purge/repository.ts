@@ -883,6 +883,6 @@ export type PurgeRepository = ReturnType<typeof createPurgeRepository>
 export async function cancelSessionContextGenerationRows(client:QueryClient,input:{installationId:string;sessionId:string},page?:{runIds:readonly string[];preserveError:true}):Promise<void>{
   if(page&&page.runIds.length>1024)throw Error('paged_native_effect_capacity')
   await client.query(`UPDATE memory_generation_runs SET state='cancelled',error_code=${page?"COALESCE(error_code,'source_purged')":"'source_purged'"},completed_at=NOW()
-    WHERE installation_id=$1 AND operation='compile_context' AND subject_kind='session' AND subject_key_hash=decode(md5($2),'hex')
+    WHERE installation_id=$1 AND operation='compile_context' AND subject_kind='session' AND subject_key_hash IN (decode(md5($2),'hex'),sha256(convert_to($2,'UTF8')))
       AND state IN('queued','running')${page?' AND run_id=ANY($3::uuid[])':''}`,[input.installationId,input.sessionId,...(page?[page.runIds]:[])])
 }

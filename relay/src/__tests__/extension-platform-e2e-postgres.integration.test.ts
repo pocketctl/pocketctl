@@ -24,6 +24,7 @@ import { registerExtensionInstallationRoutes } from '../extensions/installation-
 import { ExtensionInstallationRepository } from '../extensions/installation-repository.js'
 import {
   assertDurableIngressTestDatabase,
+  durableIngressTestDatabaseConfig,
   resetDurableIngressTestDatabase,
 } from './durable-ingress-test-db.js'
 
@@ -55,13 +56,9 @@ describeWithDatabase('extension platform end-to-end (PostgreSQL)', () => {
   const inbox = new Map<string, Record<string, unknown>>()
 
   beforeAll(async () => {
+    durableIngressTestDatabaseConfig(databaseUrl!)
     pool = new pg.Pool({ connectionString: databaseUrl })
-    const database = await pool.query<{ database_name: string }>(
-      'SELECT current_database() AS database_name',
-    )
-    if (!/test/i.test(database.rows[0]?.database_name ?? '')) {
-      throw new Error('Refusing PostgreSQL integration test against non-test database')
-    }
+    await assertDurableIngressTestDatabase(pool, databaseUrl!)
     await initDB(pool)
 
     const base = {

@@ -1,6 +1,6 @@
 import {planPagedCleanup,applyPagedCleanup,verifyPagedCleanup} from './paged-cleanup.js'
 import {planForwardCleanup,applyForwardCleanup,verifyForwardCleanup,type ForwardCleanupManifest} from './forward-cleanup.js'
-import {lstat,readFile} from 'node:fs/promises'
+import {readPrivateJson} from '../shared-source/private-input.js'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {ReportBundle} from '../shared-source/report.js'
@@ -67,9 +67,7 @@ SIGINT/SIGTERM close dedicated sockets; open DB transaction rolls back. A commit
 source credential fence remains restrictive and can be resumed with apply.
 Exit 0=requested component operation verified, 2=refused, 130/143=interrupted.`
 async function privateJson(path:string){
- const s=await lstat(path)
- if(!s.isFile()||s.isSymbolicLink()||(s.mode&0o077)!==0||s.size>8*1024*1024)throw Error('private_maintenance_file_required')
- return JSON.parse(await readFile(path,'utf8'))
+ return readPrivateJson(path,8*1024*1024,'private_maintenance_file_required')
 }
 export async function main(argv=process.argv.slice(2)):Promise<number>{
  if(argv.length===0||argv[0]==='--help'){process.stdout.write(maintenanceHelp+'\n');return 0}

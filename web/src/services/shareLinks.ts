@@ -2,7 +2,10 @@ import { useAuth } from '../composables/useAuth'
 import { getRelayOrigin } from '../composables/useEnv'
 export type Access = 'self' | 'public'
 export interface ShareMatch { original:string; replacement:string }
+type TurnRef={id:string;version:string;time:string}
+type TurnPage={turns:ShareTurn[];next?:string;refs?:TurnRef[]}
 export interface ShareTurn {
+  deferred?:boolean;found?:boolean
   id:string; version:string; time:string; question:string; answer:string; tools:string[]; matches:ShareMatch[]
 }
 export interface ShareSettings {
@@ -10,11 +13,11 @@ export interface ShareSettings {
 }
 export interface ShareLink { access?:Access; turn_count?:number; redacted?:boolean; session_title?:string; id:string; session_id:string; title:string; created_at:string; expires_at:string; status:'active'|'revoked'|'expired'; server_time:string; url?:string }
 export class ShareAPIError extends Error { constructor(public status:number){super(`HTTP ${status}`)} }
-async function request<T>(path:string,method='GET',body?:unknown):Promise<T>{
+async function request<T>(path:string,method='GET',body?:unknown,signal?:AbortSignal):Promise<T>{
   const {accessToken,doRefreshToken,user}=useAuth()
   const origin=getRelayOrigin(),owner=user.value?.id
   const current=()=>origin===getRelayOrigin()&&owner===user.value?.id
-  const send=()=>fetch(`${origin}${path}`,{method,cache:'no-store',credentials:'include',signal:AbortSignal.timeout(15000),headers:{Authorization:`Bearer ${accessToken.value}`,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})})
+  const send=()=>fetch(`${origin}${path}`,{method,cache:'no-store',credentials:'include',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000),headers:{Authorization:`Bearer ${accessToken.value}`,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})})
   let response=await send()
   if(response.status===401&&await doRefreshToken()){if(!current())throw new Error("share identity changed");response=await send()}
   if(!current())throw new Error("share identity changed")
@@ -32,13 +35,46 @@ async function request<T>(path:string,method='GET',body?:unknown):Promise<T>{
   return result
 }
 const base=(id:string)=>`/api/sessions/${encodeURIComponent(id)}/share-`
+async function turnPage(sessionId:string,refs:ShareTurn[],mode:'preview'|'detail'|'review'|'search',
+                        signal:AbortSignal,cursor?:string,query?:string){
+  const payload={mode,refs:refs.map(({id,version})=>({id,version})),cursor,query}
+  const page=await request<TurnPage>(base(sessionId)+'turns','POST',payload,signal)
+  const expected=new Map(refs.map(t=>[t.id,t.version]))
+  if(!page.turns.length || page.turns.some(t=>expected.get(t.id)!==t.version) ||
+    (mode==='preview' && (page.next||page.turns.length!==refs.length))) throw new Error('invalid share page')
+  return page
+}
 export const shareLinksAPI={
+  turnPage,
+  async scan(sessionId:string,refs:ShareTurn[],mode:'review'|'search',signal:AbortSignal,query?:string){
+    const result=new Map<string,ShareMatch[]>()
+    for(let i=0;i<refs.length;i+=20){
+      const batch=refs.slice(i,i+20)
+      let cursor:string|undefined
+      do {
+        signal.throwIfAborted()
+        const page=await turnPage(sessionId,batch,mode,signal,cursor,query)
+        for(const t of page.turns){
+          if(mode==='review')result.set(t.id,[...(result.get(t.id)??[]),...t.matches])
+          else if(t.found)result.set(t.id,[])
+        }
+        cursor=page.next
+      } while(cursor)
+    }
+    return result
+  },
   async turns(sessionId:string,signal:AbortSignal){
     const rows:ShareTurn[]=[], seen=new Set<string>()
     let cursor:string|undefined
     do {
       signal.throwIfAborted()
-      const page:{turns:ShareTurn[];next?:string}=await request(base(sessionId)+'turns','POST',{cursor})
+      const page:TurnPage=await request(base(sessionId)+'turns','POST',cursor?{cursor}:{mode:'index'},signal)
+      if(page.refs){
+        if(cursor||page.next||!Array.isArray(page.refs)||new Set(page.refs.map(t=>t.id)).size!==page.refs.length||
+          page.refs.some(t=>!t.id||!t.version||!Number.isFinite(Date.parse(t.time))))throw new Error('invalid share index')
+        return page.refs.map((r):ShareTurn=>({...r,deferred:true,question:'',answer:'',tools:[],matches:[]}))
+      }
+      // Relay versions predating the index protocol only return inline turns.
       for(const turn of page.turns){
         if(seen.has(turn.id))throw new Error('duplicate share turn')
         seen.add(turn.id)

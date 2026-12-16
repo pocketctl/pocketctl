@@ -78,6 +78,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      POCKETCTL_PERSISTED_DIGEST_V2: "${POCKETCTL_PERSISTED_DIGEST_V2:-false}"
       <<: *relay-extension-environment
       RELAY_CODEX_SESSION_ADOPTION_START: "${RELAY_CODEX_SESSION_ADOPTION_START:-on}"
       DATABASE_URL: postgresql://pocketctl_app:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}@postgres:5432/pocketctl
@@ -116,6 +117,7 @@ services:
       TOKEN_USAGE_SHADOW_READ: ${TOKEN_USAGE_SHADOW_READ:-false}
       TOKEN_USAGE_DASHBOARD_V2: ${TOKEN_USAGE_DASHBOARD_V2:-false}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      RELAY_EXTERNAL_TITLES: "${RELAY_EXTERNAL_TITLES-true}"
       MIMO_API_KEY: ${MIMO_API_KEY:-}
       NODE_ENV: production
       POCKETCTL_MODE: saas
@@ -178,6 +180,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      POCKETCTL_PERSISTED_DIGEST_V2: "${POCKETCTL_PERSISTED_DIGEST_V2:-false}"
       <<: *relay-extension-environment
       DATABASE_URL: postgresql://pocketctl_app:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}@postgres:5432/pocketctl
       DB_WORKER_POOL_MAX: ${DB_WORKER_POOL_MAX:-8}
@@ -251,6 +254,7 @@ services:
     restart: always
     command: ["node", "dist/api-main.js"]
     environment:
+      POCKETCTL_PERSISTED_DIGEST_V2: "${POCKETCTL_PERSISTED_DIGEST_V2:-false}"
       NODE_ENV: production
       MEMORY_MODE: ${MEMORY_MODE:?MEMORY_MODE is required}
       MEMORY_SHARED_SCOPES: "${MEMORY_SHARED_SCOPES:-off}"
@@ -365,6 +369,7 @@ services:
     restart: always
     command: ["node", "dist/worker-main.js"]
     environment:
+      POCKETCTL_PERSISTED_DIGEST_V2: "${POCKETCTL_PERSISTED_DIGEST_V2:-false}"
       NODE_ENV: production
       MEMORY_MODE: ${MEMORY_MODE:?MEMORY_MODE is required}
       MEMORY_FAILURE_RETENTION_MODE: "${MEMORY_FAILURE_RETENTION_MODE:-preview}"

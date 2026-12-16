@@ -347,7 +347,9 @@ func (r *record) protected(action byte) error {
 		if err == nil {
 			err = f.Sync()
 		}
-		f.Close()
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
 		if err != nil {
 			return err
 		}

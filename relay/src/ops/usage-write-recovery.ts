@@ -1,7 +1,6 @@
 import type pg from 'pg'
-import {createHash} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {canonicalPayloadHash} from '@pocketctl/session-source'
+import {canonicalPayloadHash,eventIngressDigests} from '@pocketctl/session-source'
 import {assertDaemonSessionAccess,lockSessionMaterializationFence,nativeSessionFenceSet} from '../db.js'
 export const USAGE_RECOVERY_AUDIT_SQL=`CREATE TABLE IF NOT EXISTS public.relay_usage_write_recovery_audit(manifest_digest TEXT NOT NULL,inbox_id BIGINT NOT NULL,fingerprint TEXT NOT NULL,original JSONB NOT NULL,applied_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),applied_by TEXT NOT NULL DEFAULT current_user,PRIMARY KEY(manifest_digest,inbox_id))`
 type Scope={daemonId:string;ownerId:number;generation:string}
@@ -30,8 +29,8 @@ async function candidate(db:DB,scope:Scope,inboxId:string):Promise<Entry>{
   ||!Object.entries(row.materialization_context??{}).every(([k,v])=>['agentType','cwd','hostname'].includes(k)||(k==='reservationId'&&v==null)))throw Error('unsupported_usage_payload')
  if((await db.query('SELECT 1 FROM session_aliases WHERE old_session_id=$1',[row.session_id])).rowCount)throw Error('alias_requires_review')
  await assertDaemonSessionAccess(db as pg.Pool,{sessionId:row.session_id,daemonId:scope.daemonId,userId:scope.ownerId,policy:'must_exist'})
- const eventHash=createHash('md5').update(`${row.session_id}:agent_text:event:${p.event_id}`).digest('hex').slice(0,16)
- if((await db.query('SELECT 1 FROM events WHERE session_id=$1 AND event_hash=$2',[row.session_id,eventHash])).rowCount)throw Error('canonical_already_exists')
+ const eventHash=eventIngressDigests(`${row.session_id}:agent_text:event:${p.event_id}`)
+ if((await db.query('SELECT 1 FROM events WHERE session_id=$1 AND event_hash=ANY($2::text[])',[row.session_id,eventHash])).rowCount)throw Error('canonical_already_exists')
  if((await db.query('SELECT 1 FROM token_usage_facts WHERE fact_key=$1',['inbox:'+inboxId])).rowCount)throw Error('usage_fact_already_exists')
  if((await db.query('SELECT 1 FROM realtime_outbox WHERE inbox_id=$1',[inboxId])).rowCount)throw Error('delivery_already_exists')
  const{payload:_p,materialization_context:_c,...original}=row

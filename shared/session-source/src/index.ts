@@ -16,6 +16,7 @@ export * from './classification.js'
 
 export * from './legacy-store.js'
 export * from './reference-hash.js'
+export * from './ingress-digest.js'
 
 export * from './team/projection-key.js'
 export * from './team/semantic.js'

@@ -9,6 +9,7 @@ import * as http2 from 'node:http2';
 import * as fs from 'node:fs';
 import * as crypto from 'node:crypto';
 import { getDevicesByUser, removeInvalidDeviceToken } from './db.js';
+import { redact } from './redact-sensitive-text.js';
 
 export interface PushPayload {
   title: string;
@@ -112,6 +113,39 @@ function generateAPNsToken(): string {
   return cachedToken;
 }
 
+// One privacy boundary for all current and future producers. Neither the
+// notification text nor arbitrary custom fields cross into APNs.
+const notificationTitles = new Map([
+  ['approval', '需要你的审批'], ['high_risk', '高危操作待审批'],
+  ['interactive', 'Agent 需要你的输入'], ['question', 'Agent 需要你的回答'],
+  ['session_status', '会话状态更新'], ['insights', '用量报告已就绪'],
+  ['daemon_online', '主机上线'], ['daemon_offline', '主机离线'],
+]);
+
+function validRouteId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,256}$/.test(value) && redact(value) === value;
+}
+
+export function apnsEnvelope(payload: PushPayload) {
+  const kind = payload.data?.type ?? '';
+  const type = notificationTitles.has(kind) ? kind : 'notification';
+  const route: Record<string, string> = { type };
+  // Only the existing iOS deep-link fields. A notification grants no access.
+  const session = payload.data?.session_id;
+  if (validRouteId(session) && ['approval', 'interactive', 'question', 'high_risk', 'session_status'].includes(type)) {
+    route.session_id = session;
+    const request = payload.data?.request_id;
+    if (type !== 'session_status' && validRouteId(request)) route.request_id = request;
+  }
+  return {
+    aps: {
+      alert: { title: notificationTitles.get(type) ?? 'PocketCTL', body: '打开 PocketCTL 查看详情。' },
+      sound: 'default', badge: 1,
+    },
+    ...route,
+  };
+}
+
 /**
  * Send a push notification to a single device via APNs HTTP/2.
  * Returns true on success, false on failure.
@@ -120,14 +154,7 @@ async function sendAPNs(deviceToken: string, payload: PushPayload): Promise<{ ok
   const token = generateAPNsToken();
   const path = `/3/device/${deviceToken}`;
 
-  const apnsPayload = JSON.stringify({
-    aps: {
-      alert: { title: payload.title, body: payload.body },
-      sound: 'default',
-      badge: 1,
-    },
-    ...payload.data,
-  });
+  const apnsPayload = JSON.stringify(apnsEnvelope(payload));
 
   return new Promise((resolve) => {
     const session = http2.connect(APNS_HOST);
@@ -136,7 +163,7 @@ async function sendAPNs(deviceToken: string, payload: PushPayload): Promise<{ ok
       if (settled) return;
       settled = true;
       session.close();
-      if (error) console.error(`[push] APNs connection error: ${error.message}`);
+      if (error) console.error('[push] APNs transport failed');
       resolve(result);
     };
     // HTTP/2 transport failures (DNS, TLS, connection reset) are emitted on
@@ -154,18 +181,17 @@ async function sendAPNs(deviceToken: string, payload: PushPayload): Promise<{ ok
       'content-type': 'application/json',
     });
 
-    let responseBody = '';
     let statusCode = 0;
 
     req.on('response', (headers) => {
       statusCode = (headers[':status'] as number) || 0;
     });
-    req.on('data', (chunk) => { responseBody += chunk; });
+    req.on('data', () => {}); // Drain without retaining or logging provider text.
     req.on('end', () => {
       if (statusCode === 200) {
         finish({ ok: true, statusCode });
       } else {
-        console.error(`[push] APNs error ${statusCode}: ${responseBody}`);
+        console.error(`[push] APNs error ${statusCode}`);
         finish({ ok: false, statusCode });
       }
     });
@@ -192,9 +218,7 @@ export async function sendPushNotification(
 ): Promise<void> {
   if (!APNS_CONFIG.enabled) {
     if (APNS_CONFIG.error) throw new Error(APNS_CONFIG.error);
-    // Local development without credentials: log only.
-    console.log(`[push] ${platform} → ${deviceToken.slice(0, 16)}... | ${payload.title}: ${payload.body}`);
-    if (payload.data) console.log(`[push] data:`, JSON.stringify(payload.data));
+    console.log('[push] skipped (APNs disabled)');
     return;
   }
 
@@ -202,7 +226,7 @@ export async function sendPushNotification(
     const result = await sendAPNs(deviceToken, payload);
     // APNs 410 = token no longer valid, 400 = bad request with bad token
     if (result.statusCode === 410 || result.statusCode === 400) {
-      console.log(`[push] removing invalid device token: ${deviceToken.slice(0, 16)}...`);
+      console.log('[push] removing invalid device token');
       await removeInvalidDeviceToken(pool, deviceToken).catch(() => {});
     }
   }

@@ -44,6 +44,28 @@ function register(testService: TeamRouteService, enabled = true, live?: (daemonI
 }
 
 describe('Team membership routes', () => {
+  test('bounds invitation emails and requires nonempty domain labels', async () => {
+    const invite = vi.fn().mockResolvedValue({ role: 'member' })
+    const app = register(service({ invite }))
+    const submit = (email: string) => app.inject({
+      method: 'POST', url: '/api/team/teams/t/invitations',
+      headers: { authorization: 'Bearer user-7' },
+      payload: { request_id: 'invite-address', expected_revision: 2, email },
+    })
+    const longest = 'user@' + ('a'.repeat(61) + '.').repeat(4) + 'io'
+    expect(longest).toHaveLength(255)
+    try {
+      for (const email of [longest + 'x', 'user@example..test', 'user@example', 'a@b@c.test']) {
+        expect((await submit(email)).statusCode).toBe(400)
+      }
+      expect(invite).not.toHaveBeenCalled()
+      expect((await submit(' ' + longest + ' ')).statusCode).toBe(201)
+      expect(invite).toHaveBeenCalledWith(expect.objectContaining({ email: longest }))
+    } finally {
+      await app.close()
+    }
+  })
+
   test('validates role mutations and forwards authenticated revision and invitation role', async () => {
     const changeMemberRole = vi.fn().mockResolvedValue({ role: 'viewer', revision: 3 })
     const invite = vi.fn().mockResolvedValue({ role: 'admin' })

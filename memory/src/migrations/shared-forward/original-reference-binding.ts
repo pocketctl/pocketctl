@@ -2,7 +2,7 @@ import type pg from 'pg'
 import {canonicalPayloadHash,canonicalSourceClassification,createPostgresSharedSourceReader,parseMemorySourceProvenance,verifyOriginalSourceHash,type SourceScope,type SourceRoot} from '@pocketctl/session-source'
 import type {MappingResult} from '../shared-source/mapping.js'
 import {matchRetainedInboxEnvelope} from '../shared-source/retained-inbox-envelope.js'
-import {originalIngressEventHash,readIngressKeyIndex} from '../shared-source/ingress-key.js'
+import {matchesOriginalIngressEventHash,readIngressKeyIndex} from '../shared-source/ingress-key.js'
 import {assertFrozenMemorySource} from '../shared-source/maintenance.js'
 import {assertTargetMemoryWritersFenced} from './source-maintenance-capabilities.js'
 import {qi} from './source-maintenance-common.js'
@@ -76,8 +76,8 @@ export async function bindOriginalPersonalReferencePage(source:pg.Client,target:
     originalInbox.set(m.sourceEventId,i)
    }
    if(p.kind==='retained-ingress-key-v1-original-identity'){
-    const eventHash=originalIngressEventHash({...a,payload:{event_id:a.original_ingress_id}}),index=await readIngressKeyIndex(target)
-    if(!eventHash||!index||index.definitionHash!==p.ingressIndexHash||p.ingressEventHash!==eventHash||p.sourceIngressKeyHash!==digest(a.canonical_event_key)
+    const eventHash=p.ingressEventHash,index=await readIngressKeyIndex(target)
+    if(!matchesOriginalIngressEventHash({...a,payload:{event_id:a.original_ingress_id}},eventHash)||!index||index.definitionHash!==p.ingressIndexHash||p.sourceIngressKeyHash!==digest(a.canonical_event_key)
      ||p.feedRowVersion!==null||p.inboxRowVersion!==null||p.archiveVerified!==(m.state==='unique-cold')
      ||!m.identityRelations.some(l=>l.kind==='relay_event'&&l.id===m.canonicalId&&l.via==='ingress'&&l.version===undefined))throw Error('original_binding_ingress_changed')
     originalIngress.set(m.sourceEventId,{definitionHash:index.definitionHash,eventHash,sessionId:a.session_id,businessId:a.original_ingress_id})

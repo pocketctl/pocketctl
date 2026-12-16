@@ -12,7 +12,15 @@ const title=ref((props.title||'').slice(0,256)), access=ref<Access>('self'), ttl
 const redact=ref(true), confirmed=ref(false)
 const turns=shallowRef<ShareTurn[]>([]), selected=ref(new Set<string>()), draft=ref(new Set<string>())
 const loading=ref(true), failed=ref(false), titleMatches=ref<ShareMatch[]>([]), titleError=ref(false), titlePending=ref(false)
+const deferred=computed(()=>!!turns.value[0]?.deferred)
 const pageSize=20
+const prompts=shallowRef(new Map<string,string>()), results=shallowRef(new Set<string>())
+const reviewed=shallowRef(new Map<string,ShareMatch[]>())
+const scanning=ref(false), scanFailed=ref(false), scanRetry=ref(0), previewFailed=ref(false)
+const reviewComplete=computed(()=>!deferred.value || chosen.value.every(t=>reviewed.value.has(t.id)))
+const details=shallowRef(new Map<string,ShareTurn>())
+const pending=ref(new Set<string>()), detailFailed=ref(new Set<string>())
+const cursors=new Map<string,(string|undefined)[]>(), next=ref(new Map<string,string>())
 const turnPage=ref(1)
 const long=computed(()=>turns.value.length>pageSize)
 const query=ref(''), expanded=ref(new Set<string>()), range=ref(false), start=ref(1), end=ref(1)
@@ -20,14 +28,14 @@ const scroll=ref<HTMLElement>(), search=ref<HTMLInputElement>()
 const filtered=computed(()=>{
   const term=query.value.trim().toLowerCase()
   return turns.value.map((turn,index)=>({turn,n:index+1})).filter(({turn,n})=>!term||
-    (/^\d+$/.test(term)?Number(term)===n:[turn.question,turn.answer,...turn.tools].some(s=>s.toLowerCase().includes(term))))
+    (/^\d+$/.test(term)?Number(term)===n:deferred.value?results.value.has(turn.id):[turn.question,turn.answer,...turn.tools].some(s=>s.toLowerCase().includes(term))))
 })
 const pageCount=computed(()=>Math.ceil(filtered.value.length/pageSize))
 const visibleTurns=computed(()=>filtered.value.slice((turnPage.value-1)*pageSize,turnPage.value*pageSize))
 const chosen=computed(()=>turns.value.filter(turn=>selected.value.has(turn.id)))
 const matches=computed(()=>[
   ...titleMatches.value.map(hit=>({...hit,where:label('title')})),
-  ...turns.value.flatMap((turn,i)=>selected.value.has(turn.id)?turn.matches.map(hit=>({...hit,where:label('turn',{n:i+1})})):[])
+  ...turns.value.flatMap((turn,i)=>selected.value.has(turn.id)?(reviewed.value.get(turn.id)??turn.matches).map(hit=>({...hit,where:label('turn',{n:i+1})})):[])
 ])
 const validRange=computed(()=>Number.isInteger(start.value)&&Number.isInteger(end.value)&&start.value>0&&end.value>=start.value&&end.value<=turns.value.length)
 const valid=computed(()=>!props.blocked&&!props.changed&&!loading.value&&!failed.value&&title.value.trim()&&chosen.value.length&&
@@ -39,6 +47,11 @@ async function load(){
   emit('reload')
   try {
     turns.value=await shareLinksAPI.turns(props.sessionId,controller.signal)
+    prompts.value=new Map()
+    reviewed.value=new Map()
+    details.value=new Map()
+    cursors.clear()
+    next.value.clear()
     selected.value=new Set(turns.value.map(turn=>turn.id))
   }catch{failed.value=true}
   finally{loading.value=false}
@@ -91,6 +104,60 @@ async function replace(from:number,to:number){
 watch(page,async()=>{await nextTick();scroll.value?.scrollTo(0,0);if(page.value==='pick')search.value?.focus({preventScroll:true})})
 watch(query,()=>{turnPage.value=1},{flush:'sync'})
 watch([query,turnPage],()=>{if(scroll.value)scroll.value.scrollTop=0},{flush:'post'})
+watch([page,query,scanRetry],([view,text],_,cleanup)=>{
+  scanning.value=false
+  scanFailed.value=false
+  const term=text.trim()
+  if(!deferred.value)return
+  const review=view==='scope_title'
+  if(review?reviewComplete.value:view!=='pick'||!term||/^\d+$/.test(term))return
+  const request=new AbortController()
+  scanning.value=true
+  results.value=new Set()
+  const timer=setTimeout(async()=>{
+    try{
+      const hits=await shareLinksAPI.scan(props.sessionId,review?chosen.value:turns.value,review?'review':'search',request.signal,term)
+      if(request.signal.aborted)return
+      if(review)reviewed.value=hits
+      else results.value=new Set(hits.keys())
+    }catch{if(!request.signal.aborted)scanFailed.value=true}
+    finally{if(!request.signal.aborted)scanning.value=false}
+  },review?0:250)
+  cleanup(()=>{request.abort();clearTimeout(timer)})
+},{flush:'sync'})
+watch([page,visibleTurns,scanRetry],async([view,list],_,cleanup)=>{
+  previewFailed.value=false
+  if(view!=='pick'||!deferred.value)return
+  const missing=list.map(r=>r.turn).filter(t=>!prompts.value.has(t.id))
+  if(!missing.length)return
+  const request=new AbortController()
+  cleanup(()=>request.abort())
+  try{
+    const data=await shareLinksAPI.turnPage(props.sessionId,missing,'preview',request.signal)
+    if(!request.signal.aborted)prompts.value=new Map([...prompts.value,...data.turns.map(t=>[t.id,t.question] as const)])
+  }catch{if(!request.signal.aborted)previewFailed.value=true}
+})
+async function detail(turn:ShareTurn,direction=0){
+  const {id}=turn
+  if(!turn.deferred||pending.value.has(id))return
+  const history=cursors.get(id)??[undefined]
+  const path=direction===1?[...history,next.value.get(id)]:direction===-1?history.slice(0,-1):history
+  pending.value.add(id)
+  detailFailed.value.delete(id)
+  try{
+    const data=await shareLinksAPI.turnPage(props.sessionId,[turn],'detail',controller.signal,path.at(-1))
+    if(!turns.value.includes(turn))return
+    cursors.set(id,path)
+    if(data.next)next.value.set(id,data.next)
+    else next.value.delete(id)
+    details.value=new Map(details.value).set(id,data.turns[0])
+  }catch{detailFailed.value.add(id)}
+  finally{pending.value.delete(id)}
+}
+function expand(turn:ShareTurn){
+  toggle(expanded.value,turn.id)
+  if(expanded.value.has(turn.id)&&!details.value.has(turn.id))void detail(turn)
+}
 const modes:Access[]=['self','public']
 </script>
 
@@ -137,7 +204,7 @@ const modes:Access[]=['self','public']
           </div>
           <div v-if="redact" class="line">
             <template v-if="titleError">{{ label('load_failed') }}<button @click="retry++">{{ label('retry') }}</button></template>
-            <template v-else-if="!loading&&!failed&&!titlePending">{{ label('matches',{n:matches.length}) }}<button @click="page='scope_title'">{{ label('review') }} ›</button></template>
+            <template v-else-if="!loading&&!failed&&!titlePending">{{ reviewComplete?label('matches',{n:matches.length}):label('on_demand') }}<button @click="page='scope_title'">{{ label('review') }} ›</button></template>
           </div>
           <label v-else class="line"><input v-model="confirmed" type="checkbox" :disabled="blocked">{{ label('confirm_'+access) }}</label>
         </div>
@@ -166,16 +233,26 @@ const modes:Access[]=['self','public']
       <div class="body picker" ref="scroll">
         <div v-for="{turn,n} in visibleTurns" :key="turn.id" :data-turn="n" class="turn">
           <div class="line">
-            <label class="line"><input type="checkbox" :checked="draft.has(turn.id)" @change="toggle(draft,turn.id)"><b>{{ label('turn',{n}) }}</b><span v-if="long">{{ turn.question }}</span></label>
-            <button v-if="long" :aria-expanded="expanded.has(turn.id)" :aria-label="label('details_turn')" @click="toggle(expanded,turn.id)">{{ expanded.has(turn.id)?'⌃':'⌄' }}</button>
+            <label class="line"><input type="checkbox" :checked="draft.has(turn.id)" @change="toggle(draft,turn.id)"><b>{{ label('turn',{n}) }}</b><span v-if="long||deferred">{{ prompts.get(turn.id)??(deferred?label('loading_page'):turn.question) }}</span></label>
+            <button v-if="long||deferred" :aria-expanded="expanded.has(turn.id)" :aria-label="label('details_turn')" @click="expand(turn)">{{ expanded.has(turn.id)?'⌃':'⌄' }}</button>
           </div>
-          <div v-if="!long||expanded.has(turn.id)" class="detail">
+          <div v-if="(!long&&!deferred)||expanded.has(turn.id)" class="detail">
             <small>{{ new Date(turn.time).toLocaleString(locale) }}</small>
-            <p><b>{{ turn.question }}</b></p><p>{{ turn.answer }}</p>
-            <details v-if="turn.tools.length"><summary>{{ label('tools') }} · {{ turn.tools.length }}</summary><p v-for="(tool,i) in turn.tools" :key="i">{{ tool }}</p></details>
+            <p v-if="pending.has(turn.id)" role="status">{{ label('loading_page') }}</p>
+            <button v-if="detailFailed.has(turn.id)" @click="detail(turn)">{{ label('load_failed') }} {{ label('retry') }}</button>
+            <template v-for="item in [details.get(turn.id)??turn]" :key="item.id">
+              <p v-if="item.question"><b>{{ item.question }}</b></p><p>{{ item.answer }}</p>
+              <details v-if="item.tools.length"><summary>{{ label('tools') }} · {{ item.tools.length }}</summary><p v-for="(tool,i) in item.tools" :key="i">{{ tool }}</p></details>
+            </template>
+            <div class="line" v-if="!pending.has(turn.id)">
+              <button v-if="(cursors.get(turn.id)?.length??0)>1" @click="detail(turn,-1)">{{ label('previous') }}</button>
+              <button v-if="next.has(turn.id)" @click="detail(turn,1)">{{ label('next') }}</button>
+            </div>
           </div>
         </div>
-        <p v-if="!filtered.length">{{ label('no_results') }}</p>
+        <p v-if="scanning" role="status">{{ label('loading_page') }}</p>
+        <button v-else-if="scanFailed||previewFailed" @click="scanRetry++">{{ label('load_failed') }} {{ label('retry') }}</button>
+        <p v-else-if="!filtered.length">{{ label('no_results') }}</p>
       </div>
       <nav v-if="pageCount>1" class="turn-pages" :aria-label="label('turn_pages')">
         <button :disabled="turnPage===1" @click="turnPage--">{{ label('previous') }}</button>
@@ -189,7 +266,9 @@ const modes:Access[]=['self','public']
     <template v-else>
       <div class="body" ref="scroll">
         <p>{{ label('warning') }}</p>
-        <p v-if="!matches.length">{{ label('none') }}</p>
+        <p v-if="scanning" role="status">{{ label('loading_page') }}</p>
+        <button v-else-if="scanFailed" @click="scanRetry++">{{ label('load_failed') }} {{ label('retry') }}</button>
+        <p v-else-if="reviewComplete&&!matches.length">{{ label('none') }}</p>
         <div class="hit" v-for="(match,i) in matches" :key="i"><small>{{ match.where }}</small><p>{{ match.original }} → <b>{{ match.replacement }}</b></p></div>
       </div>
       <footer><button class="primary" @click="page='share'">{{ label('back') }}</button></footer>
@@ -241,8 +320,9 @@ footer .primary{background:var(--accent);color:white;border-color:var(--accent)}
 .turn label{flex:1;min-width:0;min-height:44px}
 .turn b{flex:none}
 .turn span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
-.turn button{width:40px;min-height:44px;font-size:18px}
-.detail{padding:0 0 12px 24px}
+.turn>.line>button{width:40px;min-height:44px;font-size:18px}
+.detail{padding:0 0 12px 24px;overflow-wrap:anywhere}
+.detail button{min-height:44px;color:var(--accent);font-size:inherit}
 .options p{white-space:pre-wrap;margin:6px 0 10px}
 .hit{padding:12px 0}
 @media(max-width:600px){

@@ -52,6 +52,7 @@ services:
     ports:
       - "8080:8080"
     environment:
+      POCKETCTL_PERSISTED_DIGEST_V2: "${POCKETCTL_PERSISTED_DIGEST_V2:-false}"
       <<: *relay-extension-environment
       RELAY_CODEX_SESSION_ADOPTION_START: "${RELAY_CODEX_SESSION_ADOPTION_START:-on}"
       DATABASE_URL: "${RELAY_DATABASE_URL:-postgresql://pocketctl:pocketctl@postgres:5432/pocketctl}"
@@ -101,6 +102,7 @@ services:
       FREE_MAX_BOUND_DAEMONS: "${FREE_MAX_BOUND_DAEMONS:-2}"
       FREE_MAX_CONCURRENT_SESSIONS: "${FREE_MAX_CONCURRENT_SESSIONS:-2}"
       DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      RELAY_EXTERNAL_TITLES: "${RELAY_EXTERNAL_TITLES-true}"
       MIMO_API_KEY: "${MIMO_API_KEY:-}"
       # Tencent Cloud SES (real email sending). Keys come from project .env
       # (gitignored). Without these, /api/auth/email/send returns an error.
@@ -137,6 +139,7 @@ services:
     command: ["node", "dist/event-worker-main.js"]
     restart: always
     environment:
+      POCKETCTL_PERSISTED_DIGEST_V2: "${POCKETCTL_PERSISTED_DIGEST_V2:-false}"
       <<: *relay-extension-environment
       DATABASE_URL: "${RELAY_DATABASE_URL:-postgresql://pocketctl:pocketctl@postgres:5432/pocketctl}"
       DB_WORKER_POOL_MAX: "${DB_WORKER_POOL_MAX:-8}"
@@ -211,6 +214,7 @@ services:
     ports:
       - "127.0.0.1:8090:8090"
     environment:
+      POCKETCTL_PERSISTED_DIGEST_V2: "${POCKETCTL_PERSISTED_DIGEST_V2:-false}"
       NODE_ENV: development
       MEMORY_MODE: "${MEMORY_MODE:-shadow}"
       MEMORY_SHARED_SCOPES: "${MEMORY_SHARED_SCOPES:-off}"
@@ -318,6 +322,7 @@ services:
       dockerfile: Dockerfile
     command: ["node", "dist/worker-main.js"]
     environment:
+      POCKETCTL_PERSISTED_DIGEST_V2: "${POCKETCTL_PERSISTED_DIGEST_V2:-false}"
       NODE_ENV: development
       MEMORY_MODE: "${MEMORY_MODE:-shadow}"
       MEMORY_FAILURE_RETENTION_MODE: "${MEMORY_FAILURE_RETENTION_MODE:-preview}"

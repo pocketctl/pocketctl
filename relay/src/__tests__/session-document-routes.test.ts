@@ -241,7 +241,7 @@ describe('session document download route', () => {
     expect(wrapper).toContain('<iframe sandbox=""')
     expect(wrapper).not.toMatch(/allow-(scripts|same-origin|forms|popups|top-navigation)/)
     expect(wrapper).not.toContain('\"><script>alert(1)</script>')
-    expect(wrapper).toContain('&quot;&gt;&lt;script&gt;')
+    expect(wrapper).toContain('&quot;&amp;gt;&lt;script&gt;')
   })
 
   test('static wrapper removes child browsing contexts while preserving surrounding content', () => {
@@ -249,8 +249,13 @@ describe('session document download route', () => {
     const staticSource = removeStaticDocumentChildFrames(source)
     const wrapper = buildStaticHTMLSnapshot(source)
 
-    expect(staticSource).toBe('<p>before</p>fallback<p>after</p>')
-    expect(wrapper).toContain('&lt;p&gt;before&lt;/p&gt;fallback&lt;p&gt;after&lt;/p&gt;')
+    expect(staticSource).toBe('<p>before</p><p>after</p>')
+    expect(wrapper).toContain('&lt;p&gt;before&lt;/p&gt;&lt;p&gt;after&lt;/p&gt;')
     expect(wrapper).not.toMatch(/&lt;\/?(?:iframe|frame)\b/i)
+  })
+
+  test('removes frames from nested templates while preserving static markup', () => {
+    const input = '<template><p>template content</p><iframe title="fixture"></iframe></template><p>after</p>'
+    expect(removeStaticDocumentChildFrames(input)).toBe('<template><p>template content</p></template><p>after</p>')
   })
 })

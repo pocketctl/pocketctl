@@ -3,7 +3,7 @@ import {
  canonicalJsonString,canonicalPayloadHash,canonicalSourceClassification,createPostgresSharedSourceReader,
  type SourceRoot,type SourceScope,type SourceVersion,
 } from '@pocketctl/session-source'
-import {originalIngressEventHash,readIngressKeyIndex} from '../shared-source/ingress-key.js'
+import {matchesOriginalIngressEventHash,readIngressKeyIndex} from '../shared-source/ingress-key.js'
 import {matchRetainedInboxEnvelopeHeader} from '../shared-source/retained-inbox-envelope.js'
 import {relaySourceUsageDeniedSql} from '../shared-db/reader-contract.js'
 import {JOB_PRIORITIES} from '../../jobs/types.js'
@@ -161,8 +161,7 @@ export async function bindCurrentOriginalReferences(db:pg.Client,input:CurrentOr
      'current_original_binding_receipt')
    }else{
     const literal=typeof row.canonical_event_key==='string'&&row.canonical_event_key.startsWith('event_id:')?row.canonical_event_key.slice(9):undefined
-    const ingress=originalIngressEventHash({...row,payload:{event_id:literal}})
-    require(ingress&&ingress===nativeRow.event_hash&&nativeRow.session_id===row.session_id,'current_original_binding_ingress')
+    require(matchesOriginalIngressEventHash({...row,payload:{event_id:literal}},nativeRow.event_hash)&&nativeRow.session_id===row.session_id,'current_original_binding_ingress')
    }
   }
   // Match the ordinary reader's unkeyed eligibility with an ID-only result.
@@ -232,8 +231,7 @@ export async function bindCurrentOriginalReferences(db:pg.Client,input:CurrentOr
      require(matchRetainedInboxEnvelopeHeader(receipt,payload,row.classification),'current_original_binding_receipt')
      proofKinds.feed++
     }else{
-     const ingress=originalIngressEventHash({...row,payload:original})
-     require(ingress&&ingress===nativeRow.event_hash&&payload.event_id===original.event_id,'current_original_binding_ingress')
+     require(matchesOriginalIngressEventHash({...row,payload:original},nativeRow.event_hash)&&payload.event_id===original.event_id,'current_original_binding_ingress')
      proofKinds.ingress++
     }
     proofs.push({kind:receipt?'feed':'ingress',sourceEventId:item.sourceEventId,originalXmin:item.sourceRowVersion,nativeXmin:item.nativeRowVersion,

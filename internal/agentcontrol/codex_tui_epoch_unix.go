@@ -36,14 +36,18 @@ func openTUIEpoch(uri string) (*os.File, error) {
 // TUIObservationEpoch returns false if any launcher is forwarding an
 // unobservable mutation. The epoch also changes across a completed blind window.
 // The one fixed-size file per native runtime contains no conversation data.
-func TUIObservationEpoch(uri string) (string, bool) {
+func TUIObservationEpoch(uri string) (epoch string, ok bool) {
 	tuiEpochReadMu.Lock()
 	defer tuiEpochReadMu.Unlock()
 	f, err := openTUIEpoch(uri)
 	if err != nil {
 		return "", false
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil {
+			epoch, ok = "", false
+		}
+	}()
 	if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
 		return "", false
 	}

@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto'
-import {lstat,readFile,writeFile} from 'node:fs/promises'
+import {writeFile} from 'node:fs/promises'
+import {readPrivateJson} from '../shared-source/private-input.js'
 import {request} from 'node:http'
 import {setTimeout as sleep} from 'node:timers/promises'
 import pg from 'pg'
@@ -87,9 +88,7 @@ async function makePlan(pool:Pick<pg.Pool,'query'>,database:DatabaseIdentity,ins
 }
 
 async function readPlan(file:string,database:DatabaseIdentity,installationId:string):Promise<Plan>{
- const stat=await lstat(file)
- if(!stat.isFile()||(stat.mode&0o077)!==0||stat.size>1024*1024)throw Error('historical_projection_private_plan_required')
- const plan=JSON.parse(await readFile(file,'utf8')) as Plan
+ const plan=await readPrivateJson(file,1024*1024,'historical_projection_private_plan_required') as Plan
  const {digest,...input}=plan
  if(plan.version!==1||digest!==hash(input)||hash(plan.database)!==hash(database)||plan.installationId!==installationId
   ||!Array.isArray(plan.roots)||plan.roots.length>2048||plan.roots.some(r=>r.installationId!==installationId

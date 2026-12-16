@@ -31,7 +31,7 @@ function actorName(p: Payload): string {
   const name = ({ codex: 'Codex', 'claude-code': 'Claude Code', opencode: 'OpenCode', zcode: 'ZCode' } as Record<string, string>)[agent] || agent || 'Agent';
   return p.agent_id ? `${name} · 子 Agent ${str(p.agent_id)}` : name;
 }
-function streamDisplayId(id: string): string {
+export function streamDisplayId(id: string): string {
   return id.replace(/^codex:[0-9]+:stream:(agent_text|agent_reasoning):([^:]+):([^:]+):(.+)$/, 'codex:stream:$1:$2:$3:$4');
 }
 

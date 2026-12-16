@@ -1,3 +1,4 @@
+import { eventIngressDigests, subagentUsageDigests } from '@pocketctl/session-source';
 import { prepareChatIndexes } from './team/chat-schema.js'
 import {prepareApprovalIndexes} from './team/approval-history-indexes.js'
 import { visibleSubagent } from './session-lifecycle/visibility.js'
@@ -258,7 +259,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   // 反而让从 offset 0 重放的累计 usage 全部重新累加 → subagents.token_* 滚到 10^16。
   // 现改为内容指纹 (daemon_id, usage_hash) 去重，与 events.event_hash 同构：同一份 per-turn usage
   // 无论被重放多少遍（relay 重启 / daemon incarnation 切换 / tailer 从 offset 0 重读 child JSONL）
-  // 都只计入一次。usage_hash = md5(parent_session_id:agent_id:in:out:cache_read:cache_create) 前 16 位。
+  // 都只计入一次。已写入的旧摘要作为兼容键保留。
   await pool.query(`
     CREATE TABLE IF NOT EXISTS subagent_usage_seen (
       daemon_id   TEXT NOT NULL,
@@ -1874,17 +1875,33 @@ function eventHashInput(sessionId: string, eventType: string, payload: any): str
   return `${sessionId}:${eventType}:${JSON.stringify(stripTurnEnrichment(payload))}`;
 }
 
+// During a rolling upgrade old workers can only find v1 keys. Flip the
+// writer together after every worker and maintenance reader understands v2.
+function ingressWriteKeys([current, legacy]: [string, string]): [preferred: string, alternate: string] {
+  return process.env.POCKETCTL_PERSISTED_DIGEST_V2 === 'true' ? [current, legacy] : [legacy, current];
+}
+
+function eventWriteKeys(input: string): [string, string] {
+  return ingressWriteKeys(eventIngressDigests(input));
+}
+
+function existingEventKey(session: string, preferred: string, alternate: string): string {
+  return `COALESCE((SELECT event_hash FROM events
+    WHERE session_id=${session}::text AND event_hash IN (${preferred}::text,${alternate}::text)
+    ORDER BY (event_hash=${preferred}::text) DESC LIMIT 1),${preferred}::text)`;
+}
+
 export async function insertEvent(pool: pg.Pool, sessionId: string, eventType: string, payload: any): Promise<number> {
   const persistedPayload = sanitizeJSONBPayload(payload);
   const payloadStr = JSON.stringify(persistedPayload);
   const hashInput = eventHashInput(sessionId, eventType, persistedPayload);
-  const hash = createHash('md5').update(hashInput).digest('hex').slice(0, 16);
+  const [hash, alternateHash] = eventWriteKeys(hashInput);
   const result = await pool.query(
     `INSERT INTO events (session_id, event_type, payload, event_hash)
-     VALUES ($1, $2, $3, $4)
+     VALUES ($1::text, $2, $3, ${existingEventKey('$1', '$4', '$5')})
      ON CONFLICT (session_id, event_hash) DO NOTHING
      RETURNING id`,
-    [sessionId, eventType, payloadStr, hash]
+    [sessionId, eventType, payloadStr, hash, alternateHash]
   );
   if (result.rows.length > 0) {
     return result.rows[0].id;
@@ -1955,16 +1972,14 @@ async function persistOwnedClientEventInTransaction(
 ): Promise<OwnedClientEventResult> {
   const persistedPayload = sanitizeJSONBPayload(payload);
   const payloadStr = JSON.stringify(persistedPayload);
-  const hash = createHash('md5')
-    .update(eventHashInput(sessionId, eventType, persistedPayload))
-    .digest('hex').slice(0, 16);
+  const [hash, alternateHash] = eventWriteKeys(eventHashInput(sessionId, eventType, persistedPayload));
   const result = await client.query(
     `INSERT INTO events (session_id, event_type, payload, event_hash, user_id)
-     VALUES ($1, $2, $3, $4, $5)
+     VALUES ($1::text, $2, $3, ${existingEventKey('$1', '$4', '$6')}, $5)
      ON CONFLICT (session_id, event_hash) DO UPDATE
        SET user_id = events.user_id
      RETURNING id, (xmax = 0) AS inserted`,
-    [sessionId, eventType, payloadStr, hash, userId],
+    [sessionId, eventType, payloadStr, hash, userId, alternateHash],
   );
   const eventRow = result.rows[0];
   if (!eventRow) throw new Error('owned client event row unavailable');
@@ -2124,18 +2139,18 @@ export async function persistEventWithEffect(
   const persistedPayload = sanitizeJSONBPayload(payload);
   const payloadStr = JSON.stringify(persistedPayload);
   const hashInput = eventHashInput(hashSessionId, eventType, persistedPayload);
-  const hash = createHash('md5').update(hashInput).digest('hex').slice(0, 16);
+  const [hash, alternateHash] = eventWriteKeys(hashInput);
   let delay = 100;
   for (let i = 0; i < attempts; i++) {
     try {
       const result = await pool.query(
         `INSERT INTO events (session_id, event_type, payload, event_hash, effect_status, effect_step, user_id, logical_source_session_id)
-         VALUES ($1, $2, $3, $4, 'pending', 0, $5, $6)
+         VALUES ($1::text, $2, $3, ${existingEventKey('$1', '$4', '$7')}, 'pending', 0, $5, $6)
          ON CONFLICT (session_id, event_hash) DO UPDATE
          SET event_hash = EXCLUDED.event_hash,
              user_id = events.user_id
          RETURNING id, (xmax = 0) AS inserted, effect_status, effect_step, user_id, owner_retired`,
-        [sessionId, eventType, payloadStr, hash, userId, logicalSourceSessionId],
+        [sessionId, eventType, payloadStr, hash, userId, logicalSourceSessionId, alternateHash],
       );
       const row = result.rows[0];
       if (!row) throw new Error('event ledger row unavailable');
@@ -2170,37 +2185,51 @@ type ContentBatchMember = { eventType: string; payload: Record<string, unknown>;
 function prepareContentBatch(sessionId: string, inputs: ContentBatchMember[]) {
   return inputs.map((input, ordinal) => {
     const payload = sanitizeJSONBPayload(input.payload)
-    return { ordinal, session_id: sessionId, event_type: input.eventType, payload, user_id: input.userId,
-      event_hash: createHash('md5').update(eventHashInput(sessionId, input.eventType, payload)).digest('hex').slice(0, 16) }
+    const [event_hash, alternate_hash] = eventWriteKeys(eventHashInput(sessionId, input.eventType, payload))
+    return { ordinal, session_id: sessionId, event_type: input.eventType, payload, user_id: input.userId, event_hash, alternate_hash }
   })
 }
+
+// Resolve persisted keys once under the caller's session fence. Keep the
+// requested key in the result so each receipt resolves to its canonical row.
+const contentBatchKeys = `WITH members AS (
+  SELECT d.*, ${existingEventKey('d.session_id', 'd.event_hash', 'd.alternate_hash')} AS stored_hash
+  FROM jsonb_to_recordset($1::jsonb) AS d(ordinal int,session_id text,event_type text,payload jsonb,
+    event_hash text,alternate_hash text,user_id int)
+)`
 
 /** Existing or repeated identities must use the exact canonical-replay and effect-resumption path. */
 export async function persistFreshLiveContent(client: pg.PoolClient, sessionId: string, inputs: ContentBatchMember[]): Promise<number[]> {
   const members = prepareContentBatch(sessionId, inputs)
-  const result = await client.query(`INSERT INTO events
-      (session_id,event_type,payload,event_hash,effect_status,effect_step,user_id,logical_source_session_id)
-    SELECT session_id,event_type,payload,event_hash,'pending',0,user_id,session_id
-    FROM jsonb_to_recordset($1::jsonb) AS d(ordinal int,session_id text,event_type text,payload jsonb,event_hash text,user_id int)
-    ORDER BY ordinal ON CONFLICT(session_id,event_hash) DO NOTHING RETURNING id,event_hash`, [JSON.stringify(members)])
-  if (result.rowCount !== members.length) throw new Error('live identity requires canonical replay')
+  const result = await client.query(`${contentBatchKeys}, written AS (
+    INSERT INTO events (session_id,event_type,payload,event_hash,effect_status,effect_step,user_id,logical_source_session_id)
+    SELECT session_id,event_type,payload,stored_hash,'pending',0,user_id,session_id
+    FROM members ORDER BY ordinal ON CONFLICT(session_id,event_hash) DO NOTHING RETURNING id,event_hash
+  )
+  SELECT written.id,members.event_hash FROM members JOIN written ON written.event_hash=members.stored_hash`, [JSON.stringify(members)])
   const ids = new Map(result.rows.map(row => [row.event_hash, Number(row.id)]))
+  if (result.rowCount !== members.length || ids.size !== members.length ||
+      new Set(ids.values()).size !== members.length || members.some(member => !ids.has(member.event_hash))) {
+    throw new Error('live identity requires canonical replay')
+  }
   return members.map(member => ids.get(member.event_hash)!)
 }
 
 /** Caller holds the session fence and has proved this batch has no effects. */
 export async function persistReplayContentBatch(client: Pick<pg.PoolClient, 'query'>, sessionId: string, inputs: ContentBatchMember[]): Promise<PersistedEventEffect[]> {
   const prepared = prepareContentBatch(sessionId, inputs);
-  // Repeated source identities within one prefix must not make one INSERT
-  // touch the same target row twice. Each receipt still gets its own outbox.
-  const unique = prepared.filter((row, index) => prepared.findIndex(item => item.event_hash === row.event_hash) === index);
-  const result = await client.query(`INSERT INTO events(session_id,event_type,payload,event_hash,effect_status,effect_step,user_id)
-  SELECT d.session_id,d.event_type,d.payload,d.event_hash,'completed',0,d.user_id
-  FROM jsonb_to_recordset($1::jsonb) AS d(ordinal int,session_id text,event_type text,payload jsonb,event_hash text,user_id int)
-  ORDER BY d.ordinal
-  ON CONFLICT(session_id,event_hash) DO UPDATE
-  SET event_hash=EXCLUDED.event_hash,user_id=events.user_id
-  RETURNING id,event_hash,user_id,owner_retired,(xmax=0) AS inserted,effect_status,effect_step`, [JSON.stringify(unique)]);
+  const result = await client.query(`${contentBatchKeys}, unique_members AS (
+    SELECT DISTINCT ON (stored_hash) * FROM members ORDER BY stored_hash, ordinal
+  ), written AS (
+    INSERT INTO events(session_id,event_type,payload,event_hash,effect_status,effect_step,user_id)
+    SELECT session_id,event_type,payload,stored_hash,'completed',0,user_id FROM unique_members ORDER BY ordinal
+    ON CONFLICT(session_id,event_hash) DO UPDATE
+    SET event_hash=EXCLUDED.event_hash,user_id=events.user_id
+    RETURNING id,event_hash,user_id,owner_retired,(xmax=0) AS inserted,effect_status,effect_step
+  )
+  SELECT written.id,members.event_hash,written.user_id,written.owner_retired,
+    written.inserted,written.effect_status,written.effect_step
+  FROM members JOIN written ON written.event_hash=members.stored_hash`, [JSON.stringify(prepared)]);
   const indexed = new Map(result.rows.map(row => [row.event_hash, row]));
   return prepared.map(item => {
     const row = indexed.get(item.event_hash);
@@ -3462,15 +3491,15 @@ export async function recordSubagentUsageInTransaction(
   const hashInput = usage.eventId
     ? `${usage.parentSessionId}:${usage.agentId}:event:${usage.eventId}`
     : `${usage.parentSessionId}:${usage.agentId}:${usage.inputTokens}:${usage.outputTokens}:${usage.cacheRead}:${usage.cacheCreate}`;
-  const usageHash = createHash('md5')
-    .update(hashInput)
-    .digest('hex').slice(0, 16);
+  const [usageHash, alternateHash] = ingressWriteKeys(subagentUsageDigests(hashInput));
   const seen = await client.query(
     `INSERT INTO subagent_usage_seen (daemon_id, usage_hash, seq, agent_id)
-     VALUES ($1, $2, $3, $4)
+     SELECT $1::text, $2::char(16), $3, $4
+     WHERE NOT EXISTS (SELECT 1 FROM subagent_usage_seen
+       WHERE daemon_id=$1::text AND usage_hash IN ($2::char(16),$5::char(16)))
      ON CONFLICT DO NOTHING
      RETURNING usage_hash`,
-    [usage.daemonId, usageHash, usage.seq ?? null, usage.agentId]
+    [usage.daemonId, usageHash, usage.seq ?? null, usage.agentId, alternateHash]
   );
   if ((seen.rowCount ?? 0) === 0) {
     return false;

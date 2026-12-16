@@ -1,3 +1,5 @@
+import { redact } from './redact-sensitive-text.js';
+
 /**
  * Session title generation using OpenAI-compatible providers.
  * MiMo-V2.6-Flash is preferred when configured; DeepSeek remains the
@@ -59,11 +61,10 @@ const LOCALE_HINT = (locale: string) => `The user's UI language is ${locale}.
  * @param locale - Optional UI locale for language preference (e.g. "zh", "en")
  * @returns A cleaned title string (≤15 chars), or '' on any failure
  */
-export async function generateTitle(userMessage: string, assistantMessage: string, locale?: string, sessionId?: string): Promise<string> {
-  const context: Record<string, string> = sessionId ? { sessionId } : {};
+export async function generateTitle(userMessage: string, assistantMessage: string, locale?: string): Promise<string> {
   const systemContent = locale ? `${SYSTEM_PROMPT}\n\n${LOCALE_HINT(locale)}` : SYSTEM_PROMPT;
   const userContent = `User message: ${userMessage}\n\nAssistant reply: ${assistantMessage}`;
-  const raw = await generateWithPreferredProvider(systemContent, userContent, MAX_TITLE_LEN, context, 'session');
+  const raw = await generateWithPreferredProvider(systemContent, userContent, MAX_TITLE_LEN, 'session');
   return raw ? cleanTitle(raw) : '';
 }
 
@@ -94,7 +95,7 @@ async function callProviderOnce(provider: TitleProviderOptions, systemContent: s
       const retryable = response.status === 429 || response.status >= 500;
       const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
       if (response.status === 429) console.warn(`[title] ${provider.name} 429${retryAfterMs ? ` (Retry-After ${retryAfterMs}ms)` : ''}`);
-      const err = new Error(`${provider.name} API ${response.status} ${response.statusText}`);
+      const err = new Error(`${provider.name} API ${response.status}`);
       (err as any).retryable = retryable;
       (err as any).retryAfterMs = retryAfterMs;
       (err as any).code = response.status === 408 ? 'timeout' : 'http_error';
@@ -140,44 +141,48 @@ async function generateWithPreferredProvider(
   systemContent: string,
   userContent: string,
   maxLen: number,
-  context: Record<string, string>,
   kind: 'session' | 'subagent',
 ): Promise<string> {
+  // Operators may disable both external title providers without changing
+  // credentials used by other services. Never send unbounded conversations.
+  if ((process.env.RELAY_EXTERNAL_TITLES ?? 'true') !== 'true') return '';
+  userContent = redact(userContent.slice(0, 4096)).slice(0, 4096);
+  systemContent = redact(systemContent.slice(0, 4096)).slice(0, 4096);
   const mimo = mimoProvider();
   if (mimo) {
     try {
       const raw = await callProviderOnce(mimo, systemContent, userContent, maxLen);
-      if (raw) return raw;
-      console.warn(`[title] ${kind} MiMo returned empty content`, context);
+      if (raw) return redact(raw);
+      console.warn(`[title] ${kind} MiMo returned empty content`);
       return '';
     } catch (err: any) {
       if (err?.code !== 'timeout') {
-        console.error(`[title] ${kind} MiMo API call failed: ${err?.message || String(err)}`, context);
+        console.error(`[title] ${kind} MiMo API call failed`);
         return '';
       }
-      console.warn(`[title] ${kind} MiMo timed out, falling back to DeepSeek`, context);
+      console.warn(`[title] ${kind} MiMo timed out, falling back to DeepSeek`);
     }
   }
 
   const deepSeek = deepSeekProvider();
   if (!deepSeek) {
-    console.log('[title] no configured title provider, skipping LLM title generation', context);
+    console.log('[title] no configured title provider, skipping LLM title generation');
     return '';
   }
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     const label = `attempt ${attempt + 1}/${MAX_RETRIES + 1}`;
     try {
       const raw = await callProviderOnce(deepSeek, systemContent, userContent, maxLen);
-      if (raw) return raw;
-      console.warn(`[title] ${kind} DeepSeek returned empty content (${label})`, context);
+      if (raw) return redact(raw);
+      console.warn(`[title] ${kind} DeepSeek returned empty content (${label})`);
     } catch (err: any) {
-      const message = err?.message || String(err);
+      const message = err?.code === 'timeout' ? 'timeout' : 'provider error';
       if (!err?.retryable || attempt >= MAX_RETRIES) {
-        console.error(`[title] ${kind} DeepSeek API call failed (${label}): ${message}`, context);
+        console.error(`[title] ${kind} DeepSeek API call failed (${label}): ${message}`);
         break;
       }
       const delay = err.retryAfterMs ?? backoffMs(attempt);
-      console.warn(`[title] ${kind} ${label} failed (${message}), retrying in ${delay}ms`, context);
+      console.warn(`[title] ${kind} ${label} failed (${message}), retrying in ${delay}ms`);
       await sleep(delay);
       continue;
     }
@@ -237,7 +242,6 @@ export async function generateSubagentTitle(userMessage: string, agentType: stri
     systemContent,
     `Subagent task prompt: ${userMessage}`,
     MAX_SUBAGENT_TITLE_LEN,
-    {},
     'subagent',
   );
   return raw ? cleanTitleLen(raw, MAX_SUBAGENT_TITLE_LEN) : '';

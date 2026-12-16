@@ -7,8 +7,8 @@ StartLimitIntervalSec=60
 
 [Service]
 Type=simple
-User=pocketctl
-Group=pocketctl
+User=pocketctl-memory
+Group=pocketctl-memory
 WorkingDirectory=/opt/pocketctl/memory
 Environment=PATH=/usr/bin:/bin
 EnvironmentFile=/opt/pocketctl/memory/.env
@@ -19,6 +19,7 @@ UMask=0027
 
 NoNewPrivileges=true
 ProtectSystem=strict
+InaccessiblePaths=-/opt/pocketctl/relay
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
