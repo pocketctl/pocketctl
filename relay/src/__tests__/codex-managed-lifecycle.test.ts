@@ -87,7 +87,7 @@ describe('Codex managed lifecycle relay contract', () => {
       expect(queriesMatching(pool, 'INSERT INTO events')).toContainEqual(expect.objectContaining({
         params: [
           'thr_1', 'session_discovered', expect.stringContaining('"control_mode":"managed"'),
-          expect.any(String), 1, 'thr_1',
+          expect.any(String), 1, 'thr_1', expect.any(String),
         ],
       }))
       expect(queriesMatching(pool, "UPDATE events SET effect_status = 'completed'")).toContainEqual(expect.objectContaining({
@@ -112,7 +112,7 @@ describe('Codex managed lifecycle relay contract', () => {
       expect(queriesMatching(pool, 'INSERT INTO events')).toContainEqual(expect.objectContaining({
         params: [
           'thr_1', 'session_status', expect.stringContaining('"status":"idle"'),
-          expect.any(String), 1, 'thr_1',
+          expect.any(String), 1, 'thr_1', expect.any(String),
         ],
       }))
       expect(queriesMatching(pool, "UPDATE events SET effect_status = 'completed'")).toContainEqual(expect.objectContaining({
