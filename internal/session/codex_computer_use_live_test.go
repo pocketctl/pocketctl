@@ -24,6 +24,9 @@ func TestInstalledCodexComputerUseRecovery(t *testing.T) {
 	if !filepath.IsAbs(binary) || !filepath.IsAbs(plugins) {
 		t.Fatal("absolute paths required")
 	}
+	// Darwin's socket path limit can be exceeded by the default temporary
+	// directory plus the profile ID and a full-length project generation.
+	t.Setenv("TMPDIR", "/tmp")
 	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
@@ -71,20 +74,36 @@ enabled = true
 		defer func() {
 			_ = p.Release(context.Background(), agentcontrol.ReleaseRequest{Agent: agentcontrol.AgentCodex, Payload: agentcontrol.ReleasePayload{LeaseID: lease.LeaseID}})
 		}()
-		client, _, ok := p.coordinator.backendClient()
+		client, generation, ok := p.coordinator.backendClient()
 		if !ok {
 			t.Fatal("no terminal client")
 		}
-		var terminal struct{ Thread struct{ ID string } }
-		if err := client.Call(ctx, "thread/start", map[string]any{"cwd": cwd, "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "on-request"}, &terminal); err != nil {
-			t.Fatal(err)
-		}
-		status := pollInstalledCUPlugin(ctx, 500*time.Millisecond, func(check context.Context) string {
-			value, _ := waitCUPlugin(check, client, terminal.Thread.ID)
-			return value
-		})
-		if status != "ready" {
-			t.Fatalf("terminal plugin: %s", status)
+		p.coordinator.mu.Lock()
+		probe := cuPluginProbe{client: client, generation: generation, shared: &p.coordinator.runtime.cuReadyTool}
+		p.coordinator.mu.Unlock()
+		var previous string
+		var proof *cuToolProof
+		for i := range 2 {
+			var terminal struct{ Thread struct{ ID string } }
+			if err := client.Call(ctx, "thread/start", map[string]any{"cwd": cwd, "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "on-request"}, &terminal); err != nil {
+				t.Fatal(err)
+			}
+			if terminal.Thread.ID == "" || terminal.Thread.ID == previous {
+				t.Fatal("expected a distinct thread")
+			}
+			previous = terminal.Thread.ID
+			status := pollInstalledCUPlugin(ctx, 500*time.Millisecond, func(check context.Context) string {
+				value, _ := probe.wait(check, terminal.Thread.ID)
+				return value
+			})
+			if status != "ready" {
+				t.Fatalf("terminal plugin: %s", status)
+			}
+			current := probe.shared.Load()
+			if i == 1 && current != nil && current == proof {
+				t.Log("two distinct terminal threads confirmed the same connected tool and reused its validation")
+			}
+			proof = current
 		}
 		t.Log("managed terminal plugin ready")
 	}()

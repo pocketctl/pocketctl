@@ -61,6 +61,7 @@
   "cu.unknown": "尚未验证",
   "cu.ok": "已验证",
   "cu.unavailable": "不可用",
+  "cu.noResult": "暂无明确结果",
   "cu.last": "本会话最近的工具反馈",
   "cu.waiting": "等待授权",
   "cu.denied": "未获授权",

@@ -1,11 +1,11 @@
 <template>
-  <details class="computer-use">
-    <summary>{{ t('cu.title') }} <small>{{ t('cu.' + state.last) }}</small></summary>
+  <details class="computer-use" @toggle="onToggle">
+    <summary>{{ t('cu.title') }} <small>{{ headline }}</small></summary>
     <div class="cu-body">
       <strong>{{ host }}</strong>
-      <span>{{ t('cu.last') }}</span>
+      <div class="cu-row"><span>{{ t('cu.last') }}</span><b>{{ state.last === 'unknown' ? t('cu.noResult') : t('cu.' + state.last) }}</b></div>
       <div v-for="field in fields" :key="field" class="cu-row">
-        <span>{{ t('cu.' + field) }}</span><b>{{ t('cu.' + state[field]) }}</b>
+        <span>{{ t('cu.' + field) }}</span><b>{{ field === 'plugin' ? pluginLabel : t('cu.' + state[field]) }}</b>
       </div>
       <template v-if="state.canCheck && writable">
         <p>{{ t(canContinue ? 'cu.review' : 'cu.checkHint') }}</p>
@@ -29,6 +29,17 @@ const props = defineProps<{ host: string; messages: any[]; writable: boolean; bu
 defineEmits<{ draft: [desktop: boolean] }>()
 const fields = ['plugin', 'desktop', 'chrome'] as const
 const state = computed(() => computerUseSummary(props.messages))
+// The check describes the plugin in this runtime. Keep the tool history and
+// permission/draft decisions independent of its display value.
+const plugin = computed(() => props.writable ? props.diagnostics?.state.report?.plugin : undefined)
+const pluginLabel = computed(() => t(plugin.value ? 'cu.env.' + plugin.value : 'cu.' + state.value.plugin))
+const headline = computed(() => state.value.last === 'unknown' && plugin.value
+  ? [t('cu.plugin'), pluginLabel.value].join(' · ') : t('cu.' + state.value.last))
+function onToggle(event: Event) {
+  const d = props.diagnostics
+  // Do not overwrite a pending or uncertain recovery with an automatic check.
+  if ((event.currentTarget as HTMLDetailsElement).open && props.writable && d && !d.state.notice) d.request()
+}
 const canContinue = computed(() => state.value.canContinue && !props.diagnostics?.state.desktopBlocked)
 </script>
 <style scoped>
@@ -42,4 +53,5 @@ small,.cu-body { color: var(--fg-tertiary); line-height: 1.45; }
 p { margin: 0; }
 button { background: var(--accent); color: white; padding: 9px; border: 0; border-radius: var(--radius-sm); cursor: pointer; }
 button:disabled { opacity: .55; cursor: default; }
+.cu-row b { text-align: end; overflow-wrap: anywhere; }
 </style>

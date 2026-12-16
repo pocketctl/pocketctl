@@ -61,6 +61,7 @@
   "cu.unknown": "Not verified",
   "cu.ok": "Verified",
   "cu.unavailable": "Unavailable",
+  "cu.noResult": "No confirmed result",
   "cu.last": "Latest tool feedback in this session",
   "cu.waiting": "Awaiting permission",
   "cu.denied": "Permission denied",

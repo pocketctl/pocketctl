@@ -121,6 +121,7 @@ var (
 )
 
 type SessionManager struct {
+	cuManifests  sync.Map            // trusted CODEX_HOME -> last verified cuManifest
 	cuRecoveries []*queuedCURecovery // guarded by mu, includes waiting and running requests
 	// Configured before workers start.
 	UpdateBarrier           func() bool

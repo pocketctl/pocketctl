@@ -25,6 +25,7 @@ import (
 )
 
 type codexAppServerRuntime struct {
+	cuReadyTool          atomic.Pointer[cuToolProof]
 	launch               computerUseLaunch
 	tuiRecent            [][32]byte
 	tuiNext              int

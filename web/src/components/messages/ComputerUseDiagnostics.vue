@@ -5,7 +5,8 @@
     </button>
     <small>{{ label('note') }}</small>
     <p role="status" v-if="diagnostics.state.notice">{{ label(diagnostics.state.notice) }}</p>
-    <template v-if="report">
+    <details v-if="report" :open="expanded || report.plugin !== 'ready' || report.can_retry || report.home === 'different' || diagnostics.state.desktopBlocked || report.chrome === 'unavailable'">
+      <summary>{{ label('title') }}</summary>
       <div v-for="key in fields" :key="key" class="field">
         <span>{{ ['chrome','desktop'].includes(key) ? t('cu.'+key) : label(key) }}</span>
         <b>{{ display(key) }}</b>
@@ -20,7 +21,7 @@
         </button>
         <button v-if="confirming" type="button" @click="confirming=false">{{ label('cancel') }}</button>
       </template>
-    </template>
+    </details>
   </div>
 </template>
 <script setup lang="ts">
@@ -33,6 +34,7 @@ const label = (key: string) => t('cu.env.' + key)
 const fields = ['origin','codex_version','generation','home','codex_home','profile','plugin','plugin_version',
   'desktop','chrome','last','unpaired_results'] as const
 const report = computed(() => props.diagnostics.state.report)
+const expanded = ref(false)
 const copied = ref(false), manual = ref(false), confirming = ref(false)
 watch([report, () => props.canRetry, () => props.busy], () => {
   copied.value = manual.value = confirming.value = false
@@ -51,7 +53,7 @@ const hint = computed(() => {
   if (r?.last === 'desktop_pipe_failed') return 'pipeHint'
   return r?.chrome === 'unavailable' || r?.last === 'browser_host_unavailable' ? 'hostHint' : 'snapshot'
 })
-function check() { props.diagnostics.request() }
+function check() { expanded.value = true; props.diagnostics.request() }
 function retry() {
   if (!confirming.value) confirming.value = true
   else { confirming.value = false; props.diagnostics.request(true) }
@@ -65,6 +67,9 @@ function selectAll(event: FocusEvent) { (event.target as HTMLTextAreaElement).se
 </script>
 <style scoped>
 .runtime { display: grid; gap: 7px; padding-top: 9px; border-top: 1px solid var(--border); }
+summary { cursor: pointer; color: var(--fg-secondary); }
+details > :not(summary) { margin-top: 8px; }
+details button { width: 100%; }
 .field { display: flex; gap: 6px; justify-content: space-between; }
 .field b { font-weight: 500; color: var(--fg); text-align: right; }
 p { margin: 0; }
