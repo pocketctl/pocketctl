@@ -4211,7 +4211,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					if err != nil {
 						logger.Error("create session failed", "error", err)
 						message := err.Error()
-						reason := classifyCreateError(message)
+						reason := classifyCreateError(err)
 						if cmd.Type == "computer_use_recovery_create" {
 							message = "Computer Use recovery unavailable"
 							reason = "computer_use_recheck_required"
@@ -5117,9 +5117,17 @@ func handleUpgradeAgent(parent context.Context, client daemonMessageSender, logg
 	logger.Info("agent upgrade done", "agent", agentName, "old", oldVer, "new", newVer)
 }
 
-// classifyCreateError maps a CreateSession error message to a reason code
-// for the session_create_failed event (no_cli, bad_cwd, cwd_in_use, start_fail).
-func classifyCreateError(msg string) string {
+// classifyCreateError uses typed failures before legacy message matching so
+// filesystem details and user-provided paths cannot override the reason.
+func classifyCreateError(err error) string {
+	if errors.Is(err, session.ErrCwdNotAuthorized) {
+		return "cwd_not_authorized"
+	}
+	var cwdErr *session.CwdPathError
+	if errors.As(err, &cwdErr) {
+		return "bad_cwd"
+	}
+	msg := err.Error()
 	if strings.Contains(msg, "codex_project_skills_invalid:") {
 		return "codex_project_skills_invalid"
 	}
