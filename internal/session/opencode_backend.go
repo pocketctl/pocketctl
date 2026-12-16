@@ -1442,7 +1442,11 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 			}
 		}
 		if known {
+			// Commands have no native acceptance cursor. Keep the admission
+			// through the asynchronous call and its receipt.
+			b.coord.sm.updateAdmissions.Add(1)
 			go func() {
+				defer b.coord.sm.updateAdmissions.Add(-1)
 				defer b.coord.sm.UpdateLastActivity(sessionID)
 				status, message := "success", ""
 				if err := b.coord.srv().ExecuteCommand(context.Background(), sessionID, cwd, name, arguments); err != nil {
@@ -1510,7 +1514,13 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 		baselineMessageIDs[message.Info.ID] = struct{}{}
 	}
 	cwd, _ := b.coord.sm.GetSessionCwd(sessionID)
+	// The outer send returns before the HTTP request has even started.
+	// Handoff is safe only after the server has published the native input
+	// and its receipts, or after the request has returned.
+	b.coord.sm.updateAdmissions.Add(1)
+	releaseDelivery := sync.OnceFunc(func() { b.coord.sm.updateAdmissions.Add(-1) })
 	go func() {
+		defer releaseDelivery()
 		var memoryReceiptOnce sync.Once
 		recordMemoryReceipt := func(delivered bool, code string) {
 			memoryReceiptOnce.Do(func() {
@@ -1550,6 +1560,7 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 						) {
 							recordMemoryReceipt(true, "accepted")
 							recordAcceptanceReceipt(true, "accepted")
+							releaseDelivery()
 							return
 						}
 					}

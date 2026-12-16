@@ -26,6 +26,13 @@ import (
 )
 
 type record struct {
+	// The source service answers a read-only probe before the short cutover
+	// fence. A fresh challenge disambiguates retries within the same task.
+	Challenge                                                               string
+	HandoffSupported                                                        bool
+	Plan                                                                    session.UpdatePlan
+	WaitUntil                                                               time.Time
+	Account, Relay                                                          string
 	UnitUID, UnitGID                                                        uint32
 	UnitMode                                                                os.FileMode
 	RollbackStarts                                                          int
@@ -162,9 +169,7 @@ func snapshot(r *record, source string) error {
 	if state.PID != os.Getpid() || !sameVersion(source, state.Version) || !update.IsNewerVersion(state.Version, r.Target) {
 		return errors.New("source or target version mismatch")
 	}
-	if sessionsBusy(state.Sessions) {
-		return errors.New("host has active sessions")
-	}
+	r.Account, r.Relay = state.AccountID, state.RelayURL
 	if r.Policy, err = policy(); err != nil {
 		return err
 	}
@@ -241,15 +246,21 @@ func definitionInfo(path string) (os.FileInfo, error) {
 	}
 	return fi, nil
 }
-func sessionsBusy(sessions []daemon.SessionState) bool {
+func (r *record) covers(sessions []daemon.SessionState) bool {
 	for _, s := range sessions {
 		switch s.Status {
 		case protocol.StatusExited, protocol.StatusCompleted, protocol.StatusError, protocol.StatusKilled, protocol.StatusDisconnected:
 		default:
-			return true
+			if s.Source == "observer" || s.Source == "terminal" && s.ControlMode != protocol.ControlManaged {
+				continue
+			}
+			owner, ok := r.Plan.Required[s.SessionID]
+			if !ok || owner.Agent != s.Agent {
+				return false
+			}
 		}
 	}
-	return false
+	return true
 }
 func sameVersion(a, b string) bool { return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v") }
 func Request(id, source, target string, busy bool) (string, string) {
@@ -300,11 +311,12 @@ func requestAt(base, id, source, target string, busy bool) (string, string) {
 		r.Phase, r.Detail = "failed", "local_update_active"
 	} else if conflict {
 		r.Phase, r.Detail = "failed", "another_update_active"
-	} else if busy {
-		r.Phase, r.Detail = "failed", "active_sessions"
 	} else if err = snapshot(&r, source); err != nil {
 		r.Phase, r.Detail = "failed", "host_preflight_failed"
 		fmt.Fprintln(os.Stderr, "update preflight:", err)
+	}
+	if busy && r.Phase == "queued" {
+		r.Detail = "waiting_for_sessions"
 	}
 	if err = r.store(base); err != nil {
 		return "retry_later", "journal_unavailable"
@@ -388,8 +400,19 @@ func (r *record) healthy(tag, sha string, original bool) (*daemon.DaemonState, e
 	if state.DaemonID != r.DaemonID || !sameVersion(state.Version, tag) || (r.InitialToken == state.RuntimeInstanceToken) != original {
 		return nil, errors.New("unexpected daemon instance")
 	}
-	if original && sessionsBusy(state.Sessions) {
-		return nil, errors.New("host has active sessions")
+	if r.Relay != "" && (r.Relay != state.RelayURL || r.Account != state.AccountID) {
+		return nil, errors.New("daemon account or relay changed")
+	}
+	if original && r.Detail == "installing_verified_binary" && !r.covers(state.Sessions) {
+		return nil, errors.New("session ownership changed after admission")
+	}
+	if !original && r.Plan.Live() {
+		var proof recovery
+		base := filepath.Join(r.Home, ".pocketctl", "daemon-updates")
+		if err := load(filepath.Join(r.dir(base), "recovered.json"), &proof); err != nil ||
+			proof.Token != state.RuntimeInstanceToken || proof.Challenge != r.Challenge {
+			return nil, errors.New("session recovery not confirmed")
+		}
 	}
 	sum, err := digest(r.Executable)
 	if err != nil || sum != sha {
@@ -431,6 +454,12 @@ func candidate(base string, r *record) error {
 			return errors.New("candidate is incompatible with transactional update")
 		}
 	}
+	// Keep protocol v1 interoperable with older updaters. Only a binary
+	// explicitly supporting this handoff format may inherit live descriptors.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, probeErr := probeCommand(ctx, path, []string{"daemon", "update-transaction", "handoff-version"}).Output()
+	r.HandoffSupported = probeErr == nil && strings.TrimSpace(string(out)) == "1"
 	r.NewSHA = info.SHA
 	return nil
 }
@@ -452,6 +481,8 @@ func probeCommand(ctx context.Context, path string, args []string) *exec.Cmd {
 	kind := "protocol"
 	if len(args) == 1 {
 		kind = "version"
+	} else if args[2] == "handoff-version" {
+		kind = "handoff"
 	}
 	opts = append(opts, filepath.Join(filepath.Dir(path), "previous"), "daemon", "update-transaction", "probe-sandbox", kind)
 	return exec.CommandContext(ctx, "/usr/bin/systemd-run", opts...)

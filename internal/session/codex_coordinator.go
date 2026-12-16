@@ -38,6 +38,7 @@ type codexAppServerRuntime struct {
 	Endpoint             string
 	RemoteURI            string
 	PrivateStdio         bool
+	stderrPipe           *os.File
 	Client               codexRuntimeClient
 	Stop                 func() error
 }

@@ -9,7 +9,7 @@
     <p v-if="status" role="status">{{ status }}</p>
     <code v-if="job?.phase === 'awaiting_authorization'">pocketctl daemon update-transaction authorize {{ job.id }}</code>
     <p v-if="expanded && job"><span>{{ t('update.task') }} </span><code>{{ job.id }}</code></p>
-    <p v-if="job?.detail && (expanded || job.finished || job.phase === 'needs_attention')">{{ detail }}</p>
+    <p v-if="job?.detail && !sessionProgress && (expanded || job.finished || job.phase === 'needs_attention')">{{ detail }}</p>
     <p v-if="error" role="alert">{{ t('update.request_error') }} <button type="button" @click="refresh">{{ t('update.refresh') }}</button></p>
     <div v-if="confirming" class="confirm-update" role="group">
       <p>{{ t('update.confirm', { host: name, current: current || '—', target: proposed || '—' }) }}</p>
@@ -60,7 +60,14 @@ const target = computed(() => {
 })
 const canStart = computed(() => props.online && data.value?.online && data.value.supported
   && data.value.update_available && !active.value)
+const sessionProgress = computed(() => {
+  const task = job.value
+  return !!task && !task.finished && ['queued', 'preparing', 'switching'].includes(task.phase)
+    && ['checking_sessions', 'waiting_for_sessions', 'waiting_for_interaction', 'waiting_for_compatible_sessions',
+      'waiting_for_idle_host', 'candidate_start_requested'].includes(task.detail)
+})
 const status = computed(() => {
+  if (sessionProgress.value) return detail.value
   const task = job.value
   if (task) {
     const version = task.phase === 'succeeded' ? task.target_version : task.source_version

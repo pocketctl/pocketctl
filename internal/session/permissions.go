@@ -99,6 +99,11 @@ func (sm *SessionManager) SetSessionEffort(sessionID, effort string) {
 // sessions it cancels the --resume subprocess. The session stays alive and
 // returns to idle state (driven by the JSONL tailer or the resume goroutine).
 func (sm *SessionManager) InterruptSession(sessionID string) error {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return gateErr
+	}
+	defer releaseAdmission()
 	_, release, err := sm.acquireObserverDrive(context.Background(), sessionID)
 	if err != nil {
 		return err
@@ -165,6 +170,11 @@ func (sm *SessionManager) SetPermissionConfig(sessionID string, cfg *protocol.Pe
 }
 
 func (sm *SessionManager) setPermissionConfig(ctx context.Context, sessionID string, cfg *protocol.PermissionConfig) error {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return gateErr
+	}
+	defer releaseAdmission()
 	if sm.teamReadOnlySession(sessionID) && (cfg == nil || cfg.DangerousBypass || cfg.SandboxMode != "read-only") {
 		return fmt.Errorf("Team read-only runtime cannot grant write permissions")
 	}

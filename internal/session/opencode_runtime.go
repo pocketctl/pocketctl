@@ -15,6 +15,12 @@ import (
 // preparation resolves interactive intents to a session owned by the shared
 // authenticated runtime authority.
 func (sm *SessionManager) Acquire(ctx context.Context, req agentcontrol.AcquireRequest) (agentcontrol.AcquireResult, error) {
+	release, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return agentcontrol.AcquireResult{}, gateErr
+	}
+	defer release()
+
 	cfg, err := agentcontrol.LoadConfig()
 	if err != nil {
 		return agentcontrol.AcquireResult{}, err

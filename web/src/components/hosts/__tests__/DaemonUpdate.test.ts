@@ -26,6 +26,20 @@ describe('host daemon update',()=>{
     expect(post.mock.calls[0][0]).toBe('/api/daemons/mac/update')
     expect(post.mock.calls[0][1].target_version).toBe('v1.0.1')
   })
+  it.each(['waiting_for_sessions', 'waiting_for_interaction', 'waiting_for_compatible_sessions', 'candidate_start_requested'])(
+    'shows %s while polling the original job without submitting again', async detail => {
+      get.mockResolvedValue({ok:true, data:{...available,job:{id:'pending-id',phase:'switching',detail,finished:false,target_version:'v1.0.1'}}})
+      const view = mount(DaemonUpdate, {props})
+      await flushPromises()
+      const label = view.get('[role="status"]').text()
+      expect(label).toMatch(/自动升级|恢复会话|automatically|restoring sessions/)
+      await view.get('.version-row button').trigger('click')
+      expect(view.text()).toContain('pending-id')
+      expect(view.text().split(label)).toHaveLength(2)
+      expect(view.find('.confirm-update').exists()).toBe(false)
+      expect(post).not.toHaveBeenCalled()
+      view.unmount()
+    })
   it('preserves authorization instructions from the persisted host job when disconnected',async()=>{
     get.mockResolvedValue({ok:true,data:{...available,online:false,job:{id:'a',target_version:'v1.0.1',phase:'awaiting_authorization',finished:false}}})
     const view=mount(DaemonUpdate,{props:{...props,online:false}})

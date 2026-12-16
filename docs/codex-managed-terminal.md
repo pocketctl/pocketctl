@@ -191,7 +191,7 @@ Codex app-server 的 native event 是 lifecycle 的唯一输入；Pocketctl 只�
 
 如果 Codex 在启用后被降级到不支持托管的版本，配置可保持“已启用”。在托管版本切换期间，launcher 会说明失败原因。恢复兼容版本后可以再次从托管命令启动。升级 PocketCtl 时请同时更新提供 launcher 和运行 daemon 的 PocketCtl 二进制。
 
-通过 `pocketctl daemon update`（含 `--no-restart`）或远端更新事务更换 daemon 时，如果活终端依赖编号交接文件、共享发行包引用、跨代线程写入权记录，更新器会检查官方候选二进制声明的读取能力。不兼容时保留当前安装，待对应代正常退役后可以重试。远端事务仍需通过已有的主机空闲检查。
+通过 `pocketctl daemon update`（含 `--no-restart`）或远端更新事务更换 daemon 时，如果活终端依赖编号交接文件、共享发行包引用、跨代线程写入权记录，更新器会检查官方候选二进制声明的读取能力。不兼容时保留当前安装，待对应代正常退役后可以重试。支持会话交接的远端更新可以保留共享 app-server 和已连接的受管终端。待处理的审批、提问和私有 stdio 项目中运行的任务会让升级暂时等待。详见[会话打开时的行为](daemon-update-authorization.md#会话打开时的行为)。
 
 ## 安全与可观测性
 

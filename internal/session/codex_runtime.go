@@ -294,6 +294,12 @@ func (sm *SessionManager) CodexRuntimeProvider() *CodexRuntimeProvider {
 }
 
 func (p *CodexRuntimeProvider) Acquire(ctx context.Context, req agentcontrol.AcquireRequest) (out agentcontrol.AcquireResult, acquireErr error) {
+	releaseAdmission, gateErr := p.sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return agentcontrol.AcquireResult{}, gateErr
+	}
+	defer releaseAdmission()
+
 	p.lifecycleMu.RLock()
 	observed := agentcontrol.CodexLaunchObservation{Intent: req.Payload.Intent, Stage: agentcontrol.CodexStageAdmission, DaemonVersion: p.launchMetricVersion}
 	defer func() { finishCodexLaunchObservation(req.Payload.OperationID, observed, out, acquireErr) }()

@@ -1016,6 +1016,11 @@ func pruneOrphanSpools(spoolDir, id string, logger *slog.Logger) {
 }
 
 func cmdDaemonStart(args []string) {
+	handoff, handoffErr := transactionHandoff()
+	if handoffErr != nil {
+		fmt.Fprintln(os.Stderr, "daemon handoff:", handoffErr)
+		os.Exit(1)
+	}
 	fs := flag.NewFlagSet("daemon start", flag.ExitOnError)
 	relayURL := fs.String("relay", "", "Relay WebSocket URL (or POCKETCTL_RELAY_URL env)")
 	production := fs.Bool("prod", false, "Use production relay (reads prod_relay_url from config)")
@@ -1492,6 +1497,10 @@ func cmdDaemonStart(args []string) {
 		}
 	})
 
+	if err := handoff.Restore(sm); err != nil {
+		logger.Error("daemon session handoff failed", "error", err)
+	}
+
 	// Start the local Agent Control endpoint before any relay connection loop.
 	// A terminal launcher can therefore acquire the shared OpenCode runtime even
 	// while the relay is offline; remote synchronization catches up separately.
@@ -1775,24 +1784,23 @@ func cmdDaemonStart(args []string) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var snapshotMu sync.Mutex
 	persistSessions := func() error {
 		snapshotMu.Lock()
 		defer snapshotMu.Unlock()
 		return statePersistence.updateSessionsWithDiagnostics(daemonSessionStates(sm.ListSessions()), client.DurableIngressDiagnostics())
 	}
-	updateBusy := func() bool {
-		busy := sm.ReconcileNativeCodexTerminals(watcher.ListNativeCodexTerminals, true, logger)
-		if err := persistSessions(); err != nil {
-			logger.Warn("daemon update blocked", "reason", "session_snapshot_write_failed", "error", err)
-			return true
-		}
-		return busy || sm.BusyForDaemonUpdate()
-	}
 	if client.UpdateInstance != "" {
-		daemon.Go("daemon-update-admission", logger, func() { runRemoteUpdateAdmission(ctx, updateBusy) })
+		daemon.Go("daemon-update-admission", logger, func() {
+			runRemoteUpdateAdmission(ctx, sm, func() error {
+				if sm.ReconcileNativeCodexTerminals(watcher.ListNativeCodexTerminals, true, logger) {
+					return errors.New("Codex process census unavailable")
+				}
+				return persistSessions()
+			})
+		})
 	}
-	defer cancel()
 
 	// Re-sync sessions after (re)connection
 	client.OnReconnected = func() {
@@ -2160,7 +2168,7 @@ func cmdDaemonStart(args []string) {
 			daemon.Go("session-mcp-server", logger, func() { sessionMcpServer.Serve(ctx, ln) })
 		}
 
-		handleCommands(ctx, client, sm, logger, &stateDirty, memoryMcpBroker, memoryContextGrants, documentRecordPump, updateBusy)
+		handleCommands(ctx, client, sm, logger, &stateDirty, memoryMcpBroker, memoryContextGrants, documentRecordPump, sm.BusyForDaemonUpdate)
 	})
 
 	// Periodic state update. Always refresh the session snapshot as well as

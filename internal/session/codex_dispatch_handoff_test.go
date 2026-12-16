@@ -143,10 +143,12 @@ func TestCodexDispatchHandoffAcrossRestart(t *testing.T) {
 		}
 		native.results["thread/turns/list"] = page
 		c2.adopt = func(context.Context, *daemon.CodexAppServerState) (*codexAppServerRuntime, error) {
-			adopted := runtime
-			adopted.Endpoint = endpoint
-			adopted.Client = native
-			return &adopted, nil
+			// A new daemon inherits the listener identity, not the previous
+			// client's synchronization state or owned descriptors.
+			return &codexAppServerRuntime{
+				PID: pid, ProcessStartIdentity: birth, ProcessExecutable: runtime.ProcessExecutable,
+				Endpoint: endpoint, RemoteURI: runtime.RemoteURI, Client: native,
+			}, nil
 		}
 		if _, err := c2.ensureStarted(context.Background(), "/fixture/codex", "1", caps); err != nil {
 			t.Fatal(err)

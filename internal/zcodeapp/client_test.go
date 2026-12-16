@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -176,4 +178,55 @@ func TestClientRejectsMalformedAndOversizedFrames(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestClientPausePreservesSplitFrameAndRPCSequence(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer write.Close()
+	client := ResumeClient(read, io.Discard, read.Close, Cursor{NextID: 17})
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() {
+		for msg := range client.Inbound() {
+			if msg.Drained != nil {
+				close(msg.Drained)
+			}
+		}
+	}()
+	if _, err := io.WriteString(write, `{"method":"session/`); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		cursor, resume, err := client.Pause(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cursor.Partial) == 0 {
+			resume()
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		defer resume()
+		if cursor.NextID != 17 {
+			t.Fatal("request counter reset")
+		}
+		if err := client.Call(ctx, "blocked", nil, nil); err == nil {
+			t.Fatal("new RPC during transfer")
+		}
+		next := ResumeClient(strings.NewReader("event\"}\n"), io.Discard, nil, cursor)
+		defer next.Close()
+		select {
+		case msg := <-next.Inbound():
+			if msg.Method != "session/event" || next.nextID.Load() != 17 {
+				t.Fatalf("resumed frame %+v, id %d", msg, next.nextID.Load())
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return
+	}
 }

@@ -76,6 +76,8 @@ func sandboxProbe(kind string) error {
 	argv := []string{candidate, "version"}
 	if kind == "protocol" {
 		argv = []string{candidate, "daemon", "update-transaction", "protocol-version"}
+	} else if kind == "handoff" {
+		argv = []string{candidate, "daemon", "update-transaction", "handoff-version"}
 	} else if kind != "version" {
 		return errors.New("unsupported probe")
 	}

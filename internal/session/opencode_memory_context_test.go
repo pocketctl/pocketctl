@@ -34,6 +34,7 @@ func (m *deferredReceiptMemory) Receipt(_ context.Context, _, _, _ string, req m
 
 func TestOpenCodeBackendRecordsReceiptAfterNativeUserMessageIsAccepted(t *testing.T) {
 	requestStarted := make(chan struct{})
+	accepted := make(chan struct{})
 	releaseResponse := make(chan struct{})
 	messageID := ""
 	server := startFakeOpenCodeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -41,7 +42,7 @@ func TestOpenCodeBackendRecordsReceiptAfterNativeUserMessageIsAccepted(t *testin
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/session/ses_1/message":
 			select {
-			case <-requestStarted:
+			case <-accepted:
 				_ = json.NewEncoder(w).Encode([]any{map[string]any{
 					"info":  map[string]any{"id": messageID, "sessionID": "ses_1", "role": "user"},
 					"parts": []any{map[string]any{"type": "text", "text": "unchanged"}},
@@ -81,6 +82,7 @@ func TestOpenCodeBackendRecordsReceiptAfterNativeUserMessageIsAccepted(t *testin
 		}
 	}))
 
+	defer close(releaseResponse)
 	receipts := make(chan memorycontext.ReceiptRequest, 1)
 	memory := &deferredReceiptMemory{receipts: receipts}
 	memoryCoordinator := &memorycontext.Coordinator{
@@ -124,6 +126,10 @@ func TestOpenCodeBackendRecordsReceiptAfterNativeUserMessageIsAccepted(t *testin
 	case <-time.After(time.Second):
 		t.Fatal("native prompt did not start")
 	}
+	if !sm.BusyForDaemonUpdate() {
+		t.Fatal("handoff allowed before native acceptance")
+	}
+	close(accepted)
 	select {
 	case receipt := <-receipts:
 		if !receipt.Delivered || receipt.OutcomeCode != "accepted" || receipt.SessionID != "ses_1" {
@@ -141,5 +147,11 @@ func TestOpenCodeBackendRecordsReceiptAfterNativeUserMessageIsAccepted(t *testin
 	case <-time.After(time.Second):
 		t.Fatal("native user-message acceptance did not reach the client before model completion")
 	}
-	close(releaseResponse)
+	deadline := time.Now().Add(time.Second)
+	for sm.BusyForDaemonUpdate() {
+		if time.Now().After(deadline) {
+			t.Fatal("accepted prompt blocked handoff until model completion")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
