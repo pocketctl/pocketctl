@@ -429,7 +429,9 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
     END $$;
     CREATE OR REPLACE TRIGGER settle_session_sync_admission
       AFTER INSERT OR UPDATE OF status ON sessions FOR EACH ROW
-      WHEN (NEW.source IN ('terminal','observer'))
+      -- Rediscovery after reconnect preserves the original daemon source.
+      -- Settle its local claim too, or it will survive the end of the session.
+      WHEN (NEW.source IN ('terminal','observer') OR (NEW.source='daemon' AND NEW.agent_type <> ''))
       EXECUTE FUNCTION settle_session_sync_admission();
   `);
   await pool.query(`

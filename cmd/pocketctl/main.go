@@ -4262,6 +4262,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					model, _ := sm.GetSessionModel(sessionID)
 					evt := protocol.DaemonEvent{
 						Type:          "session_created",
+						Agent:         config.Agent,
 						SessionID:     sessionID,
 						Title:         config.Prompt,
 						Model:         model,

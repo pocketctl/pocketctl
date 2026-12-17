@@ -5,6 +5,7 @@ import (
 	"io"
 	"os/exec"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/protocol"
@@ -63,4 +64,36 @@ func TestLocalSyncDetachLeavesRemoteOwnedAndUnregistersLocal(t *testing.T) {
 	if !sm.canSyncLocal("remote", "running") {
 		t.Fatal("remote grant cannot be consumed again")
 	}
+}
+
+func TestLocalSyncWaitsForRemoteCodexOwnership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		output := make(chan protocol.DaemonEvent, 4)
+		sm := NewSessionManager(output)
+		coord := newVerifiedTestCodexCoordinator(sm)
+		sm.AdmitLocalSync = func(_ context.Context, id, _ string) bool {
+			if id == "remote" {
+				t.Error("remote create attempted to reserve a second slot")
+			}
+			return false
+		}
+		finish := sm.beginRemoteStart()
+		owned := make(chan bool, 1)
+		go func() { owned <- sm.IsDaemonChild("remote", 0) }()
+		go coord.publishProjected([]protocol.DaemonEvent{{
+			Type: "session_discovered", SessionID: "remote", Source: "terminal", Status: "idle",
+		}})
+		synctest.Wait()
+		sm.mu.Lock()
+		sm.sessions["remote"] = &ProcessState{SessionID: "remote", Source: "daemon", Agent: "codex", Status: "idle"}
+		sm.mu.Unlock()
+		finish()
+		synctest.Wait()
+		if !<-owned || len(output) != 0 || sm.IsLocalSyncSession("remote") {
+			t.Fatal("native discovery reclassified a daemon-owned session")
+		}
+		if sm.canSyncLocal("unrelated", "idle") {
+			t.Fatal("local thread bypassed admission")
+		}
+	})
 }

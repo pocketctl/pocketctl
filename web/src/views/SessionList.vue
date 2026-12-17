@@ -36,9 +36,9 @@
       <div class="mobile-list-controls">
         <div class="mobile-host-scope">
           <button class="mobile-host-picker-trigger" type="button" aria-haspopup="dialog" :aria-expanded="hostPickerOpen" @click="hostPickerOpen = true"><WorkspaceIcon name="hosts" /><span>{{ hostId ? daemonDisplayName : t('token.all_hosts') }}</span><WorkspaceIcon name="down" /></button>
-          <span v-if="hostId && hostStatus !== 'unknown'" class="mobile-daemon-status-copy"><i :class="['mobile-daemon-dot', { online: hostStatus === 'online' }]" />{{ hostStatus === 'online' ? t('dashboard.online') : hostStatus === 'offline' ? t('team.availability.offline') : t('workspace.connecting') }}</span>
-          <span v-else-if="!hostId" class="mobile-host-stats">{{ t('sync.online', { online: daemons.filter(item => item.daemon_online).length, total: daemons.length }) }}</span>
-          <SessionSyncControl v-if="!archivedView" @new="showNewSession = true" />
+          <span v-if="hostId && hostStatus !== 'unknown'" class="mobile-daemon-status-copy"><i :class="['mobile-daemon-dot', { online: hostStatus === 'online' }]" />{{ hostStatus === 'online' ? t(showSyncUsage ? 'dashboard.online' : 'workspace.host_heartbeat_now') : hostStatus === 'offline' ? t('team.availability.offline') : t('workspace.connecting') }}</span>
+          <span v-else-if="!hostId" class="mobile-host-stats">{{ t(showSyncUsage ? 'sync.online' : 'mobile.sessions_host_status', { online: daemons.filter(item => item.daemon_online).length, total: daemons.length }) }}</span>
+          <SessionSyncControl v-if="showSyncUsage" @new="showNewSession = true" />
         </div>
         <div class="mobile-filter-row">
           <div class="mobile-agent-chips" :aria-label="t('session.agent_filter_label')">
@@ -288,6 +288,7 @@ import { useTeamAccess } from '../composables/useTeamAccess'
 import NewSessionDialog from '../components/NewSessionDialog.vue'
 import SessionActions from '../components/SessionActions.vue'
 import AgentBadge from '../components/AgentBadge.vue'
+import { useQuota } from '../composables/useQuota'
 import SessionSyncControl from '../components/session/SessionSyncControl.vue'
 import MobileSessionCard from '../components/MobileSessionCard.vue'
 import WorkspaceIcon from '../components/WorkspaceIcon.vue'
@@ -384,6 +385,8 @@ const renderedSessions = computed(() => hasSearchQuery.value ? searchResults.val
 const projects = ref<SessionProject[]>([])
 const organizationReady = ref(false)
 const archivedView = ref(route.query.view === 'archived')
+const { concurrentSessions } = useQuota()
+const showSyncUsage = computed(() => !archivedView.value && concurrentSessions.value?.limit != null)
 const openWorkspaceNavigation = inject<() => void>('openWorkspaceNavigation', () => window.dispatchEvent(new Event('pocketctl:open-navigation')))
 watch(() => route.query.view, view => { if (view === 'archived') void openArchived(); else if (view === 'active') archivedView.value = false })
 const archivedCount = ref(0)

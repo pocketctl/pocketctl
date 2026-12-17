@@ -1504,7 +1504,7 @@ function interruptCatalogRequest(state: 'offline' | 'unconfirmed' = 'unconfirmed
   retriedCatalogOnRecovery = false
 }
 function requestInvocations() {
-  if (catalogRequestId.value || currentSessionAgent.value !== 'codex' || currentSession.value?.control_mode === 'legacy_read_only') return
+  if (stoppedAt.value || catalogRequestId.value || currentSessionAgent.value !== 'codex' || currentSession.value?.control_mode === 'legacy_read_only') return
   const id = crypto.randomUUID()
   if (!connected.value || !send({ type: 'list_invocations', session_id: sessionId.value, request_id: id })) {
     catalogConnection.value = 'unconfirmed'
@@ -3370,7 +3370,10 @@ function loadHistory(allowPreview = true) {
         resume_from: savedHistory.pages.map(page => page.proof), limit: pageSize.value }
         : { direction: 'backward', limit: initialPageSize.value }) })
     try {
-      send({ type: 'list_commands', session_id: sessionId.value }); requestInvocations()
+      if (!stoppedAt.value) {
+        send({ type: 'list_commands', session_id: sessionId.value })
+        requestInvocations()
+      }
     } catch (error) {
       console.warn('[session-history] auxiliary request failed', { operation: 'list_commands', error })
     }
@@ -5577,8 +5580,10 @@ onMounted(() => {
       refreshLatestMessages()
       requestSessionMeta()
       retryTaskSnapshot()
-      send({ type: 'list_commands', session_id: sessionId.value })
-      requestInvocations()
+      if (!stoppedAt.value) {
+        send({ type: 'list_commands', session_id: sessionId.value })
+        requestInvocations()
+      }
     } else {
       sessionSwitching = true
       runtimeSnapshotReady.value = false

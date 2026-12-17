@@ -911,6 +911,11 @@ func (c *codexCoordinator) publishProjectedAt(events []protocol.DaemonEvent, rec
 		if !c.admissionAllowed(event.SessionID) || (event.Source != "daemon" && event.RootSessionID == "" && event.ParentSessionID == "" && !c.sm.canSyncLocal(event.SessionID, event.Status)) {
 			continue
 		}
+		// Native thread/started labels every thread as a terminal. Only
+		// session_created can announce a daemon-owned thread and its grant.
+		if event.Type == "session_discovered" && event.Source == "terminal" && c.sm.IsDaemonChild(event.SessionID, 0) {
+			continue
+		}
 		event.CodexHomeID = c.codexHomeID
 		event.CodexHomeLabel = c.codexHomeLabel
 		// Codex app-server lifecycle notifications have no timestamp field. Stamp

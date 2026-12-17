@@ -3205,6 +3205,17 @@ export class Router {
         return;
       }
       if (sessionRuntimePolicy.syncStoppedAt && !['replay','replay_subagent','replay_task_snapshot','get_session_meta','session_pin','session_document_resolve'].includes(msg.type)) {
+        // A client opening history may request command metadata before it
+        // receives the read-only snapshot. Keep that out of the transcript.
+        if (msg.type === 'list_commands') {
+          this.send(clientWs, { type: 'command_list', session_id: msg.session_id, commands: [] });
+          return;
+        }
+        if (msg.type === 'list_invocations') {
+          this.send(clientWs, { type: 'invocation_result', session_id: msg.session_id, request_id: msg.request_id,
+            code: 'invocations_unsupported', error: 'sync_stopped' });
+          return;
+        }
         this.send(clientWs, {type:msg.type==='user_message'?'user_message_nack':'error',code:'sync_stopped',reason:'sync_stopped',
           retryable:false,session_id:msg.session_id,request_id:msg.request_id,msg_id:msg.msg_id});
         return;

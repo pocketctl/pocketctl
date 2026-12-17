@@ -65,6 +65,19 @@ test('counts holds, confirms a local stop, waits for acknowledgement, retries an
   expect(ws.handlers.size).toBe(0)
   w.unmount()
 })
+test('refreshes a settled reservation even when the total stays full', async () => {
+  const w = mount(SessionSyncControl)
+  await w.get('button').trigger('click')
+  await reply({ items: [item, {kind:'reserved'}] })
+  const count = ws.send.mock.calls.length
+  quota(2, 0)
+  await nextTick()
+  expect(ws.send).toHaveBeenCalledTimes(count + 1)
+  await reply({ items: [item, {...item, session_id:'b'}] })
+  expect(dialog().querySelectorAll('.danger')).toHaveLength(2)
+  w.unmount()
+})
+
 test('keeps the form mounted when inspecting a remote session or returning to the draft',async()=>{
   const open=vi.spyOn(window,'open').mockReturnValue(null)
   const w=mount(SessionSyncControl,{props:{origin:'form'}})

@@ -141,6 +141,7 @@ type SessionManager struct {
 
 	mu                       sync.RWMutex
 	sessions                 map[string]*ProcessState
+	remoteStarts             map[chan struct{}]struct{} // guarded by mu
 	observerDriveGatesMu     sync.Mutex
 	observerDriveGates       map[string]*observerDriveGate
 	outputCh                 chan protocol.DaemonEvent

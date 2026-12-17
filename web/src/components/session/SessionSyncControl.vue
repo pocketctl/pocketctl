@@ -115,7 +115,11 @@ function open(){
 function load(){
   request('session_sync_list',undefined,msg=>{items.value=msg.items})
 }
-watch(used,()=>{if(dialog.value?.open && !target.value && !busy.value)load()})
+// A host may disconnect or a reservation may settle with the same total.
+// Replace an in-flight list request so its older reply cannot win.
+watch([used, () => concurrentSessions.value?.reserved, () => concurrentSessions.value?.syncing], () => {
+  if (dialog.value?.open && !target.value) load()
+})
 function back(){
   if(target.value){
     if(!busy.value){target.value=undefined;load()}
