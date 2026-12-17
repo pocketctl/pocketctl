@@ -70,31 +70,8 @@ func (sm *SessionManager) ReconcileNativeCodexTerminals(list func() ([]platform.
 			})
 		}
 	}
-	if !upgrade {
-		return false
-	}
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	busy := sm.updateAdmissions.Load() != 0
-	if busy {
-		logger.Info("daemon update blocked", "reason", "operation_in_progress")
-	}
-	for id, ps := range sm.sessions {
-		if terminalForUpdate(ps.Status) {
-			continue
-		}
-		reason := "active_session"
-		if isNativeCodexTerminal(ps) && ps.Pid == 0 {
-			reason = "unresolved_terminal_binding"
-			if watcher.NativeCodexTerminalPID(processes, ps.Cwd) > 0 {
-				reason = "live_terminal_in_directory"
-			}
-		}
-		logger.Info("daemon update blocked", "session", id, "status", ps.Status, "pid", ps.Pid, "reason", reason)
-		busy = true
-	}
-	for _, proc := range processes {
-		logger.Info("daemon update blocked", "reason", "live_native_codex_process", "pid", proc.PID)
-	}
-	return busy || len(processes) != 0
+	// A native CLI is owned by its terminal, even before its first rollout.
+	// It will be rediscovered on reconnect. Only an incomplete census is
+	// unsafe here. Session ownership is evaluated separately by the manager.
+	return false
 }

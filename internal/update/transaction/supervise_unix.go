@@ -3,7 +3,6 @@
 package transaction
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -13,16 +12,11 @@ import (
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/daemon"
+	"github.com/pocketctl/pocketctl/internal/service"
 	"github.com/pocketctl/pocketctl/internal/update"
 )
 
 const verifyBudget = 90 * time.Second
-
-type barrier struct{ ID, Token string }
-type receipt struct {
-	barrier
-	Busy bool
-}
 
 func gatePath() string {
 	h, err := os.UserHomeDir()
@@ -35,42 +29,14 @@ func gatePath() string {
 // A stat is sufficient on the command admission hot path. An unreadable
 // barrier blocks admission until the original user restores access.
 func InProgress() bool { _, err := os.Lstat(gatePath()); return !os.IsNotExist(err) }
-func Admission(ctx context.Context, busy func() bool) {
-	t := time.NewTicker(350 * time.Millisecond)
-	defer t.Stop()
-	var last barrier
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		var b barrier
-		if err := load(gatePath(), &b); err != nil {
-			last = barrier{}
-			continue
-		}
-		if b == last || !validID(b.ID) {
-			continue
-		}
-		state, err := daemon.ReadState()
-		if err != nil || state.PID != os.Getpid() || state.RuntimeInstanceToken != b.Token {
-			continue
-		}
-		if ok, err := daemon.VerifyRuntimeIdentity(state.PID, b.Token); err != nil || !ok {
-			continue
-		}
-		ack := receipt{barrier: b, Busy: busy()}
-		if err = save(filepath.Join(filepath.Dir(gatePath()), b.ID, "admission.json"), &ack, 0600); err == nil {
-			last = b
-		}
-	}
-}
-func (r *record) gate(base string) error {
-	return save(filepath.Join(base, "cutover.json"), barrier{r.ID, r.InitialToken}, 0600)
-}
 func (r *record) release(base string) error {
-	path := filepath.Join(base, "cutover.json")
+	if err := r.removeGate(base, "probe.json"); err != nil {
+		return err
+	}
+	return r.removeGate(base, "cutover.json")
+}
+func (r *record) removeGate(base, name string) error {
+	path := filepath.Join(base, name)
 	var b barrier
 	if err := load(path, &b); os.IsNotExist(err) {
 		return nil
@@ -152,9 +118,26 @@ type serviceOps struct {
 }
 
 func (r *record) step(base string, now time.Time) error {
-	return r.stepWith(base, now, serviceOps{r.healthy, r.verifySettings, r.swap, restartDaemon})
+	return r.stepWith(base, now, serviceOps{r.healthy, r.verifySettings, r.swap, func() error {
+		// The live daemon watches the durable switch intent. Exec retains
+		// its service PID, process group, and children under both supervisors.
+		if r.Plan.Live() {
+			if r.RollbackStarts < 2 {
+				return nil
+			}
+			// A slow or unconfirmed daemon may still own live pipes. Only
+			// ask the service manager for recovery if it has actually exited.
+			if s, err := service.Status(); err != nil || s.Running {
+				return nil
+			}
+		}
+		return restartDaemon()
+	}})
 }
 func (r *record) stepWith(base string, now time.Time, ops serviceOps) error {
+	if r.waiting() {
+		return r.awaitReadiness(base, now)
+	}
 	switch r.Phase {
 	case "queued":
 		return r.transition(base, "preparing", "")
@@ -189,11 +172,7 @@ func (r *record) stepWith(base string, now time.Time, ops serviceOps) error {
 				return r.finish(base, "failed", "protected_recovery_unavailable")
 			}
 		}
-		r.Deadline = now.Add(30 * time.Second)
-		if err := r.gate(base); err != nil {
-			return err
-		}
-		return r.transition(base, "switching", "waiting_for_idle_host")
+		return r.beginCutover(base, now)
 	case "switching":
 		// Write the switching intent before renaming the binary. If the
 		// worker crashes after rename, recover by inspecting its digest.
@@ -206,17 +185,24 @@ func (r *record) stepWith(base string, now time.Time, ops serviceOps) error {
 		if r.Detail == "waiting_for_idle_host" {
 			var a receipt
 			if err := load(filepath.Join(r.dir(base), "admission.json"), &a); os.IsNotExist(err) {
-				return nil
+				return r.ensureGate(base)
 			} else if err != nil {
 				return err
 			}
-			if a.ID != r.ID || a.Token != r.InitialToken || a.Busy {
-				return r.finish(base, "failed", "active_sessions")
+			if a.barrier != r.challenge(false) {
+				return r.ensureGate(base)
 			}
+			if a.Busy || a.Plan.Wait != "" || a.Plan.Live() && !r.HandoffSupported {
+				if r.Challenge == "" {
+					return r.finish(base, "failed", "active_sessions")
+				}
+				return r.probe(base, now)
+			}
+			r.Plan = a.Plan
+			r.Detail = "installing_verified_binary"
 			if _, err := ops.healthy(r.Source, r.OldSHA, true); err != nil {
 				return r.finish(base, "failed", "source_changed_before_switch")
 			}
-			r.Detail = "installing_verified_binary"
 			if err := r.store(base); err != nil {
 				return err
 			}
@@ -255,8 +241,6 @@ func (r *record) stepWith(base string, now time.Time, ops serviceOps) error {
 			if err := ops.settings(); err != nil {
 				return r.rollback(base, "configuration_changed", now)
 			}
-			// Never signal a PID. Only restart the checked native service.
-
 			r.Deadline = now.Add(verifyBudget)
 			if err = r.transition(base, "switching", "candidate_start_requested"); err != nil {
 				return err
@@ -355,22 +339,33 @@ func supervise(id string) error {
 			}
 			return j.leave()
 		}
-		if r.Phase == "preparing" && r.NewSHA == "" {
+		if r.Phase == "preparing" && r.Detail == "requesting_authorization" {
+			l.Close()
+			granted := tryDelegated(base, &r) == nil
+			l, err = lock(base, "lock")
+			if err != nil {
+				return err
+			}
+			r.Deadline = r.WaitUntil
+			if granted {
+				err = r.transition(base, "preparing", "waiting_for_protected_recovery")
+			} else {
+				err = r.transition(base, "awaiting_authorization", "local_sudo_required")
+			}
+			l.Close()
+		} else if r.Phase == "preparing" && r.NewSHA == "" {
 			l.Close() // Downloads may take minutes. Status and replay must stay responsive.
 			err = candidate(base, &r)
-			granted := err == nil && r.Elevated && tryDelegated(base, &r) == nil
+
 			l, lockErr := lock(base, "lock")
 			if lockErr != nil {
 				return lockErr
 			}
 			if err != nil {
 				err = r.finish(base, "failed", "candidate_verification_failed")
-			} else if granted {
-				err = r.transition(base, "preparing", "waiting_for_protected_recovery")
-			} else if r.Elevated {
-				err = r.transition(base, "awaiting_authorization", "local_sudo_required")
 			} else {
-				err = r.store(base)
+				r.WaitUntil = r.Deadline
+				err = r.probe(base, time.Now())
 			}
 			l.Close()
 		} else {
@@ -380,7 +375,11 @@ func supervise(id string) error {
 		if err != nil {
 			return err
 		}
-		time.Sleep(time.Second)
+		if r.waiting() && r.Detail != "checking_sessions" {
+			time.Sleep(3 * time.Second)
+		} else {
+			time.Sleep(time.Second)
+		}
 	}
 }
 func (r *record) completeConfirmed(base string) error {
@@ -496,7 +495,7 @@ func Command(args []string, installedVersion string) error {
 	if len(args) == 1 && args[0] == "install-enroll" {
 		return delegatedEnroll(installedVersion)
 	}
-	if len(args) == 1 && args[0] == "protocol-version" {
+	if len(args) == 1 && (args[0] == "protocol-version" || args[0] == "handoff-version") {
 		fmt.Println("1")
 		return nil
 	}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strings"
 	"testing"
 
 	"github.com/pocketctl/pocketctl/internal/platform"
@@ -22,11 +21,8 @@ func TestCodexUpgradeReconcilesOnlyVerifiedExits(t *testing.T) {
 	check := func(ps []platform.ProcessSnapshot, err error) bool {
 		return sm.ReconcileNativeCodexTerminals(func() ([]platform.ProcessSnapshot, error) { return ps, err }, true, logger)
 	}
-	if !check(nil, errors.New("denied")) || !check([]platform.ProcessSnapshot{process, {PID: 43, Executable: "codex", CWD: "/project"}}, nil) {
-		t.Fatal("uncertain binding admitted an upgrade")
-	}
-	if !strings.Contains(log.String(), "session=old") || !strings.Contains(log.String(), "unresolved_terminal_binding") {
-		t.Fatal(log.String())
+	if !check(nil, errors.New("denied")) || check([]platform.ProcessSnapshot{process, {PID: 43, Executable: "codex", CWD: "/project"}}, nil) {
+		t.Fatal("unexpected census result")
 	}
 	if len(out) != 0 || sm.HasExitedCodexTerminal("old") {
 		t.Fatal("uncertain session retired")
@@ -47,12 +43,12 @@ func TestCodexUpgradeReconcilesOnlyVerifiedExits(t *testing.T) {
 	if check(nil, nil) || len(out) != 0 {
 		t.Fatal("duplicate exit on retry")
 	}
-	if !check([]platform.ProcessSnapshot{process}, nil) {
-		t.Fatal("cutover ignored CLI started after preflight")
+	if check([]platform.ProcessSnapshot{process}, nil) {
+		t.Fatal("independent CLI blocked upgrade")
 	}
 	sm.RegisterTerminalSession("live", "/project", 42, "", "idle", "codex")
-	if !check([]platform.ProcessSnapshot{process}, nil) {
-		t.Fatal("idle CLI admitted")
+	if check([]platform.ProcessSnapshot{process}, nil) {
+		t.Fatal("idle external CLI blocked")
 	}
 	sm.EndMonitoredProcess("live", 41)
 	if sm.HasExitedCodexTerminal("live") {

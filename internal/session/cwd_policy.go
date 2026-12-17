@@ -14,6 +14,22 @@ import (
 // allowed roots.
 var ErrCwdNotAuthorized = errors.New("cwd_not_authorized")
 
+// CwdPathError identifies a filesystem failure while resolving or checking
+// the requested working directory, distinct from a missing agent executable.
+type CwdPathError struct {
+	Path string
+	Err  error
+}
+
+func (e *CwdPathError) Error() string {
+	if errors.Is(e.Err, os.ErrNotExist) {
+		return fmt.Sprintf("工作目录不存在: %s (%v)", e.Path, e.Err)
+	}
+	return fmt.Sprintf("工作目录无法访问: %s (%v)", e.Path, e.Err)
+}
+
+func (e *CwdPathError) Unwrap() error { return e.Err }
+
 func isCwdNotAuthorized(err error) bool {
 	return errors.Is(err, ErrCwdNotAuthorized)
 }
@@ -119,7 +135,7 @@ func (p *CwdPolicy) Allows(path string) error {
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return fmt.Errorf("resolve %s: %w", path, err)
+		return &CwdPathError{Path: path, Err: err}
 	}
 	if !p.contains(resolved) {
 		return fmt.Errorf("%w: %s is outside the allowed cwd roots", ErrCwdNotAuthorized, path)
@@ -138,7 +154,7 @@ func (p *CwdPolicy) AuthorizeProposed(path string) (string, error) {
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return "", err
+		return "", &CwdPathError{Path: path, Err: err}
 	}
 	// Reject traversal segments up front: a proposed path may not escape via ...
 	cleaned := filepath.Clean(abs)
@@ -159,7 +175,7 @@ func (p *CwdPolicy) AuthorizeProposed(path string) (string, error) {
 	}
 	resolvedAncestor, err := filepath.EvalSymlinks(current)
 	if err != nil {
-		return "", fmt.Errorf("resolve ancestor %s: %w", current, err)
+		return "", &CwdPathError{Path: path, Err: err}
 	}
 	candidate := resolvedAncestor
 	for _, seg := range tail {

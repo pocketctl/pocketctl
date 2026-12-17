@@ -1470,14 +1470,42 @@ func TestClassifyCreateErrorBadCwd(t *testing.T) {
 		"工作目录创建失败: /Users/me/projcts/pocketctl-test (mkdir /Users/me/projcts: permission denied)",
 		"工作目录无法访问: /Users/me/repo (permission denied)",
 	} {
-		if got := classifyCreateError(msg); got != "bad_cwd" {
+		if got := classifyCreateError(errors.New(msg)); got != "bad_cwd" {
 			t.Errorf("classifyCreateError(%q) = %q, want bad_cwd", msg, got)
 		}
 	}
 }
 
+func TestClassifyCreateErrorCwdResolution(t *testing.T) {
+	root := t.TempDir()
+	policy, err := session.NewCwdPolicy([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(root, "nested", "missing")
+	cwd, err := policy.AuthorizeProposed(missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = policy.Allows(cwd)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing directory lost filesystem cause: %v", err)
+	}
+	if got := classifyCreateError(fmt.Errorf("create: %w", err)); got != "bad_cwd" {
+		t.Errorf("missing cwd: got %q, want bad_cwd (%v)", got, err)
+	}
+	_, denied := policy.AuthorizeProposed(filepath.Join(t.TempDir(), "missing"))
+	if !errors.Is(denied, session.ErrCwdNotAuthorized) || classifyCreateError(denied) != "cwd_not_authorized" {
+		t.Errorf("outside root: %v", denied)
+	}
+	startErr := &os.PathError{Op: "exec", Path: "codex", Err: os.ErrNotExist}
+	if got := classifyCreateError(startErr); got != "start_fail" {
+		t.Errorf("unrelated missing executable: got %q, want start_fail", got)
+	}
+}
+
 func TestClassifyCreateErrorUnsupportedAgent(t *testing.T) {
-	if got := classifyCreateError("unsupported_agent: future-agent"); got != "unsupported_agent" {
+	if got := classifyCreateError(errors.New("unsupported_agent: future-agent")); got != "unsupported_agent" {
 		t.Fatalf("classifyCreateError() = %q, want unsupported_agent", got)
 	}
 }
@@ -2623,7 +2651,7 @@ func TestClassifyCreateErrorCodexConfiguration(t *testing.T) {
 		"codex remote approval requires native approval capabilities": "codex_managed_required",
 		"invalid codex approval policy":                               "invalid_permission",
 	} {
-		if got := classifyCreateError(message); got != want {
+		if got := classifyCreateError(errors.New(message)); got != want {
 			t.Errorf("classifyCreateError(%q) = %q, want %q", message, got, want)
 		}
 	}

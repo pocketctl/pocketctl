@@ -25,6 +25,7 @@ import (
 )
 
 type codexAppServerRuntime struct {
+	cuReadyTool          atomic.Pointer[cuToolProof]
 	launch               computerUseLaunch
 	tuiRecent            [][32]byte
 	tuiNext              int
@@ -37,6 +38,7 @@ type codexAppServerRuntime struct {
 	Endpoint             string
 	RemoteURI            string
 	PrivateStdio         bool
+	stderrPipe           *os.File
 	Client               codexRuntimeClient
 	Stop                 func() error
 }

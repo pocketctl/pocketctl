@@ -162,6 +162,10 @@ func (c *zcodeCoordinator) ensureStarted(ctx context.Context, binary string) (zc
 
 func (c *zcodeCoordinator) inboundLoop(client zcodeRuntimeClient) {
 	for inbound := range client.Inbound() {
+		if inbound.Drained != nil {
+			close(inbound.Drained)
+			continue
+		}
 		if inbound.ID != nil {
 			c.handleReverseRequest(client, inbound)
 			continue
@@ -493,11 +497,12 @@ func (b *zcodeBackend) Close(sessionID string) error {
 
 type zcodeProcessClient struct {
 	*zcodeapp.Client
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	done     chan error
-	close    sync.Once
-	closeErr error
+	cmd            *exec.Cmd
+	stdin          *os.File
+	stdout, stderr *os.File
+	done           chan error
+	close          sync.Once
+	closeErr       error
 }
 
 func startZcodeAppServer(_ context.Context, binary string) (zcodeRuntimeClient, error) {
@@ -511,22 +516,31 @@ func startZcodeAppServer(_ context.Context, binary string) (zcodeRuntimeClient, 
 	if err != nil {
 		return nil, err
 	}
-	stderr := &zcodeStderrTail{limit: 64 << 10}
-	cmd.Stderr = stderr
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	p := &zcodeProcessClient{cmd: cmd, stdin: stdin, done: make(chan error, 1)}
-	p.Client = zcodeapp.NewClient(stdout, stdin, stdin.Close)
+	return connectZcodeProcess(cmd, stdin.(*os.File), stdout.(*os.File), stderr.(*os.File), zcodeapp.Cursor{}), nil
+}
+
+func connectZcodeProcess(cmd *exec.Cmd, stdin, stdout, stderrPipe *os.File, cursor zcodeapp.Cursor) *zcodeProcessClient {
+	p := &zcodeProcessClient{cmd: cmd, stdin: stdin, stdout: stdout, stderr: stderrPipe, done: make(chan error, 1)}
+	stderr := &zcodeStderrTail{limit: 64 << 10}
+	go func() { _, _ = io.Copy(stderr, stderrPipe); _ = stderrPipe.Close() }()
+	p.Client = zcodeapp.ResumeClient(stdout, stdin, stdin.Close, cursor)
 	go func() {
 		err := cmd.Wait()
+		_ = stdout.Close()
 		if err != nil {
 			slog.Default().Warn("ZCode app-server process exited", "error", err, "stderr", stderr.String())
 		}
 		p.done <- err
 		close(p.done)
 	}()
-	return p, nil
+	return p
 }
 
 func (p *zcodeProcessClient) Close() error {

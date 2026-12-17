@@ -1601,6 +1601,33 @@ func TestCreateSessionFailsClosedWithoutCwdRoots(t *testing.T) {
 	}
 }
 
+func TestCreateSessionMissingCwd(t *testing.T) {
+	root := t.TempDir()
+	policy, err := NewCwdPolicy([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, agent := range []string{adapter.AgentCodex, adapter.AgentClaude, adapter.AgentOpencode, adapter.AgentZcodeManaged, adapter.AgentDSH} {
+		t.Run(agent, func(t *testing.T) {
+			sm := NewSessionManager(make(chan protocol.DaemonEvent, 1))
+			sm.SetCwdPolicy(policy)
+			sm.createDeps.resolveAgentCLI = func(protocol.SessionConfig) (string, error) { return "/fixture/cli", nil }
+			cwd := filepath.Join(root, agent, "missing")
+			id, err := sm.CreateSession(context.Background(), protocol.SessionConfig{Agent: agent, Cwd: cwd})
+			var pathErr *CwdPathError
+			if !errors.As(err, &pathErr) || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("want missing working directory, got %v", err)
+			}
+			if id != "" || sm.CwdSessionCount(cwd) != 0 {
+				t.Fatalf("unexpected session for missing cwd: %q", id)
+			}
+			if _, err := os.Stat(filepath.Dir(cwd)); !os.IsNotExist(err) {
+				t.Fatalf("created parent without auto-create: %v", err)
+			}
+		})
+	}
+}
+
 func TestCreateSessionRejectsDangerousPermissionWithoutLocalSwitch(t *testing.T) {
 	sm := NewSessionManager(make(chan protocol.DaemonEvent, 1))
 	allowCwdForTest(t, sm)

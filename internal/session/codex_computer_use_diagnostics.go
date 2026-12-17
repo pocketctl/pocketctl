@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"os"
 	"os/user"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
@@ -82,10 +84,17 @@ func diagnosticVersion(v string) string {
 	return "unknown"
 }
 
+const bundledCUPlugin = "unified-computer-use@openai-bundled"
+
+type cuManifest struct {
+	version string
+	info    os.FileInfo
+}
+
 // Never infer which cached version was loaded if the installation is
 // ambiguous. The MCP server's own version is not the plugin package version.
-func cachedCUVersion(home, id string) string {
-	if home == "" || id != "unified-computer-use@openai-bundled" {
+func (sm *SessionManager) cachedCUVersion(home, id string) string {
+	if home == "" || id != bundledCUPlugin {
 		return "unknown"
 	}
 	root := filepath.Join(home, "plugins", "cache", "openai-bundled", "unified-computer-use")
@@ -102,25 +111,85 @@ func cachedCUVersion(home, id string) string {
 	if err != nil || !st.Mode().IsRegular() || st.Size() > 128*1024 {
 		return "unknown"
 	}
+	// Check directory ambiguity and file identity on every read, even when
+	// independent runtimes use the same profile. Never cache a failed lookup.
+	if entry, ok := sm.cuManifests.Load(home); ok {
+		cached := entry.(cuManifest)
+		if cached.version == version && os.SameFile(st, cached.info) &&
+			st.ModTime().Equal(cached.info.ModTime()) && st.Size() == cached.info.Size() {
+			return version
+		}
+	}
 	data, err := os.ReadFile(f)
 	var meta struct{ Version string }
 	if err != nil || json.Unmarshal(data, &meta) != nil || meta.Version != version {
 		return "unknown"
 	}
+	sm.cuManifests.Store(home, cuManifest{version, st})
 	return version
+}
+
+// A positive tool validation can be shared only after the destination thread
+// confirms its own connected server and supplies the identical tool definition.
+// The runtime owns a single entry. No tool description or RPC payload is retained.
+type cuToolProof struct {
+	client      codexRuntimeClient
+	generation  uint64
+	environment string
+	descriptor  [32]byte
+}
+
+type cuPluginProbe struct {
+	client     codexRuntimeClient
+	generation uint64
+	shared     *atomic.Pointer[cuToolProof]
+}
+
+func (p cuPluginProbe) readyTool(plugin, environment string, tool json.RawMessage) bool {
+	if len(tool) == 0 || tool[0] != '{' {
+		return false
+	}
+	share := p.shared != nil && plugin == bundledCUPlugin && p.generation != 0
+	var proof cuToolProof
+	if share {
+		proof = cuToolProof{p.client, p.generation, environment, sha256.Sum256(tool)}
+		if cached := p.shared.Load(); cached != nil && *cached == proof {
+			return true
+		}
+	}
+	var spec struct {
+		Name        string
+		InputSchema *struct {
+			Properties map[string]json.RawMessage
+		}
+	}
+	if json.Unmarshal(tool, &spec) != nil || (spec.Name != "" && spec.Name != "js") {
+		return false
+	}
+	// Older servers may supply only the tool key. Never share partial catalogs.
+	if spec.InputSchema == nil || spec.InputSchema.Properties == nil {
+		return true
+	}
+	if _, ok := spec.InputSchema.Properties["code"]; !ok {
+		return false
+	}
+	if share && spec.Name == "js" {
+		p.shared.Store(&proof)
+	}
+	return true
 }
 
 // The live connection is the authority for plugin readiness. An inventory
 // response never proves either Chrome route and does not request GUI access.
-func inspectCUPlugin(ctx context.Context, client codexRuntimeClient, thread string) (string, string) {
+func (p cuPluginProbe) inspect(ctx context.Context, thread string) (string, string) {
 	var page struct {
 		Data []struct {
-			Name, PluginID, RuntimeStatus string
-			Tools                         map[string]json.RawMessage
+			Name, PluginID, EnvironmentID, RuntimeStatus, ToolsError string
+			Tools                                                    map[string]json.RawMessage
 		}
 		NextCursor string
 	}
-	if err := client.Call(ctx, "mcpServerStatus/list", map[string]any{"threadId": thread, "serverName": "cua_repl"}, &page); err != nil || page.Data == nil || page.NextCursor != "" {
+	if err := p.client.Call(ctx, "mcpServerStatus/list", map[string]any{"threadId": thread, "serverName": "cua_repl", "detail": "toolsAndAuthOnly"}, &page); err != nil || page.Data == nil || page.NextCursor != "" {
 		return "unknown", ""
 	}
 	status, id := "missing", ""
@@ -139,9 +208,9 @@ func inspectCUPlugin(ctx context.Context, client codexRuntimeClient, thread stri
 			status = "failed"
 		case "authenticationRequired", "disabled", "cancelled":
 			status = "disabled"
-		case "connected", "":
+		case "connected":
 			status = "unknown"
-			if tool := server.Tools["js"]; len(tool) > 0 && tool[0] == '{' {
+			if server.ToolsError == "" && p.readyTool(id, server.EnvironmentID, server.Tools["js"]) {
 				status = "ready"
 			}
 		default:
@@ -151,11 +220,11 @@ func inspectCUPlugin(ctx context.Context, client codexRuntimeClient, thread stri
 	return status, id
 }
 
-func waitCUPlugin(ctx context.Context, client codexRuntimeClient, thread string) (string, string) {
+func (p cuPluginProbe) wait(ctx context.Context, thread string) (string, string) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
-		status, id := inspectCUPlugin(ctx, client, thread)
+		status, id := p.inspect(ctx, thread)
 		if attempt >= 3 || (status != "starting" && status != "missing") {
 			return status, id
 		}
@@ -308,10 +377,11 @@ func (sm *SessionManager) ComputerUseReport(ctx context.Context, id string) *pro
 		return nil
 	}
 	launch, version := c.runtime.launch, c.version
+	probe := cuPluginProbe{client: b.client, generation: b.generation, shared: &c.runtime.cuReadyTool}
 	c.mu.Unlock()
 	plugin, pluginID := "unknown", ""
 	if !c.threadDetached(id) {
-		plugin, pluginID = waitCUPlugin(ctx, b.client, id)
+		plugin, pluginID = probe.wait(ctx, id)
 	}
 	if ctx.Err() != nil || !b.cuCurrent() {
 		return nil
@@ -330,7 +400,7 @@ func (sm *SessionManager) ComputerUseReport(ctx context.Context, id string) *pro
 	r := &protocol.ComputerUseReport{
 		Origin: "terminal", Generation: strconv.FormatUint(b.generation, 10), CodexVersion: diagnosticVersion(version),
 		Home: known(launch.home), CodexHome: known(launch.codexHome), Profile: "additional", Plugin: plugin,
-		PluginVersion: cachedCUVersion(c.codexHome, pluginID), Desktop: known(ev.desktop), Chrome: known(ev.chrome), Last: known(ev.last), Unpaired: ev.unpaired,
+		PluginVersion: sm.cachedCUVersion(c.codexHome, pluginID), Desktop: known(ev.desktop), Chrome: known(ev.chrome), Last: known(ev.last), Unpaired: ev.unpaired,
 	}
 	if c.codexHomePrimary {
 		r.Profile = "primary"

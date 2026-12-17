@@ -291,6 +291,7 @@ func (sm *SessionManager) CreateSession(ctx context.Context, config protocol.Ses
 		Agent:           config.Agent,
 		Source:          "daemon",
 		PTY:             ptmx,
+		ptyStarting:     true,
 		Permission:      clonePermission(config.Permission),
 		Model:           displayModel,
 		WorktreePath:    worktreePath,
@@ -513,6 +514,10 @@ func (sm *SessionManager) servePTYSession(ctx context.Context, ps *ProcessState,
 		}
 	}
 
+	sm.mu.Lock()
+	ps.ptyStarting = false
+	sm.mu.Unlock()
+
 	// Start the JSONL tailer once the file appears (after the first turn). Runs
 	// concurrently so it's ready whenever the agent writes.
 	go func() {
@@ -547,7 +552,7 @@ func (sm *SessionManager) servePTYSession(ctx context.Context, ps *ProcessState,
 				ExcludeSessionIDs: ps.JSONLExcludeIDs,
 			}
 			if jsonlPath, realID, err := adapter.ResolveJSONLPathForPTY(currentAgent, currentID, currentCwd, hints); err == nil {
-				if t, e := watcher.NewJSONLTailerFromStart(jsonlPath, currentAgent); e == nil {
+				if t, e := watcher.ResumePTYTailer(jsonlPath, currentAgent, ps.ptyResumeLine); e == nil {
 					tailer = t
 					tailerSessionID = currentID
 					tailerCwd = currentCwd
@@ -809,6 +814,11 @@ func (sm *SessionManager) AbortSession(sessionID string) bool {
 // AbortSessionWithError preserves the legacy boolean result while surfacing a
 // typed observer rejection to daemon protocol handlers.
 func (sm *SessionManager) AbortSessionWithError(sessionID string) (bool, error) {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return false, gateErr
+	}
+	defer releaseAdmission()
 	_, release, err := sm.acquireObserverDrive(context.Background(), sessionID)
 	if err != nil {
 		return false, err
@@ -991,6 +1001,11 @@ func isProcessAlive(pid int) bool {
 }
 
 func (sm *SessionManager) KillSession(sessionID string) error {
+	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
+	if gateErr != nil {
+		return gateErr
+	}
+	defer releaseAdmission()
 	_, release, err := sm.acquireObserverDrive(context.Background(), sessionID)
 	if err != nil {
 		return err

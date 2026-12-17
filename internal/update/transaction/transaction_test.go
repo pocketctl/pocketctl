@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/daemon"
+	"github.com/pocketctl/pocketctl/internal/session"
 )
 
 func fixture(t *testing.T) (base string, r record) {
@@ -76,7 +77,7 @@ func directInstallFixture(t *testing.T) (string, record) {
 
 func TestRemoteUpdateRollbackRestoresKnownImageWithoutRelay(t *testing.T) {
 	base, r := directInstallFixture(t)
-	if err := save(filepath.Join(r.dir(base), "admission.json"), receipt{barrier{r.ID, r.InitialToken}, false}, 0600); err != nil {
+	if err := save(filepath.Join(r.dir(base), "admission.json"), receipt{barrier: r.challenge(false)}, 0600); err != nil {
 		t.Fatal(err)
 	}
 	// Mark the running executable at service restart, separately from the
@@ -124,7 +125,7 @@ func TestRemoteUpdateGateDeniesActiveOrUnprovenHostBeforeMutation(t *testing.T) 
 			base, r := fixture(t)
 			now := time.Now()
 			if busy {
-				if err := save(filepath.Join(r.dir(base), "admission.json"), receipt{barrier{r.ID, r.InitialToken}, true}, 0600); err != nil {
+				if err := save(filepath.Join(r.dir(base), "admission.json"), receipt{barrier: r.challenge(false), Busy: true}, 0600); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -206,7 +207,8 @@ func TestRemoteUpdateStrictIntentAndSessionStates(t *testing.T) {
 	if !validTag("v1.2.3") || validID("../foo") || validID("00000000-0000-0000-0000-000000000000") {
 		t.Fatal("intent validation")
 	}
-	if sessionsBusy([]daemon.SessionState{{Status: "completed"}, {Status: "disconnected"}}) || !sessionsBusy([]daemon.SessionState{{Status: "idle"}}) {
+	r := record{}
+	if !r.covers([]daemon.SessionState{{Status: "completed"}, {Status: "disconnected"}}) || r.covers([]daemon.SessionState{{Status: "idle"}}) {
 		t.Fatal("session admission mismatch")
 	}
 }
@@ -467,7 +469,7 @@ func TestRemoteUpdateChecksCodexHandoffBeforeSwap(t *testing.T) {
 	if err := daemon.WriteCodexAppServerStateAt(filepath.Join(r.Home, ".pocketctl", "codex-app-server.state.draining.3"), state); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(filepath.Join(r.dir(base), "admission.json"), receipt{barrier{r.ID, r.InitialToken}, false}, 0600); err != nil {
+	if err := save(filepath.Join(r.dir(base), "admission.json"), receipt{barrier: r.challenge(false)}, 0600); err != nil {
 		t.Fatal(err)
 	}
 	ops := serviceOps{healthy: func(string, string, bool) (*daemon.DaemonState, error) { return &daemon.DaemonState{}, nil }, swap: func(string, bool) error { t.Fatal("incompatible image swapped"); return nil }, restart: func() error { t.Fatal("service restarted"); return nil }}
@@ -479,5 +481,83 @@ func TestRemoteUpdateChecksCodexHandoffBeforeSwap(t *testing.T) {
 	}
 	if got, err := digest(r.Executable); err != nil || got != r.OldSHA {
 		t.Fatalf("installation changed: %v", err)
+	}
+}
+
+func TestRemoteUpdateWaitsWithoutFenceThenRechecksLateAdmissions(t *testing.T) {
+	base, r := fixture(t)
+	now := time.Now()
+	r.Phase = "preparing"
+	r.HandoffSupported = true
+	r.WaitUntil = now.Add(time.Hour)
+	if err := r.probe(base, now); err != nil {
+		t.Fatal(err)
+	}
+	checkFence := func(want bool) {
+		t.Helper()
+		_, err := os.Stat(filepath.Join(base, "cutover.json"))
+		if (err == nil) != want || (err != nil && !os.IsNotExist(err)) {
+			t.Fatalf("fence want %v: %v", want, err)
+		}
+	}
+	step := func(b barrier, plan session.UpdatePlan) {
+		t.Helper()
+		if err := save(filepath.Join(r.dir(base), "admission.json"), receipt{barrier: b, Plan: plan}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.stepWith(base, now, serviceOps{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := r.challenge(true)
+	step(first, session.UpdatePlan{Wait: "waiting_for_interaction"})
+	if r.Detail != "waiting_for_interaction" || r.Challenge == first.Challenge {
+		t.Fatalf("no fresh probe: %s", r.Detail)
+	}
+	checkFence(false)
+	step(first, session.UpdatePlan{}) // stale reply
+	checkFence(false)
+	live := session.UpdatePlan{Servers: map[int]string{42: "birth"}}
+	step(r.challenge(true), live)
+	checkFence(true)
+	step(r.challenge(false), session.UpdatePlan{Wait: "waiting_for_sessions"})
+	checkFence(false)
+	if r.Phase != "switching" || r.Detail != "checking_sessions" {
+		t.Fatalf("late admission ended the job: %s %s", r.Phase, r.Detail)
+	}
+	r.HandoffSupported = false
+	step(r.challenge(true), live)
+	if r.Detail != "waiting_for_compatible_sessions" {
+		t.Fatal(r.Detail)
+	}
+	checkFence(false)
+	step(r.challenge(true), session.UpdatePlan{})
+	checkFence(true)
+	if got, _ := digest(r.Executable); got != r.OldSHA {
+		t.Fatal("changed image before final admission")
+	}
+}
+
+func TestRemoteUpdateWaitExpiresWithoutTouchingImage(t *testing.T) {
+	base, r := fixture(t)
+	now := time.Now()
+	r.Phase = "preparing"
+	r.WaitUntil = now.Add(time.Minute)
+	if err := r.probe(base, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.stepWith(base, r.WaitUntil.Add(time.Second), serviceOps{}); err != nil {
+		t.Fatal(err)
+	}
+	if r.Phase != "failed" || r.Detail != "session_wait_expired" {
+		t.Fatalf("phase=%s detail=%s", r.Phase, r.Detail)
+	}
+	for _, name := range []string{"probe.json", "cutover.json"} {
+		if _, err := os.Stat(filepath.Join(base, name)); !os.IsNotExist(err) {
+			t.Fatal(name, err)
+		}
+	}
+	if got, _ := digest(r.Executable); got != r.OldSHA {
+		t.Fatal("changed image while waiting")
 	}
 }

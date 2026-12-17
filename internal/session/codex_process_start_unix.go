@@ -135,11 +135,39 @@ func startCodexAppServerWithIdentity(ctx context.Context, binary string, generat
 	stderr := &codexStartupStderr{}
 	phase := "start"
 	defer func() { stderr.finish(phase, generation) }()
-	cmd.Stdout, cmd.Stderr = io.Discard, stderr
+	// Stdout goes directly to the null device. Retain the read side of
+	// stderr so a daemon re-exec never breaks a live app-server's pipe.
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = stderrWriter
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	_ = stderrWriter.Close()
+	if err != nil {
+		_ = stderrReader.Close()
 		return nil, fmt.Errorf("start Codex app-server: %w", err)
 	}
+	// The child has its own copy of the writer. Keep the diagnostic sink
+	// available to startup checks and join the reader before logging a
+	// failure, even when a grandchild has inherited stderr.
+	cmd.Stderr = stderr
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		defer stderrReader.Close()
+		_, _ = io.Copy(stderr, stderrReader)
+	}()
+	defer func() {
+		if phase != "" {
+			select {
+			case <-drained:
+			case <-time.After(time.Second):
+				_ = stderrReader.Close()
+			}
+		}
+	}()
 	phase = "process_identity"
 	processIdentity, err := identify(cmd.Process.Pid)
 	if err != nil || processIdentity == "" {
@@ -236,7 +264,7 @@ func startCodexAppServerWithIdentity(ctx context.Context, binary string, generat
 		_ = stop()
 		return nil, errors.New("Codex app-server process changed before ready")
 	}
-	runtime := &codexAppServerRuntime{launch: computerUseLaunchFromEnv(cmd.Env), PID: cmd.Process.Pid, ProcessStartIdentity: processIdentity, ProcessExecutable: normalizeCwd(process.Executable), Endpoint: socketPath, RemoteURI: "unix://" + socketPath, Client: client}
+	runtime := &codexAppServerRuntime{stderrPipe: stderrReader, launch: computerUseLaunchFromEnv(cmd.Env), PID: cmd.Process.Pid, ProcessStartIdentity: processIdentity, ProcessExecutable: normalizeCwd(process.Executable), Endpoint: socketPath, RemoteURI: "unix://" + socketPath, Client: client}
 	runtime.Stop = func() error {
 		_ = client.Close()
 		return stop()

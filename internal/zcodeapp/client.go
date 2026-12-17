@@ -2,13 +2,16 @@ package zcodeapp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const MaxFrameBytes = 8 << 20
@@ -55,9 +58,11 @@ func (id *RequestID) UnmarshalJSON(raw []byte) error {
 func (id RequestID) key() string { return string(id.raw) }
 
 type Inbound struct {
-	ID     *RequestID
-	Method string
-	Params json.RawMessage
+	// A local fence placed after the last decoded frame during handoff.
+	Drained chan struct{}
+	ID      *RequestID
+	Method  string
+	Params  json.RawMessage
 }
 
 type response struct {
@@ -68,6 +73,8 @@ type response struct {
 // Client implements ZCode Protocol's NDJSON request/response transport. ZCode
 // frames intentionally omit the JSON-RPC version member.
 type Client struct {
+	pause   chan pauseRequest
+	paused  bool
 	input   io.Reader
 	output  io.Writer
 	closeFn func() error
@@ -83,13 +90,31 @@ type Client struct {
 }
 
 func NewClient(input io.Reader, output io.Writer, closeFn func() error) *Client {
+	return ResumeClient(input, output, closeFn, Cursor{})
+}
+
+// Cursor is private to the inherited pipe. Never persist a partial frame in
+// a journal or send it to Relay.
+type Cursor struct {
+	Partial []byte
+	NextID  int64
+}
+
+type pauseRequest struct {
+	ready  chan Cursor
+	resume chan struct{}
+}
+
+func ResumeClient(input io.Reader, output io.Writer, closeFn func() error, cursor Cursor) *Client {
 	client := &Client{
+		pause: make(chan pauseRequest, 1),
 		input: input, output: output, closeFn: closeFn,
 		pending: make(map[string]chan response),
 		inbound: make(chan Inbound, 128),
 		done:    make(chan struct{}),
 	}
-	go client.readLoop()
+	client.nextID.Store(cursor.NextID)
+	go client.readLoop(cursor.Partial)
 	return client
 }
 
@@ -106,6 +131,10 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 	id := RequestID{raw: json.RawMessage(fmt.Sprintf("%d", c.nextID.Add(1)))}
 	wait := make(chan response, 1)
 	c.mu.Lock()
+	if c.paused {
+		c.mu.Unlock()
+		return errors.New("ZCode handoff in progress")
+	}
 	select {
 	case <-c.done:
 		err := c.err
@@ -191,25 +220,120 @@ func (c *Client) writeMessage(value any) error {
 	return nil
 }
 
-func (c *Client) readLoop() {
-	defer close(c.inbound)
-	scanner := bufio.NewScanner(c.input)
-	scanner.Buffer(make([]byte, 64*1024), MaxFrameBytes)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		if err := c.handleFrame(line); err != nil {
-			c.fail(err)
+// Pause stops the only reader at an NDJSON boundary. Interrupting a blocked
+// read also covers a silent peer and a frame split across the update.
+func (c *Client) Pause(ctx context.Context) (Cursor, func(), error) {
+	pipe, ok := c.input.(*os.File)
+	if !ok {
+		return Cursor{}, nil, errors.New("ZCode transport is not an OS pipe")
+	}
+	c.mu.Lock()
+	if c.paused || len(c.pending) != 0 || c.err != nil {
+		c.mu.Unlock()
+		return Cursor{}, nil, errors.New("ZCode RPC still in flight")
+	}
+	c.paused = true
+	c.mu.Unlock()
+	req := pauseRequest{ready: make(chan Cursor, 1), resume: make(chan struct{})}
+	resume := func() {
+		_ = pipe.SetReadDeadline(time.Time{})
+		close(req.resume)
+		c.mu.Lock()
+		c.paused = false
+		c.mu.Unlock()
+	}
+	select {
+	case c.pause <- req:
+	case <-ctx.Done():
+		resume()
+		return Cursor{}, nil, ctx.Err()
+	}
+	if err := pipe.SetReadDeadline(time.Now()); err != nil {
+		resume()
+		return Cursor{}, nil, err
+	}
+	select {
+	case cursor := <-req.ready:
+		_ = pipe.SetReadDeadline(time.Time{})
+		return cursor, resume, nil
+	case <-ctx.Done():
+		resume()
+		return Cursor{}, nil, ctx.Err()
+	case <-c.done:
+		resume()
+		return Cursor{}, nil, ErrClosed
+	}
+}
+
+func (c *Client) pauseReader(partial []byte) {
+	select {
+	case req := <-c.pause:
+		drained := make(chan struct{})
+		select {
+		case c.inbound <- Inbound{Drained: drained}:
+		case <-req.resume:
+			return
+		case <-c.done:
 			return
 		}
+		select {
+		case <-drained:
+			req.ready <- Cursor{Partial: partial, NextID: c.nextID.Load()}
+		case <-req.resume:
+			return
+		case <-c.done:
+			return
+		}
+		select {
+		case <-req.resume:
+		case <-c.done:
+		}
+	default:
 	}
-	if err := scanner.Err(); err != nil {
-		c.fail(fmt.Errorf("read zcode frame: %w", err))
+}
+
+func (c *Client) readLoop(partial []byte) {
+	defer close(c.inbound)
+	buf := make([]byte, 64<<10)
+	for {
+		c.pauseReader(partial)
+		n, err := c.input.Read(buf)
+		data := buf[:n]
+		for len(data) > 0 {
+			line, rest, complete := bytes.Cut(data, []byte{'\n'})
+			if len(partial)+len(line) >= MaxFrameBytes {
+				c.fail(fmt.Errorf("read zcode frame: %w", bufio.ErrTooLong))
+				return
+			}
+			partial = append(partial, line...)
+			if !complete {
+				break
+			}
+			if len(bytes.TrimSuffix(partial, []byte{'\r'})) > 0 {
+				if e := c.handleFrame(partial); e != nil {
+					c.fail(e)
+					return
+				}
+			}
+			partial = partial[:0]
+			data = rest
+		}
+		if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(partial) > 0 {
+				if e := c.handleFrame(partial); e != nil {
+					c.fail(e)
+					return
+				}
+			}
+			c.fail(ErrClosed)
+		} else {
+			c.fail(fmt.Errorf("read zcode frame: %w", err))
+		}
 		return
 	}
-	c.fail(ErrClosed)
 }
 
 func (c *Client) handleFrame(raw []byte) error {

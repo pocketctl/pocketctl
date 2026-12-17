@@ -26,14 +26,30 @@ func TestComputerUseLaunchAndVersion(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(manifest, "plugin.json"), []byte(`{"version":"26.1.3"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	sm := &SessionManager{}
 	const id = "unified-computer-use@openai-bundled"
-	if cachedCUVersion(home, id) != "26.1.3" || cachedCUVersion(home, "../../evil") != "unknown" {
+	if sm.cachedCUVersion(home, id) != "26.1.3" || sm.cachedCUVersion(home, "../../evil") != "unknown" {
 		t.Fatal("invalid manifest handling")
+	}
+	if _, ok := sm.cuManifests.Load(home); !ok || sm.cachedCUVersion(home, id) != "26.1.3" || sm.cachedCUVersion(t.TempDir(), id) != "unknown" {
+		t.Fatal("expected profile-local positive manifest cache")
+	}
+	if err := os.WriteFile(filepath.Join(manifest, "plugin.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if sm.cachedCUVersion(home, id) != "unknown" {
+		t.Fatal("changed manifest served a cached version")
+	}
+	if err := os.WriteFile(filepath.Join(manifest, "plugin.json"), []byte(`{"version":"26.1.3"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if sm.cachedCUVersion(home, id) != "26.1.3" {
+		t.Fatal("corrected manifest ignored")
 	}
 	if err := os.Mkdir(filepath.Join(root, "26.2.8"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if cachedCUVersion(home, id) != "unknown" {
+	if sm.cachedCUVersion(home, id) != "unknown" {
 		t.Fatal("ambiguous cache")
 	}
 	for _, v := range []string{"api.key", "/Users/private", "1.2.3-credential", "codex-cli 5.1.2 token"} {
@@ -119,17 +135,17 @@ const cuReady = `{"data":[{"name":"cua_repl","runtimeStatus":"connected","httpUr
 func TestComputerUsePluginWaitAndCancel(t *testing.T) {
 	c := &cuStartingClient{newFakeCodexRuntimeClient(), 0}
 	c.results["mcpServerStatus/list"] = json.RawMessage(cuReady)
-	if s, _ := waitCUPlugin(context.Background(), c, "s"); s != "ready" || c.count != 2 {
+	if s, _ := (cuPluginProbe{client: c}).wait(context.Background(), "s"); s != "ready" || c.count != 2 {
 		t.Fatal(s, c.count)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*10)
 	defer cancel()
 	c.count = 0
-	if s, _ := waitCUPlugin(ctx, c, "s"); s != "unknown" || c.count != 1 {
+	if s, _ := (cuPluginProbe{client: c}).wait(ctx, "s"); s != "unknown" || c.count != 1 {
 		t.Fatal(s, c.count)
 	}
 	c.errs["mcpServerStatus/list"] = errors.New("private endpoint")
-	if s, _ := inspectCUPlugin(context.Background(), c, "s"); s != "unknown" {
+	if s, _ := (cuPluginProbe{client: c}).inspect(context.Background(), "s"); s != "unknown" {
 		t.Fatal(s)
 	}
 }
@@ -264,5 +280,78 @@ func TestComputerUseUnattachedDoesNotStartRuntime(t *testing.T) {
 	}
 	if len(sm.sessions) != 2 || sm.sessions["idle"].Backend != nil {
 		t.Fatal("read-only check changed runtime")
+	}
+}
+
+// Each thread must be queried even if another thread uses the same server.
+// A shared tool validation must never carry over GUI, grant or retry evidence.
+func TestComputerUseSharedReadinessIsThreadChecked(t *testing.T) {
+	const ready = `{"data":[{"name":"cua_repl","pluginId":"unified-computer-use@openai-bundled","environmentId":"local","runtimeStatus":"connected","tools":{"js":{"name":"js","inputSchema":{"properties":{"code":{"type":"string"}}}}}}]}`
+	sm, _ := newQueuedCUFixture(t)
+	rpc := newFakeCodexRuntimeClient()
+	for _, id := range []string{"source", "sibling", "independent"} {
+		b, _, _ := sm.computerUseBackend(id)
+		b.client = rpc
+		b.coord.runtime.Client = rpc
+	}
+	b, _, _ := sm.computerUseBackend("source")
+	c := b.coord
+	c.computerUse.observe(11, []protocol.DaemonEvent{{Type: "tool_result", Tool: "cua_repl/js", SessionID: "source", ComputerUse: "desktop_pipe_failed"}}, time.Now())
+	check := func(id, catalog, want string) {
+		t.Helper()
+		rpc.results["mcpServerStatus/list"] = json.RawMessage(catalog)
+		r, reason := sm.CheckComputerUse(context.Background(), id)
+		if reason != "" || r == nil || r.Plugin != want {
+			t.Fatalf("%s: got %+v (%s), want %s", id, r, reason, want)
+		}
+		if id != "source" && (r.Desktop != "unknown" || r.Chrome != "unknown" || r.Last != "unknown" || r.CanRetry || r.Unpaired != 0) {
+			t.Fatalf("inherited session state %+v", r)
+		}
+	}
+	check("source", ready, "ready")
+	proof := c.runtime.cuReadyTool.Load()
+	if proof == nil {
+		t.Fatal("missing validated tool")
+	}
+	check("sibling", ready, "ready")
+	if c.runtime.cuReadyTool.Load() != proof {
+		t.Fatal("did not reuse identical validated tool")
+	}
+	check("independent", ready, "ready")
+	separate, _, _ := sm.computerUseBackend("independent")
+	if other := separate.coord.runtime.cuReadyTool.Load(); other == nil || other == proof {
+		t.Fatal("same generation number on a different runtime shared a proof")
+	}
+	for _, tc := range []struct{ from, to, want string }{
+		{`"connected"`, `"disabled"`, "disabled"},
+		{`"connected"`, `null`, "unknown"},
+		{`"connected"`, `"connected","toolsError":"private"`, "unknown"},
+		{`"js":`, `"other":`, "unknown"},
+		{`"code"`, `"other"`, "unknown"},
+		{`"name":"js"`, `"name":"other"`, "unknown"},
+		{`"data":`, `"nextCursor":"more","data":`, "unknown"},
+	} {
+		check("sibling", strings.Replace(ready, tc.from, tc.to, 1), tc.want)
+	}
+	check("sibling", strings.Replace(ready, `"local"`, `"other"`, 1), "ready")
+	if c.runtime.cuReadyTool.Load() == proof {
+		t.Fatal("different registration reused validation")
+	}
+	check("sibling", ready, "ready")
+	proof = c.runtime.cuReadyTool.Load()
+	sibling, _, _ := sm.computerUseBackend("sibling")
+	c.generation++
+	sibling.generation = c.generation
+	check("sibling", ready, "ready")
+	if c.runtime.cuReadyTool.Load() == proof {
+		t.Fatal("generation reused validation")
+	}
+	proof = c.runtime.cuReadyTool.Load()
+	rpc = newFakeCodexRuntimeClient()
+	c.runtime.Client = rpc
+	sibling.client = rpc
+	check("sibling", ready, "ready")
+	if c.runtime.cuReadyTool.Load() == proof {
+		t.Fatal("new connection reused validation")
 	}
 }

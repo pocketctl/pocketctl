@@ -58,7 +58,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.38"
+var version = "0.5.39"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -1016,6 +1016,11 @@ func pruneOrphanSpools(spoolDir, id string, logger *slog.Logger) {
 }
 
 func cmdDaemonStart(args []string) {
+	handoff, handoffErr := transactionHandoff()
+	if handoffErr != nil {
+		fmt.Fprintln(os.Stderr, "daemon handoff:", handoffErr)
+		os.Exit(1)
+	}
 	fs := flag.NewFlagSet("daemon start", flag.ExitOnError)
 	relayURL := fs.String("relay", "", "Relay WebSocket URL (or POCKETCTL_RELAY_URL env)")
 	production := fs.Bool("prod", false, "Use production relay (reads prod_relay_url from config)")
@@ -1492,6 +1497,10 @@ func cmdDaemonStart(args []string) {
 		}
 	})
 
+	if err := handoff.Restore(sm); err != nil {
+		logger.Error("daemon session handoff failed", "error", err)
+	}
+
 	// Start the local Agent Control endpoint before any relay connection loop.
 	// A terminal launcher can therefore acquire the shared OpenCode runtime even
 	// while the relay is offline; remote synchronization catches up separately.
@@ -1775,24 +1784,23 @@ func cmdDaemonStart(args []string) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var snapshotMu sync.Mutex
 	persistSessions := func() error {
 		snapshotMu.Lock()
 		defer snapshotMu.Unlock()
 		return statePersistence.updateSessionsWithDiagnostics(daemonSessionStates(sm.ListSessions()), client.DurableIngressDiagnostics())
 	}
-	updateBusy := func() bool {
-		busy := sm.ReconcileNativeCodexTerminals(watcher.ListNativeCodexTerminals, true, logger)
-		if err := persistSessions(); err != nil {
-			logger.Warn("daemon update blocked", "reason", "session_snapshot_write_failed", "error", err)
-			return true
-		}
-		return busy || sm.BusyForDaemonUpdate()
-	}
 	if client.UpdateInstance != "" {
-		daemon.Go("daemon-update-admission", logger, func() { runRemoteUpdateAdmission(ctx, updateBusy) })
+		daemon.Go("daemon-update-admission", logger, func() {
+			runRemoteUpdateAdmission(ctx, sm, func() error {
+				if sm.ReconcileNativeCodexTerminals(watcher.ListNativeCodexTerminals, true, logger) {
+					return errors.New("Codex process census unavailable")
+				}
+				return persistSessions()
+			})
+		})
 	}
-	defer cancel()
 
 	// Re-sync sessions after (re)connection
 	client.OnReconnected = func() {
@@ -2160,7 +2168,7 @@ func cmdDaemonStart(args []string) {
 			daemon.Go("session-mcp-server", logger, func() { sessionMcpServer.Serve(ctx, ln) })
 		}
 
-		handleCommands(ctx, client, sm, logger, &stateDirty, memoryMcpBroker, memoryContextGrants, documentRecordPump, updateBusy)
+		handleCommands(ctx, client, sm, logger, &stateDirty, memoryMcpBroker, memoryContextGrants, documentRecordPump, sm.BusyForDaemonUpdate)
 	})
 
 	// Periodic state update. Always refresh the session snapshot as well as
@@ -4211,7 +4219,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					if err != nil {
 						logger.Error("create session failed", "error", err)
 						message := err.Error()
-						reason := classifyCreateError(message)
+						reason := classifyCreateError(err)
 						if cmd.Type == "computer_use_recovery_create" {
 							message = "Computer Use recovery unavailable"
 							reason = "computer_use_recheck_required"
@@ -5117,9 +5125,17 @@ func handleUpgradeAgent(parent context.Context, client daemonMessageSender, logg
 	logger.Info("agent upgrade done", "agent", agentName, "old", oldVer, "new", newVer)
 }
 
-// classifyCreateError maps a CreateSession error message to a reason code
-// for the session_create_failed event (no_cli, bad_cwd, cwd_in_use, start_fail).
-func classifyCreateError(msg string) string {
+// classifyCreateError uses typed failures before legacy message matching so
+// filesystem details and user-provided paths cannot override the reason.
+func classifyCreateError(err error) string {
+	if errors.Is(err, session.ErrCwdNotAuthorized) {
+		return "cwd_not_authorized"
+	}
+	var cwdErr *session.CwdPathError
+	if errors.As(err, &cwdErr) {
+		return "bad_cwd"
+	}
+	msg := err.Error()
 	if strings.Contains(msg, "codex_project_skills_invalid:") {
 		return "codex_project_skills_invalid"
 	}

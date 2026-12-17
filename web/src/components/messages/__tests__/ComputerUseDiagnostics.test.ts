@@ -3,6 +3,8 @@ import { effectScope, reactive, ref } from 'vue'
 import { expect, test, vi } from 'vitest'
 import { useComputerUseDiagnostics } from '../../../composables/useComputerUseDiagnostics'
 import ComputerUseDiagnostics from '../ComputerUseDiagnostics.vue'
+import ComputerUseStatus from '../ComputerUseStatus.vue'
+import { useLocale } from '../../../composables/useLocale'
 
 test('runtime checks accept only matching private reports and confirm before creating an empty session', async () => {
   const id = ref('one')
@@ -102,4 +104,67 @@ test('unattached runtime informs the owner without a retry or a fabricated plugi
     expect(d.state.desktopBlocked).toBe(false)
     expect(wrapper.find('button.new-runtime').exists()).toBe(false)
   } finally { wrapper.unmount();scope.stop() }
+})
+
+test('opening Computer Use checks only the current thread and shows runtime readiness without GUI proof', async () => {
+  const { t } = useLocale()
+  const session = ref('one')
+  const connected = ref(true)
+  const sent: any[] = []
+  const scope = effectScope()
+  const d = scope.run(() => useComputerUseDiagnostics({
+    session: () => session.value, scope: () => session.value, connected: () => connected.value,
+    writable: () => true, idle: () => false, send: cmd => { sent.push(cmd); return true }, open: vi.fn(),
+  }))!
+  const wrapper = mount(ComputerUseStatus, { props: {
+    host: 'M3', messages: [], writable: true, busy: true, diagnostics: d,
+  } })
+  const toggle = async (open: boolean) => {
+    const details = wrapper.get('details')
+    const element = details.element as HTMLDetailsElement
+    element.open = open
+    await details.trigger('toggle')
+  }
+  const reply = (plugin: string, id = session.value) => d.receive({
+    type: 'computer_use_report', request_id: sent.at(-1).request_id, session_id: id,
+    computer_use_report: { generation: '43', origin: 'terminal', plugin },
+  })
+  const rows = () => wrapper.findAll('.cu-row b').map(row => row.text())
+  try {
+    expect(sent).toHaveLength(0)
+    await toggle(true)
+    await toggle(true)
+    expect(sent).toEqual([{ type: 'computer_use_check', session_id: 'one', request_id: expect.any(String) }])
+    reply('ready', 'sibling')
+    expect(d.state.report).toBeNull()
+    reply('ready')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('.runtime details').attributes('open')).toBeUndefined()
+    expect(rows()).toEqual([t('cu.noResult'), t('cu.env.ready'), t('cu.unknown'), t('cu.unknown')])
+    expect(wrapper.get('summary').text()).toContain(t('cu.env.ready'))
+    expect(wrapper.find('.new-runtime').exists()).toBe(false)
+    expect(wrapper.emitted('draft')).toBeUndefined()
+    for (const value of ['failed', 'disabled', 'starting', 'missing', 'unknown', 'ready']) {
+      await wrapper.get('.runtime button').trigger('click')
+      reply(value)
+      await wrapper.vm.$nextTick()
+      expect(rows()[1]).toBe(t('cu.env.' + value))
+      expect(wrapper.get('.runtime details').attributes('open')).toBeDefined()
+    }
+    await toggle(false)
+    session.value = 'two'
+    await wrapper.vm.$nextTick()
+    expect(rows()[1]).toBe(t('cu.unknown'))
+    await toggle(true)
+    expect(sent.at(-1).session_id).toBe('two')
+    reply('ready')
+    connected.value = false
+    await wrapper.vm.$nextTick()
+    expect(rows()[1]).toBe(t('cu.unknown'))
+    const count = sent.length
+    await wrapper.setProps({ writable: false })
+    await toggle(false)
+    await toggle(true)
+    expect(sent).toHaveLength(count)
+  } finally { wrapper.unmount(); scope.stop() }
 })

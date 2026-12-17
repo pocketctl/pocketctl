@@ -110,11 +110,8 @@ func (sm *SessionManager) CwdSessionCount(cwd string) int {
 // validateCwd checks that the directory exists, is a directory, and is accessible.
 func validateCwd(cwd string) error {
 	info, err := os.Stat(cwd)
-	if os.IsNotExist(err) {
-		return fmt.Errorf("工作目录不存在: %s", cwd)
-	}
 	if err != nil {
-		return fmt.Errorf("工作目录无法访问: %s (%w)", cwd, err)
+		return &CwdPathError{Path: cwd, Err: err}
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("工作目录不是目录: %s", cwd)

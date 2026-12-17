@@ -37,6 +37,10 @@ func (unixPTYProvider) Start(cmd *exec.Cmd, size *Size) (PTY, error) {
 
 type unixPTY struct{ ptmx *os.File }
 
+// PTYFile exposes the owned master only for a same-process daemon re-exec.
+func (p *unixPTY) PTYFile() *os.File { return p.ptmx }
+func AdoptPTY(master *os.File) PTY   { return &unixPTY{ptmx: master} }
+
 func (p *unixPTY) Read(b []byte) (int, error)  { return p.ptmx.Read(b) }
 func (p *unixPTY) Write(b []byte) (int, error) { return p.ptmx.Write(b) }
 func (p *unixPTY) Close() error                { return p.ptmx.Close() }

@@ -3891,8 +3891,9 @@ const computerUseWritable = computed(() => computerUseSession.value && !interact
 const computerUseBusy = computed(() => !!messageInput.value || composerTurnActive.value || awaitingStart.value)
 const cuDiagnostics = useComputerUseDiagnostics({
   session: () => sessionId.value,
-  scope: () => JSON.stringify([user.value?.id, currentHostId.value, sessionId.value, computerUseSession.value]),
-  connected: () => connected.value,
+  scope: () => JSON.stringify([user.value?.id, currentHostId.value, sessionId.value,
+    currentSession.value?.codex_home_id, computerUseSession.value]),
+  connected: () => connected.value && !isDisconnected.value,
   writable: () => computerUseWritable.value,
   idle: () => !computerUseBusy.value && computerUseSummary(messages.value).canCheck,
   send, open: id => { toolbarOverflowOpen.value = false; void router.push('/session/' + encodeURIComponent(id)) },

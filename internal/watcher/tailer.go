@@ -87,6 +87,7 @@ type JSONLTailer struct {
 	stableEventIDs  bool
 	eventSourceID   string
 	lineIndex       int64
+	forwardedLine   atomic.Int64 // PTY update cursor, advanced only after forwarding a batch
 	notBefore       time.Time
 	localInputStart int64 // existing bytes when opened are history
 	codexHome       string
@@ -180,6 +181,18 @@ func NewJSONLTailer(filePath, agentType string) (*JSONLTailer, error) {
 func NewJSONLTailerFromStart(filePath, agentType string) (*JSONLTailer, error) {
 	return newJSONLTailerFromStart(filePath, agentType, false)
 }
+
+// ResumePTYTailer rebuilds parser state from the delivered prefix without
+// publishing old turns again. Newly appended records still start at the cursor.
+func ResumePTYTailer(filePath, agentType string, line int64) (*JSONLTailer, error) {
+	t, err := newJSONLTailerFromLine(filePath, agentType, false, line)
+	if err == nil {
+		t.forwardedLine.Store(t.lineIndex)
+	}
+	return t, err
+}
+
+func (t *JSONLTailer) ForwardedLine() int64 { return t.forwardedLine.Load() }
 
 // NewCodexObserverJSONLTailerFromStart reads a Desktop-owned Codex rollout
 // with deterministic fallback record identities. Desktop history is replayed
@@ -619,6 +632,10 @@ func (t *JSONLTailer) Run(ctx context.Context, outputCh chan<- protocol.DaemonEv
 				protocol.FinalizeAgentPlanEvent(&evt)
 				outputCh <- evt
 			}
+
+			t.mu.Lock()
+			t.forwardedLine.Store(t.lineIndex)
+			t.mu.Unlock()
 
 			// Check for title from first user message
 			if !titleSent && titleCb != nil && len(rawLines) > 0 {

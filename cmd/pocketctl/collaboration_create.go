@@ -55,7 +55,7 @@ func runCollaborationSessionCreate(ctx context.Context, client *ws.Client, sm *s
 			return registerCollaborationSession(ctx, grants, cmd.RequestID, id)
 		})
 	if err != nil {
-		status, reason := "rejected", classifyCreateError(err.Error())
+		status, reason := "rejected", classifyCreateError(err)
 		if errors.Is(err, session.ErrCollaborationDuplicateCall) {
 			reason = "duplicate_request"
 		}

@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,9 @@ type ProcessState struct {
 	Tailer               *watcher.JSONLTailer // terminal session 的 JSONL tailer（D2: sendToIdleTerminal 期间 pause）
 	PTY                  platform.PTY         // interactive-web-session D1: daemon session 的 PTY master（写 stdin 驱动 interactive claude）。PR2: platform.PTY interface (was *os.File)
 	PTYScanner           *ptyscan.Scanner     // daemon session 的 PTY 菜单扫描器（捕获 TUI 选择提示，转成 interactive_prompt 事件）
-	PTYDone              <-chan struct{}      // closed when the interactive process exits
+	ptyStarting          bool
+	ptyResumeLine        int64
+	PTYDone              <-chan struct{} // closed when the interactive process exits
 	Permission           *protocol.PermissionConfig
 	Model                string // resolved model name (for session_created, surfaced to web /model)
 	CurrentAgent         string // selected OpenCode Agent profile; Agent remains the CLI type
@@ -121,10 +124,12 @@ var (
 )
 
 type SessionManager struct {
+	cuManifests  sync.Map            // trusted CODEX_HOME -> last verified cuManifest
 	cuRecoveries []*queuedCURecovery // guarded by mu, includes waiting and running requests
 	// Configured before workers start.
 	UpdateBarrier           func() bool
 	updateAdmissions        atomic.Int64
+	inheritedLogs           map[int]*os.File
 	adoptionOwner           string
 	memoryDispatchOwner     string // authenticated daemon startup scope
 	adoptionSources         sync.Map
