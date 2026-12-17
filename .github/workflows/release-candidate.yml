@@ -12,6 +12,10 @@ run-name: Release candidate ${{ inputs.version }} @ ${{ inputs.candidate_sha }}
         description: Successful release.yml run for the exact public commit
         required: true
         type: string
+      signed_digest:
+        description: SHA-256 of the ordered local macOS checksums
+        required: true
+        type: string
       version:
         description: Candidate version in vX.Y.Z or vX.Y.Z-rcN format
         required: true
@@ -76,9 +80,48 @@ jobs:
           source scripts/lib/release-contract.sh
           require_master_build_artifacts "$GITHUB_REPOSITORY" "$RUN_ID" "$GITHUB_SHA" "$VERSION"
 
-  package:
+  # GitHub restricts drafts to users with push access. Isolate that permission
+  # in a download-only job without checkout or execution of downloaded files.
+  fetch-signed:
     needs: validate
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Read exactly six staged files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          MASTER_RUN: ${{ inputs.master_run_id }}
+          DIGEST: ${{ inputs.signed_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          draft="staging-$VERSION-$MASTER_RUN-$DIGEST"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -e --arg tag "$draft" --arg sha "$GITHUB_SHA" '
+              [.[][] | select(.draft and .tag_name == $tag and .target_commitish == $sha)]
+              | select(length == 1) | .[0].assets | select(length == 6)' > assets.json
+          mkdir signed
+          cd signed
+          files=(pocketctl_darwin_{arm64,amd64}{,.dmg,.zip})
+          for file in "${files[@]}"; do
+            id=$(jq -er --arg f "$file" '.[] | select(.name == $f and .state == "uploaded") | .id' ../assets.json)
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$file"
+          done
+          actual=$(sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1)
+          test "$actual" = "$DIGEST"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-darwin-${{ inputs.signed_digest }}
+          path: signed
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: fetch-signed
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,7 +134,22 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ inputs.master_run_id }}
-          pattern: gate-${{ inputs.version }}-${{ github.sha }}-pocketctl_*
+          pattern: gate-${{ inputs.version }}-${{ github.sha }}-pocketctl_linux_*
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-darwin-${{ inputs.signed_digest }}
+          path: artifacts/signed
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+
+      - name: Verify local signature, notarization and signed digest
+        env:
+          DIGEST: ${{ inputs.signed_digest }}
+        run: bash scripts/verify-signed-darwin.sh artifacts/signed "$GITHUB_SHA" "$DIGEST"
 
       - name: Prepare checksummed release candidate bundle
         env:

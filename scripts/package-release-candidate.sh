@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+unset POCKETCTL_LEGACY_MIRROR
 source "$SCRIPT_DIR/lib/release-contract.sh"
 
 INPUT_DIR=""
@@ -40,12 +41,7 @@ require_release_version "$VERSION"
 require_full_git_sha "$SOURCE_SHA"
 command -v jq >/dev/null 2>&1 || { echo "candidate packaging requires jq" >&2; exit 1; }
 
-assets=(
-  pocketctl_darwin_amd64
-  pocketctl_darwin_arm64
-  pocketctl_linux_amd64
-  pocketctl_linux_arm64
-)
+assets=("${release_assets[@]}")
 source_paths=()
 
 for asset in "${assets[@]}"; do

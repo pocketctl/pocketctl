@@ -67,7 +67,12 @@ def prune_history(bucket, current, files):
         return
 
     cutoff = min(version_order(complete[RETAIN_RELEASES - 1]), version_order(current))
-    latest_stable = next((tag for tag in complete if "-rc" not in tag), None)
+    # Preserve the newest stable release even if it predates macOS archives.
+    legacy = {name for name in assets if ".dmg" not in name and ".zip" not in name}
+    latest_stable = max((tag for tag, names in inventory.items()
+                         if "-rc" not in tag and legacy <= names and
+                         (assets <= names or not (assets - legacy) & names)),
+                        key=version_order, default=None)
     candidates = {}
     for tag, names in inventory.items():
         if version_order(tag) < cutoff and tag != latest_stable:
