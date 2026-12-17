@@ -21,6 +21,7 @@ import type pg from 'pg';
 import { ephemeralSessionRejections, replayPageBytes, replayPageReads } from './metrics.js';
 import type { RelayPools } from './db-pools.js';
 import { randomUUID } from 'crypto';
+import { admitLocalSync, confirmSessionSyncStop, readSessionSync, syncCapability } from './session-sync.js';
 import { withSessionHistoryScope } from './session-history/postgres-reader.js';
 import { MessageRequestLog, logMessageReceipt } from './message-request-log.js';
 import { readSessionCreateResult, readOwnedSessionRename } from './session-create-result.js';
@@ -105,7 +106,7 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
 
 import { applyReceipt, latestJob, uuid as updateUUID } from './daemon-update/jobs.js';
 
-interface DaemonConnection { usageSync?:UsageSync; supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
+interface DaemonConnection { supportsSessionSync?: boolean; usageSync?:UsageSync; supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
 interface SessionListStatus {
   type: 'session_status'
   session_id: string
@@ -1293,7 +1294,11 @@ export class Router {
         const { plan, whitelist } = await db.getUserPlanAndWhitelist(this.controlPool, userId);
         const entitlements = resolveEntitlements(plan, whitelist);
         const enforcement = quotaEnforcementMode();
-        if (enforcement === 'enforce' && msg.supports_quota_grant !== true) {
+        // A legacy watcher uploads content before an account can decline it.
+        // Require preflight only for accounts with a finite sync limit.
+        const needsSyncUpgrade = entitlements.maxConcurrentSessions !== null &&
+          !(Array.isArray(msg.capabilities) && msg.capabilities.includes(syncCapability));
+        if (enforcement === 'enforce' && (msg.supports_quota_grant !== true || needsSyncUpgrade)) {
           this.send(ws, {
             type: 'register_rejected', reason: 'upgrade_required', retryable: false,
             message: '当前 daemon 版本不支持会话额度协议，请升级 pocketctl 后重试',
@@ -1508,7 +1513,8 @@ export class Router {
       ? await negotiateUsageSync(this.ingestPool, {userId,daemonId,registrationId,tokenJti,store:msg.usage_store},msg.capabilities)
         .catch(() => { console.warn('[usage-sync] shadow unavailable'); return undefined })
       : undefined;
-    this.daemons.set(daemonId, { usageSync, updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
+    const supportsSessionSync = !!userId && Array.isArray(msg.capabilities) && msg.capabilities.includes(syncCapability);
+    this.daemons.set(daemonId, { supportsSessionSync, usageSync, updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
     if (tokenJti) this.authLeases.confirm(registrationId);
     console.log('[ws] daemon registered', daemonId, 'agents:', JSON.stringify(agents), 'userId:', userId);
     if (previousDaemon && previousDaemon.ws !== ws) {
@@ -1528,6 +1534,8 @@ export class Router {
       ? ['session_document_snapshot_v1']
       : [];
     const adoptionCapabilities = supportsSessionAdoption ? ['codex_session_adoption_v1'] : [];
+    if (supportsSessionSync) adoptionCapabilities.push(syncCapability);
+    else if (!userId && Array.isArray(msg.capabilities) && msg.capabilities.includes(syncCapability)) adoptionCapabilities.push('session_sync_unmetered');
     if (supportsDaemonUpdate) adoptionCapabilities.push('daemon_update_v1');
     this.send(ws, durableIngressEnabled
       ? {
@@ -1543,6 +1551,16 @@ export class Router {
         capabilities: ['tool_output_stream_v1', ...documentCapabilities, ...adoptionCapabilities],
         ...streamTransport,
       });
+    // An interrupted detach may have succeeded on the host. Ask only for
+    // evidence of the earlier decision. A probe never initiates another stop.
+    if (supportsSessionSync && userId) {
+      void this.controlPool.query(`SELECT session_id,stop_receipt FROM session_sync_admissions
+        WHERE user_id=$1 AND daemon_id=$2 AND stop_receipt IS NOT NULL`,[userId,daemonId])
+        .then(({rows})=>{
+          if (this.daemons.get(daemonId)?.ws !== ws) return
+          for (const row of rows) this.send(ws,{type:'session_sync_probe',session_id:row.session_id,request_id:row.stop_receipt})
+        }).catch(console.error)
+    }
     if (supportsDaemonUpdate && userId) this.dispatchDaemonUpdate(daemonId, userId);
     if (userId) this.broadcastQuotaStatus(userId).catch(console.error);
     if (userId && this.recoveryObserver) {
@@ -1569,10 +1587,11 @@ export class Router {
     // mid-turn without a terminal status) gets closed and pushed to clients.
     // Guard on Array so legacy daemons (no active_session_ids) are left untouched.
     if (Array.isArray(msg.active_session_ids)) {
-      db.reconcileDaemonSessions(this.controlPool, daemonId, msg.active_session_ids, registrationId)
+      db.reconcileDaemonSessions(this.controlPool, daemonId, msg.active_session_ids, registrationId, supportsSessionSync)
         .then((closed) => {
           const active = this.daemons.get(daemonId);
           if (!active || active.ws !== ws || active.registrationId !== registrationId) return;
+          if (userId) void this.broadcastQuotaStatus(userId).catch(console.error);
           if (!closed.length) return;
           console.log(`[router] reconciled ${closed.length} zombie session(s) for daemon ${daemonId}`);
           for (const sid of closed) {
@@ -1718,6 +1737,7 @@ export class Router {
     // Only set when finalize actually ran — a grace-window flap reconnect
     // never reaches here, so it won't trigger an online push (no false "back").
     this.knownOffline.add(daemonId);
+    if (userId) void this.broadcastQuotaStatus(userId).catch(console.error);
 
     // Broadcast offline status with alias (async fetch)
     db.getDaemonAlias(this.pool, daemonId).then((alias) => {
@@ -2333,6 +2353,37 @@ export class Router {
         return;
       }
     }
+    if (msg.type === 'session_sync_admit' || msg.type === 'session_sync_detached' || msg.type === 'session_sync_retire') {
+      const host = this.daemons.get(daemonId)
+      if (!host?.supportsSessionSync || !host.userId || host.ws!==originWs || !normalizeSessionId(msg.request_id)
+        || !normalizeSessionId(msg.session_id)) return
+      const user = host.userId
+      if (msg.type === 'session_sync_retire') {
+        void this.controlPool.query(`DELETE FROM session_sync_admissions WHERE user_id=$1
+          AND daemon_id=$2 AND session_id=$3 AND registration_id=$4 AND state='pending'`,
+          [user,daemonId,msg.session_id,host.registrationId])
+          .then(()=>this.broadcastQuotaStatus(user)).catch(console.error)
+        return
+      }
+      if (msg.type === 'session_sync_detached') {
+        const call = this.syncStops.get(msg.request_id)
+        if (call && call.daemon===host && call.user===user && call.session===msg.session_id) call.finish(msg.ok===true)
+        else if (msg.ok===true) void this.settleSyncStop(user,daemonId,msg.session_id,msg.request_id).catch(console.error)
+        return
+      }
+      const respond = (decision:string) => {
+        if (this.daemons.get(daemonId)===host) this.send(host.ws,{
+          type:'session_sync_decision', session_id:msg.session_id,request_id:msg.request_id,decision,
+        })
+      }
+      void admitLocalSync(this.controlPool,user,daemonId,msg.session_id,host.registrationId,msg.active!==false)
+        .then(decision=>{
+          respond(decision)
+          if (decision==='allowed') void this.broadcastQuotaStatus(user).catch(console.error)
+        },()=>respond('unavailable'))
+      return
+    }
+    if (typeof msg.type === 'string' && msg.type.startsWith('session_sync_')) return;
     if (msg.type === 'usage_sync_chunk') {
       const sync=originDaemon?.usageSync
       if (sync && originWs) {
@@ -2819,6 +2870,75 @@ export class Router {
     } catch { deliver({error:'unverified'}); }
   }
 
+  private syncStops = new Map<string, {
+    daemon: DaemonConnection; session: string; user: number
+    finish: (ok: boolean) => void
+  }>();
+
+  private async settleSyncStop(user:number,daemon:string,session:string,receipt:string) {
+    const at=await confirmSessionSyncStop(this.controlPool,user,daemon,session,receipt)
+    if (!at) return null
+    const result={session_id:session,sync_stopped_at:at}
+    this.sessionToDaemon.delete(session)
+    for (const c of this.clients.values()) {
+      if (c.userId===user && !c.queueDispatch && c.ws.readyState===1) {
+        this.send(c.ws,{type:'session_sync_stopped',...result})
+      }
+    }
+    await this.broadcastQuotaStatus(user).catch(console.error)
+    return result
+  }
+
+  private async syncCommand(client: ClientConnection, msg: any): Promise<void> {
+    const user = client.userId
+    const request = normalizeSessionId(msg.request_id)
+    const reply = (result: object) => {
+      if (this.clients.get(client.ws) === client) this.send(client.ws, {
+        type: msg.type + '_result', request_id: request, ...result,
+      })
+    }
+    if (!user || !request) return reply({ok:false})
+    try {
+      const items = await readSessionSync(this.controlPool,user)
+      if (this.clients.get(client.ws)!==client) return
+      for (const item of items) {
+        const host = this.daemons.get(item.daemon_id)
+        if (item.kind!=='reserved' && (!host || host.userId!==user || host.ws.readyState!==1)) item.online=false
+        item.can_stop = item.can_stop && item.online && !!host?.supportsSessionSync
+      }
+      if (msg.type==='session_sync_list') return reply({ok:true,items})
+      if (isAppReviewDemoSession(msg.session_id)) return reply({ok:false})
+      const item = items.find(s => s.session_id===msg.session_id && s.can_stop)
+      if (!item) {
+        const policy = typeof msg.session_id==='string' ? await db.getSessionRuntimePolicy(this.controlPool,msg.session_id,user) : null
+        return reply(policy?.syncStoppedAt ? {ok:true,session_id:msg.session_id,sync_stopped_at:policy.syncStoppedAt} : {ok:false})
+      }
+      const daemon = this.daemons.get(item.daemon_id)!
+      const receipt = randomUUID()
+      const prepared = await this.controlPool.query(`UPDATE session_sync_admissions a SET stop_receipt=$4
+        WHERE user_id=$1 AND session_id=$2 AND daemon_id=$3 AND state='admitted'
+          AND EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=$1 AND s.session_id=$2 AND s.daemon_id=$3
+            AND s.source IN ('terminal','observer') AND NOT COALESCE(s.is_subagent,false))
+          AND NOT EXISTS(SELECT 1 FROM collaboration_session_agent_bindings b WHERE b.native_session_id=$2)`,
+        [user,item.session_id,item.daemon_id,receipt])
+      if (!prepared.rowCount || this.daemons.get(item.daemon_id)!==daemon || this.clients.get(client.ws)!==client) return reply({ok:false})
+      const ok = await new Promise<boolean>(resolve=>{
+        const finish = (value:boolean) => {
+          clearTimeout(timer)
+          this.syncStops.delete(receipt)
+          resolve(value)
+        }
+        const timer = setTimeout(()=>finish(false),8000)
+        timer.unref()
+        this.syncStops.set(receipt,{daemon,session:item.session_id,user,finish})
+        this.send(daemon.ws,{type:'session_sync_detach',session_id:item.session_id,request_id:receipt})
+      })
+      if (!ok) return reply({ok:false})
+      const result = await this.settleSyncStop(user,item.daemon_id,item.session_id,receipt)
+      reply(result ? {ok:true,...result} : {ok:false})
+    } catch { reply({ok:false}) }
+  }
+
   async handleClientMessage(clientWs: WebSocket, msg: any): Promise<void> {
     if (msg?.type === 'user_message') {
       // Dispatch flags are set only after the queue has made a durable claim.
@@ -2842,6 +2962,8 @@ export class Router {
     if (typeof msg.type === 'string' && msg.type.startsWith('daemon_update')) return;
     const client = this.clients.get(clientWs);
     if (!client) return;
+    if (msg.type==='session_sync_list' || msg.type==='session_sync_stop') return this.syncCommand(client,msg);
+    if (typeof msg.type==='string' && msg.type.startsWith('session_sync_')) return;
     // Deletion retries authenticate against the checkpoint or receipt after the session becomes invisible.
     if (msg.type === 'session_delete') {
       const sessionId = msg.session_id;
@@ -3082,6 +3204,11 @@ export class Router {
             ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}), error: 'session not found or not owned' });
         return;
       }
+      if (sessionRuntimePolicy.syncStoppedAt && !['replay','replay_subagent','replay_task_snapshot','get_session_meta','session_pin','session_document_resolve'].includes(msg.type)) {
+        this.send(clientWs, {type:msg.type==='user_message'?'user_message_nack':'error',code:'sync_stopped',reason:'sync_stopped',
+          retryable:false,session_id:msg.session_id,request_id:msg.request_id,msg_id:msg.msg_id});
+        return;
+      }
       if (isObserverAgentType(sessionRuntimePolicy.agentType)
         && !isObserverSessionMessageAllowed(msg.type)) {
         if (msg.type === 'user_message') {
@@ -3255,7 +3382,8 @@ export class Router {
       const reject = (reason: string) => this.send(clientWs, { type: 'session_document_resolved', request_id: msg.request_id, session_id: msg.session_id, reason });
       if (client.userId == null || typeof msg.request_id !== 'string' || !msg.request_id || msg.request_id.length > 128
         || !normalizeSessionId(msg.session_id) || typeof msg.path !== 'string' || !msg.path || msg.path.length > 4096 || msg.path.includes('\0')) { reject('invalid_request'); return; }
-      if (this.sessionDocumentsMode !== 'on') { reject('unsupported'); return; }
+      // A stopped session exposes only history already held by Relay.
+      if (sessionRuntimePolicy?.syncStoppedAt || this.sessionDocumentsMode !== 'on') { reject('unsupported'); return; }
       if (!this.documentResolveLimiter.allow(client.userId, msg.session_id)) { reject('rate_limited'); return; }
       // Runtime policy was loaded by the session ownership gate above. Never
       // trust a client-supplied daemon_id or workspace root for document reads.
@@ -3396,7 +3524,7 @@ export class Router {
       if (msg.fork_from != null) {
         const source = typeof msg.fork_from === 'string' && client.userId != null
           ? await db.getSessionRuntimePolicy(this.pool,msg.fork_from,client.userId).catch(() => null) : null;
-        if (!source || source.agentType !== 'codex' || source.daemonId !== msg.daemon_id) {
+        if (!source || source.syncStoppedAt || source.agentType !== 'codex' || source.daemonId !== msg.daemon_id) {
           this.send(clientWs,{type:'session_create_failed',request_id:msg.request_id,reason:'invalid_fork_source',error:'fork source not owned by selected host'});return;
         }
       }
@@ -3489,8 +3617,11 @@ export class Router {
             reserved: decision.reserved,
             limit: decision.limit,
             retryable: true,
-            error: `免费版最多同时运行 ${decision.limit} 个会话`,
+            error: client.locale?.startsWith('en')
+              ? `The free plan can sync up to ${decision.limit} sessions at a time.`
+              : `免费版最多同时同步 ${decision.limit} 个会话`,
           });
+          void this.broadcastQuotaStatus(client.userId).catch(console.error);
           return;
         }
         reservationId = decision.reservationId;
@@ -3624,8 +3755,9 @@ export class Router {
             };
             if (!decision.allowed) {
               this.send(clientWs, { type: 'user_message_nack', msg_id: msg.msg_id,
-                request_id: requestId, ...decision, plan,
+                request_id: requestId, session_id:msg.session_id, ...decision, plan,
                 retryable: decision.reason === 'concurrent_session_quota_exceeded' });
+              if (decision.reason==='concurrent_session_quota_exceeded') void this.broadcastQuotaStatus(client.userId).catch(console.error);
               return;
             }
             client.subscribedSessions.add(msg.session_id);

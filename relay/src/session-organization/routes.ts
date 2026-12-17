@@ -93,7 +93,7 @@ async function addChildren(pool: Queryable, rows: any[]): Promise<any[]> {
   });
 }
 const sessionListColumns = `s.session_id,s.daemon_id,s.agent_type,s.active_agent,s.cwd,s.title,s.source,s.status,s.control_mode,s.capabilities,
-      s.codex_home_id,s.codex_home_label,s.created_at,s.updated_at,s.last_activity_at,s.turn_started_at,s.exit_reason,s.subagent_count,
+      s.codex_home_id,s.codex_home_label,s.created_at,s.updated_at,s.last_activity_at,s.turn_started_at,s.sync_stopped_at,s.exit_reason,s.subagent_count,
       s.pinned,s.pinned_at,s.project_id,s.archived_at,s.manual_rank,s.new_badge_pending,s.model,s.effort,s.parent_session_id,s.is_subagent,s.root_session_id,
       s.total_tokens,s.tok_input,s.tok_output,s.tok_cache_read,s.tok_cache_create`;
 

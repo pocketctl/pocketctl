@@ -2168,6 +2168,9 @@ func (sm *SessionManager) CancelDaemonRestart() {
 // it (via the shared serve POST /prompt — the session loads from the shared DB).
 // Returns true if newly registered.
 func (sm *SessionManager) RegisterOpencodeTerminalSession(sessionID, cwd string) bool {
+	if !sm.canSyncLocal(sessionID, protocol.StatusIdle) {
+		return false
+	}
 	coord := sm.ensureOpencode()
 	controlMode := coord.controlModeForSession(sessionID, cwd)
 	sm.mu.Lock()

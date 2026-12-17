@@ -48,7 +48,7 @@ export async function admitSessionMessage(pool: pg.Pool, input: {
     await client.query('SELECT session_id FROM sessions WHERE session_id = $1 FOR UPDATE', [input.sessionId])
     const scoped = client as unknown as pg.Pool
     const policy = await getSessionRuntimePolicy(scoped, input.sessionId, input.userId)
-    if (!policy || policy.daemonId !== input.daemonId || !owner.rows[0]
+    if (!policy || policy.syncStoppedAt || policy.daemonId !== input.daemonId || !owner.rows[0]
       || isObserverAgentType(policy.agentType) || await isSessionDeleted(scoped, input.sessionId)
       || policy.controlMode === 'legacy_read_only') {
       await client.query('COMMIT')

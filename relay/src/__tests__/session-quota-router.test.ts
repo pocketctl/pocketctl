@@ -128,7 +128,7 @@ describe('Router active-session quota', () => {
   test('admission database failure nacks without forwarding or subscribing', async () => {
     vi.mocked(admitSessionMessage).mockRejectedValueOnce(new Error('database unavailable'))
     const router = new Router(activeSessionPool()), daemon = ws(), client = ws()
-    await router.registerDaemon(daemon, { type:'register',daemon_id:'d1',hostname:'host',agents:[],supports_quota_grant:true },7)
+    await router.registerDaemon(daemon, { type:'register',daemon_id:'d1',hostname:'host',agents:[],supports_quota_grant: true, capabilities: ['session_sync_v1'] },7)
     router.registerClient(client,7)
     daemon._sent.length = 0
     await router.handleClientMessage(client,{type:'user_message',session_id:'active-session',msg_id:'failure',content:'continue'})
@@ -150,7 +150,7 @@ describe('Router active-session quota', () => {
     const router = new Router(pool())
     const daemon = ws()
     const client = ws()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
 
@@ -178,7 +178,7 @@ describe('Router active-session quota', () => {
     const router = new Router(pool())
     const daemon = ws()
     const client = ws()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
 
@@ -227,7 +227,7 @@ describe('Router active-session quota', () => {
     const client = ws()
     // Daemon registration refreshes the visible quota only for online clients.
     router.registerClient(client, 7)
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, started_at: 100 }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'], started_at: 100 }, 7)
     await vi.waitFor(() => expect(getQuotaSnapshot).toHaveBeenCalled())
     vi.mocked(getQuotaSnapshot).mockClear()
     await router.handleClientMessage(client, {
@@ -258,7 +258,7 @@ describe('Router active-session quota', () => {
     const router = new Router(pool())
     const daemon = ws()
     const client = ws()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
 
@@ -285,7 +285,7 @@ describe('Router active-session quota', () => {
     const client = ws()
     await router.registerDaemon(daemon, {
       type: 'register', daemon_id: 'd1', hostname: 'host', agents: [],
-      supports_quota_grant: true, started_at: 100,
+      supports_quota_grant: true, capabilities: ['session_sync_v1'], started_at: 100,
     }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
@@ -319,7 +319,7 @@ describe('Router active-session quota', () => {
     const router = new Router(exitedSessionPool())
     const daemon = ws()
     const client = ws()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
 
@@ -342,7 +342,7 @@ describe('Router active-session quota', () => {
     const router = new Router(activeSessionPool())
     const daemon = ws()
     const client = ws()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
 
@@ -371,7 +371,7 @@ describe('Router active-session quota', () => {
     const daemon = ws()
     const client = ws()
     await router.registerDaemon(daemon, {
-      type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true,
+      type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'],
     }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
@@ -398,7 +398,7 @@ describe('Router active-session quota', () => {
     const daemon = ws()
     const client = ws()
     await router.registerDaemon(daemon, {
-      type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true,
+      type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'],
     }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
@@ -433,7 +433,7 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     const router = new Router(pool())
     const daemon = ws()
     const client = ws()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
     await router.handleClientMessage(client, {
@@ -541,7 +541,7 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     const daemon = ws()
     const client = ws()
     router.registerClient(client, 7)
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, started_at: 100 }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'], started_at: 100 }, 7)
     await vi.waitFor(() => expect(getQuotaSnapshot).toHaveBeenCalled())
     vi.mocked(getQuotaSnapshot).mockClear()
     await router.handleClientMessage(client, {
@@ -570,7 +570,7 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     const client = ws()
     await router.registerDaemon(daemon, {
       type: 'register', daemon_id: 'd1', hostname: 'host', agents: [],
-      supports_quota_grant: true, started_at: 100,
+      supports_quota_grant: true, capabilities: ['session_sync_v1'], started_at: 100,
     }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
@@ -617,7 +617,7 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     const client = ws()
     await router.registerDaemon(daemon, {
       type: 'register', daemon_id: 'd1', hostname: 'host', agents: [],
-      supports_quota_grant: true, started_at: 100,
+      supports_quota_grant: true, capabilities: ['session_sync_v1'], started_at: 100,
     }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
@@ -663,7 +663,7 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     const daemon = ws()
     await router.registerDaemon(daemon, {
       type: 'register', daemon_id: 'd1', hostname: 'host', agents: [],
-      supports_quota_grant: true, started_at: 100,
+      supports_quota_grant: true, capabilities: ['session_sync_v1'], started_at: 100,
     }, 7)
     daemon._sent.length = 0
 
@@ -715,7 +715,7 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     const client = ws()
     await router.registerDaemon(daemon, {
       type: 'register', daemon_id: 'd1', hostname: 'host', agents: [],
-      supports_quota_grant: true, started_at: 100,
+      supports_quota_grant: true, capabilities: ['session_sync_v1'], started_at: 100,
     }, 7)
     router.registerClient(client, 7)
     await router.handleClientMessage(client, {
@@ -746,7 +746,7 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
   test('a selected host disconnecting during quota admission is not sent a create command', async () => {
     const router = new Router(pool())
     const daemon = ws(), client = ws()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
     router.registerClient(client, 7)
     daemon._sent.length = 0
     vi.mocked(reserveConcurrentSession).mockImplementationOnce(async () => {

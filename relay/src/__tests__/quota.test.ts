@@ -29,7 +29,7 @@ function fakePool(handler: (sql: string, params?: any[]) => any) {
 
 describe('reserveConcurrentSession', () => {
   test.each(['create', 'resume'] as const)(
-    'observer sessions do not block a Codex CLI %s reservation',
+    'observer sessions consume capacity for a Codex CLI %s reservation',
     async (operation) => {
       const { pool, client } = fakePool((sql) => {
         if (sql.includes('SELECT id, expires_at')) return { rows: [] }
@@ -50,9 +50,9 @@ describe('reserveConcurrentSession', () => {
         limit: 1,
       })
 
-      expect(decision).toEqual(expect.objectContaining({ allowed: true, reused: false }))
+      expect(decision).toMatchObject({allowed:false,reason:'concurrent_session_quota_exceeded',used:2})
       const activeSql = String(client.query.mock.calls.find(([sql]) => String(sql).includes('AS active_count'))?.[0])
-      expect(activeSql).toContain("agent_type NOT IN ('zcode', 'codex-desktop')")
+      expect(activeSql).not.toContain('agent_type NOT IN')
     },
   )
 
@@ -184,8 +184,8 @@ describe('quota helpers', () => {
 
   test('builds a snapshot and releases reservations', async () => {
     const { pool, client } = fakePool((sql) => {
-      if (sql.includes('FROM daemons')) return { rows: [{ count: 2 }] }
-      if (sql.includes('AS active_count')) return { rows: [{ active_count: 3 }] }
+      if (sql.includes('AS count FROM daemons')) return { rows: [{ count: 2 }] }
+      if (sql.includes('AS active_count')) return { rows: [{ active_count: 3, syncing_count: 2 }] }
       if (sql.includes('AS reservation_count')) return { rows: [{ reservation_count: 0 }] }
       return { rows: [] }
     })
@@ -195,7 +195,7 @@ describe('quota helpers', () => {
       maxConcurrentSessions: 2,
     })
     expect(snapshot.resources.bound_hosts).toEqual({ used: 2, limit: 2, over_limit: false })
-    expect(snapshot.resources.concurrent_sessions).toEqual({ used: 3, reserved: 0, limit: 2, over_limit: true })
+    expect(snapshot.resources.concurrent_sessions).toEqual({ used: 3, syncing: 2, reserved: 0, limit: 2, over_limit: true })
 
     // M-4: releasing is now an explicit settlement — never a physical DELETE.
     await releaseQuotaReservation(pool, createBinding('reservation-1'), 'session_created')
@@ -300,7 +300,7 @@ describe('quota reservation accounting state machine (M-4)', () => {
 
   test('snapshot reserved count reads unsettled rows', async () => {
     const { pool, client } = fakePool((sql) => {
-      if (sql.includes('FROM daemons')) return { rows: [{ count: 1 }] }
+      if (sql.includes('AS count FROM daemons')) return { rows: [{ count: 1 }] }
       if (sql.includes('AS reservation_count')) return { rows: [{ active_count: 1, reservation_count: 1 }] }
       return { rows: [] }
     })

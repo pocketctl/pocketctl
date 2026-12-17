@@ -44,7 +44,8 @@
         </div>
 
         <div v-if="hasContext || session.__inProgress" class="mobile-card-context">
-          <template v-if="session.__inProgress"><span class="mobile-progress-status">{{ t('session.status.' + effectiveStatus) }}</span><span v-if="hasContext" class="context-separator" aria-hidden="true"></span></template>
+          <span v-if="session.sync_stopped_at">{{ t('sync.stopped') }}</span>
+          <template v-else-if="session.__inProgress"><span class="mobile-progress-status">{{ t('session.status.' + effectiveStatus) }}</span><span v-if="hasContext" class="context-separator" aria-hidden="true"></span></template>
           <template v-if="agentLabel"><span>{{ agentLabel }}</span></template>
           <span v-if="agentLabel && session.model" class="context-separator" aria-hidden="true"></span>
           <span v-if="session.model" class="mobile-model" :title="session.model">{{ session.model }}</span>

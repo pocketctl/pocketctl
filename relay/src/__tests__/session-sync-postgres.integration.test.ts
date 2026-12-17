@@ -1,0 +1,149 @@
+import pg from 'pg'
+import {afterAll, beforeAll, beforeEach, describe, expect, test, vi} from 'vitest'
+import {resetDurableIngressTestDatabase} from './durable-ingress-test-db.js'
+import {initDB,cleanStaleSessions,reconcileDaemonSessions,getSessionRuntimePolicy,assertDaemonSessionAccess,DeletedDaemonSessionError} from '../db.js'
+import {admitLocalSync,confirmSessionSyncStop,readSessionSync,syncCapability} from '../session-sync.js'
+import {getQuotaSnapshot,reserveConcurrentSession} from '../quota.js'
+import {resolveEntitlements} from '../entitlements.js'
+import {Router} from '../router.js'
+
+const run = process.env.RUN_POSTGRES_INTEGRATION==='1' && process.env.TEST_DATABASE_URL
+;(run?describe:describe.skip)('personal sync slots',()=>{
+  let pool:pg.Pool, user:number
+  const url=process.env.TEST_DATABASE_URL!
+  const admit=(id:string,host='alpha')=>admitLocalSync(pool,user,host,id,host,true)
+  const usage=async()=> (await getQuotaSnapshot(pool,user,resolveEntitlements('free',false))).resources.concurrent_sessions
+  const discover=(id:string,host='alpha',source='terminal')=>pool.query(`INSERT INTO sessions(session_id,user_id,daemon_id,status,source,agent_type,title)
+    VALUES($1,$2,$3,'idle',$4,$5,'Example')`,[id,user,host,source,source==='observer'?'codex-desktop':'codex'])
+  beforeAll(async()=>{
+    vi.stubEnv('QUOTA_ENFORCEMENT','enforce')
+    pool=new pg.Pool({connectionString:url})
+    await initDB(pool)
+  },30000)
+  beforeEach(async()=>{
+    await resetDurableIngressTestDatabase(pool,url)
+    user=(await pool.query("INSERT INTO users(email,password_hash) VALUES('sync-slots@test.invalid','x') RETURNING id")).rows[0].id
+    await pool.query("INSERT INTO daemons(daemon_id,hostname,status,user_id,registration_id) VALUES('alpha','A','online',$1,'alpha'),('beta','B','online',$1,'beta')",[user])
+  })
+  afterAll(async()=>{vi.unstubAllEnvs();await pool?.end()})
+
+  test('two hosts race with a remote create for one slot. Pending admission is counted exactly once',async()=>{
+    await discover('first','alpha','observer')
+    const [a,b,r]=await Promise.all([
+      admit('s1'),admit('s2','beta'),
+      reserveConcurrentSession(pool,{userId:user,requestId:'create-1',daemonId:'alpha',operation:'create',limit:2})])
+    expect([a==='allowed',b==='allowed',r.allowed].filter(Boolean)).toHaveLength(1)
+    expect(await usage()).toMatchObject({used:1,reserved:1})
+    expect((await readSessionSync(pool,user)).map(i=>i.kind).sort()).toEqual(['desktop','reserved'])
+  })
+  test('denied discoveries stay private after capacity frees, reconnect, or another host retry',async()=>{
+    expect(await admit('one')).toBe('allowed')
+    expect(await admit('one')).toBe('allowed')
+    await discover('one')
+    expect(await admit('two','beta')).toBe('allowed')
+    await discover('two','beta','observer')
+    expect(await usage()).toMatchObject({used:2,reserved:0})
+    expect(await admit('denied')).toBe('denied')
+    expect(await confirmSessionSyncStop(pool,user,'beta','two')).toBeInstanceOf(Date)
+    expect(await usage()).toMatchObject({used:1,reserved:0})
+    expect(await admit('denied','beta')).toBe('denied')
+    expect(await admit('two','beta')).toBe('stopped')
+    expect((await getSessionRuntimePolicy(pool,'two',user))?.syncStoppedAt).toBeTruthy()
+    expect((await pool.query("SELECT title FROM sessions WHERE session_id='two'")).rows[0].title).toBe('Example')
+    for(const id of ['denied','two']) await expect(assertDaemonSessionAccess(pool,{sessionId:id,userId:user,daemonId:'beta',policy:'allow_create'})).rejects.toBeInstanceOf(DeletedDaemonSessionError)
+    expect(await admit('fresh')).toBe('allowed')
+  })
+  test('offline roots hold capacity until the daemon reports a fresh live set',async()=>{
+    await discover('remote','alpha','daemon')
+    await pool.query("UPDATE sessions SET status='running' WHERE session_id='remote'")
+    await pool.query("UPDATE daemons SET status='offline' WHERE daemon_id='alpha'")
+    await cleanStaleSessions(pool)
+    expect(await usage()).toMatchObject({used:1,syncing:0})
+    expect((await readSessionSync(pool,user))[0]).toMatchObject({online:false,can_stop:false})
+    await reconcileDaemonSessions(pool,'alpha',[],'alpha',true)
+    expect(await usage()).toMatchObject({used:0,syncing:0})
+  })
+  test('a fresh census releases only orphaned claims and inactive sessions of the old registration',async()=>{
+    expect(await admit('old')).toBe('allowed')
+    expect(await admit('idle')).toBe('allowed')
+    await discover('idle')
+    await pool.query("UPDATE daemons SET registration_id='next' WHERE daemon_id='alpha'")
+    await reconcileDaemonSessions(pool,'alpha',[],'alpha')
+    expect(await usage()).toMatchObject({used:1,reserved:1})
+    await reconcileDaemonSessions(pool,'alpha',[],'next')
+    expect(await usage()).toMatchObject({used:0,reserved:0})
+    expect(await admitLocalSync(pool,user,'alpha','fresh','next',true)).toBe('allowed')
+    await reconcileDaemonSessions(pool,'alpha',[],'next')
+    expect(await usage()).toMatchObject({used:0,reserved:1})
+  })
+  test('unlimited plans are not constrained and a plan change never backfills skipped sessions',async()=>{
+    await discover('existing')
+    await discover('second')
+    expect(await admit('skipped')).toBe('denied')
+    await pool.query('UPDATE users SET whitelist=true WHERE id=$1',[user])
+    expect(await admit('skipped')).toBe('denied')
+    expect(await admit('upgraded')).toBe('allowed')
+  })
+  test('stale host, another account, or pure remote session cannot detach',async()=>{
+    await discover('remote','alpha','daemon')
+    expect(await admitLocalSync(pool,user,'alpha','absent','wrong',true)).toBe('unavailable')
+    expect(await confirmSessionSyncStop(pool,user,'alpha','remote')).toBeNull()
+    expect(await confirmSessionSyncStop(pool,user+1,'alpha','remote')).toBeNull()
+    expect((await readSessionSync(pool,user))[0]).toMatchObject({kind:'remote',can_stop:false})
+  })
+  test('websocket detach requires matching daemon receipt, keeps history and rejects later input',async()=>{
+    const socket=()=>({readyState:1,sent:[] as any[],send(raw:string){this.sent.push(JSON.parse(raw))},close:vi.fn()})
+    const router=new Router(pool), daemon=socket(),client=socket()
+    try{
+      await router.registerDaemon(daemon as any,{type:'register',daemon_id:'alpha',hostname:'A',started_at:123,agents:[],capabilities:[syncCapability],supports_quota_grant:true},user)
+      router.registerClient(client as any,user)
+      const handle=(message:any)=>router.handleDaemonMessage('alpha',message,daemon as any,123)
+      handle({type:'session_sync_admit',request_id:'ask',session_id:'local',active:true})
+      await vi.waitFor(()=>expect(daemon.sent).toContainEqual(expect.objectContaining({type:'session_sync_decision',decision:'allowed'})))
+      handle({type:'session_discovered',session_id:'local',agent:'codex',source:'terminal',status:'idle',
+        title:'Last shared history',cwd:'/work'})
+      await vi.waitFor(async()=>expect(await usage()).toMatchObject({used:1,reserved:0}),{timeout:4000})
+      await router.handleClientMessage(client as any,{type:'session_sync_list',request_id:'check-items'})
+      expect(client.sent.find(m=>m.request_id==='check-items')?.items[0]).toMatchObject({kind:'terminal',can_stop:true})
+      handle({type:'session_sync_admit',request_id:'temporary',session_id:'ghost',active:true})
+      await vi.waitFor(async()=>expect(await usage()).toMatchObject({used:1,reserved:1}))
+      handle({type:'session_sync_retire',request_id:'gone',session_id:'ghost'})
+      await vi.waitFor(async()=>expect(await usage()).toMatchObject({used:1,reserved:0}))
+      const stop=async(request:string,ok:boolean)=>{
+        const dispatch=router.handleClientMessage(client as any,{type:'session_sync_stop',request_id:request,session_id:'local'})
+        await vi.waitFor(()=>expect(daemon.sent.some(m=>m.type==='session_sync_detach')).toBe(true))
+        const sent=daemon.sent.splice(daemon.sent.findIndex(m=>m.type==='session_sync_detach'),1)[0]
+        handle({type:'session_sync_detached',request_id:sent.request_id,session_id:'local',ok})
+        await dispatch
+        expect(client.sent).toContainEqual(expect.objectContaining({type:'session_sync_stop_result',request_id:request,ok}))
+      }
+      await stop('first',false)
+      expect((await usage()).used).toBe(1)
+      // Even a packet from the right daemon cannot prove an unrelated stop.
+      handle({type:'session_sync_detached',request_id:'unrelated',session_id:'local',ok:true})
+      expect(await confirmSessionSyncStop(pool,user,'alpha','local','wrong')).toBeNull()
+      await stop('retry',true)
+      expect((await usage()).used).toBe(0)
+      await router.handleClientMessage(client as any,{type:'user_message',session_id:'local',content:'no',msg_id:'blocked'})
+      expect(client.sent).toContainEqual(expect.objectContaining({type:'user_message_nack',reason:'sync_stopped'}))
+      expect(daemon.sent.some(m=>m.type==='user_message')).toBe(false)
+      await router.handleClientMessage(client as any,{type:'session_document_resolve',session_id:'local',request_id:'doc',path:'notes.md'})
+      expect(client.sent).toContainEqual(expect.objectContaining({type:'session_document_resolved',request_id:'doc',reason:'unsupported'}))
+      await router.handleClientMessage(client as any,{type:'session_create',daemon_id:'alpha',agent:'codex',request_id:'fork',fork_from:'local',cwd:'/work'})
+      expect(client.sent).toContainEqual(expect.objectContaining({type:'session_create_failed',request_id:'fork',reason:'invalid_fork_source'}))
+      expect(daemon.sent.some(m=>['session_create','session_document_resolve'].includes(m.type))).toBe(false)
+      // Simulate the ACK being lost across a Relay restart. The registration
+      // probes the old receipt and must not issue another detach command.
+      handle({type:'session_sync_admit',request_id:'restart',session_id:'interrupted',active:true})
+      await vi.waitFor(()=>expect(daemon.sent.find(m=>m.request_id==='restart')?.decision).toBe('allowed'))
+      await discover('interrupted')
+      await pool.query("UPDATE session_sync_admissions SET stop_receipt='lost' WHERE session_id='interrupted'")
+      const next=socket()
+      await router.registerDaemon(next as any,{type:'register',daemon_id:'alpha',hostname:'A',started_at:124,agents:[],capabilities:[syncCapability],supports_quota_grant:true},user)
+      await vi.waitFor(()=>expect(next.sent.find(m=>m.request_id==='lost')?.type).toBe('session_sync_probe'))
+      expect(next.sent.some(m=>m.type==='session_sync_detach')).toBe(false)
+      router.handleDaemonMessage('alpha',{type:'session_sync_detached',session_id:'interrupted',request_id:'lost',ok:true},next as any,124)
+      await vi.waitFor(async()=>expect((await getSessionRuntimePolicy(pool,'interrupted',user))?.syncStoppedAt).toBeTruthy())
+    }finally{router.beginShutdown();await router.stopDurableIngress({flushDeadlineMs:2000});router.stop()}
+  },20000)
+})

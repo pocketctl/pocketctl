@@ -908,7 +908,7 @@ func (c *codexCoordinator) publishProjected(events []protocol.DaemonEvent) {
 
 func (c *codexCoordinator) publishProjectedAt(events []protocol.DaemonEvent, received time.Time) {
 	for _, event := range events {
-		if !c.admissionAllowed(event.SessionID) {
+		if !c.admissionAllowed(event.SessionID) || (event.Source != "daemon" && event.RootSessionID == "" && event.ParentSessionID == "" && !c.sm.canSyncLocal(event.SessionID, event.Status)) {
 			continue
 		}
 		event.CodexHomeID = c.codexHomeID

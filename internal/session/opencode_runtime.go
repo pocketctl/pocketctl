@@ -178,6 +178,9 @@ func (sm *SessionManager) openCodeAdoptionBusy(coord *opencodeCoordinator, sessi
 }
 
 func (sm *SessionManager) registerManagedOpenCodeSession(coord *opencodeCoordinator, sessionID, cwd string) {
+	if !sm.canSyncLocal(sessionID, protocol.StatusIdle) {
+		return
+	}
 	now := time.Now()
 	created := false
 	sm.mu.Lock()
@@ -199,11 +202,11 @@ func (sm *SessionManager) registerManagedOpenCodeSession(coord *opencodeCoordina
 	coord.markManagedSession(sessionID, cwd)
 	coord.startSync(sessionID, true)
 	if created {
-			event := protocol.DaemonEvent{
-				Type: "session_discovered", SessionID: sessionID, Cwd: cwd, Status: protocol.StatusIdle,
-				Source: "terminal", Agent: adapter.AgentOpencode, ControlMode: protocol.ControlManaged,
-				SessionStartedAt: now.UTC().Format(time.RFC3339Nano),
-			Capabilities: sm.OpenCodeInteractionCapabilities(sessionID),
+		event := protocol.DaemonEvent{
+			Type: "session_discovered", SessionID: sessionID, Cwd: cwd, Status: protocol.StatusIdle,
+			Source: "terminal", Agent: adapter.AgentOpencode, ControlMode: protocol.ControlManaged,
+			SessionStartedAt: now.UTC().Format(time.RFC3339Nano),
+			Capabilities:     sm.OpenCodeInteractionCapabilities(sessionID),
 		}
 		sm.enqueueOpenCodeLifecycleEvent(coord, event)
 	}

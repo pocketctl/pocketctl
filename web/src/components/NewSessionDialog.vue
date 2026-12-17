@@ -10,11 +10,12 @@
         </button>
       </div>
         <div :class="['quota-banner desktop-quota', { reached: sessionQuotaReached, over: concurrentSessions?.over_limit }]" role="status">
-          <span>{{ t('quota.concurrent_sessions') }}</span>
+          <span>{{ t(concurrentSessions?.limit!=null?'sync.title':'quota.concurrent_sessions') }}</span>
           <strong v-if="concurrentSessions">{{ concurrentSessions.used + (concurrentSessions.reserved || 0) }}/{{ concurrentSessions.limit ?? '∞' }}</strong>
           <span v-else>{{ t(quotaLoading ? 'common.loading' : 'quota.load_failed') }}</span>
           <button v-if="quotaLoadFailed" class="quota-retry" :disabled="quotaLoading" @click="refreshQuota">{{ t('directory.retry') }}</button>
-          <span v-if="sessionQuotaReached">{{ t('quota.session_reached_hint') }}</span>
+          <SessionSyncControl origin="form" />
+          <span v-if="sessionQuotaReached" role="alert">{{ t('sync.newLimit') }}</span>
         </div>
       <!-- Keep Teleport anchors out of the sibling list Vue patches when the form is replaced. -->
       <div ref="menuHost" class="creation-menu-host"></div>
@@ -103,11 +104,12 @@
 
         <!-- Agent Type Pills -->
         <div :class="['quota-banner mobile-quota', { reached: sessionQuotaReached, over: concurrentSessions?.over_limit }]" role="status">
-          <span>{{ t('quota.concurrent_sessions') }}</span>
+          <span>{{ t(concurrentSessions?.limit!=null?'sync.title':'quota.concurrent_sessions') }}</span>
           <strong v-if="concurrentSessions">{{ concurrentSessions.used + (concurrentSessions.reserved || 0) }}/{{ concurrentSessions.limit ?? '∞' }}</strong>
           <span v-else>{{ t(quotaLoading ? 'common.loading' : 'quota.load_failed') }}</span>
           <button v-if="quotaLoadFailed" class="quota-retry" :disabled="quotaLoading" @click="refreshQuota">{{ t('directory.retry') }}</button>
-          <span v-if="sessionQuotaReached">{{ t('quota.session_reached_hint') }}</span>
+          <SessionSyncControl origin="form" />
+          <span v-if="sessionQuotaReached" role="alert">{{ t('sync.newLimit') }}</span>
         </div>
         <div class="field-label">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 000 20 14.5 14.5 0 000-20"/><path d="M2 12h20"/></svg>
@@ -239,7 +241,7 @@
         <!-- Footer Actions -->
         <div class="modal-footer">
           <button class="btn btn-cancel" :disabled="creating" @click="$emit('close')">{{ t('common.cancel') }}</button>
-          <button class="btn btn-start" :disabled="!canStart || creating" @click="startSession">
+          <button class="btn btn-start" :disabled="!canStart || creating || sessionQuotaReached" @click="startSession">
             <span class="btn-content">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>
               {{ t('new_session.start_btn') }}
@@ -265,6 +267,7 @@ import { useAuth } from '../composables/useAuth'
 import { useRouter } from 'vue-router'
 import { useWebSocket } from '../composables/useWebSocket'
 import { useLocale } from '../composables/useLocale'
+import SessionSyncControl from './session/SessionSyncControl.vue'
 import { useQuota } from '../composables/useQuota'
 import { getRelayWs } from '../composables/useEnv'
 import { agentDisplayName } from '../utils/agentDisplay'
@@ -288,10 +291,11 @@ const quotaLoadFailed = ref(false)
 let quotaDisposed = false
 async function refreshQuota() {
   if (quotaLoading.value) return
+  const initial = concurrentSessions.value
   quotaLoading.value = true; quotaLoadFailed.value = false
   try {
     const { ok, data } = await apiGetAuth('/api/user/profile')
-    if (quotaDisposed) return
+    if (quotaDisposed || concurrentSessions.value !== initial) return
     if (ok && data?.quota?.resources?.concurrent_sessions && data.quota.resources.bound_hosts) applyQuotaPayload(data)
     else quotaLoadFailed.value = true
   } catch {
@@ -458,6 +462,7 @@ const failureKinds = new Map([
   ['quota_reservation_binding_conflict', 'binding'],
   ['session_unavailable', 'unavailable'],
 ])
+watch(sessionQuotaReached,full=>{ if(!full && failure.value?.kind==='quota') hideError() })
 function showError(reason: string, err?: string, recovered = false) {
   let kind = failureKinds.get(reason) ?? 'unknown'
   if (recovered && kind === 'cwd_in_use') kind = 'previous_cwd'
@@ -637,6 +642,7 @@ onMounted(() => {
     if (msg.dispatched !== false && ['timeout', 'daemon_offline', 'quota_request_already_finalized', 'native_session_create_uncertain', 'duplicate_request'].includes(msg.reason)) { stopWaiting(); return }
     const recovered = currentRequestId.value !== submittedRequestId
     forgetRequest()
+    if (msg.reason === 'concurrent_session_quota_exceeded') void refreshQuota()
     showError(msg.reason || '', msg.error, recovered)
   }))
   const recoverOnOpen = () => {

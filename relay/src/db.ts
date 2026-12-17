@@ -404,6 +404,34 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
     ON session_message_admissions(user_id, session_id) WHERE state IN ('issued','uncertain')`);
   // Short-lived, transactionally allocated quota slots. These close the race
   // where two clients on different hosts create or revive a session at once.
+  // Admission happens before discovery. Store identity and decision only, never a
+  // rejected session's title, directory, prompt or transcript.
+  await pool.query(`
+    ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sync_stopped_at TIMESTAMPTZ;
+    CREATE TABLE IF NOT EXISTS session_sync_admissions (
+      user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      daemon_id VARCHAR(64) NOT NULL,
+      session_id VARCHAR(64) NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('pending','admitted','denied','stopped')),
+      changed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, session_id)
+    );
+    ALTER TABLE session_sync_admissions ADD COLUMN IF NOT EXISTS registration_id TEXT;
+    ALTER TABLE session_sync_admissions ADD COLUMN IF NOT EXISTS stop_receipt TEXT;
+    CREATE INDEX IF NOT EXISTS session_sync_incomplete_stops ON session_sync_admissions(daemon_id,user_id)
+      WHERE stop_receipt IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS session_sync_pending ON session_sync_admissions(user_id,daemon_id) WHERE state='pending';
+    CREATE OR REPLACE FUNCTION settle_session_sync_admission() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      UPDATE session_sync_admissions SET state='admitted',changed_at=now()
+        WHERE user_id=NEW.user_id AND session_id=NEW.session_id AND daemon_id=NEW.daemon_id AND state='pending';
+      RETURN NEW;
+    END $$;
+    CREATE OR REPLACE TRIGGER settle_session_sync_admission
+      AFTER INSERT OR UPDATE OF status ON sessions FOR EACH ROW
+      WHEN (NEW.source IN ('terminal','observer'))
+      EXECUTE FUNCTION settle_session_sync_admission();
+  `);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS quota_reservations (
       id UUID PRIMARY KEY,
@@ -1441,7 +1469,9 @@ export async function assertDaemonSessionAccess(
 ): Promise<DaemonSessionAccess> {
   const result = await queryable.query(
     `SELECT
-       CASE WHEN EXISTS(SELECT 1 FROM deleted_sessions WHERE session_id=$1) THEN 'deleted'
+       CASE WHEN EXISTS(SELECT 1 FROM session_sync_admissions WHERE session_id=$1 AND user_id=$2::int AND state IN ('denied','stopped'))
+              OR EXISTS(SELECT 1 FROM sessions WHERE session_id=$1 AND user_id=$2::int AND sync_stopped_at IS NOT NULL) THEN 'unsynced'
+            WHEN EXISTS(SELECT 1 FROM deleted_sessions WHERE session_id=$1) THEN 'deleted'
             WHEN EXISTS(SELECT 1 FROM session_aliases WHERE old_session_id=$1) THEN 'alias'
        END AS session_retired,
        EXISTS (SELECT session_id FROM sessions WHERE session_id = $1) AS session_exists,
@@ -1454,13 +1484,14 @@ export async function assertDaemonSessionAccess(
        ) AS session_allowed`,
     [input.sessionId, input.userId, input.daemonId],
   );
-  const row = result.rows[0] as { session_retired?: 'deleted' | 'alias' | null; session_exists?: boolean | 't' | 'f'; session_allowed?: boolean | 't' | 'f' } | undefined;
+  const row = result.rows[0] as { session_retired?: 'deleted' | 'alias' | 'unsynced' | null; session_exists?: boolean | 't' | 'f'; session_allowed?: boolean | 't' | 'f' } | undefined;
   const exists = row
     ? row.session_exists === true || row.session_exists === 't'
     : (result.rowCount ?? 0) > 0;
   const allowed = row
     ? row.session_allowed === true || row.session_allowed === 't'
     : true;
+  if (row?.session_retired === 'unsynced') throw new DeletedDaemonSessionError();
   if (row?.session_retired) throw new UnknownDaemonSessionError(row.session_retired);
   if (!exists) {
     if (input.policy === 'must_exist') throw new UnknownDaemonSessionError();
@@ -1622,6 +1653,11 @@ export async function consolidateOfflineMachineDaemons(
     );
     await client.query(
       `UPDATE sessions SET daemon_id = $1
+       WHERE user_id = $2 AND daemon_id = ANY($3::varchar[])`,
+      [input.daemonId, input.userId, oldDaemonIds],
+    );
+    await client.query(
+      `UPDATE session_sync_admissions SET daemon_id = $1
        WHERE user_id = $2 AND daemon_id = ANY($3::varchar[])`,
       [input.daemonId, input.userId, oldDaemonIds],
     );
@@ -1814,7 +1850,10 @@ export async function deleteDaemon(pool: pg.Pool, userId: number, daemonId: stri
     await client.query(`SELECT session_id FROM sessions WHERE daemon_id = $1 ORDER BY session_id FOR UPDATE`,[daemonId]);
     await client.query(`UPDATE session_message_admissions SET state = 'completed', completed_at = COALESCE(completed_at,NOW()), outcome = 'daemon_deleted'
       WHERE user_id = $1 AND daemon_id = $2`, [userId,daemonId]);
-    await client.query(`UPDATE sessions SET daemon_id = NULL WHERE daemon_id = $1`, [daemonId]);
+    await client.query(`DELETE FROM session_sync_admissions WHERE user_id=$1 AND daemon_id=$2 AND state IN ('pending','admitted')`,[userId,daemonId]);
+    await client.query(`UPDATE sessions SET daemon_id = NULL, status = CASE WHEN status IN
+      ('running','busy','retry','idle','waiting','waiting_approval','waiting_question') THEN 'completed' ELSE status END
+      WHERE daemon_id = $1`, [daemonId]);
     await client.query(`DELETE FROM daemons WHERE daemon_id = $1`, [daemonId]);
     await client.query('COMMIT');
     return true;
@@ -2781,6 +2820,7 @@ export interface SessionRuntimePolicy {
   source: string | null;
   controlMode: string | null;
   capabilities: string[];
+  syncStoppedAt?: Date | null;
   status: string | null;
 }
 
@@ -2799,7 +2839,7 @@ export async function getSessionRuntimePolicy(
        SELECT 1 FROM sessions
        WHERE session_id = $1 AND user_id = $2 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')
      )
-     SELECT s.daemon_id, s.agent_type, s.source, s.control_mode, s.capabilities, s.status
+     SELECT s.daemon_id, s.agent_type, s.source, s.control_mode, s.capabilities, s.status, s.sync_stopped_at
      FROM sessions s
      WHERE EXISTS (SELECT 1 FROM owned_session)
        AND s.session_id = $1 AND s.user_id = $2 AND s.session_id NOT LIKE 'pending-%'`,
@@ -2814,6 +2854,7 @@ export async function getSessionRuntimePolicy(
     controlMode: typeof row.control_mode === 'string' ? row.control_mode : null,
     capabilities: Array.isArray(row.capabilities) ? row.capabilities : [],
     status: typeof row.status === 'string' ? row.status : null,
+    ...(row.sync_stopped_at ? {syncStoppedAt: row.sync_stopped_at} : {}),
   };
 }
 
@@ -2873,7 +2914,7 @@ export async function listSessionsWithChildren(pool: pg.Pool, whereUser?: number
   if (whereUser !== undefined) baseParams.push(whereUser);
   const result = await pool.query(
     `SELECT s.session_id, s.daemon_id, s.agent_type, s.active_agent, s.cwd, s.title, s.source, s.status,
-            s.control_mode, s.capabilities, s.codex_home_id, s.codex_home_label,
+            s.sync_stopped_at, s.control_mode, s.capabilities, s.codex_home_id, s.codex_home_label,
             s.created_at, s.updated_at, s.last_activity_at, s.turn_started_at, s.exit_reason, s.subagent_count, s.pinned, s.pinned_at,
             s.project_id, s.archived_at, s.manual_rank, s.membership_changed_at, s.new_badge_pending,
             s.model, s.effort, s.parent_session_id, s.is_subagent, s.root_session_id,
@@ -3001,7 +3042,7 @@ export async function listSessionsPageByDaemon(pool: pg.Pool, opts: {
   const queryStartedAt = Date.now();
   const result = await pool.query(
     `SELECT s.session_id, s.daemon_id, s.agent_type, s.active_agent, s.cwd, s.title, s.source, s.status,
-            s.control_mode, s.capabilities, s.codex_home_id, s.codex_home_label,
+            s.sync_stopped_at, s.control_mode, s.capabilities, s.codex_home_id, s.codex_home_label,
             s.created_at, s.updated_at, s.last_activity_at, s.exit_reason, s.subagent_count, s.pinned, s.pinned_at,
             s.project_id, s.archived_at, s.manual_rank, s.membership_changed_at, s.new_badge_pending,
             s.model, s.effort, s.parent_session_id, s.is_subagent, s.root_session_id,
@@ -3264,6 +3305,11 @@ export async function renameOwnedDaemonSession(
       [input.oldSessionId, input.newSessionId, input.daemonId, input.userId],
     );
     if ((moved.rowCount ?? 0) === 0) throw new UnknownDaemonSessionError();
+    await client.query(
+      `UPDATE session_sync_admissions SET session_id = $2
+       WHERE session_id = $1 AND user_id = $3 AND daemon_id = $4`,
+      [input.oldSessionId,input.newSessionId,input.userId,input.daemonId],
+    );
     await client.query(
       `UPDATE session_message_admissions
        SET canonical_session_id = $2,
@@ -3559,9 +3605,11 @@ export async function cleanStaleSessions(pool: pg.Pool, connected: readonly stri
   await pool.query(`
     UPDATE sessions SET status = 'completed', turn_started_at = NULL, updated_at = NOW()
     WHERE status IN ('running', 'busy', 'retry')
+      AND NOT EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.user_id=sessions.user_id AND a.session_id=sessions.session_id AND a.state='admitted')
+      AND NOT ($2::boolean AND EXISTS (SELECT 1 FROM users u WHERE u.id=sessions.user_id AND u.plan='free' AND NOT COALESCE(u.whitelist,false)))
       AND daemon_id <> ALL($1::varchar[])
       AND daemon_id NOT IN (SELECT daemon_id FROM daemons WHERE status = 'online' AND last_heartbeat > NOW() - INTERVAL '5 minutes')
-  `, [connected]);
+  `, [connected,process.env.QUOTA_ENFORCEMENT==='enforce' && process.env.POCKETCTL_MODE!=='self-hosted']);
   // Also purge ghost pending-* sessions older than 10 minutes
   await pool.query(`
     DELETE FROM sessions
@@ -3585,6 +3633,7 @@ export async function reconcileDaemonSessions(
   daemonId: string,
   activeSessionIds: string[],
   registrationId: string,
+  syncCapable = false,
 ): Promise<string[]> {
   const client = await pool.connect();
   try {
@@ -3599,14 +3648,25 @@ export async function reconcileDaemonSessions(
       await client.query('COMMIT');
       return [];
     }
+    // A reconnect may retire an unmaterialized claim from an older
+    // registration. A concurrent grant made by this connection must survive.
+    await client.query(`DELETE FROM session_sync_admissions WHERE daemon_id=$1
+      AND state='pending' AND registration_id IS DISTINCT FROM $3
+      AND session_id <> ALL($2::text[])`,[daemonId,activeSessionIds,registrationId]);
     const res = await client.query(
       `UPDATE sessions SET status = 'completed', turn_started_at = NULL, updated_at = NOW()
        WHERE daemon_id = $1
-         AND status IN ('running', 'busy', 'retry')
+         AND (status IN ('running', 'busy', 'retry')
+             OR ($4::boolean AND source='daemon' AND status IN ('idle','waiting','waiting_approval','waiting_question'))
+             OR (status IN ('idle','waiting','waiting_approval','waiting_question')
+              AND EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.session_id=sessions.session_id
+                AND a.user_id=sessions.user_id AND a.state='admitted' AND a.registration_id IS DISTINCT FROM $3)))
+         AND NOT EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.session_id=sessions.session_id
+            AND a.user_id=sessions.user_id AND a.registration_id=$3)
          AND session_id NOT LIKE 'pending-%'
          AND session_id <> ALL($2::text[])
        RETURNING session_id`,
-      [daemonId, activeSessionIds],
+      [daemonId, activeSessionIds,registrationId,syncCapable],
     );
     await client.query('COMMIT');
     return res.rows.map(r => r.session_id);

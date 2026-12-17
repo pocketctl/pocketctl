@@ -64,6 +64,7 @@ export interface QuotaResource {
   limit: number | null
   over_limit: boolean
   reserved?: number
+  syncing?: number
 }
 
 export interface QuotaSnapshot {
@@ -96,12 +97,14 @@ function isStableMachineID(machineId: string | undefined): machineId is string {
 }
 
 const ACTIVE_ROOT_SESSION_SQL = `
-  SELECT COUNT(*)::int AS active_count
+  SELECT COUNT(*)::int AS active_count,
+    COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM daemons d
+      WHERE d.daemon_id=sessions.daemon_id AND d.user_id=$1 AND d.status='online'))::int AS syncing_count
   FROM sessions
   WHERE user_id = $1
     AND status IN ('running', 'busy', 'retry', 'idle', 'waiting', 'waiting_approval', 'waiting_question')
     AND COALESCE(is_subagent, false) = false
-    AND (agent_type IS NULL OR agent_type NOT IN ('zcode', 'codex-desktop'))
+    AND sync_stopped_at IS NULL
     AND session_id NOT LIKE 'pending-%'`
 
 /**
@@ -111,21 +114,26 @@ const ACTIVE_ROOT_SESSION_SQL = `
  * toward used + reserved; `expires_at` only tells the daemon how long it
  * may still accept the grant, it never frees quota by itself.
  */
-const UNSETTLED_RESERVATION_COUNT_SQL = `
-  WITH slots AS (
+export const SYNC_HOLDS_SQL = `
     SELECT CASE WHEN session_id IS NOT NULL THEN 'session:' || session_id ELSE 'create:' || id::text END AS slot,
            session_id
     FROM quota_reservations WHERE user_id = $1 AND resource = 'concurrent_session' AND state IN ('pending', 'uncertain')
     UNION
     SELECT 'session:' || COALESCE(canonical_session_id,session_id), COALESCE(canonical_session_id,session_id) FROM session_message_admissions
     WHERE user_id = $1 AND state IN ('issued','uncertain')
-  )
-  SELECT (SELECT active_count FROM (${ACTIVE_ROOT_SESSION_SQL}) active) AS active_count, COUNT(*)::int AS reservation_count FROM slots h
+    UNION
+    SELECT 'session:' || session_id, session_id FROM session_sync_admissions
+    WHERE user_id=$1 AND state='pending'`
+
+export const UNSETTLED_RESERVATION_COUNT_SQL = `
+  WITH slots AS (${SYNC_HOLDS_SQL}), active AS (${ACTIVE_ROOT_SESSION_SQL})
+  SELECT (SELECT active_count FROM active) AS active_count, (SELECT syncing_count FROM active) AS syncing_count,
+    COUNT(*)::int AS reservation_count FROM slots h
   WHERE NOT EXISTS (
     SELECT 1 FROM sessions s WHERE s.user_id = $1 AND s.session_id = h.session_id
       AND s.status IN ('running','busy','retry','idle','waiting','waiting_approval','waiting_question')
       AND COALESCE(s.is_subagent,false) = false
-      AND (s.agent_type IS NULL OR s.agent_type NOT IN ('zcode','codex-desktop'))
+      AND s.sync_stopped_at IS NULL
       AND s.session_id NOT LIKE 'pending-%'
   )`
 
@@ -556,7 +564,8 @@ export async function reserveConcurrentSessionInTransaction(
       ? await client.query(`SELECT 1 FROM (
           SELECT session_id FROM quota_reservations WHERE user_id = $1 AND resource = 'concurrent_session' AND state IN ('pending', 'uncertain')
           UNION SELECT COALESCE(canonical_session_id,session_id) FROM session_message_admissions WHERE user_id = $1 AND state IN ('issued','uncertain')
-          UNION SELECT session_id FROM sessions WHERE user_id = $1 AND status IN ('running','busy','retry','idle','waiting','waiting_approval','waiting_question')
+          UNION SELECT session_id FROM session_sync_admissions WHERE user_id=$1 AND state='pending'
+          UNION SELECT session_id FROM sessions WHERE user_id = $1 AND sync_stopped_at IS NULL AND status IN ('running','busy','retry','idle','waiting','waiting_approval','waiting_question')
         ) slots WHERE session_id = $2 LIMIT 1`, [input.userId, input.sessionId])
       : { rows: [] }
     if (!held.rows[0] && used + reserved >= input.limit) {
@@ -626,6 +635,7 @@ export async function getQuotaSnapshot(
       },
       concurrent_sessions: {
         used: sessionUsed,
+        ...(reservationResult.rows[0]?.syncing_count != null ? { syncing: Number(reservationResult.rows[0].syncing_count) } : {}),
         reserved,
         limit: sessionLimit,
         over_limit: sessionLimit !== null && sessionUsed + reserved > sessionLimit,

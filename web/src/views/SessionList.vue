@@ -36,8 +36,9 @@
       <div class="mobile-list-controls">
         <div class="mobile-host-scope">
           <button class="mobile-host-picker-trigger" type="button" aria-haspopup="dialog" :aria-expanded="hostPickerOpen" @click="hostPickerOpen = true"><WorkspaceIcon name="hosts" /><span>{{ hostId ? daemonDisplayName : t('token.all_hosts') }}</span><WorkspaceIcon name="down" /></button>
-          <span v-if="hostId && hostStatus !== 'unknown'" class="mobile-daemon-status-copy"><i :class="['mobile-daemon-dot', { online: hostStatus === 'online' }]" />{{ hostStatus === 'online' ? t('workspace.host_heartbeat_now') : hostStatus === 'offline' ? t('team.availability.offline') : t('workspace.connecting') }}</span>
-          <span v-else-if="!hostId" class="mobile-host-stats">{{ t('mobile.sessions_host_status', { online: daemons.filter(item => item.daemon_online).length, total: daemons.length }) }}</span>
+          <span v-if="hostId && hostStatus !== 'unknown'" class="mobile-daemon-status-copy"><i :class="['mobile-daemon-dot', { online: hostStatus === 'online' }]" />{{ hostStatus === 'online' ? t('dashboard.online') : hostStatus === 'offline' ? t('team.availability.offline') : t('workspace.connecting') }}</span>
+          <span v-else-if="!hostId" class="mobile-host-stats">{{ t('sync.online', { online: daemons.filter(item => item.daemon_online).length, total: daemons.length }) }}</span>
+          <SessionSyncControl v-if="!archivedView" @new="showNewSession = true" />
         </div>
         <div class="mobile-filter-row">
           <div class="mobile-agent-chips" :aria-label="t('session.agent_filter_label')">
@@ -287,6 +288,7 @@ import { useTeamAccess } from '../composables/useTeamAccess'
 import NewSessionDialog from '../components/NewSessionDialog.vue'
 import SessionActions from '../components/SessionActions.vue'
 import AgentBadge from '../components/AgentBadge.vue'
+import SessionSyncControl from '../components/session/SessionSyncControl.vue'
 import MobileSessionCard from '../components/MobileSessionCard.vue'
 import WorkspaceIcon from '../components/WorkspaceIcon.vue'
 import DeleteProjectAction from '../components/DeleteProjectAction.vue'
@@ -1202,6 +1204,11 @@ onMounted(() => {
         })
       }
     }
+    if (evt.type === 'session_sync_stopped' && evt.session_id) {
+      for (const row of liveSessionCopies(evt.session_id)) Object.assign(row,{
+        sync_stopped_at:(evt as any).sync_stopped_at,exit_reason:'sync_stopped',status:'completed',control_mode:'legacy_read_only',capabilities:[],
+      })
+    }
     if (evt.type === 'session_status' && evt.session_id && evt.status && !evt.resync && !evt.payload?.resync) {
       for (const existing of liveSessionCopies(evt.session_id)) {
         existing.status = evt.status
@@ -1710,7 +1717,8 @@ function handleLogout() {
   .mobile-session-nav-actions { gap: 8px; }
   .mobile-session-nav-actions button, .mobile-session-nav-actions .mobile-session-inbox { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
   .mobile-list-controls { padding: 10px 6px 0; }
-  .mobile-host-picker-trigger { display: flex; align-items: center; gap: 7px; max-width: 65%; min-height: 36px; border: 0; background: none; color: var(--accent); padding: 0; font-size: 13px; font-weight: 600; }
+  .mobile-host-scope :is(.mobile-host-stats,.mobile-daemon-status-copy){flex:none;white-space:nowrap}
+  .mobile-host-picker-trigger { min-width:0;display: flex; align-items: center; gap: 7px; max-width: 65%; min-height: 36px; border: 0; background: none; color: var(--accent); padding: 0; font-size: 13px; font-weight: 600; }
   .mobile-host-picker-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mobile-host-picker-trigger svg { width: 16px; height: 16px; flex-shrink: 0; }
   .mobile-filter-row { padding-bottom: 10px; }
