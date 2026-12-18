@@ -1,3 +1,5 @@
+import { privateStore } from './session-files/store.js';
+import { registerFileRoutes } from './session-files/routes.js';
 import { registerWebCacheKey } from './web-cache-key.js';
 import {registerPersonalUsageRoutes,replyPersonalUsage} from './usage-analytics/routes.js'
 import {prepareRelaySchema,type RelaySchemaStrategy} from './schema-runtime.js';
@@ -1484,8 +1486,31 @@ async function main() {
     pool,
     broadcast: (userId, payload) => router.broadcastToUser(userId, payload),
   });
+  const fileStore = privateStore();
+  if (fileStore) {
+    router.fileUploadsEnabled = process.env.RELAY_CODEX_SESSION_FILES === 'on';
+    registerFileRoutes(app, {
+      pool, store:fileStore, writable:router.fileUploadsEnabled,
+      host:token=>router.fileHost(token),
+      user:async token=>(await verifyAccessTokenWithRevocation(token,pool))?.userId,
+      notify:(owner,msg)=>router.broadcastToUser(owner,msg),
+      retry:(...args)=>router.retryFile(...args),
+    });
+  }
   registerSessionDocumentRoutes(app, {
     pool,
+    legacyPolicy:async (owner,sid,doc,version)=>{
+      const {rows}=await pool.query(`SELECT CASE
+        WHEN s.agent_type NOT IN ('codex','codex-desktop') THEN 'full'
+        WHEN s.archived_at IS NOT NULL OR s.content_state='deleting' OR EXISTS (
+          SELECT FROM session_file_revocations WHERE owner_id=$1 AND session_id=$2) THEN 'deny'
+        WHEN $3::text IS NULL OR EXISTS(SELECT FROM session_documents d
+          WHERE d.user_id=$1 AND d.session_id=$2 AND d.document_id=$3 AND d.latest_version_id=$4 AND NOT d.owner_retired
+            AND NOT EXISTS(SELECT FROM session_files f WHERE f.owner_id=$1 AND f.session_id=$2 AND f.name=d.display_name))
+          THEN 'preview' ELSE 'deny' END AS mode FROM sessions s WHERE s.user_id=$1 AND s.session_id=$2`,
+        [owner,sid,doc??null,version??null]);
+      return rows[0]?.mode??'deny';
+    },
     repository: new SessionDocumentRepository(pool, runtimeConfig.sessionDocuments),
     config: runtimeConfig.sessionDocuments,
     verifyAccessToken: (token, authPool) => verifyAccessTokenWithRevocation(token, authPool),

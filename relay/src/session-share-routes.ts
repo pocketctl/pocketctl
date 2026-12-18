@@ -1,3 +1,4 @@
+import { publicEvents, publicText } from './session-share/public.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 import { fingerprint, inspectTurns, turnIndex, validRefs, parseSettings, prepareShare, redact, selectedPage, turnCatalog, type Match } from './session-share/selection.js';
@@ -221,22 +222,26 @@ export function registerSessionShareRoutes(
           (record.access && !await isSessionOwnedByUser(dependencies.pool,share.userId,share.sessionId))) return unavailable();
 
       stage = 'render';
+      const publicView = record.access !== 'self';
+      if (publicView && detail !== undefined) return unavailable();
+      const events = publicView ? publicEvents(result.events,result.position.after !== '0') : result.events;
       const options = {
+        publicView,
         cursor: signShareCursor(share.shareId, result.position),
         next: result.next && signShareCursor(share.shareId, result.next),
         continuation: result.position.after !== '0',
         expiresAt: record.expires_at,
-        settings: record.access ? {title:record.title,access:record.access,count:record.turn_count!,redacted:record.redacted!} : undefined,
+        settings: record.access ? {title:publicView?publicText(record.title??""):record.title,access:record.access,count:record.turn_count!,redacted:record.redacted!} : undefined,
       };
       if (cursor) {
         const html = typeof detail === 'string'
-          ? shareDetail(result.events, detail, options.continuation)
-          : shareFragment(result.events, options);
+          ? shareDetail(events, detail, options.continuation)
+          : shareFragment(events, options);
         if (html === undefined) return unavailable();
         return reply.type('application/json').send({html});
       }
       reply.header('Content-Security-Policy', SHARE_CSP + `; script-src '${readerIntegrity}'; connect-src 'self'`);
-      return shareViewerPage(result.events, options);
+      return shareViewerPage(events, options);
     } catch (error) {
       if (error instanceof ShareConflict) return unavailable();
       if (error instanceof Error && error.message === 'session history not accessible') return unavailable();

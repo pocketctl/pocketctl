@@ -318,6 +318,7 @@ export async function main(): Promise<void> {
           sessionDocumentBytes.observe({ record_type: observation.type }, observation.byteCount)
           console.info('[session-document] artifact materialized', observation)
         },
+        pool,
       ),
     } : {}),
     outboxWriter: new RealtimeOutboxWriter(pool),

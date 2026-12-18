@@ -49,6 +49,7 @@ type codexProjection struct {
 	generation     uint64
 	seen           map[string]struct{}
 	activeTurn     map[string]string
+	liveFileTurn   map[string]string
 	completedTurn  map[string]struct{}
 	threadStatus   map[string]string
 	threadCwd      map[string]string
@@ -125,6 +126,7 @@ func newCodexProjection(generation uint64) *codexProjection {
 		generation:     generation,
 		seen:           make(map[string]struct{}),
 		activeTurn:     make(map[string]string),
+		liveFileTurn:   make(map[string]string),
 		completedTurn:  make(map[string]struct{}),
 		threadStatus:   make(map[string]string),
 		threadCwd:      make(map[string]string),
@@ -320,6 +322,7 @@ func (p *codexProjection) projectTurn(method string, raw json.RawMessage, histor
 		if historical {
 			return nil
 		}
+		p.liveFileTurn[params.ThreadID] = params.Turn.ID
 		// The turn_status lifecycle event precedes the session status on the
 		// wire (plan §3.3) and carries the full native identity.
 		statusEvent := p.turnStatusEvent(params.ThreadID, params.Turn.ID, protocol.TurnStateRunning, "")
@@ -346,6 +349,9 @@ func (p *codexProjection) projectTurn(method string, raw json.RawMessage, histor
 	projectedError := adapter.ProjectCodexError(params.Turn.Error)
 	if !projectedError.Present {
 		projectedError = p.turnError[p.turnErrorKey(params.ThreadID, params.Turn.ID)]
+	}
+	if !historical {
+		delete(p.liveFileTurn, params.ThreadID)
 	}
 	delete(p.activeTurn, params.ThreadID)
 	p.completedTurn[params.ThreadID+"\x00"+params.Turn.ID] = struct{}{}

@@ -5,6 +5,7 @@ export type SessionDocumentFormat = 'markdown' | 'html'
 export type SessionDocumentAvailability = 'pending' | 'available' | 'unavailable'
 
 export interface SessionDocumentMetadata {
+  readOnly?: boolean
   documentId: string
   versionId: string
   displayName: string
@@ -77,7 +78,7 @@ function responseError(status: number, body?: unknown): SessionDocumentApiError 
   return new SessionDocumentApiError(status, 'request_failed', typeof detail?.message === 'string' ? detail.message : undefined)
 }
 
-async function authenticatedFetch(path: string, init: RequestInit = {}, allowRefresh = true): Promise<Response> {
+export async function authenticatedFetch(path: string, init: RequestInit = {}, allowRefresh = true): Promise<Response> {
   const { accessToken, doRefreshToken } = useAuth()
   const headers = new Headers(init.headers)
   if (accessToken.value) headers.set('Authorization', `Bearer ${accessToken.value}`)
@@ -124,6 +125,7 @@ function parseMetadata(value: unknown): SessionDocumentMetadata | null {
     || item.reason !== null && !reason) return null
   return {
     documentId, versionId, displayName, format, state, reason, byteSize, sha256,
+    ...(item.read_only===true?{readOnly:true}:{}),
     sourceTurnId, sourceEventId, capturedAt, committedAt,
   }
 }

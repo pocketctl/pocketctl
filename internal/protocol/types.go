@@ -654,6 +654,8 @@ type UsageSyncAck struct {
 }
 
 type RegisterMessage struct {
+	CodexSessionFiles bool `json:"codex_session_files_v1,omitempty"`
+
 	UsageStore       string                             `json:"usage_store,omitempty"`
 	UpdateInstance   string                             `json:"update_instance,omitempty"`
 	TeamAgentConfigs map[string]*TeamConfigCapabilities `json:"team_agent_configs,omitempty"`
@@ -744,6 +746,9 @@ type QuotaGrant struct {
 }
 
 type RegisterAckMessage struct {
+	CodexSessionFiles bool   `json:"codex_session_files_v1,omitempty"`
+	SessionFileToken  string `json:"session_file_token,omitempty"`
+
 	UsageEpoch   string `json:"usage_epoch,omitempty"`
 	Type         string `json:"type"`
 	Status       string `json:"status"`

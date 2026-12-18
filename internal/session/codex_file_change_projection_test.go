@@ -19,8 +19,10 @@ func TestManagedAbsoluteFilePathsConvergeWithTurnDiffAndKeepCaptureBoundary(t *t
 	if len(events) != 3 || events[1].Path != "report.md" || events[2].Path != "/workspace/private.md" {
 		t.Fatalf("unexpected file paths: %+v", events)
 	}
-	if _, ok := sessiondocument.CandidateFromEvent(events[1]); !ok {
-		t.Fatal("in-root document must remain eligible for secure capture")
+	// FileChange is rendered as before. Only the dedicated native witness may
+	// grant access. Replaying even an in-root diff cannot authorize legacy I/O.
+	if _, ok := sessiondocument.CandidateFromEvent(events[1]); ok {
+		t.Fatal("managed Codex diff must not bypass the file upload switch")
 	}
 	if _, ok := sessiondocument.CandidateFromEvent(events[2]); ok {
 		t.Fatal("outside-root document became eligible for capture")

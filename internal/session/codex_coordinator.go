@@ -1161,6 +1161,9 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 	}
 	c.computerUse.observe(projector.generation, events, received)
 	c.publishProjectedAt(events, received)
+	if message.Method == "item/completed" && message.ID == nil && c.sm != nil && c.sm.CodexFiles.Enabled() {
+		projector.observeFileItem(message.Params, received, c.sm.CodexFiles.Submit)
+	}
 	if threadID := codexTurnStartedThreadID(message); threadID != "" && !c.usesNativeThreadSettings() {
 		c.refreshManagedThreadModelAsync(threadID)
 	}

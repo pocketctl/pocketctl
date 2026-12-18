@@ -25,6 +25,7 @@ import { initAttentionInboxSchema } from './attention-inbox/schema.js';
 import { initApprovalLifecycleSchema } from './attention-inbox/approval-lifecycle.js';
 import { initExtensionSchema } from './extensions/schema.js';
 import { initSessionDocumentSchema } from './session-documents/schema.js';
+import { initSessionFileSchema } from './session-files/schema.js';
 import { initSessionOrganizationSchema } from './session-organization/schema.js';
 import { initSessionLifecycleSchema } from './session-lifecycle/schema.js';
 import { initSessionHistoryBodySchema } from './session-history/schema.js';
@@ -924,6 +925,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await initAttentionNotificationSchema(pool);
   await initLifecycleResumeSchema(pool);
   await initLifecycleDeletionSchema(pool);
+  await initSessionFileSchema(pool);
   // ADR-0003: extension tables exist in every flag mode so flipping
   // RELAY_EXTENSIONS never needs a schema deployment window.
   await initExtensionSchema(pool);
@@ -1335,7 +1337,7 @@ function isStableMachineID(machineId: string | undefined): machineId is string {
   return typeof machineId === 'string' && STABLE_MACHINE_ID.test(machineId);
 }
 
-async function lockTokenRevocationFence(client: pg.PoolClient, jti: string): Promise<void> {
+export async function lockTokenRevocationFence(client: pg.PoolClient, jti: string): Promise<void> {
   await client.query(
     `SELECT pg_advisory_xact_lock($1, hashtext($2))`,
     [TOKEN_REVOCATION_LOCK_NAMESPACE, jti],

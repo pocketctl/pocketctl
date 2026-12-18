@@ -2652,7 +2652,7 @@
   "sharing.self": "Only me",
   "sharing.public": "Anyone",
   "sharing.self_note": "Sign in with the account that created the link to read it.",
-  "sharing.public_note": "Anyone with the link can read and forward it without signing in. Revoking the link cannot recall saved copies.",
+  "sharing.public_note": "Links and attachments are excluded. Anyone with the link can read and forward it without signing in. Revoking the link cannot recall saved copies.",
   "sharing.expiry": "Expires in",
   "sharing.900": "15 minutes",
   "sharing.86400": "1 day",

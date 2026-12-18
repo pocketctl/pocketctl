@@ -89,6 +89,7 @@ func (c *Client) agentRegisterMessage() protocol.RegisterMessage {
 		}
 	}
 	return protocol.RegisterMessage{
+		CodexSessionFiles:           c.CodexFiles != nil,
 		EmptyCodexDesktopSessionIDs: c.EmptyCodexDesktopSessionIDs,
 		UsageStore:                  store, UpdateInstance: c.UpdateInstance, Type: "register", DaemonID: c.daemonID, Hostname: c.hostname,
 		Agents: agents, AgentVersions: maps.Clone(c.agentVersions),

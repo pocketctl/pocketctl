@@ -17,6 +17,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/platform"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 	"github.com/pocketctl/pocketctl/internal/ptyscan"
+	"github.com/pocketctl/pocketctl/internal/sessionfile"
 	"github.com/pocketctl/pocketctl/internal/turn"
 	"github.com/pocketctl/pocketctl/internal/watcher"
 )
@@ -125,8 +126,9 @@ var (
 )
 
 type SessionManager struct {
-	cuManifests  sync.Map            // trusted CODEX_HOME -> last verified cuManifest
-	cuRecoveries []*queuedCURecovery // guarded by mu, includes waiting and running requests
+	CodexFiles   *sessionfile.Manager // optional, configured before recovery
+	cuManifests  sync.Map             // trusted CODEX_HOME -> last verified cuManifest
+	cuRecoveries []*queuedCURecovery  // guarded by mu, includes waiting and running requests
 	// Configured before workers start.
 	AdmitLocalSync          func(context.Context, string, string) bool
 	RetireLocalClaim        func(context.Context, string)

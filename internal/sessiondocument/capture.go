@@ -49,7 +49,9 @@ type CaptureResult struct {
 func CandidateFromEvent(event protocol.DaemonEvent) (Candidate, bool) {
 	if event.Type != "agent_file_change" || event.Status != "completed" ||
 		event.SessionID == "" || event.TurnID == "" || event.ChangeSetID == "" || event.EventID == "" ||
-		event.Source == "observer" || event.Agent == "zcode" {
+		event.Source == "observer" || event.Agent == "zcode" || event.Agent == "codex" || event.Agent == "codex-desktop" ||
+		strings.HasPrefix(event.ChangeSetID, "managed:") || strings.HasPrefix(event.ChangeSetID, "managed-turn-diff:") ||
+		strings.HasPrefix(event.EventID, "codex:file-change:") {
 		return Candidate{}, false
 	}
 	if event.ChangeKind != protocol.FileChangeCreate && event.ChangeKind != protocol.FileChangeUpdate &&

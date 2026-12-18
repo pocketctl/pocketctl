@@ -74,6 +74,7 @@ export function retryPage(): string {
 }
 
 interface FeedOptions {
+  publicView?: boolean;
   cursor?: string;
   next?: string;
   continuation?: boolean;
@@ -102,11 +103,12 @@ export function shareFragment(events: ShareEvent[], options: FeedOptions): strin
   const lazy = !!options.cursor;
   const sections = turns.map(turn => {
     const label = turn.items.some(item => item.kind === 'user') ? '对话' : '会话记录';
-    const raw = expandable('raw', 'raw-' + turn.records[0].id,
+    const raw = options.publicView ? '' : expandable('raw', 'raw-' + turn.records[0].id,
       `查看原始记录（${turn.records.length}）`, () => rawBody(turn.records), lazy);
     return `<section class="turn" aria-label="${label}"><div class="turn-marker">${label}</div>${renderItems(turn.items, lazy)}${raw}</section>`;
   }).join('');
-  return `<div class="feed-page" data-cursor="${safe(options.cursor || '')}" data-next="${safe(options.next || '')}">${sections}</div>`;
+  const content = options.publicView ? sections.replace(/<\/?a(?:\s[^>]*)?>/gi,'') : sections;
+  return `<div class="feed-page" data-cursor="${safe(options.cursor || '')}" data-next="${safe(options.next || '')}">${content}</div>`;
 }
 
 export function shareViewerPage(events: ShareEvent[], options: FeedOptions = {}): string {

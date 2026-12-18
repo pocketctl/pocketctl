@@ -4,7 +4,7 @@
     DOMPurify pipeline in utils/markdownRenderer. All HTML output is sanitized
     before v-html. Claude Code XML command tags are stripped in a pre-pass.
   -->
-  <div class="markdown-content" ref="rootEl">
+  <div class="markdown-content" ref="rootEl" @click="fileClick">
     <div v-for="(segment, idx) in segments" :key="idx" class="md-segment">
       <!-- Block code: rendered standalone with header (lang + copy) -->
       <SessionDiagram v-if="segment.type === 'diagram'" :source="segment.content" />
@@ -33,12 +33,26 @@ import { computed, ref, inject, watch, onUnmounted } from 'vue'
 import { parseMarkdownSegments } from '../utils/markdownRenderer'
 import { sessionDocumentLinkKey, rewriteSessionDocumentLinks } from '../utils/sessionDocumentLinks'
 
+import { codexFilesKey, decorateFiles } from '../utils/codexFiles'
+import { useLocale } from '../composables/useLocale'
 import SessionDiagram from './messages/SessionDiagram.vue'
 
-const props = defineProps<{ content: string; diagrams?: boolean }>()
+const props = defineProps<{ content: string; diagrams?: boolean; passive?: boolean }>()
 
 const resolveDocumentLink = inject(sessionDocumentLinkKey, undefined)
-const segments = computed(() => parseMarkdownSegments(props.content, props.diagrams).map(segment =>
+const fileContext = inject(codexFilesKey,undefined)
+const {locale} = useLocale()
+const privateFiles = computed(()=>props.passive||fileContext?.enabled())
+function fileClick(event:MouseEvent){
+  const target=(event.target as HTMLElement)?.closest<HTMLElement>('[data-file]')
+  if(!target||!fileContext||props.passive)return
+  event.preventDefault()
+  fileContext.open(target.dataset.file!,target)
+}
+const parsed=computed(()=>parseMarkdownSegments(props.content,props.diagrams,privateFiles.value))
+const segments = computed(() => parsed.value.map(segment =>
+  privateFiles.value && segment.type==='prose'
+    ? {...segment,html:decorateFiles(segment.html,p=>fileContext?.resolve(p),locale.value==='en',props.passive)} :
   resolveDocumentLink && segment.type === 'prose'
     ? { ...segment, html: rewriteSessionDocumentLinks(segment.html, resolveDocumentLink) } : segment))
 

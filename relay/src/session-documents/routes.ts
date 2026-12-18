@@ -18,6 +18,7 @@ interface SessionDocumentRouteDependencies {
   repository: Pick<SessionDocumentRepository, 'listLatest' | 'readCommittedContent'>
   config: SessionDocumentConfig
   verifyAccessToken(token: string, pool: pg.Pool): Promise<{ userId: number } | null>
+  legacyPolicy?: (owner:number,session:string,doc?:string,version?:string)=>Promise<'full'|'preview'|'deny'>
   rateLimiter?: { allow(userId: number, sessionId: string): boolean }
 }
 
@@ -133,11 +134,15 @@ export function registerSessionDocumentRoutes(
     const sessionId = (req.params as { sessionId?: unknown }).sessionId
     if (!validSessionId(sessionId)) return notFound(reply)
     try {
+      const mode=await dependencies.legacyPolicy?.(access.userId,sessionId)
+      if(mode==='deny') return notFound(reply)
       const documents = await dependencies.repository.listLatest(access.userId, sessionId)
       return {
         schema_version: 1,
         html_rendering: dependencies.config.htmlRendering === 'on',
-        documents: documents.slice(0, dependencies.config.maxDocumentsPerSession).map(metadataDTO),
+        documents: documents.slice(0, dependencies.config.maxDocumentsPerSession).map(doc=>({
+          ...metadataDTO(doc),...(mode==='preview'?{read_only:true}:{})
+        })),
       }
     } catch (caught) {
       if (caught instanceof SessionDocumentNotFoundError) return notFound(reply)
@@ -158,6 +163,7 @@ export function registerSessionDocumentRoutes(
       return error(reply, 429, 'rate_limited', 'Too many document requests')
     }
     try {
+      if (await dependencies.legacyPolicy?.(access.userId,params.sessionId,params.documentId,params.versionId)==='deny') return notFound(reply)
       const content = await dependencies.repository.readCommittedContent(
         access.userId, params.sessionId, params.documentId, params.versionId,
       )
@@ -186,6 +192,7 @@ export function registerSessionDocumentRoutes(
       return error(reply, 429, 'rate_limited', 'Too many document requests')
     }
     try {
+      if (dependencies.legacyPolicy && await dependencies.legacyPolicy(access.userId,params.sessionId)!=='full') return notFound(reply)
       const content = await dependencies.repository.readCommittedContent(
         access.userId, params.sessionId, params.documentId, params.versionId,
       )

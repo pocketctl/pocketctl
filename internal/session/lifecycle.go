@@ -861,6 +861,7 @@ func (sm *SessionManager) AbortSessionWithError(sessionID string) (bool, error) 
 // Returns false only if no JSONL exists (genuinely unknown session).
 func (sm *SessionManager) tryResumeHistorical(sessionID string) bool {
 	type historicalSession struct {
+		home       string
 		agent      string
 		source     string
 		control    string
@@ -917,6 +918,11 @@ func (sm *SessionManager) tryResumeHistorical(sessionID string) bool {
 		historical = &historicalSession{
 			agent: resolvedAgent, source: source, control: control, cwd: cwd, activityAt: activityAt,
 		}
+		if resolvedAgent == adapter.AgentCodex || resolvedAgent == adapter.AgentCodexDesktop {
+			if profile, ok := adapter.CodexHomeProfileForPath(jsonlPath); ok {
+				historical.home = profile.ID
+			}
+		}
 		if agentType == adapter.AgentClaude {
 			historical.permission = extractClaudePermissionFromJSONL(jsonlPath)
 		} else if !adapter.IsObserverAgent(resolvedAgent) {
@@ -944,6 +950,7 @@ func (sm *SessionManager) tryResumeHistorical(sessionID string) bool {
 		StartedAt:         now,
 		LastActivityAt:    historical.activityAt,
 		Cwd:               historical.cwd,
+		CodexHomeID:       historical.home,
 		Agent:             historical.agent,
 		Permission:        clonePermission(historical.permission),
 	}

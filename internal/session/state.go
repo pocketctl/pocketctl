@@ -531,10 +531,14 @@ func (sm *SessionManager) GetRequestedDocumentCaptureRoot(sessionID string) (str
 // root for generation-time document capture. Isolated sessions always bind to
 // their worktree rather than the same-named file in the original cwd.
 func (sm *SessionManager) GetDocumentCaptureRoot(sessionID string) (string, bool) {
+	return sm.authorizedDocumentRoot(sessionID, false)
+}
+
+func (sm *SessionManager) authorizedDocumentRoot(sessionID string, codex bool) (string, bool) {
 	sm.mu.RLock()
 	ps, ok := sm.sessions[sessionID]
 	policy := sm.cwdPolicy
-	if !ok {
+	if !ok || codex != (ps.Agent == adapter.AgentCodex || ps.Agent == adapter.AgentCodexDesktop) {
 		sm.mu.RUnlock()
 		return "", false
 	}
@@ -543,11 +547,11 @@ func (sm *SessionManager) GetDocumentCaptureRoot(sessionID string) (string, bool
 		root = ps.WorktreePath
 	}
 	sm.mu.RUnlock()
-	if root == "" || policy == nil || policy.Allows(root) != nil {
+	if root == "" || policy == nil {
 		return "", false
 	}
 	canonical, err := filepath.EvalSymlinks(root)
-	if err != nil {
+	if err != nil || !policy.contains(canonical) {
 		return "", false
 	}
 	info, err := os.Stat(canonical)

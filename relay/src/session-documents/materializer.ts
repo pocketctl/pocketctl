@@ -1,3 +1,4 @@
+import type pg from 'pg'
 import { createHash } from 'crypto'
 
 import type { MaterializationInput, MaterializationResult } from '../materialization/types.js'
@@ -17,6 +18,18 @@ export const SESSION_DOCUMENT_EVENT_TYPES = new Set([
 
 export function isSessionDocumentArtifactEvent(eventType: string): boolean {
   return SESSION_DOCUMENT_EVENT_TYPES.has(eventType)
+}
+
+// The retired transport never authorizes Codex files. A positive owner,
+// host and agent match is required before retaining a legacy document body.
+export async function allowedDocumentHosts(db: Pick<pg.Pool, 'query'>, ids: string[]) {
+  const allowed = new Map<string, {user_id: number, daemon_id: string}>()
+  if (!ids.length) return allowed
+  const { rows } = await db.query(
+    `SELECT session_id, user_id, daemon_id FROM sessions
+      WHERE session_id = ANY($1::varchar[]) AND agent_type NOT IN ('codex','codex-desktop')`, [ids])
+  for (const row of rows) allowed.set(row.session_id, row)
+  return allowed
 }
 
 export class SessionDocumentProtocolError extends Error {
@@ -103,11 +116,17 @@ export class SessionDocumentArtifactMaterializer {
     private readonly repository: ArtifactRepository,
     private readonly limits: ArtifactLimits,
     private readonly observe?: (observation: SessionDocumentObservation) => void,
+    private readonly sessionDB?: Pick<pg.Pool, 'query'>,
   ) {}
 
   async materialize(input: MaterializationInput): Promise<MaterializationResult> {
     if (input.userId === null || !input.sessionId || !isSessionDocumentArtifactEvent(input.eventType)) {
       throw new SessionDocumentProtocolError()
+    }
+    // Previously queued records may predate the receipt-only ingress rule.
+    if (this.sessionDB) {
+      const host = (await allowedDocumentHosts(this.sessionDB, [input.sessionId])).get(input.sessionId)
+      if (!host || host.user_id !== input.userId || host.daemon_id !== input.daemonId) return emptyResult(false)
     }
     const payload = input.payload
     const sessionId = boundedString(payload.session_id, 'session_id', 64)

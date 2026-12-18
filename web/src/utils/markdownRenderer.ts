@@ -225,12 +225,21 @@ export function cleanWithSessionDiagrams(text: string, clean: (value: string) =>
   })
 }
 
-export function parseMarkdownSegments(text: string, diagrams = false): MarkdownSegment[] {
+export function parseMarkdownSegments(text: string, diagrams = false, privateFiles = false): MarkdownSegment[] {
   if (diagrams && rawDiagram(text)) return [{ type: 'diagram', content: text, html: '' }]
   if (text.length > 512000) return [{ type: 'prose', content: text, html: '<pre>' + escapeHtml(text) + '</pre>' }]
   const sanitized = text.includes('```') || text.includes('~~~') ? text : sanitizeCommandTags(text)
   const env = {}
-  const tokens = md.parse(sanitized, env)
+  const tokens = md.parse(privateFiles ? sanitized.replace(/(\]\(\s*)file:\/\/(?:localhost)?\//gi,'$1/') : sanitized, env)
+  if (privateFiles) {
+    for (const token of tokens) for (const child of token.children ?? []) {
+      if (child.type !== 'image') continue
+      // Convert the token before DOMPurify or the browser sees an img src.
+      const target=child.attrGet('src') ?? ''
+      child.type='html_inline'
+      child.content='<span data-codex-image="'+md.utils.escapeHtml(target.startsWith('data:')?'':target)+'">'+md.utils.escapeHtml(child.content)+'</span>'
+    }
+  }
   const offsets = diagrams && mayHaveDiagramFence(text) ? lineOffsets(text) : undefined
   const segments: MarkdownSegment[] = []
   let start = 0

@@ -2652,7 +2652,7 @@
   "sharing.self": "本人查看",
   "sharing.public": "所有人查看",
   "sharing.self_note": "需登录创建链接的账号才能查看。",
-  "sharing.public_note": "持有链接的人无需登录即可阅读和转发。撤销无法收回已保存的内容。",
+  "sharing.public_note": "分享内容不含跳转链接和附件。持有链接的人无需登录即可阅读和转发。撤销无法收回已保存的内容。",
   "sharing.expiry": "有效期",
   "sharing.900": "15 分钟",
   "sharing.86400": "1 天",

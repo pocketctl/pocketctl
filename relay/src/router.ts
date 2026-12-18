@@ -20,7 +20,7 @@ import {
 import type pg from 'pg';
 import { ephemeralSessionRejections, replayPageBytes, replayPageReads } from './metrics.js';
 import type { RelayPools } from './db-pools.js';
-import { randomUUID } from 'crypto';
+import { randomUUID, randomBytes } from 'crypto';
 import { admitLocalSync, confirmSessionSyncStop, readSessionSync, syncCapability } from './session-sync.js';
 import { withSessionHistoryScope } from './session-history/postgres-reader.js';
 import { MessageRequestLog, logMessageReceipt } from './message-request-log.js';
@@ -321,6 +321,24 @@ function isRelayPools(value: RelayPools | pg.Pool): value is RelayPools {
 export class Router {
   private readonly messageRequestLog = new MessageRequestLog();
   private daemons = new Map<string, DaemonConnection>();
+  private readonly fileTokens = new Map<string, DaemonConnection>();
+  fileUploadsEnabled = false;
+
+  async fileHost(token: string) {
+    const d = this.fileTokens.get(token);
+    if (!this.fileUploadsEnabled || !d?.userId || !d.tokenJti || !this.liveDaemonUpdater(d.daemonId,d.userId)
+      || this.daemons.get(d.daemonId)!==d || await db.isTokenRevoked(this.controlPool,d.tokenJti)) return;
+    const current = await this.controlPool.query("SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2 AND registration_id=$3 AND status='online'",[d.daemonId,d.userId,d.registrationId]);
+    if (current.rowCount && this.daemons.get(d.daemonId)===d && d.ws.readyState===1)
+      return {userId:d.userId,daemonId:d.daemonId,registrationId:d.registrationId,tokenJti:d.tokenJti};
+  }
+
+  retryFile(user:number,host:string,sid:string,file:string,generation:number):boolean {
+    const d=this.daemons.get(host);
+    if (!d || !this.fileUploadsEnabled || !this.liveDaemonUpdater(host,user) || ![...this.fileTokens.values()].includes(d)) return false;
+    this.send(d.ws,{type:'session_file_retry',session_id:sid,file_id:file,generation});
+    return true;
+  }
   private daemonMetrics = new Map<string, DaemonMetrics>();
   private memoryMcpGrantBroker?: MemoryMcpGrantBroker;
   private memoryContextGrantBroker?: MemoryContextGrantBroker;
@@ -1526,7 +1544,15 @@ export class Router {
 
     // Advertise at-least-once delivery support so the daemon retains an unacked
     // buffer and trims it on our event_ack (rather than legacy trim-on-write).
+    let sessionFileToken: string | undefined;
+    if (userId && tokenJti && this.fileUploadsEnabled && msg.codex_session_files_v1 === true) {
+      const token = randomBytes(32).toString('hex');
+      this.fileTokens.set(token,this.daemons.get(daemonId)!);
+      ws.once('close',()=>this.fileTokens.delete(token));
+      sessionFileToken = token;
+    }
     const streamTransport = {
+      ...(sessionFileToken ? {codex_session_files_v1:true,session_file_token:sessionFileToken} : {}),
       max_event_bytes: this.maxEventBytes,
       max_chunk_bytes: this.maxChunkBytes,
     };
@@ -3400,7 +3426,7 @@ export class Router {
       if (client.userId == null || typeof msg.request_id !== 'string' || !msg.request_id || msg.request_id.length > 128
         || !normalizeSessionId(msg.session_id) || typeof msg.path !== 'string' || !msg.path || msg.path.length > 4096 || msg.path.includes('\0')) { reject('invalid_request'); return; }
       // A stopped session exposes only history already held by Relay.
-      if (sessionRuntimePolicy?.syncStoppedAt || this.sessionDocumentsMode !== 'on') { reject('unsupported'); return; }
+      if (['codex','codex-desktop'].includes(sessionRuntimePolicy?.agentType ?? '') || sessionRuntimePolicy?.syncStoppedAt || this.sessionDocumentsMode !== 'on') { reject('unsupported'); return; }
       if (!this.documentResolveLimiter.allow(client.userId, msg.session_id)) { reject('rate_limited'); return; }
       // Runtime policy was loaded by the session ownership gate above. Never
       // trust a client-supplied daemon_id or workspace root for document reads.

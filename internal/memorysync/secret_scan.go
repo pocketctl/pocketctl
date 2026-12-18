@@ -28,6 +28,16 @@ func scanSecrets(content string) (reason string, found bool) {
 	if len(content) > 1<<20 {
 		content = content[:1<<20]
 	}
+	return checkSecrets(content)
+}
+
+// ContainsSecret checks every byte of an already size-bounded artifact.
+func ContainsSecret(content string) bool {
+	_, found := checkSecrets(content)
+	return found
+}
+
+func checkSecrets(content string) (reason string, found bool) {
 	for _, entry := range secretPatterns {
 		if entry.pattern.MatchString(content) {
 			return entry.reason, true

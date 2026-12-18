@@ -143,7 +143,8 @@ for (const testFile of walkFiles(path.join(repoRoot, 'relay/src/__tests__'))) {
   )) {
     const dependencyPath = path.resolve(path.dirname(testFile), match[1])
     const relativePath = path.relative(repoRoot, dependencyPath)
-    if (relativePath.startsWith('..')) continue
+    // The filtered checkout itself is a valid subprocess working directory.
+    if (relativePath === '' || relativePath.startsWith('..')) continue
     assert.ok(
       mirrorCovers(relativePath),
       `relay test dependency is absent from public mirror: ${relativePath}`,

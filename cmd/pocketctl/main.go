@@ -48,6 +48,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/repositoryidentity"
 	"github.com/pocketctl/pocketctl/internal/session"
 	"github.com/pocketctl/pocketctl/internal/sessiondocument"
+	"github.com/pocketctl/pocketctl/internal/sessionfile"
 	"github.com/pocketctl/pocketctl/internal/sessionmcp"
 	"github.com/pocketctl/pocketctl/internal/sysinfo"
 	"github.com/pocketctl/pocketctl/internal/teamdelivery"
@@ -73,6 +74,9 @@ var (
 const DefaultRelayURL = "wss://www.pocketctl.me/ws"
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == sessionfile.ImageCommand {
+		os.Exit(sessionfile.ImageWorker(os.Args[2], os.Stdin, os.Stdout))
+	}
 	if isClaudeLauncherInvocation(os.Args[0], os.Args[1:]) {
 		args := claudeLauncherArgs(os.Args[0], os.Args[1:])
 		if err := agentcontrol.NewClaudeLauncher().Run(context.Background(), args, ""); err != nil {
@@ -1406,6 +1410,29 @@ func cmdDaemonStart(args []string) {
 	sm.UpdateBarrier = remoteDaemonUpdateInProgress
 	sm.SetCodexAdoptionOwner(accountID, id)
 	sm.SetMemoryDispatchOwner(url, accountID, id)
+	// Optional TLS certificate pinning: when POCKETCTL_RELAY_PIN is set
+	// (base64 SHA-256 of the relay cert's SPKI), the daemon pins the relay's
+	// public key so a MITM with a trusted-but-malicious cert is rejected.
+	if pin := os.Getenv("POCKETCTL_RELAY_PIN"); pin != "" {
+		client.SetRelayPin(pin)
+		logger.Info("relay certificate pinning enabled")
+	}
+
+	documents, images, invalid := config.CodexFileUploads()
+	for _, key := range invalid {
+		logger.Warn("invalid daemon switch", "name", key, "reason", "expected_on_or_off")
+	}
+	if documents {
+		files, err := sessionfile.New(sessionfile.Options{Relay: url, Owner: accountID, Host: id, Directory: syncDir,
+			Images: images, HTTP: client.RelayHTTPClient(), Resolve: sm.ResolveCodexFileRoot, Allowed: client.SessionFileAllowed})
+		if err != nil {
+			logger.Warn("Codex session file uploads disabled", "reason", "local_authorization_unavailable")
+		} else {
+			defer files.Close()
+			client.CodexFiles = files
+			sm.CodexFiles = files
+		}
+	}
 	// Turn lifecycle journal (stage 2): persists only active-turn identity
 	// (no content). Corruption is logged and startup continues (fail-open).
 	if journalDir, err := config.ConfigDir(); err == nil {
@@ -1712,14 +1739,6 @@ func cmdDaemonStart(args []string) {
 			codexReplayCursor = cursor
 		}
 	}
-	// Optional TLS certificate pinning: when POCKETCTL_RELAY_PIN is set
-	// (base64 SHA-256 of the relay cert's SPKI), the daemon pins the relay's
-	// public key so a MITM with a trusted-but-malicious cert is rejected.
-	if pin := os.Getenv("POCKETCTL_RELAY_PIN"); pin != "" {
-		client.SetRelayPin(pin)
-		logger.Info("relay certificate pinning enabled")
-	}
-
 	// Refresh failures retain their category so the connection loop can decide
 	// whether to retry or persist an actionable paused state.
 	client.OnTokenRefresh = func(ctx context.Context) (string, error) {
@@ -1893,6 +1912,15 @@ func cmdDaemonStart(args []string) {
 		}
 	}
 	client.OnEvent = func(evt protocol.DaemonEvent) []protocol.DaemonEvent {
+		codex := sm.IsCodexEvent(evt)
+		if codex {
+			// A credential can span command-output deltas. For opted-in sessions
+			// publish only the complete, checked result of the command.
+			if documents && evt.Type == "tool_result" && evt.Tool == "commandExecution" && evt.Streaming && !evt.Final {
+				return nil
+			}
+			sessionfile.RedactCodexEvent(&evt)
+		}
 		switch evt.Type {
 		case "session_title_update":
 			if !sm.PrepareNativeTitle(&evt, time.Now()) {
@@ -1916,7 +1944,7 @@ func cmdDaemonStart(args []string) {
 		// Central outgoing classifier: metadata-only enrichment (actor/flow/
 		// content class + unassigned-event counter), never filtering.
 		sm.EnrichOutgoingEvent(&evt)
-		if documentCaptureQueue != nil {
+		if documentCaptureQueue != nil && !codex {
 			if enabled, maxEventBytes, maxChunkBytes := client.SessionDocumentTransport(); enabled {
 				if _, eligible := sessiondocument.CandidateFromEvent(evt); eligible {
 					accepted := documentCaptureQueue.SubmitEventWithLimits(evt, sessiondocument.TransportLimits{
@@ -3573,6 +3601,7 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 					titlePending := false
 					hydrating := true
 					var lastNativeTitle watcher.CodexTitle
+					var fileWitness adapter.CodexFileWitness
 					for {
 						periodic := false
 						select {
@@ -3592,6 +3621,9 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 								titleSource.collect(sm, parserAgent, sessionSnapshot.SessionID, sessionSnapshot.Cwd)
 							}
 							continue
+						}
+						if parserAgent == adapter.AgentCodex {
+							sm.ObserveCodexFiles(&fileWitness, sessionSnapshot.SessionID, rawLines)
 						}
 						initialHydration := hydrating && (len(events) > 0 || len(rawLines) > 0)
 						if initialHydration {

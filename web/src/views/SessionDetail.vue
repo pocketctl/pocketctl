@@ -552,6 +552,11 @@
           </template>
         </div>
 
+          <span v-if="reply.kind==='reply' && isFileSession && !focusedSubAgentId" class="reply-files">
+            <span v-for="file in sessionFiles.missing(reply.messages.find(m=>m.turn_id)?.turn_id,replyDisplayContent(reply))"
+              :key="file.fileId" @click.prevent="sessionFiles.open(file.fileId,($event.target as HTMLElement).closest<HTMLElement>('[data-file]')!)"
+              v-html="fileBadge(file,locale==='en').outerHTML" />
+          </span>
           <ReplyFooter v-if="reply.kind === 'reply'" :live="isLatestReply(reply) && showExecutionMark && !focusedSubAgentId" :status="statusForReply(reply)" :content="replyDisplayContent(reply)"
             :duration="isLatestReply(reply) ? (isTurnWorking && turnStartTime !== null ? fmtDuration(turnElapsed) : lastTurnDuration !== null ? fmtDuration(lastTurnDuration) : undefined) : undefined"
             :ended-at="isLatestReply(reply) && completedBarVisible && completedTurnEndedAt ? t('session.ended_at', { time: formatDateTime(completedTurnEndedAt) }) : undefined"
@@ -587,7 +592,7 @@
           </template>
         </div>
         <SessionDocumentShelf
-          v-if="!focusedSubAgentId"
+          v-if="!focusedSubAgentId && currentSessionAgent && !isFileSession"
           :documents="sessionDocuments"
           :list-status="sessionDocumentListStatus"
           @open="openSessionDocument"
@@ -873,6 +878,8 @@
     :commands="availableCommands"
     @close="showHelpModal = false"
   />
+  <SessionFilePreview v-if="selectedFile" :key="selectedFile.fileId" :file="selectedFile"
+    :retry="sessionFiles.retry" @close="sessionFiles.close" />
   <SessionDocumentViewer
     :viewer="sessionDocumentViewer"
     :html-rendering="sessionDocumentHtmlRendering"
@@ -990,6 +997,9 @@ import { isKnownNonTimelineControlEvent, knownNonTimelineControlEventTypes, unkn
 import { createClientId } from '../utils/clientId'
 import { readMobileToolVisibility, saveMobileToolVisibility, showsMobileMessage } from '../utils/mobileToolVisibility'
 import { HistoryViewportFillCoordinator, shouldStartHistoryResizeFill } from '../utils/historyViewportFill'
+import { useCodexFiles } from '../composables/useCodexFiles'
+import SessionFilePreview from '../components/session-documents/SessionFilePreview.vue'
+import { fileBadge } from '../utils/codexFiles'
 import SessionDocumentShelf from '../components/session-documents/SessionDocumentShelf.vue'
 import SessionDocumentViewer from '../components/session-documents/SessionDocumentViewer.vue'
 import { sessionDocumentLinkKey } from '../utils/sessionDocumentLinks'
@@ -1016,7 +1026,7 @@ const showToolCalls = computed(() => !isMobile.value || mobileShowToolCalls.valu
 
 const { setSessionHeader, clearSessionHeader } = useSessionHeader()
 const { connect, send, sendUserMessage, onEvent, connected, reconnecting } = useWebSocket()
-const { t } = useLocale()
+const { t, locale } = useLocale()
 const showShareManager=ref(false)
 const { user } = useAuth()
 
@@ -1228,7 +1238,7 @@ const explicitlyRoutedLiveEventTypes = new Set<string>([
   'command_receipt', 'interaction_result', 'interactive_resolved', 'subagent_discovered',
   'subagent_title_update', 'subagent_usage', 'permission_config_changed',
   'session_status', 'session_title_update', 'session_deleted', 'session_pinned',
-  'session_id_changed', 'session_documents_changed',
+  'session_id_changed', 'session_documents_changed', 'session_files_changed',
 ])
 const listSelection = takeComposerSelection(user.value?.id, sessionId.value)
 const deniedSessions = ref(new Set<string>())
@@ -2178,6 +2188,11 @@ const archivedCount = ref(0)
 const ungroupedCount = ref(0)
 const archivedView = ref(route.query.view === 'archived')
 const archivedSessions = ref<any[]>([])
+const isFileSession=computed(()=>['codex','codex-desktop'].includes(currentSessionAgent.value))
+const sessionFiles=useCodexFiles(sessionId,computed(()=>isFileSession.value||!currentSessionAgent.value),
+  computed(()=>isFileSession.value&&!returnTeamID.value&&!personalTeamBinding.value&&!cachePrivacyBlocked.value&&
+    !accessDenied.value&&!archivedView.value&&!currentSession.value?.archived_at&&connected.value))
+const selectedFile=sessionFiles.selected
 const archivedCursor = ref<string | null>(null)
 const sidebarBuckets = ref<Record<string, any[]>>({})
 const sidebarCursors = ref<Record<string, string | null>>({})
@@ -5518,7 +5533,7 @@ watch(loadKey, (newKey, oldKey) => {
     if (sessionAgentListTimer) { clearTimeout(sessionAgentListTimer); sessionAgentListTimer = null }
     if (sessionAgentSwitchTimer) { clearTimeout(sessionAgentSwitchTimer); sessionAgentSwitchTimer = null }
     loadHistory()
-    void refreshSessionDocuments()
+    if(!isFileSession.value)void refreshSessionDocuments()
   }
 })
 
@@ -5593,10 +5608,13 @@ onMounted(() => {
       discardTurnTimer()
       loadHistory()
     }
-		void refreshSessionDocuments()
+		if(!isFileSession.value)void refreshSessionDocuments()
 	}))
 
-	cleanups.push(onEvent('session_documents_changed', (msg: any) => {
+	cleanups.push(onEvent('session_files_changed', (msg:any)=>{
+    if(msg.session_id===sessionId.value)sessionFiles.changed(msg.file_id)
+  }))
+  cleanups.push(onEvent('session_documents_changed', (msg: any) => {
 		sessionDocumentState.notify(msg)
 	}))
 
@@ -6293,6 +6311,7 @@ onMounted(() => {
       clearAckTimeout(id)
       localSends.delete(id)
     }
+    if(msg.session_id===sessionId.value)sessionFiles.reset()
     sessionDocumentState.sessionDeleted(msg.session_id)
     void personalReadCache.remove('history:' + JSON.stringify([msg.session_id, '']))
     void personalReadCache.remove('sessions')
@@ -6334,7 +6353,7 @@ onMounted(() => {
   sessionSwitching = true
   loadHistory()
   void recoverSendReceipts()
-  void refreshSessionDocuments()
+  if(!isFileSession.value)void refreshSessionDocuments()
 })
 
 watch([sessionId, () => user.value?.id], ([id]) => {
