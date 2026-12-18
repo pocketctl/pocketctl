@@ -1340,7 +1340,9 @@ func cmdDaemonStart(args []string) {
 		TrustedActionPolicy:             effectiveTrustedActionPolicyValue,
 	}
 	priorTerminalStates := make(map[string]string)
+	var previousSessions []daemon.SessionState
 	if previous, err := daemon.ReadState(); err == nil && previous.DaemonID == id && previous.RelayURL == url && accountID != "" && previous.AccountID == accountID {
+		previousSessions = previous.Sessions
 		for _, old := range previous.Sessions {
 			if old.Agent == adapter.AgentCodex && old.Source == "terminal" && (old.ControlMode == protocol.ControlLegacyReadOnly || old.ControlMode == "") {
 				switch old.Status {
@@ -1390,6 +1392,7 @@ func cmdDaemonStart(args []string) {
 	sm := session.NewSessionManagerWithTrustedActionPolicy(outputCh, effectiveTrustedActionPolicyValue)
 	// Create WebSocket client
 	client := ws.NewClient(url, tok, id, agentTypes, agentVersions, agentLatests, outputCh, logger)
+	client.EmptyCodexDesktopSessionIDs = confirmedEmptyDesktopSessions(previousSessions)
 	syncDir, syncErr := config.ConfigDir()
 	if syncErr == nil {
 		syncErr = client.EnableSessionSync(syncDir, sm.IsLocalSyncSession, sm.DetachLocalSync)
@@ -2586,11 +2589,10 @@ func terminalHydrationStatus(agentType, controlMode, snapshotStatus string) stri
 	return snapshotStatus
 }
 
-// Desktop discovery only knows that a rollout is recent. Unlike a process
-// watcher, its default busy status is not authoritative. Restore the latest
-// native lifecycle in the initial read, then publish a single resync snapshot.
+// A Desktop rollout without native lifecycle evidence is idle. Never replay
+// an older daemon's speculative busy state as an active turn.
 func codexObserverHydrationEvents(sm *session.SessionManager, events []protocol.DaemonEvent, sessionID, currentStatus string) []protocol.DaemonEvent {
-	latestStatus := ""
+	latestStatus := protocol.StatusIdle
 	for _, event := range events {
 		if event.Type == "session_status" && (event.SessionID == "" || event.SessionID == sessionID) &&
 			(event.Status == protocol.StatusIdle || event.Status == protocol.StatusRunning) {

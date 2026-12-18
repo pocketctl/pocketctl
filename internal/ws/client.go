@@ -157,6 +157,9 @@ func (w *socketWriter) lockContext(ctx context.Context) bool {
 func (w *socketWriter) Unlock() { <-w.slot }
 
 type Client struct {
+	// Startup snapshot for reconciliation of legacy Desktop observers. Set before Run.
+	EmptyCodexDesktopSessionIDs []string
+
 	syncGate       *sessionSync
 	UpdateInstance string // Process-scoped identity, stable across relay reconnects.
 	// TeamConfigInventory returns available settings and whether discovery timed out.

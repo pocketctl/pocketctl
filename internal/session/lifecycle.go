@@ -870,6 +870,7 @@ func (sm *SessionManager) tryResumeHistorical(sessionID string) bool {
 	}
 
 	var historical *historicalSession
+	var desktopLookupOnly bool
 	for _, agentType := range []string{adapter.AgentClaude, adapter.AgentCodex} {
 		jsonlPath, err := adapter.ResolveJSONLPathFor(agentType, sessionID, "")
 		if err != nil {
@@ -890,6 +891,12 @@ func (sm *SessionManager) tryResumeHistorical(sessionID string) bool {
 					resolvedAgent = classification.AgentType
 					source = "observer"
 					control = protocol.ControlLegacyReadOnly
+					// A policy lookup must keep the read-only guard even if no
+					// conversation exists. Only the watcher may publish it later.
+					if resolvedAgent == adapter.AgentCodexDesktop {
+						_, ready := watcher.CodexDesktopConversationReady(jsonlPath)
+						desktopLookupOnly = !ready
+					}
 				}
 			}
 		} else {
@@ -929,15 +936,16 @@ func (sm *SessionManager) tryResumeHistorical(sessionID string) bool {
 		return true
 	}
 	sm.sessions[sessionID] = &ProcessState{
-		SessionID:      sessionID,
-		Status:         protocol.StatusExited,
-		Source:         historical.source,
-		ControlMode:    historical.control,
-		StartedAt:      now,
-		LastActivityAt: historical.activityAt,
-		Cwd:            historical.cwd,
-		Agent:          historical.agent,
-		Permission:     clonePermission(historical.permission),
+		SessionID:         sessionID,
+		Status:            protocol.StatusExited,
+		desktopLookupOnly: desktopLookupOnly,
+		Source:            historical.source,
+		ControlMode:       historical.control,
+		StartedAt:         now,
+		LastActivityAt:    historical.activityAt,
+		Cwd:               historical.cwd,
+		Agent:             historical.agent,
+		Permission:        clonePermission(historical.permission),
 	}
 	return true
 }

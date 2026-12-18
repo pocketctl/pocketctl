@@ -1,7 +1,7 @@
 import { eventIngressDigests, subagentUsageDigests } from '@pocketctl/session-source';
 import { prepareChatIndexes } from './team/chat-schema.js'
 import {prepareApprovalIndexes} from './team/approval-history-indexes.js'
-import { visibleSubagent } from './session-lifecycle/visibility.js'
+import { visibleDesktopSession, visibleSubagent } from './session-lifecycle/visibility.js'
 import {consolidatePersonalUsage} from './usage-analytics/machine-consolidation.js';
 import {initUsageTeamHistory} from './usage-analytics/team-history.js';
 import { initUsageAnalyticsSchema } from './usage-analytics/schema.js';
@@ -2925,7 +2925,7 @@ export async function listSessionsWithChildren(pool: pg.Pool, whereUser?: number
      FROM sessions s
      LEFT JOIN daemons d ON s.daemon_id = d.daemon_id
      WHERE s.session_id NOT LIKE 'pending-%' AND s.content_state NOT IN ('deleting','deleted')
-       AND s.archived_at IS NULL
+       AND s.archived_at IS NULL AND ${visibleDesktopSession('s')}
        AND COALESCE(s.is_subagent, false) = false ${userClause}
      ORDER BY s.pinned DESC, s.pinned_at DESC NULLS LAST, COALESCE(s.last_activity_at, s.created_at) DESC`,
     baseParams
@@ -3056,7 +3056,7 @@ export async function listSessionsPageByDaemon(pool: pg.Pool, opts: {
      FROM sessions s
      LEFT JOIN daemons d ON s.daemon_id = d.daemon_id
      WHERE s.session_id NOT LIKE 'pending-%' AND s.content_state NOT IN ('deleting','deleted')
-       AND s.archived_at IS NULL
+       AND s.archived_at IS NULL AND ${visibleDesktopSession('s')}
        AND s.daemon_id = $1
        AND COALESCE(s.is_subagent, false) = false
        ${userClause}
@@ -3636,6 +3636,7 @@ export async function reconcileDaemonSessions(
   activeSessionIds: string[],
   registrationId: string,
   syncCapable = false,
+  emptyDesktopIds: string[] = [],
 ): Promise<string[]> {
   const client = await pool.connect();
   try {
@@ -3670,8 +3671,39 @@ export async function reconcileDaemonSessions(
        RETURNING session_id`,
       [daemonId, activeSessionIds,registrationId,syncCapable],
     );
+    const closed = new Set<string>(res.rows.map(row => row.session_id));
+    if (emptyDesktopIds.length) {
+      // Only the matching daemon generation can retract an obsolete discovery.
+      // A missing active ID alone is never evidence that a conversation is empty.
+      // Keep both the session and its events so delayed input can restore it.
+      const hidden = await client.query(`
+        UPDATE sessions s SET exit_reason='empty_codex_desktop', updated_at=now()
+        WHERE s.daemon_id=$1 AND s.user_id=(SELECT user_id FROM daemons WHERE daemon_id=$1)
+          AND s.session_id=ANY($2::varchar[]) AND s.session_id<>ALL($3::text[])
+          AND s.status='completed' AND s.exit_reason IS NULL AND s.sync_stopped_at IS NULL
+          AND s.agent_type='codex-desktop' AND s.source='observer' AND s.control_mode='legacy_read_only'
+          AND s.content_state='hot' AND s.last_business_activity_at IS NULL
+          AND s.archived_at IS NULL AND NOT s.pinned AND s.project_id IS NULL
+          AND s.title_source IS NULL AND (COALESCE(s.title,'')='' OR s.title='Terminal Session-' || right(s.session_id,8))
+          AND COALESCE(s.model,'')='' AND COALESCE(s.total_tokens,0)=0
+          AND NOT COALESCE(s.is_subagent,false) AND s.parent_session_id IS NULL AND COALESCE(s.subagent_count,0)=0
+          AND NOT EXISTS (SELECT 1 FROM subagents WHERE parent_session_id=s.session_id)
+          AND NOT EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.session_id=s.session_id
+            AND a.user_id=s.user_id AND a.registration_id=$4)
+          AND NOT EXISTS (SELECT 1 FROM event_inbox i WHERE i.session_id=s.session_id AND i.status IN (0,1))
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id=s.session_id
+            AND e.event_type NOT IN ('session_discovered','session_status','session_meta'))
+        RETURNING s.session_id,s.user_id`, [daemonId,emptyDesktopIds,activeSessionIds,registrationId]);
+      if (hidden.rows.length) {
+        // Invalidate cached list pages on all Relay processes.
+        await client.query(`INSERT INTO session_organization_settings(user_id,deletion_revision)
+          VALUES($1,1) ON CONFLICT(user_id) DO UPDATE
+          SET deletion_revision=session_organization_settings.deletion_revision+1`, [hidden.rows[0].user_id]);
+        for (const row of hidden.rows) closed.add(row.session_id);
+      }
+    }
     await client.query('COMMIT');
-    return res.rows.map(r => r.session_id);
+    return [...closed];
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

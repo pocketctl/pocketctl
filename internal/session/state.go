@@ -312,6 +312,9 @@ func (sm *SessionManager) ListSessions() []SessionInfo {
 	defer sm.mu.RUnlock()
 	var active, exited []SessionInfo
 	for id, ps := range sm.sessions {
+		if ps.desktopLookupOnly {
+			continue
+		}
 		info := SessionInfo{
 			SessionID:      id,
 			Status:         ps.Status,
@@ -354,7 +357,7 @@ func (sm *SessionManager) ActiveRootSessionIDs() []string {
 	defer sm.mu.RUnlock()
 	ids := make([]string, 0, len(sm.sessions))
 	for id, ps := range sm.sessions {
-		if !terminalForUpdate(ps.Status) {
+		if !ps.desktopLookupOnly && !terminalForUpdate(ps.Status) {
 			ids = append(ids, id)
 		}
 	}

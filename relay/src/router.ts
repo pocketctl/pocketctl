@@ -1587,12 +1587,18 @@ export class Router {
     // mid-turn without a terminal status) gets closed and pushed to clients.
     // Guard on Array so legacy daemons (no active_session_ids) are left untouched.
     if (Array.isArray(msg.active_session_ids)) {
-      db.reconcileDaemonSessions(this.controlPool, daemonId, msg.active_session_ids, registrationId, supportsSessionSync)
+      const emptyDesktopIds: string[] = userId && Array.isArray(msg.empty_codex_desktop_session_ids)
+        ? msg.empty_codex_desktop_session_ids.filter((id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 64)
+        : [];
+      db.reconcileDaemonSessions(this.controlPool, daemonId, msg.active_session_ids, registrationId, supportsSessionSync, emptyDesktopIds)
         .then((closed) => {
           const active = this.daemons.get(daemonId);
           if (!active || active.ws !== ws || active.registrationId !== registrationId) return;
           if (userId) void this.broadcastQuotaStatus(userId).catch(console.error);
           if (!closed.length) return;
+          if (userId && emptyDesktopIds.length && closed.some(id => emptyDesktopIds.includes(id))) {
+            this.broadcastToUser(userId, { type: 'session_organization_changed', daemon_id: daemonId });
+          }
           console.log(`[router] reconciled ${closed.length} zombie session(s) for daemon ${daemonId}`);
           for (const sid of closed) {
             for (const [clientWs, client] of this.clients) {

@@ -212,7 +212,7 @@ func NewCodexObserverJSONLTailerFromStart(filePath string) (*JSONLTailer, error)
 	// Equivalent relative/absolute spellings name one source. A move or rename
 	// intentionally changes this canonical path and therefore starts a new source.
 	tailer.eventSourceID = CodexReplaySourceID(filepath.Clean(absolutePath))
-	tailer.maxRecordBytes = 8 * 1024 * 1024
+	tailer.maxRecordBytes = codexObserverRecordLimit
 	return tailer, nil
 }
 
@@ -463,6 +463,25 @@ func codexRecordBefore(line string, cutoff time.Time) bool {
 var jsonlScanBuffers = sync.Pool{New: func() any { return new([64 << 10]byte) }}
 var jsonlReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, 64*1024) }}
 
+// readCompleteRecord consumes one newline-terminated record. Oversized records
+// are drained without buffering the rest of the line and return a nil record.
+func readCompleteRecord(reader *bufio.Reader, limit int) ([]byte, int64, error) {
+	var record []byte
+	var consumed int64
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		consumed += int64(len(fragment))
+		if consumed <= int64(limit) {
+			record = append(record, fragment...)
+		} else {
+			record = nil
+		}
+		if err != bufio.ErrBufferFull {
+			return record, consumed, err
+		}
+	}
+}
+
 func (t *JSONLTailer) tailCompleteRecordsLocked(info os.FileInfo) ([]protocol.DaemonEvent, []string, error) {
 	pathInfo, err := os.Stat(t.filePath)
 	if err != nil {
@@ -502,42 +521,18 @@ func (t *JSONLTailer) tailCompleteRecordsLocked(info os.FileInfo) ([]protocol.Da
 	var allEvents []protocol.DaemonEvent
 	var rawLines []string
 	for {
-		var record []byte
-		var consumed int64
-		oversized := false
-		complete := false
-		for {
-			fragment, readErr := reader.ReadSlice('\n')
-			consumed += int64(len(fragment))
-			if !oversized {
-				if len(record)+len(fragment) > t.maxRecordBytes {
-					oversized = true
-					record = nil
-				} else {
-					record = append(record, fragment...)
-				}
-			}
-			switch readErr {
-			case nil:
-				complete = true
-			case bufio.ErrBufferFull:
-				continue
-			case io.EOF:
-				// Do not commit a partial final record. The next poll seeks back
-				// to recordStart and parses it after the writer adds '\n'.
-				return allEvents, rawLines, nil
-			default:
-				return allEvents, rawLines, readErr
-			}
-			break
-		}
-		if !complete {
+		record, consumed, err := readCompleteRecord(reader, t.maxRecordBytes)
+		if err == io.EOF {
+			// Retry an incomplete final record at the same offset on the next poll.
 			return allEvents, rawLines, nil
+		}
+		if err != nil {
+			return allEvents, rawLines, err
 		}
 
 		t.offset = recordStart + consumed
 		t.lineIndex++
-		if oversized {
+		if record == nil {
 			allEvents = append(allEvents, protocol.DaemonEvent{
 				Type:   "sync_warning",
 				Reason: "jsonl_record_too_large",

@@ -75,6 +75,7 @@ type ProcessState struct {
 	CodexHomeLabel          string
 	ClaudeChannelInstanceID string
 
+	desktopLookupOnly      bool // Read-only policy lookup, pending the first real Desktop turn.
 	codexQuotaReadUntil    time.Time
 	nativeTitleAttempt     string
 	nativeTitleDenials     int
@@ -361,6 +362,9 @@ func (sm *SessionManager) ResyncSessions() {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	for sessionID, ps := range sm.sessions {
+		if ps.desktopLookupOnly {
+			continue
+		}
 		event := protocol.DaemonEvent{
 			Type:           "session_discovered",
 			SessionID:      sessionID,

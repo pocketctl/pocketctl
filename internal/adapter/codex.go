@@ -2,8 +2,10 @@ package adapter
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,7 +183,28 @@ func ReadCodexRolloutMetadata(path string) (CodexRolloutMetadata, bool) {
 		return CodexRolloutMetadata{}, false
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return readCodexMetadata(f)
+}
+
+// EmptyCodexDesktopRollout requires positive evidence of a single, fully
+// flushed metadata record. Missing, truncated or unrecognized history is
+// never evidence that a previously published session can be hidden.
+func EmptyCodexDesktopRollout(path, id, cwd string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || int64(len(data)) != info.Size() || !bytes.HasSuffix(data, []byte("\n")) || bytes.Count(data, []byte("\n")) != 1 {
+		return false
+	}
+	meta, ok := readCodexMetadata(bytes.NewReader(data))
+	return ok && meta.ID == id && meta.Cwd == cwd && meta.ThreadSource != "subagent" && meta.ParentThreadID == "" &&
+		ClassifyCodexOrigin(meta).AgentType == AgentCodexDesktop
+}
+
+func readCodexMetadata(r io.Reader) (CodexRolloutMetadata, bool) {
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for i := 0; sc.Scan() && i < 40; i++ {
 		var raw codexLine

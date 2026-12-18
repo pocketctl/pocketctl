@@ -23,7 +23,7 @@ func TestCodexObserverHydrationRestoresNativeLifecycle(t *testing.T) {
 		{"completed before restart", started + completed, protocol.StatusIdle},
 		{"still running", started, protocol.StatusRunning},
 		{"new turn after completed turn", started + completed + nextStarted, protocol.StatusRunning},
-		{"no lifecycle evidence", "", protocol.StatusBusy},
+		{"legacy dialogue without lifecycle", `{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}` + "\n", protocol.StatusIdle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "rollout.jsonl")

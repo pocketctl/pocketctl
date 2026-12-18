@@ -678,11 +678,13 @@ type RegisterMessage struct {
 	// Always emitted (no omitempty): an explicit empty list lets the relay
 	// distinguish "daemon has zero live sessions" (reconcile/close all its
 	// lingering running/busy rows) from a legacy daemon that never reports it.
-	ActiveSessionIDs        []string `json:"active_session_ids"`
-	SupportsQuotaGrant      bool     `json:"supports_quota_grant,omitempty"`
-	SupportsDocumentResolve bool     `json:"supports_document_resolve,omitempty"`
-	SupportsDirectoryBrowse bool     `json:"supports_directory_browse,omitempty"`
-	Capabilities            []string `json:"capabilities,omitempty"`
+	ActiveSessionIDs []string `json:"active_session_ids"`
+	// Previously reported Desktop observers whose rollouts contained only session_meta.
+	EmptyCodexDesktopSessionIDs []string `json:"empty_codex_desktop_session_ids,omitempty"`
+	SupportsQuotaGrant          bool     `json:"supports_quota_grant,omitempty"`
+	SupportsDocumentResolve     bool     `json:"supports_document_resolve,omitempty"`
+	SupportsDirectoryBrowse     bool     `json:"supports_directory_browse,omitempty"`
+	Capabilities                []string `json:"capabilities,omitempty"`
 }
 
 // CollaborationAuthorization is a Relay-authored, daemon-enforced binding for
