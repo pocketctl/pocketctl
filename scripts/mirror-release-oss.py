@@ -12,6 +12,8 @@ import oss2
 
 
 RETAIN_RELEASES = 20
+LATEST_RELEASE_KEY = "releases/latest.json"
+STABLE_RELEASE_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 RELEASE_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-rc([0-9]+))?")
 
 
@@ -98,7 +100,33 @@ def prune_history(bucket, current, files):
     print(f"Verified deletion of {count} objects across {len(candidates)} historical releases")
 
 
-def mirror(bucket, version, bundle):
+def publish_latest(bucket, version):
+    if not STABLE_RELEASE_TAG.fullmatch(version):
+        raise ValueError(f"Cannot publish a non-stable version as latest: {version}")
+
+    try:
+        current_payload = bucket.get_object(LATEST_RELEASE_KEY).read()
+    except oss2.exceptions.NoSuchKey:
+        pass
+    else:
+        current_index = json.loads(current_payload)
+        current = current_index.get("tag_name") if isinstance(current_index, dict) else None
+        if not isinstance(current, str) or not STABLE_RELEASE_TAG.fullmatch(current):
+            raise ValueError("Invalid current latest release index")
+        if version_order(current) >= version_order(version):
+            return
+
+    payload = (json.dumps({"tag_name": version}, separators=(",", ":")) + "\n").encode()
+    bucket.put_object(LATEST_RELEASE_KEY, payload, headers={
+        "Content-Type": "application/json",
+        "Cache-Control": "public, max-age=60",
+    })
+    if bucket.get_object(LATEST_RELEASE_KEY).read() != payload:
+        raise ValueError("Latest release index differs after upload")
+    print(f"Verified {LATEST_RELEASE_KEY} for {version}", flush=True)
+
+
+def mirror(bucket, version, bundle, *, update_latest=False):
     with tempfile.TemporaryDirectory() as directory:
         scratch = Path(directory) / "readback"
         for name in release_files(bundle):
@@ -116,13 +144,17 @@ def mirror(bucket, version, bundle):
                 if not readback_matches(bucket, key, source, scratch):
                     raise ValueError(f"Missing after upload: {key}")
             print(f"Verified {key} ({source.stat().st_size} bytes)", flush=True)
+    if update_latest:
+        publish_latest(bucket, version)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("bundle", type=Path)
-    parser.add_argument("--prune-history", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prune-history", action="store_true")
+    mode.add_argument("--publish-latest", action="store_true")
     args = parser.parse_args()
     auth = oss2.StsAuth(os.environ["OSS_ACCESS_KEY_ID"], os.environ["OSS_ACCESS_KEY_SECRET"],
                         os.environ["OSS_SESSION_TOKEN"], auth_version=oss2.AUTH_VERSION_4)
@@ -131,4 +163,4 @@ if __name__ == "__main__":
     if args.prune_history:
         prune_history(bucket, args.version, release_files(args.bundle))
     else:
-        mirror(bucket, args.version, args.bundle)
+        mirror(bucket, args.version, args.bundle, update_latest=args.publish_latest)

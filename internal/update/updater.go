@@ -28,9 +28,12 @@ const (
 	githubAPI = "https://api.github.com/repos/pocketctl/pocketctl/releases"
 	githubDL  = "https://github.com/pocketctl/pocketctl/releases/download"
 
-	defaultBin          = "pocketctl"
-	maxDownloadRetries  = 3 // retry count per URL on transient download errors
-	maxChecksumBodySize = 1 << 10
+	defaultBin           = "pocketctl"
+	maxDownloadRetries   = 3 // retry count per URL on transient download errors
+	maxChecksumBodySize  = 1 << 10
+	mirrorLatestTimeout  = 2 * time.Second
+	maxMirrorIndexSize   = 4 << 10
+	maxLatestReleaseSize = 8 << 20
 )
 
 // Base URLs are package variables so tests can point them
@@ -50,7 +53,7 @@ var apiClient = &http.Client{Timeout: 10 * time.Second}
 // Download deadlines and inactivity cancellation are applied per request.
 var downloadClient = &http.Client{}
 
-// CheckLatest queries the GitHub releases API for the latest version tag.
+// CheckLatest prefers the mirrored stable release index, with a GitHub fallback.
 func CheckLatest() (tag string, err error) {
 	return CheckLatestContext(context.Background())
 }
@@ -58,16 +61,20 @@ func CheckLatest() (tag string, err error) {
 // CheckLatestContext lets status impose a short deadline without changing the
 // explicit update command's timeout.
 func CheckLatestContext(ctx context.Context) (string, error) {
-	return queryLatestContext(ctx, githubAPIBase)
+	mirrorContext, cancel := context.WithTimeout(ctx, mirrorLatestTimeout)
+	tag, mirrorErr := queryLatestTag(mirrorContext, releaseDownloadBase+"/latest.json", maxMirrorIndexSize)
+	cancel()
+	if mirrorErr == nil {
+		parts := parseVersion(tag)
+		if strings.HasPrefix(tag, "v") && parts != nil && parts[4] == "" && parts[5] == "" {
+			return tag, nil
+		}
+	}
+	return queryLatestTag(ctx, githubAPIBase+"/latest", maxLatestReleaseSize)
 }
 
-// queryLatest fetched the /latest release tag from a single API base URL.
-func queryLatest(api string) (string, error) {
-	return queryLatestContext(context.Background(), api)
-}
-
-func queryLatestContext(ctx context.Context, api string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", api+"/latest", nil)
+func queryLatestTag(ctx context.Context, url string, maxBytes int64) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -78,16 +85,23 @@ func queryLatestContext(ctx context.Context, api string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s returned %s", api, resp.Status)
+		return "", fmt.Errorf("%s returned %s", url, resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(body)) > maxBytes {
+		return "", fmt.Errorf("latest release response exceeds %d bytes", maxBytes)
 	}
 	var rel struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.Unmarshal(body, &rel); err != nil {
 		return "", err
 	}
 	if rel.TagName == "" {
-		return "", fmt.Errorf("empty tag_name in response from %s", api)
+		return "", fmt.Errorf("empty tag_name in response from %s", url)
 	}
 	return rel.TagName, nil
 }

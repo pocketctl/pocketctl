@@ -23,7 +23,8 @@ func offerDaemonUpdate(current string, interactive bool, in io.Reader, out io.Wr
 	if !interactive {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Leave time for the GitHub fallback if the mirror times out.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tag, err := latest(ctx)
 	if err != nil || !update.IsNewerVersion(current, tag) {

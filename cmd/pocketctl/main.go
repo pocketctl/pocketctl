@@ -5234,7 +5234,8 @@ func cmdDaemonUpdate(args []string) {
 	currentVer := strings.TrimPrefix(version, "v")
 	targetVer := strings.TrimPrefix(tag, "v")
 
-	if *versionFlag == "" && currentVer == targetVer {
+	// A published mirror index can lag behind a locally installed release.
+	if *versionFlag == "" && (currentVer == targetVer || update.IsNewerVersion(targetVer, currentVer)) {
 		fmt.Println()
 		fmt.Println(i18n.T("update.already_latest"))
 		return
