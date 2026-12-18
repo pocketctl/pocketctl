@@ -37,7 +37,8 @@ vi.mock('../../composables/useQuota', async () => {
   const { ref } = await import('vue')
   return {
     useQuota: () => {
-      quota.current = ref(quota.value)
+      quota.current ??= ref(quota.value)
+      quota.current.value = quota.value
       return {
       concurrentSessions: quota.current,
       applyQuotaPayload: (data: any) => { quota.current.value = data.quota.resources.concurrent_sessions },
@@ -526,7 +527,8 @@ test.each([
   const w = mount(NewSessionDialog, { props: { daemons: [{ daemon_id: 'quota-host', daemon_online: true }] } })
   const banner = w.get('.quota-banner')
   expect(banner.get('strong').text()).toBe(count)
-  expect(banner.text().includes('quota.session_reached_hint')).toBe(reached)
+  expect(banner.text().includes('sync.newLimit')).toBe(reached)
+  expect(w.get('button.btn-start').attributes('disabled') !== undefined).toBe(reached)
   expect(banner.element.closest('.modal-body')).toBeNull()
   expect(banner.element.closest('.modal-dialog')).not.toBeNull()
   if (reached) {

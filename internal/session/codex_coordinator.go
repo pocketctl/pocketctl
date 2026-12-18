@@ -908,7 +908,12 @@ func (c *codexCoordinator) publishProjected(events []protocol.DaemonEvent) {
 
 func (c *codexCoordinator) publishProjectedAt(events []protocol.DaemonEvent, received time.Time) {
 	for _, event := range events {
-		if !c.admissionAllowed(event.SessionID) {
+		if !c.admissionAllowed(event.SessionID) || (event.Source != "daemon" && event.RootSessionID == "" && event.ParentSessionID == "" && !c.sm.canSyncLocal(event.SessionID, event.Status)) {
+			continue
+		}
+		// Native thread/started labels every thread as a terminal. Only
+		// session_created can announce a daemon-owned thread and its grant.
+		if event.Type == "session_discovered" && event.Source == "terminal" && c.sm.IsDaemonChild(event.SessionID, 0) {
 			continue
 		}
 		event.CodexHomeID = c.codexHomeID

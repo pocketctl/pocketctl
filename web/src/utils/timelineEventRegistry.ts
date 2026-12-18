@@ -3,6 +3,7 @@ export const knownNonTimelineControlEventTypes = new Set<string>([
   'codex_rate_limits_changed', 'websocket_connected', 'connection_restored', 'pong',
   'session_list', 'session_created', 'session_discovered',
   'session_organization_changed',
+  'session_sync_stopped', 'session_sync_stop_result', 'session_sync_list_result',
   'daemon_list', 'daemon_status', 'command_list',
   'session_agent_list', 'session_agent_changed', 'session_meta',
   'replay_batch', 'replay_end', 'task_snapshot',

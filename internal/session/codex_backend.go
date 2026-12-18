@@ -157,6 +157,8 @@ func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, conf
 	if freshTeam != backend.freshTeamRuntime() {
 		return "", true, ErrCollaborationBinding
 	}
+	finishStart := sm.beginRemoteStart()
+	defer finishStart()
 	sessionID, err := backend.Start(ctx, managedConfig)
 	if err != nil {
 		// thread/start may have crossed the process boundary, so do not create a

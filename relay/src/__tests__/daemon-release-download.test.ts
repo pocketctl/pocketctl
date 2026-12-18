@@ -27,11 +27,13 @@ it('returns a bodyless, uncached OSS V4 redirect for the requested method and re
       expect(signer).toHaveBeenLastCalledWith(method, path.slice(1));
     }
     for (const invalid of ['/releases/latest/pocketctl_linux_arm64', '/releases/v0.5.22/private.txt',
+      '/releases/v0.5.22/pocketctl_linux_arm64.dmg', path + '.zip.dmg',
       '/releases/v0.5.22/pocketctl_linux_arm64%2Fprivate', '/releases/v0.5.22/pocketctl_linux_arm64%0A']) {
       expect((await app.inject(invalid)).statusCode).toBe(404);
     }
     expect(signer).toHaveBeenCalledTimes(2);
-    for (const name of ['pocketctl_linux_amd64.sha256', 'release-candidate-manifest.json']) {
+    for (const name of ['pocketctl_darwin_arm64.dmg', 'pocketctl_darwin_amd64.zip',
+      'pocketctl_darwin_arm64.zip.sha256', 'pocketctl_darwin_amd64.dmg.sha256', 'pocketctl_linux_amd64.sha256', 'release-candidate-manifest.json']) {
       expect((await app.inject('/releases/v1.2.3-rc1/' + name)).statusCode).toBe(302);
     }
   } finally {

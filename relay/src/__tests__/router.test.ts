@@ -1257,7 +1257,7 @@ describe('Router - session→daemon routing resilience', () => {
       (c: any[]) => typeof c[0] === 'string' && c[0].includes("status = 'completed'") && c[0].includes('RETURNING session_id')
     )
     expect(reconcileCall).toBeDefined()
-    expect(reconcileCall[1]).toEqual(['daemon-1', ['live-1']])
+    expect(reconcileCall[1]).toEqual(['daemon-1', ['live-1'], expect.any(String), false])
 
     // The closed session is pushed to the client as completed.
     const evt = clientWs._sent.find((m: any) => m.type === 'session_status' && m.session_id === 'zombie-1')
@@ -1826,6 +1826,9 @@ describe('Router - event delivery dedup + ack', () => {
       })
     }
     if (sql.includes('FROM daemons')) return Promise.resolve({ rows: [{ daemon_id: 'daemon-1', status: 'online' }] })
+    if (sql.includes('AS session_allowed')) {
+      return Promise.resolve({ rows: [{ session_exists: true, session_allowed: true }], rowCount: 1 })
+    }
     if (sql.includes('SELECT 1 FROM sessions')) return Promise.resolve({ rows: [{ '?column?': 1 }], rowCount: 1 })
     if (sql.includes('session_target AS')) return Promise.resolve({ rows: [{ session_exists: true, claimed: true, applied: true }], rowCount: 1 })
     return Promise.resolve({ rows: [], rowCount: 1 })

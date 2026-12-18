@@ -48,6 +48,15 @@ function hostQuotaPool() {
 }
 
 describe('Router bound-host quota', () => {
+  test('requires preflight for limited accounts before a legacy watcher can upload', async () => {
+    const {pool,bindings}=hostQuotaPool()
+    const router=new Router(pool)
+    const legacy=ws()
+    await router.registerDaemon(legacy,{type:'register',daemon_id:'legacy',hostname:'old',agents:[],supports_quota_grant:true},7)
+    expect(legacy._sent[0]).toMatchObject({type:'register_rejected',reason:'upgrade_required'})
+    expect(bindings.size).toBe(0)
+    router.stop()
+  })
   test('allows two bound hosts and rejects the third without evicting either host', async () => {
     const { pool, bindings } = hostQuotaPool()
     const router = new Router(pool)
@@ -55,9 +64,9 @@ describe('Router bound-host quota', () => {
     const second = ws()
     const third = ws()
 
-    await router.registerDaemon(first, { type: 'register', daemon_id: 'd1', hostname: 'one', agents: [], supports_quota_grant: true }, 7)
-    await router.registerDaemon(second, { type: 'register', daemon_id: 'd2', hostname: 'two', agents: [], supports_quota_grant: true }, 7)
-    await router.registerDaemon(third, { type: 'register', daemon_id: 'd3', hostname: 'three', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(first, { type: 'register', daemon_id: 'd1', hostname: 'one', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
+    await router.registerDaemon(second, { type: 'register', daemon_id: 'd2', hostname: 'two', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
+    await router.registerDaemon(third, { type: 'register', daemon_id: 'd3', hostname: 'three', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
 
     expect(first._sent).toContainEqual(expect.objectContaining({ type: 'register_ack' }))
     expect(second._sent).toContainEqual(expect.objectContaining({ type: 'register_ack' }))
@@ -80,7 +89,7 @@ describe('Router bound-host quota', () => {
     const router = new Router(pool)
     const reconnect = ws()
 
-    await router.registerDaemon(reconnect, { type: 'register', daemon_id: 'd1', hostname: 'one', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(reconnect, { type: 'register', daemon_id: 'd1', hostname: 'one', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
 
     expect(reconnect._sent).toContainEqual(expect.objectContaining({ type: 'register_ack' }))
     expect(reconnect._sent.some((event: any) => event.type === 'register_rejected')).toBe(false)
@@ -91,14 +100,14 @@ describe('Router bound-host quota', () => {
     const { pool, bindings } = hostQuotaPool()
     const router = new Router(pool)
     const daemon = ws()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'one', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'one', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
 
     await router.handleForceKick('d1', 7)
     expect(bindings.has('d1')).toBe(true)
 
     // Re-register the same bound host, then explicitly delete it.
     const reconnected = ws()
-    await router.registerDaemon(reconnected, { type: 'register', daemon_id: 'd1', hostname: 'one', agents: [], supports_quota_grant: true }, 7)
+    await router.registerDaemon(reconnected, { type: 'register', daemon_id: 'd1', hostname: 'one', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
     const result = await router.handleDeleteDaemon('d1', 7)
 
     expect(result.success).toBe(true)

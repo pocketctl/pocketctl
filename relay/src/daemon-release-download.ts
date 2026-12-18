@@ -3,7 +3,7 @@ import OSS from 'ali-oss';
 import { ECSRAMRoleCredentialsProvider, type CredentialsProvider } from '@alicloud/credentials';
 
 const versionPattern = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?$/;
-const assetPattern = /^(?:pocketctl_(?:darwin|linux)_(?:amd64|arm64)(?:\.sha256)?|release-candidate-manifest\.json)$/;
+const assetPattern = /^(?:pocketctl_(?:darwin_(?:amd64|arm64)(?:\.dmg|\.zip)?|linux_(?:amd64|arm64))(?:\.sha256)?|release-candidate-manifest\.json)$/;
 
 function signRelease(method: 'GET' | 'HEAD', key: string, accessKeyId: string, accessKeySecret: string, stsToken?: string) {
   const oss = new OSS({

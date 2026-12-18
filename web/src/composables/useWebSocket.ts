@@ -1,7 +1,7 @@
 import { ref, watch } from 'vue'
 import { getRelayOrigin, getRelayWs } from './useEnv'
 import { isTokenExpired, useAuth } from './useAuth'
-import { applyQuotaPayload } from './useQuota'
+import { applyQuotaPayload, quotaStatus } from './useQuota'
 import type { TeamEvent } from '../types/team'
 
 export interface DaemonEvent {
@@ -151,6 +151,7 @@ watch(() => user?.value?.id ?? null, () => {
   reconnectAttempt = 0
   hasOpened = false
   pendingMessages = []
+  quotaStatus.value = null
   daemons.value = new Map()
 }, { flush: 'sync' })
 
@@ -333,7 +334,7 @@ function send(data: Record<string, unknown>): boolean {
       return true
     }
     // Browsing is ephemeral: never execute an abandoned query after reconnect.
-    if (['list_directories', 'validate_directory', 'cancel_directory', 'session_document_resolve'].includes(String(data.type))) return false
+    if (['list_directories', 'validate_directory', 'cancel_directory', 'session_document_resolve', 'session_sync_stop', 'session_sync_list', 'session_kill'].includes(String(data.type))) return false
     // 连接流程进行中（含 connect 前的 token 刷新）或正在握手：buffer 到 onopen flush
     if (connecting || (ws.value && ws.value.readyState === WebSocket.CONNECTING)) {
       pendingMessages.push(data)

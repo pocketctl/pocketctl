@@ -1080,6 +1080,9 @@ func (c *codexInteractions) decrementResolvingLocked(threadID string) {
 }
 
 func (c *codexInteractions) setWaiting(threadID, status string) bool {
+	if !c.sm.canSyncLocal(threadID, status) {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed.Load() {

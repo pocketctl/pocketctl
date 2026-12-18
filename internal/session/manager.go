@@ -127,6 +127,8 @@ type SessionManager struct {
 	cuManifests  sync.Map            // trusted CODEX_HOME -> last verified cuManifest
 	cuRecoveries []*queuedCURecovery // guarded by mu, includes waiting and running requests
 	// Configured before workers start.
+	AdmitLocalSync          func(context.Context, string, string) bool
+	RetireLocalClaim        func(context.Context, string)
 	UpdateBarrier           func() bool
 	updateAdmissions        atomic.Int64
 	inheritedLogs           map[int]*os.File
@@ -139,6 +141,7 @@ type SessionManager struct {
 
 	mu                       sync.RWMutex
 	sessions                 map[string]*ProcessState
+	remoteStarts             map[chan struct{}]struct{} // guarded by mu
 	observerDriveGatesMu     sync.Mutex
 	observerDriveGates       map[string]*observerDriveGate
 	outputCh                 chan protocol.DaemonEvent

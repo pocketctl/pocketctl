@@ -5,6 +5,7 @@ export type QuotaResourceName = 'bound_hosts' | 'concurrent_sessions'
 export interface QuotaResource {
   used: number
   reserved?: number
+  syncing?: number
   limit: number | null
   over_limit: boolean
 }

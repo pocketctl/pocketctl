@@ -243,6 +243,8 @@ wait_for_github_release_candidate() (
     [[ "$master_run_id" =~ ^[1-9][0-9]*$ ]] || { release_contract_error "invalid master run ID"; return 1; }
     shift 2
   fi
+  local signed_digest="${SIGNED_DARWIN_SHA256:-}"
+  [[ "$signed_digest" =~ ^[0-9a-f]{64}$ ]] || { release_contract_error "missing local Darwin digest"; return 1; }
   local timeout_seconds="${1:-1800}"
   local workflow="${2:-release-candidate.yml}"
   local expected_title="Release candidate $version @ $commit_sha"
@@ -278,7 +280,8 @@ wait_for_github_release_candidate() (
     --ref master \
     -f "candidate_sha=$commit_sha" \
     -f "version=$version" \
-    -f "master_run_id=$master_run_id" || return 1
+    -f "master_run_id=$master_run_id" \
+    -f "signed_digest=$signed_digest" || return 1
 
   while (( $(date +%s) < deadline )); do
     run_rows=$(gh run list \
@@ -383,19 +386,30 @@ wait_for_github_tag_promotion() {
   release_contract_error "timed out waiting ${timeout_seconds}s for release promotion $version at $commit_sha"
 }
 
+release_assets=(
+  pocketctl_darwin_amd64
+  pocketctl_darwin_arm64
+  pocketctl_linux_amd64
+  pocketctl_linux_arm64
+)
+mac_packages=(
+  pocketctl_darwin_amd64.dmg
+  pocketctl_darwin_amd64.zip
+  pocketctl_darwin_arm64.dmg
+  pocketctl_darwin_arm64.zip
+)
+if [[ ${POCKETCTL_LEGACY_MIRROR:-0} != 1 ]]; then
+  release_assets+=("${mac_packages[@]}")
+fi
+release_file_count=$((2 * ${#release_assets[@]} + 1))
+
 require_release_assets() {
   local asset_list_file="$1"
   [[ -f "$asset_list_file" ]] ||
     release_contract_error "release asset list does not exist: $asset_list_file"
 
-  local binaries=(
-    pocketctl_darwin_arm64
-    pocketctl_darwin_amd64
-    pocketctl_linux_arm64
-    pocketctl_linux_amd64
-  )
   local binary
-  for binary in "${binaries[@]}"; do
+  for binary in "${release_assets[@]}"; do
     grep -Fxq "$binary" "$asset_list_file" ||
       release_contract_error "release asset missing: $binary" || return 1
     grep -Fxq "${binary}.sha256" "$asset_list_file" ||
@@ -413,8 +427,19 @@ require_promoted_release_assets() {
 
   total_count=$(awk 'NF { count++ } END { print count + 0 }' "$asset_list_file")
   unique_count=$(awk 'NF' "$asset_list_file" | sort -u | wc -l | tr -d '[:space:]')
-  [[ "$total_count" == 9 && "$unique_count" == 9 ]] || {
-    release_contract_error "promoted release must contain exactly 9 unique assets (found $total_count entries, $unique_count unique)"
+  [[ "$total_count" == "$release_file_count" && "$unique_count" == "$release_file_count" ]] || {
+    release_contract_error "promoted release must contain exactly $release_file_count unique assets (found $total_count entries, $unique_count unique)"
     return 1
   }
 }
+
+# Stable order and relative names bind all six finished files to the dispatch.
+darwin_files=(pocketctl_darwin_{arm64,amd64}{,.dmg,.zip})
+darwin_digest() (
+  set -eo pipefail
+  cd "$1" || return 1
+  for name in "${darwin_files[@]}"; do
+    [[ -s "$name" && -f "$name" && ! -L "$name" ]] || return 1
+  done
+  shasum -a 256 "${darwin_files[@]}" | shasum -a 256 | awk '{print $1}'
+)

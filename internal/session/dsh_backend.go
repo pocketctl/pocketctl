@@ -244,6 +244,9 @@ func (c *dshCoordinator) attach(s dshSummary, source string) {
 	c.mu.Unlock()
 	now := time.Now()
 	activity := dshNativeTime(s.UpdatedAt)
+	if source != "daemon" && !c.sm.canSyncLocal(s.SessionID, protocol.StatusIdle) {
+		return
+	}
 	if source == "daemon" && activity.IsZero() {
 		activity = now // This daemon has just completed session/create.
 	}

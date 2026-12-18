@@ -22,6 +22,7 @@ function deduplicatingPool(): any {
   const query = vi.fn(async (sql: string, params: any[] = []) => {
       const native=nativeAliasUnitResult(sql,params);if(native)return native
     calls.push({ sql, params })
+    if (sql.includes('AS session_allowed')) return { rows: [{ session_exists: true, session_allowed: true }], rowCount: 1 }
     if (/SELECT 1 FROM sessions/i.test(sql)) return { rows: [{ ok: 1 }], rowCount: 1 }
     if (/SELECT daemon_id FROM sessions/i.test(sql)) return { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
     if (/INSERT INTO events/i.test(sql)) {

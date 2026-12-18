@@ -21,6 +21,12 @@ trap 'rm -f "$tmp_files"' EXIT
   $0 !~ /(^|\/)coverage\//
 ' > "$tmp_files"
 
+# Binary signing material cannot be detected reliably by content regexes.
+if grep -Eiq '\.(p12|pfx|p8|keychain(-db)?|cer|crt|key|pem)$' "$tmp_files"; then
+  echo 'Certificate or key file detected. Refusing export.' >&2
+  exit 1
+fi
+
 patterns=(
   'AKIA[0-9A-Z]{16}'
   'ASIA[0-9A-Z]{16}'

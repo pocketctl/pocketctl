@@ -58,7 +58,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.39"
+var version = "0.5.40"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -1388,6 +1388,18 @@ func cmdDaemonStart(args []string) {
 
 	// Create session manager
 	sm := session.NewSessionManagerWithTrustedActionPolicy(outputCh, effectiveTrustedActionPolicyValue)
+	// Create WebSocket client
+	client := ws.NewClient(url, tok, id, agentTypes, agentVersions, agentLatests, outputCh, logger)
+	syncDir, syncErr := config.ConfigDir()
+	if syncErr == nil {
+		syncErr = client.EnableSessionSync(syncDir, sm.IsLocalSyncSession, sm.DetachLocalSync)
+	}
+	if syncErr != nil {
+		logger.Error("session sync state unavailable", "error", syncErr)
+		os.Exit(1)
+	}
+	sm.AdmitLocalSync = client.AdmitLocalSession
+	sm.RetireLocalClaim = client.RetireLocalClaim
 	sm.UpdateBarrier = remoteDaemonUpdateInProgress
 	sm.SetCodexAdoptionOwner(accountID, id)
 	sm.SetMemoryDispatchOwner(url, accountID, id)
@@ -1447,6 +1459,7 @@ func cmdDaemonStart(args []string) {
 			}
 		}
 		zcodeObserver = zcode.NewObserver(zcode.ObserverConfig{
+			AdmitSync:    client.AdmitObserverSession,
 			RelayURL:     url,
 			AccountID:    accountID,
 			SourceID:     zcCfg.SourceID,
@@ -1588,8 +1601,6 @@ func cmdDaemonStart(args []string) {
 	// Create process monitor
 	pm := watcher.NewProcessMonitor()
 
-	// Create WebSocket client
-	client := ws.NewClient(url, tok, id, agentTypes, agentVersions, agentLatests, outputCh, logger)
 	if remoteDaemonUpdateSupported() {
 		client.UpdateInstance = uuid.NewString()
 	}
@@ -2118,7 +2129,7 @@ func cmdDaemonStart(args []string) {
 	// freeze the event channel, and leave session discovery (incl. --continue
 	// resumes) permanently blind. See internal/daemon/safego.go.
 	daemon.RunLoop(ctx, "watcher-claude", logger, func() {
-		handleWatcherEvents(ctx, sw.Events(), adapter.AgentClaude, sm, pm, outputCh, logger, &stateDirty)
+		handleWatcherEvents(ctx, sw.Events(), adapter.AgentClaude, sm, pm, outputCh, logger, &stateDirty, client.AdmitLocalSession)
 	})
 	daemon.RunLoop(ctx, "watcher-codex", logger, func() {
 		// Restore persisted native ownership before admitting a second history reader.
@@ -2127,7 +2138,7 @@ func cmdDaemonStart(args []string) {
 			return
 		case <-codexRecoveryDone:
 		}
-		handleWatcherEvents(ctx, cw.Events(), adapter.AgentCodex, sm, pm, outputCh, logger, &stateDirty)
+		handleWatcherEvents(ctx, cw.Events(), adapter.AgentCodex, sm, pm, outputCh, logger, &stateDirty, client.AdmitLocalSession)
 	})
 
 	// Handle process monitor events
@@ -3288,7 +3299,7 @@ func cmdDoctor() {
 // handleWatcherEvents consumes session-discovery events from a watcher (Claude's
 // SessionWatcher or Codex's CodexSessionWatcher — both emit watcher.SessionEvent)
 // and registers/tails them under the given agentType.
-func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent, agentType string, sm *session.SessionManager, pm *watcher.ProcessMonitor, outputCh chan protocol.DaemonEvent, logger *slog.Logger, stateDirty *atomic.Bool) {
+func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent, agentType string, sm *session.SessionManager, pm *watcher.ProcessMonitor, outputCh chan protocol.DaemonEvent, logger *slog.Logger, stateDirty *atomic.Bool, admission ...func(context.Context, string, string) bool) {
 	codexTitles := watcher.NewCodexTitleIndex()
 	var notifications *rolloutNotifications
 	if agentType == adapter.AgentCodex {
@@ -3309,6 +3320,9 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 			case "subagent_discovered":
 				if agentType != adapter.AgentCodex {
 					logger.Warn("ignoring unsupported subagent watcher event", "agent", agentType, "session", evt.Session.SessionID)
+					break
+				}
+				if len(admission) > 0 && !sm.IsDaemonChild(evt.Session.RootSessionID, 0) && !admission[0](ctx, evt.Session.RootSessionID, evt.Session.Status) {
 					break
 				}
 				outputCh <- codexSubagentDiscoveryEvent(evt.Session)
@@ -3364,6 +3378,10 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 				source := evt.Session.Source
 				if source == "" {
 					source = "terminal"
+				}
+				if len(admission) > 0 && !sm.IsDaemonChild(evt.Session.SessionID, evt.Session.Pid) &&
+					!admission[0](ctx, evt.Session.SessionID, evt.Session.Status) {
+					break
 				}
 				startTailer := false
 				reclassified := false
@@ -3446,6 +3464,9 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 							return
 						}
 						if errors.Is(resolveErr, errTerminalJSONLSessionRetired) {
+							if sm.RetireLocalClaim != nil {
+								sm.RetireLocalClaim(ctx, evt.Session.SessionID)
+							}
 							logger.Info("ghost session retired (metadata no longer references unresolved jsonl)",
 								"session", evt.Session.SessionID)
 							// This function is supervised by RunLoop. A true ghost must stay
@@ -4241,6 +4262,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					model, _ := sm.GetSessionModel(sessionID)
 					evt := protocol.DaemonEvent{
 						Type:          "session_created",
+						Agent:         config.Agent,
 						SessionID:     sessionID,
 						Title:         config.Prompt,
 						Model:         model,

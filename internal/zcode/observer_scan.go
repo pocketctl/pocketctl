@@ -136,6 +136,23 @@ func (o *Observer) pollOnce(ctx context.Context) pollResult {
 			o.sessionAfter = &SessionPageCursor{TimeUpdated: sr.TimeUpdated, ID: sr.ID}
 			continue
 		}
+		if o.cfg.AdmitSync != nil {
+			root := sr
+			// A child inherits the decision of its own root even if the child
+			// happens to appear earlier in the native store's updated-at order.
+			for depth := 0; root.ParentID != "" && depth < 32; depth++ {
+				parent, err := o.store.GetSession(ctx, root.ParentID)
+				if err != nil {
+					break
+				}
+				root = parent
+			}
+			if root.ParentID != "" || !o.cfg.AdmitSync(ctx, wireID, WireSessionID(o.cfg.SourceID, root.ID),
+				deriveSessionStatus(o.store.QueryLastAssistantFinish(ctx, root.ID), o.store.QueryLastToolStatus(ctx, root.ID), root.TimeUpdated)) {
+				o.sessionAfter = &SessionPageCursor{TimeUpdated: sr.TimeUpdated, ID: sr.ID}
+				continue
+			}
+		}
 		if o.isRecoveryBlocked(wireID) {
 			// Recovery-blocked sessions never spin: re-assert the
 			// rate-limited warning and contribute no outcomes so the poll

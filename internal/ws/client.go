@@ -157,6 +157,7 @@ func (w *socketWriter) lockContext(ctx context.Context) bool {
 func (w *socketWriter) Unlock() { <-w.slot }
 
 type Client struct {
+	syncGate       *sessionSync
 	UpdateInstance string // Process-scoped identity, stable across relay reconnects.
 	// TeamConfigInventory returns available settings and whether discovery timed out.
 	TeamConfigInventory func(context.Context) (map[string]*protocol.TeamConfigCapabilities, bool)
@@ -713,6 +714,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	powerDone := make(chan struct{})
 	defer close(powerDone)
 	go c.watchHostPower(ctx, conn, powerDone)
+	c.syncGate.reconnecting()
 	refresh := make(chan struct{}, 1)
 	c.connMu.Lock()
 	c.conn = conn
@@ -829,6 +831,9 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 				conn.Close()
 				return errOutputClosed
 			}
+			if !c.syncEvent(ctx, evt) {
+				continue
+			}
 			// Give the daemon a chance to inspect the event and emit derived
 			// events (e.g. session_model_changed from an agent_text model change)
 			// before forwarding to the relay.
@@ -930,6 +935,9 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 		// Transport-level delivery control (not session commands): handle here
 		// and don't forward to CommandCh.
 		switch base.Type {
+		case "session_sync_decision":
+			c.syncGate.resolve(msg)
+			continue
 		case "usage_sync_ack":
 			var ack protocol.UsageSyncAck
 			if json.Unmarshal(msg, &ack) == nil {
@@ -1002,6 +1010,18 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 		// Forward all other messages to command channel
 		var cmdMsg protocol.ClientMessage
 		if err := json.Unmarshal(msg, &cmdMsg); err != nil {
+			continue
+		}
+		if cmdMsg.Type == "session_sync_detach" || cmdMsg.Type == "session_sync_probe" {
+			probe := cmdMsg.Type == "session_sync_probe"
+			go func(id, request string) {
+				ok := (!probe || c.syncGate.excluded(id)) && c.syncGate.stop(id) && c.waitSyncDrain(ctx)
+				data, _ := json.Marshal(map[string]any{"type": "session_sync_detached", "session_id": id, "request_id": request, "ok": ok})
+				_ = c.writeMessageTo(ctx, conn, data)
+			}(cmdMsg.SessionID, cmdMsg.RequestID)
+			continue
+		}
+		if c.syncGate.excluded(cmdMsg.SessionID) {
 			continue
 		}
 		switch cmdMsg.Type {
@@ -1117,6 +1137,9 @@ func (c *Client) SendDurableEvent(event protocol.DaemonEvent) {
 }
 
 func (c *Client) SendMsg(v any) {
+	if e, ok := v.(protocol.DaemonEvent); ok && !c.syncEvent(context.Background(), e) {
+		return
+	}
 	// Collaboration lifecycle and receipts must share the durable ordering of
 	// session output: Relay cannot materialize a receipt before session_created.
 	if event, ok := v.(protocol.DaemonEvent); ok && event.Collaboration != nil {
@@ -1160,24 +1183,30 @@ func (c *Client) sendMsg(v any) error {
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
+	if event, ok := v.(protocol.DaemonEvent); ok {
+		return c.writeMessage(context.Background(), data, event.SessionID)
+	}
 	return c.writeMessage(context.Background(), data)
 }
 
-func (c *Client) writeMessage(ctx context.Context, data []byte) error {
+func (c *Client) writeMessage(ctx context.Context, data []byte, sessionID ...string) error {
 	c.connMu.Lock()
 	conn := c.conn
 	c.connMu.Unlock()
 	if conn == nil {
 		return fmt.Errorf("websocket disconnected")
 	}
-	return c.writeMessageTo(ctx, conn, data)
+	return c.writeMessageTo(ctx, conn, data, sessionID...)
 }
 
-func (c *Client) writeMessageTo(ctx context.Context, conn *websocket.Conn, data []byte) error {
+func (c *Client) writeMessageTo(ctx context.Context, conn *websocket.Conn, data []byte, sessionID ...string) error {
 	if !c.writeMu.lockContext(ctx) {
 		return ctx.Err()
 	}
 	defer c.writeMu.Unlock()
+	if len(sessionID) > 0 && c.syncGate.excluded(sessionID[0]) {
+		return nil
+	}
 	if err := c.requireHostAwake(); err != nil {
 		return err
 	}
@@ -1229,6 +1258,9 @@ func (c *Client) sendPendingEvents(stop <-chan struct{}) bool {
 // retry is true only when connection loss interrupted durable admission. Once
 // frames are buffered, replay owns them even if a subsequent write fails.
 func (c *Client) deliverEventUntil(evt protocol.DaemonEvent, stop <-chan struct{}) (retry, ok bool) {
+	if !c.syncEvent(context.Background(), evt) {
+		return false, true
+	}
 	if protocol.IsSessionDocumentUploadEvent(evt.Type) {
 		c.outMu.Lock()
 		supported := c.sessionDocumentSupported
@@ -1242,6 +1274,7 @@ func (c *Client) deliverEventUntil(evt protocol.DaemonEvent, stop <-chan struct{
 	if !ok {
 		return channelClosed(stop), false
 	}
+	c.syncGate.completed(evt)
 	for _, frame := range frames {
 		if !c.writeBuffered(frame.seq, frame.data, stop) {
 			return false, false
@@ -1259,6 +1292,10 @@ func (c *Client) appendPreparedOutboundUntil(
 		if c.draining || channelClosed(stop) {
 			c.outMu.Unlock()
 			return nil, false
+		}
+		if c.syncGate.excluded(evt.SessionID) || c.syncGate.excluded(evt.RootSessionID) || c.syncGate.excluded(evt.ParentSessionID) {
+			c.outMu.Unlock()
+			return nil, true
 		}
 		if evt.Resync && evt.ChunkSeq == nil && evt.ByteOffset == nil && c.replayACKs.contains(evt.EventID) {
 			c.outMu.Unlock()
@@ -1558,6 +1595,7 @@ func stableEventIDs(events []bufferedEvent) []string {
 // (no support) gets best-effort delivery: the current buffer is trimmed and
 // subsequent events are trimmed on successful write.
 func (c *Client) onRegisterAck(msg protocol.RegisterAckMessage) {
+	c.syncGate.registered(msg)
 	// Publish readiness only after every capability and flow-control field below
 	// is installed. connectAndServe starts replay/live delivery when it receives
 	// this signal; publishing it earlier can make the first document event race

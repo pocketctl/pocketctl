@@ -47,6 +47,9 @@ func (c *Client) agentRegisterMessage() protocol.RegisterMessage {
 	c.agentMu.RLock()
 	defer c.agentMu.RUnlock()
 	capabilities := []string{protocol.CodexSessionAdoptionCapability, protocol.CapabilityTeamDispatchV1, protocol.CapabilityTeamContextV1, protocol.CapabilityTeamReconcileV1, protocol.CapabilityTeamPrivateInteractionsV2}
+	if c.syncGate != nil {
+		capabilities = append(capabilities, sessionSyncCapability)
+	}
 	var store string
 	if c.usageAvailable() && c.startedAt > 0 {
 		capabilities = append(capabilities, protocol.UsageSyncCapability)
@@ -121,6 +124,15 @@ func (c *Client) ResendRegister() {
 func (c *Client) sendRegistration(ctx context.Context, conn *websocket.Conn, register protocol.RegisterMessage) error {
 	if c.activeSessionIDsFn != nil {
 		register.ActiveSessionIDs = c.activeSessionIDsFn()
+		if c.syncGate != nil {
+			filtered := make([]string, 0, len(register.ActiveSessionIDs))
+			for _, id := range register.ActiveSessionIDs {
+				if !c.syncGate.excluded(id) {
+					filtered = append(filtered, id)
+				}
+			}
+			register.ActiveSessionIDs = filtered
+		}
 	}
 	c.outMu.Lock()
 	register.AckedSeq = c.ackedSeq

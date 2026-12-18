@@ -39,6 +39,8 @@ type EmitFunc func(protocol.DaemonEvent) bool
 // ObserverConfig parameterizes an Observer (mainly so tests can inject a
 // synthetic store, cursor store and fast poll intervals).
 type ObserverConfig struct {
+	// Admission precedes message scans, pending journal writes and document capture.
+	AdmitSync    func(context.Context, string, string, string) bool
 	RelayURL     string // production must scope both cursor and journal to this destination
 	AccountID    string // stable account identity, never an access/refresh token
 	SourceID     string

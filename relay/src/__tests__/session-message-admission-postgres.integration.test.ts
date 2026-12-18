@@ -40,7 +40,7 @@ suite('durable session message admission PostgreSQL', () => {
     const router = new Router(pool)
     routers.push(router)
     const daemon = socket(), client = socket()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'admission-daemon', hostname: 'test', agents: [], supports_quota_grant: true }, userId)
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'admission-daemon', hostname: 'test', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, userId)
     router.registerClient(client, userId)
     daemon._sent.length = 0
     const command = { type: 'user_message', session_id: 'admission-session', msg_id: 'message-1', content: 'continue' }

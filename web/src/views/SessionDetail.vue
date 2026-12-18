@@ -73,6 +73,7 @@
           <span :class="['status-dot', { online: !showingCachedNavigation && scopedOnlineHostCount > 0 }]" aria-hidden="true"></span>
           <span class="session-panel-presence-copy" role="status" :title="sidebarPresenceDetail">{{ sidebarPresenceLabel }}</span>
         </template>
+        <SessionSyncControl v-if="!archivedView" @new="emitNewSession" />
         <button v-if="!hasNoSessions" type="button" class="session-search-toggle" :aria-label="t('workspace.search_sessions')" :aria-expanded="sessionSearchOpen" @click="sessionSearchOpen = !sessionSearchOpen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/></svg></button>
       </div>
       <div v-if="sessionSearchOpen" class="session-browser-search"><input v-model="sessionSearch" type="search" :aria-label="t('workspace.search_session_titles')" :placeholder="t('workspace.search_sessions_placeholder')" /></div>
@@ -116,7 +117,7 @@
                   @click.stop @keydown.enter.stop="finishSidebarRename(s)" @keydown.escape.stop="cancelRename" @blur="finishSidebarRename(s)" />
                 <template v-else>{{ s.title || s.session_id.slice(0, 8) }}</template><span v-if="s.new_badge_pending" class="session-new-badge">NEW</span>
               </div>
-              <div class="sl-meta"><AgentBadge :agent="s.agent_type" size="sm" /><span v-if="s.__inProgress" class="sl-status">{{ sessionStatusLabel(sidebarRowStatus(s)) }}</span>{{ formatRelativeTime(s.last_activity_at || s.created_at) }}<span v-if="!selectedHostId && uniqueHosts.length > 1" :title="sessionHostName(s)"> · {{ sessionHostName(s) }}</span><span v-if="s.subagent_count > 0"> · {{ t('session.sub_agents', { n: s.subagent_count }) }}</span></div>
+              <div class="sl-meta"><AgentBadge :agent="s.agent_type" size="sm" /><span v-if="s.sync_stopped_at">{{ t('sync.stopped') }}</span><span v-else-if="s.__inProgress" class="sl-status">{{ sessionStatusLabel(sidebarRowStatus(s)) }}</span>{{ formatRelativeTime(s.last_activity_at || s.created_at) }}<span v-if="!selectedHostId && uniqueHosts.length > 1" :title="sessionHostName(s)"> · {{ sessionHostName(s) }}</span><span v-if="s.subagent_count > 0"> · {{ t('session.sub_agents', { n: s.subagent_count }) }}</span></div>
             </div>
             <SessionActions v-if="!s.__cached" :session="s" :projects="projects" :archived-view="archivedView"
               :can-act="canUseSidebarActions" @menu-state="holdMenu"
@@ -623,10 +624,20 @@
         <div v-if="skillMentionSelection && isComposerVisible" class="invocation-hint" role="status">
           {{ t('session.skill_mention_selected', { name: skillMentionSelection.name }) }} · {{ skillMentionSelection.display_path || skillMentionSelection.source }}
         </div>
+        <div v-if="canEndForSync" class="sync-history">
+          <span>{{ t('sync.remoteHint') }}</span>
+          <button type="button" class="sync-end" @click="endRemoteForSync">{{ t('sync.end') }}</button>
+        </div>
         <div v-if="personalTeamBinding && !focusedSubAgentId" class="team-bound-notice">
           <span role="status">{{ t(personalTeamBinding.state === 'paused' ? 'session.team_binding_paused' : 'session.team_binding_active') }}</span>
         </div>
+        <div v-else-if="stoppedAt" class="sync-history" role="status"><strong>{{ t('sync.stopped') }}</strong>
+          {{ t('sync.last',{time:new Date(stoppedAt).toLocaleString()}) }}
+        </div>
         <template v-else-if="isComposerVisible">
+          <div v-if="syncBlocked" class="sync-blocked" role="alert">{{ t('sync.resumeLimit') }}
+            <SessionSyncControl origin="resume" />
+          </div>
           <div v-if="queueEnabled && (queueItems.length || queueError || queuePending)" class="followup-queue">
             <div v-if="queueError" role="status">{{ t(queueError) }}
               <button type="button" @click="refreshQueue">{{ t('session.queue.refresh') }}</button>
@@ -897,6 +908,8 @@ import DeleteProjectAction from '../components/DeleteProjectAction.vue'
 import RenameProjectAction from '../components/RenameProjectAction.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { normalizeEffort, shouldShowEffort } from '../utils/effort'
+import SessionSyncControl from '../components/session/SessionSyncControl.vue'
+import { useQuota } from '../composables/useQuota'
 import NewSessionDialog from '../components/NewSessionDialog.vue'
 import { useWebSocket } from '../composables/useWebSocket'
 import { formatRelativeTime } from '../composables/useRelativeTime'
@@ -1491,7 +1504,7 @@ function interruptCatalogRequest(state: 'offline' | 'unconfirmed' = 'unconfirmed
   retriedCatalogOnRecovery = false
 }
 function requestInvocations() {
-  if (catalogRequestId.value || currentSessionAgent.value !== 'codex' || currentSession.value?.control_mode === 'legacy_read_only') return
+  if (stoppedAt.value || catalogRequestId.value || currentSessionAgent.value !== 'codex' || currentSession.value?.control_mode === 'legacy_read_only') return
   const id = crypto.randomUUID()
   if (!connected.value || !send({ type: 'list_invocations', session_id: sessionId.value, request_id: id })) {
     catalogConnection.value = 'unconfirmed'
@@ -1896,7 +1909,12 @@ const isLegacyOpenCodeSession = computed(() => currentSessionAgent.value === 'op
 // can be viewed but never driven: no composer, no stop/approval/permission, no
 // resume command (see buildResumeCommand). Used as a fail-closed gate for
 // canWriteWhenConnected and the read-only banner.
-const isReadOnlyObserverSession = computed(() => isReadOnlyObserverAgent(currentSessionAgent.value)
+const { quotaReached: reachedSyncLimit, concurrentSessions: syncUsage } = useQuota()
+const stoppedAt = computed(() => currentSession.value?.sync_stopped_at)
+const syncBlocked = ref(false)
+watch(sessionId,()=>{syncBlocked.value=false})
+watch(syncUsage,()=>{if (!reachedSyncLimit('concurrent_sessions')) syncBlocked.value=false})
+const isReadOnlyObserverSession = computed(() => !!stoppedAt.value || isReadOnlyObserverAgent(currentSessionAgent.value)
   || currentSession.value?.source === 'observer')
 const interactionCardsDisabled = computed(() => !!cachedHistory.value.length || cachePrivacyBlocked.value || isReadOnlyObserverSession.value || isDisconnected.value || (
   interactionConnectivity.value !== 'ready' || (
@@ -2726,7 +2744,7 @@ watch(
   { immediate: true },
 )
 const composerAccess = computed(() => {
-  if (personalTeamBinding.value || accessDenied.value || cachePrivacyBlocked.value || focusedSubAgentId.value) return 'readonly'
+  if (stoppedAt.value || personalTeamBinding.value || accessDenied.value || cachePrivacyBlocked.value || focusedSubAgentId.value) return 'readonly'
   const access = sessionComposerAccess(currentSession.value)
   if (access !== 'pending') return access
   const early = pendingControl.value.get(sessionId.value)
@@ -2753,7 +2771,7 @@ const adoptionScope = computed(() => {
   const daemonSource = row?.source === 'daemon' && (
     (row.control_mode === 'legacy_read_only' && row.capabilities?.length === 1 && row.capabilities[0] === 'history_sync')
     || sessionComposerAccess(row) === 'writable')
-  if (!row || !user.value?.id || !currentHostId.value || personalTeamBinding.value || isPendingSession.value
+  if (!row || stoppedAt.value || !user.value?.id || !currentHostId.value || personalTeamBinding.value || isPendingSession.value
     || cachePrivacyBlocked.value || accessDenied.value || focusedSubAgentId.value || isSubagent.value
     || returnTeamSessionID.value || returnTeamID.value || row.parent_session_id
     || currentSessionAgent.value !== 'codex' || (row.source && row.source !== 'terminal' && !daemonSource)) return ''
@@ -3352,7 +3370,10 @@ function loadHistory(allowPreview = true) {
         resume_from: savedHistory.pages.map(page => page.proof), limit: pageSize.value }
         : { direction: 'backward', limit: initialPageSize.value }) })
     try {
-      send({ type: 'list_commands', session_id: sessionId.value }); requestInvocations()
+      if (!stoppedAt.value) {
+        send({ type: 'list_commands', session_id: sessionId.value })
+        requestInvocations()
+      }
     } catch (error) {
       console.warn('[session-history] auxiliary request failed', { operation: 'list_commands', error })
     }
@@ -3619,6 +3640,14 @@ const stopEscalated = ref(false)
 const stopError = ref('')
 let stopErrorTimer: ReturnType<typeof setTimeout> | null = null
 let stopResetTimer: ReturnType<typeof setTimeout> | null = null
+const canEndForSync = computed(() => route.query.syncEnd === '1' && isDaemonSession.value &&
+  !isTerminalStatus.value && !isDisconnected.value && !isSubagent.value && !focusedSubAgentId.value &&
+  !personalTeamBinding.value && !isReadOnlyObserverSession.value && !isPendingSession.value)
+function endRemoteForSync() {
+  if (canEndForSync.value && window.confirm(t('sync.endAsk') + '\n' + t('sync.endBody'))) {
+    send({ type:'session_kill', session_id:sessionId.value })
+  }
+}
 function interruptSession() {
   if (!composerState.value.sendEnabled) return
   // Defensive guard: the stop button is :disabled while disconnected, but a
@@ -4006,6 +4035,8 @@ function sendMessage() {
 
 function sendPromptText(text: string, invocationID?: string, retryOfTurnID?: string, skillMention?: SkillMentionItem): boolean {
   if (!composerState.value.sendEnabled) return false
+  if (isTerminalStatus.value && reachedSyncLimit('concurrent_sessions')) {syncBlocked.value=true;return false}
+  syncBlocked.value=false
   if (invocationID?.startsWith('command:')) {
     const msgId=crypto.randomUUID()
     const sent=sendUserMessage({session_id:sessionId.value,content:text,msg_id:msgId,invocation_id:invocationID})
@@ -4137,6 +4168,11 @@ function rejectLocalSend(local: LocalSend, reason: string, showFeedback: boolean
   if (showFeedback && local.session === sessionId.value) {
     if (reason === 'collaboration_session_requires_team_dispatch') handleTeamBindingRejection()
     restoreRejectedSkillMention(message)
+    if (reason==='concurrent_session_quota_exceeded') {
+      syncBlocked.value=true
+      if (!messageInput.value.trim()) messageInput.value=message.content
+      return
+    }
     showSendFailure(reason === 'session_busy' && message.__skill_mention ? 'session.session_busy' : userMessageFailureKey(reason))
   }
 }
@@ -5544,8 +5580,10 @@ onMounted(() => {
       refreshLatestMessages()
       requestSessionMeta()
       retryTaskSnapshot()
-      send({ type: 'list_commands', session_id: sessionId.value })
-      requestInvocations()
+      if (!stoppedAt.value) {
+        send({ type: 'list_commands', session_id: sessionId.value })
+        requestInvocations()
+      }
     } else {
       sessionSwitching = true
       runtimeSnapshotReady.value = false
@@ -6098,6 +6136,13 @@ onMounted(() => {
     if (m) m.tokenUsage = { ...childrenToken.value[msg.agent_id] }
   }))
 
+  cleanups.push(onEvent('session_sync_stopped', (msg:any) => {
+    for (const row of [...allSessions.value,...Object.values(sidebarBuckets.value).flat()]) {
+      if(row.session_id===msg.session_id) Object.assign(row,{sync_stopped_at:msg.sync_stopped_at,exit_reason:'sync_stopped',
+        status:'completed',statusEffective:'completed',control_mode:'legacy_read_only',capabilities:[]})
+    }
+    if (msg.session_id===sessionId.value) status.value='completed'
+  }))
   cleanups.push(onEvent('session_status', (msg: any) => {
     const ls = allSessions.value.find((x: any) => x.session_id === msg.session_id)
     // Relays predating the lifecycle split emitted disconnected as a synthetic
@@ -6441,6 +6486,11 @@ onMounted(() => {
 .agent-filter-option[aria-checked="true"] .agent-filter-check { opacity: 1; }
 .agent-filter-option-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-filter-count { min-width: 20px; color: var(--fg-tertiary); font: 10.5px/1 var(--font-mono); text-align: right; }
+.sync-end{color:var(--error);white-space:nowrap;font-weight:600;cursor:pointer;min-height:44px;margin-left:auto}
+.sync-history,.sync-blocked { display:flex;align-items:center;gap:10px;padding:12px 14px;border-radius:10px;font-size:13px;color:var(--fg-secondary);background:var(--bg-secondary); }
+.sync-blocked {background:var(--warning-bg);color:var(--warning)}
+.sync-history strong{flex:none}
+.session-panel-presence .sync-control + .session-search-toggle{margin-left:4px}
 .session-panel-presence { display: flex; align-items: center; gap: 7px; box-sizing: border-box; flex: 0 0 36px; padding: 0 14px; }
 .session-panel-presence .status-dot { width: 6px; height: 6px; flex: 0 0 auto; }
 .session-panel-presence-copy { min-width: 0; overflow: hidden; color: var(--fg-tertiary); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }

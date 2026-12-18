@@ -42,19 +42,14 @@ require_release_version "$VERSION"
 require_full_git_sha "$SOURCE_SHA"
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 
-assets=(
-  pocketctl_darwin_amd64
-  pocketctl_darwin_arm64
-  pocketctl_linux_amd64
-  pocketctl_linux_arm64
-)
+assets=("${release_assets[@]}")
 manifest="$INPUT_DIR/release-candidate-manifest.json"
 
-# The promoted directory is a closed bundle: four binaries, four sidecars, and
+# The promoted directory is a closed bundle: payloads, matching sidecars, and
 # one manifest. Directories, symlinks, and extra files are rejected so a
 # downloaded artifact cannot smuggle unverified release content.
 actual_entries=$(find "$INPUT_DIR" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' ')
-[[ "$actual_entries" == 9 ]] || fail "bundle must contain exactly 9 top-level entries; found $actual_entries"
+[[ "$actual_entries" == "$release_file_count" ]] || fail "bundle must contain exactly $release_file_count top-level entries; found $actual_entries"
 if find "$INPUT_DIR" -mindepth 1 \( ! -type f -o -type l \) -print -quit | grep -q .; then
   fail "bundle may contain only regular files"
 fi
@@ -75,6 +70,7 @@ jq -e \
   --arg version "$VERSION" \
   --arg sha "$SOURCE_SHA" \
   --arg repository "$REPOSITORY" \
+  --argjson count "${#assets[@]}" \
   --arg run_id "$RUN_ID" \
   'type == "object" and
    (keys | sort) == (["assets", "repository", "schema_version", "source_sha", "version", "workflow_run_id"] | sort) and
@@ -83,7 +79,7 @@ jq -e \
    .source_sha == $sha and
    .repository == $repository and
    .workflow_run_id == $run_id and
-   (.assets | type == "array" and length == 4) and
+   (.assets | type == "array" and length == $count) and
    all(.assets[];
      type == "object" and
      (keys | sort) == (["name", "sha256", "size"] | sort) and

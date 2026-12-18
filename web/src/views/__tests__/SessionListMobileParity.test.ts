@@ -1,3 +1,4 @@
+import { quotaStatus } from '../../composables/useQuota'
 import { useLocale } from '../../composables/useLocale'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { nextTick, ref } from 'vue'
@@ -224,6 +225,30 @@ describe('SessionList latest iOS mobile parity', () => {
     await wrapper.get('.mobile-session-back').trigger('click')
     expect(push).not.toHaveBeenCalled()
     expect(wrapper.get('.mobile-session-back').attributes('aria-label')).toBe('打开导航')
+  })
+
+  test('shortens host status only while the sync counter is visible', async () => {
+    const wrapper = mount(SessionList)
+    emitEvent?.({ type: 'daemon_list', daemons: [{ daemon_id: 'daemon-1', daemon_online: true }] })
+    const previous = quotaStatus.value
+    try {
+      quotaStatus.value = {
+        plan: 'free',
+        resources: {
+          bound_hosts: { used: 1, limit: 2, over_limit: false },
+          concurrent_sessions: { used: 1, reserved: 1, limit: 2, over_limit: false },
+        },
+      }
+      await nextTick()
+      expect(wrapper.get('.mobile-daemon-status-copy').text()).toBe('在线')
+      expect(wrapper.get('.mobile-host-scope .sync-control').text()).toContain('2/2')
+      quotaStatus.value.resources.concurrent_sessions.limit = null
+      await nextTick()
+      expect(wrapper.find('.sync-control').exists()).toBe(false)
+      expect(wrapper.get('.mobile-daemon-status-copy').text()).toContain('在线 · 最后心跳 刚刚')
+    } finally {
+      quotaStatus.value = previous
+    }
   })
 
   test('falls back to the full hostname when a host has no alias', async () => {
