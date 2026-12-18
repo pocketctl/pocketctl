@@ -47,7 +47,9 @@ import {
 import { SessionDocumentRepository } from './session-documents/repository.js';
 import { registerSessionDocumentRoutes } from './session-documents/routes.js';
 import { signAccessToken, signRefreshToken, verifyRefreshToken, decodeToken, resolveRefreshMachineId, stableMachineId, verifyAccessTokenWithRevocation, verifyTokenForRevocation } from './auth.js';
-import { notifyUser, sessionStatusPush, daemonOfflinePush, dailyReportPush, weeklyReportPush } from './push.js';
+import { registerSessionWatchRoutes } from './session-watch/routes.js';
+import { startSessionWatchWorker } from './session-watch/worker.js';
+import { notifyUser, dailyReportPush, weeklyReportPush } from './push.js';
 import { sendEmailCode } from './config/email.js';
 import {
   challengeKey,
@@ -1994,6 +1996,11 @@ async function main() {
     return handleDeleteAccountRequest(req, reply, pool, router);
   });
 
+  registerSessionWatchRoutes(app, {
+    pool, verifyAccessToken: token => verifyAccessTokenWithRevocation(token,pool), ready: () => databaseReady,
+    broadcast: (userId,payload) => router.broadcastToUser(userId,payload),
+  })
+
   // Register device for push notifications
   app.post('/api/devices/register', async (req, reply) => {
     const authHeader = req.headers.authorization;
@@ -2012,8 +2019,9 @@ async function main() {
     return { success: true };
   });
 
-  // Unregister device
-  app.delete('/api/devices/:token', async (req, reply) => {
+  // APNs tokens can exceed Fastify's 100-character named parameter limit.
+  // Bound this one route to a single token, without changing global limits.
+  app.delete<{ Params: { '*': string } }>('/api/devices/*', async (req, reply) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) {
       reply.code(401); return { error: 'authorization required' };
@@ -2022,7 +2030,10 @@ async function main() {
     if (!payload) {
       reply.code(401); return { error: 'invalid token' };
     }
-    const { token } = req.params as any;
+    const token = req.params['*'];
+    if (!token || token.length > 512 || token.includes('/')) {
+      reply.code(400); return { error: 'invalid device token' };
+    }
     const ok = await removeDevice(pool, payload.userId, token);
     if (!ok) { reply.code(404); return { error: 'device not found' }; }
     return { success: true };
@@ -2857,6 +2868,7 @@ async function main() {
   // than the pool's connection timeout. Start the first checkout only once
   // the socket can make progress. Admission stays closed until markReady.
   if (!inherited) void initializeDatabase()
+  const stopSessionWatch = startSessionWatchWorker(pool,() => databaseReady && !shuttingDown)
 
   // Terminate each WebSocket after notifying peers so an unacknowledged close
   // frame cannot delay Fastify shutdown. Bound the Fastify and grant-audit
@@ -2864,7 +2876,7 @@ async function main() {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    stopPlatformStatistics(); stopInlineStatistics();
+    stopPlatformStatistics(); stopInlineStatistics(); stopSessionWatch();
     console.log(`[shutdown] received ${signal}, draining...`);
     router.beginShutdown();
     await router.stopDurableIngress({ flushDeadlineMs: 1_500 });

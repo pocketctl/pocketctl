@@ -1,3 +1,4 @@
+import { initSessionWatchSchema } from './session-watch/schema.js';
 import { eventIngressDigests, subagentUsageDigests } from '@pocketctl/session-source';
 import { prepareChatIndexes } from './team/chat-schema.js'
 import {prepareApprovalIndexes} from './team/approval-history-indexes.js'
@@ -929,6 +930,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await initMaintenanceSummarySchema(pool);
   // Team Memory bindings reference pre-existing Extension installations.
   await initTeamSchema(pool);
+  await initSessionWatchSchema(pool);
   await initUsageAnalyticsSchema(pool);
   await initHistorySchema(pool);
   await initUsageTeamHistory(pool);
@@ -4495,15 +4497,31 @@ export async function cleanStaleTombstones(pool: pg.Pool): Promise<number> {
 // --- Phase 3: Device management for push notifications ---
 
 export async function registerDevice(pool: pg.Pool, userId: number, deviceToken: string, platform: string, deviceName?: string): Promise<void> {
-  await pool.query(
-    `INSERT INTO devices (user_id, device_token, platform, device_name, last_seen_at)
-     VALUES ($1, $2, $3, $4, NOW())
-     ON CONFLICT (user_id, device_token) DO UPDATE SET last_seen_at = NOW(), device_name = COALESCE($4, devices.device_name)`,
-    [userId, deviceToken, platform, deviceName || null]
-  );
+  if (/^[A-Fa-f0-9]+$/.test(deviceToken)) deviceToken = deviceToken.toLowerCase();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // A token can move between accounts on a shared phone. Serialise the
+    // takeover, revoke the old live capability and leave unrelated devices alone.
+    await client.query('SELECT pg_advisory_xact_lock(1697551,hashtext($1))',[deviceToken]);
+    await client.query(`DELETE FROM session_watch_installations i USING devices d
+      WHERE i.device_id=d.id AND d.device_token=$1 AND d.user_id<>$2`,[deviceToken,userId]);
+    await client.query('DELETE FROM devices WHERE device_token=$1 AND user_id<>$2',[deviceToken,userId]);
+    await client.query(
+      `INSERT INTO devices (user_id, device_token, platform, device_name, last_seen_at)
+       VALUES ($1, $2, $3, $4, NOW())
+       ON CONFLICT (user_id, device_token) DO UPDATE SET last_seen_at = NOW(), device_name = COALESCE($4, devices.device_name)`,
+      [userId, deviceToken, platform, deviceName || null]
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
 }
 
 export async function removeDevice(pool: pg.Pool, userId: number, deviceToken: string): Promise<boolean> {
+  if (/^[A-Fa-f0-9]+$/.test(deviceToken)) deviceToken = deviceToken.toLowerCase();
   // Scope the delete to the caller's own devices — without the user_id predicate
   // any authenticated user could delete another user's push device (DoS: victim
   // stops receiving offline/session-complete pushes).
@@ -4523,7 +4541,13 @@ export async function removeInvalidDeviceToken(pool: pg.Pool, deviceToken: strin
 
 export async function getDevicesByUser(pool: pg.Pool, userId: number): Promise<any[]> {
   const result = await pool.query(
-    `SELECT id, user_id, device_token, platform, device_name, created_at, last_seen_at FROM devices WHERE user_id = $1`,
+    `SELECT d.id,d.user_id,d.device_token,d.platform,d.device_name,d.created_at,d.last_seen_at,
+       COALESCE(i.completion_enabled,false) AS completion_enabled,
+       COALESCE(i.failure_enabled,true) AS failure_enabled, COALESCE(i.host_enabled,true) AS host_enabled
+     FROM (SELECT * FROM devices WHERE user_id=$1) d
+     LEFT JOIN session_watch_installations i ON i.device_id=d.id AND i.user_id=d.user_id
+     WHERE NOT EXISTS(SELECT FROM devices newer WHERE newer.device_token=d.device_token
+       AND (newer.last_seen_at,newer.id)>(d.last_seen_at,d.id))`,
     [userId]
   );
   return result.rows;

@@ -1,3 +1,4 @@
+import { recordWatchEvent } from '../session-watch/progress.js'
 import { loadReplayCanonical, loadReplayCanonicalEvent } from './replay-compatibility.js'
 import { inheritPostgresHistoryBodyReader } from '../session-history/postgres-reader.js'
 import {projectUsageCall} from '../usage-analytics/call-projector.js'
@@ -14,7 +15,6 @@ import {
   interactivePush,
   isHighRiskCommand,
   questionPush,
-  sessionStatusPush,
   summarizeToolInput,
 } from '../push.js'
 import { notifyUser } from '../push.js'
@@ -683,10 +683,9 @@ export class EventMaterializer {
       await effect.step(() => this.options.hooks?.broadcastQuota?.(input.userId!))
     }
     if (input.userId !== null && ['completed', 'error', 'killed', 'exited'].includes(status)) {
-      await effect.step(() => this.durableHooks.notifyUser(
-        input.userId!,
-        sessionStatusPush(String(payload.title ?? ''), status, sessionId),
-      ))
+      // Keep the old effect ordinal. Status and turn failures now share a
+      // single persisted identity, claimed by the watch worker after commit.
+      await effect.step(async () => {})
     }
     return true
   }
@@ -1094,6 +1093,9 @@ export class EventMaterializer {
     // key is stable across ledger replay and adds no effect-step ordinal.
     // Canonical content may predate the transport replay marker. Preserve
     // the incoming suppression so historical recovery is not fresh activity.
+    if (event.inserted && transportPayload.resync !== true && input.eventType !== 'agent_text') {
+      await recordWatchEvent(this.options.pool,input,event.rowID)
+    }
     if (transportPayload.resync !== true && (input.eventType !== 'user_text' || event.inserted)) {
       await recordMaterializedActivity(this.options.pool, input, event.rowID)
     }
@@ -1365,6 +1367,15 @@ export class EventMaterializer {
         receivedAt: row.receivedAt, context: row.materializationContext }))
       finishPhase('admission')
       const ids = await db.persistFreshLiveContent(client, sessionId, inputs.map(input => ({ ...input, userId })))
+      // Coalesce a contiguous batch of Desktop tool events to its final phase.
+      if (head.eventType !== 'agent_text') {
+        for (let i=inputs.length-1; i>=0; i--) {
+          if (inputs[i].eventType === 'tool_call' || inputs[i].eventType === 'tool_result') {
+            await recordWatchEvent(scopedPool,inputs[i],ids[i])
+            break
+          }
+        }
+      }
       const scoped = new EventMaterializer({ ...this.options, pool: scopedPool, extensionJournalSink: this.extensionJournalSink })
       finishPhase('persist')
       await recordLiveTextActivity(client, userId, sessionId, inputs, ids)
