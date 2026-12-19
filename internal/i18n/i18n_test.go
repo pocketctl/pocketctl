@@ -239,3 +239,21 @@ func TestHelpDocumentsMultipleCodexAccounts(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteUpdatePolicyHelp(t *testing.T) {
+	old := Current()
+	t.Cleanup(func() { Set(old) })
+	for lang, title := range map[Lang]string{Chinese: "远程升级 daemon", English: "Remote daemon updates"} {
+		Set(lang)
+		for _, key := range []string{"help.body", "update_policy.help"} {
+			for _, want := range []string{title, "pocketctl daemon update-policy enable", "pocketctl daemon update-policy disable", "pocketctl daemon update-policy status", "pocketctl daemon update-transaction authorize <UUID>"} {
+				if !strings.Contains(T(key), want) {
+					t.Errorf("%s missing %q in language %v", key, want, lang)
+				}
+			}
+		}
+		if !strings.Contains(T("daemon.usage_sub"), "update-policy") {
+			t.Fatal("daemon usage missing update-policy")
+		}
+	}
+}

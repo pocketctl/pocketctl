@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
+	"github.com/pocketctl/pocketctl/internal/i18n"
 	"github.com/pocketctl/pocketctl/internal/session"
 	"github.com/pocketctl/pocketctl/internal/update/transaction"
 )
@@ -25,4 +28,17 @@ func runRemoteUpdateAdmission(ctx context.Context, sm *session.SessionManager, r
 func beginLocalDaemonUpdate() (func(), error) { return transaction.BeginLocalUpdate() }
 func beginProtectedLocalInstall(path string) (func(), error) {
 	return transaction.BeginProtectedLocalInstall(path)
+}
+
+func handleDaemonUpdatePolicy(args []string) error {
+	if len(args) == 1 {
+		switch args[0] {
+		case "-h", "--help", "help":
+			fmt.Println(i18n.T("update_policy.help"))
+			return nil
+		case "status", "enable", "disable":
+			return transaction.UpdatePolicy(args[0])
+		}
+	}
+	return errors.New(i18n.T("update_policy.usage"))
 }

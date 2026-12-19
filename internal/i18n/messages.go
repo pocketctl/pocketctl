@@ -34,6 +34,24 @@ const zcodeQuotaHelpZh = `ZCode Desktop · 个人 Coding Plan 额度
   绑定后在主机管理中刷新 ZCode Desktop 额度。API Key 绑定仅支持读取额度，重置卡请在 ZCode Desktop 中查看。
   重新登录或切换账号后，如提示需要绑定，请再次执行 bind。`
 
+const updatePolicyEn = `Remote daemon updates (macOS and Linux)
+  Run as the daemon user without sudo. Use the same installed binary as the service.
+  pocketctl daemon update-policy status   Check whether remote updates can install unattended
+  pocketctl daemon update-policy enable   Approve this user and install path once via sudo
+  pocketctl daemon update-policy disable  Revoke this approval for future installations
+  When enabled, updates from Web or iOS can install newer verified stable releases
+  and roll back without another prompt. Writable user installations need no approval.
+  pocketctl daemon update-transaction authorize <UUID>   Approve one waiting update only`
+
+const updatePolicyZh = `远程升级 daemon（macOS 和 Linux）
+  请以 daemon 原用户运行服务使用的同一份程序，命令前不要加 sudo。
+  pocketctl daemon update-policy status   检查远程升级能否无人值守安装
+  pocketctl daemon update-policy enable   通过 sudo 一次性授权当前用户和安装路径
+  pocketctl daemon update-policy disable  撤销后续安装的预授权
+  启用后，从 Web 或 iOS 发起升级即可安装经校验的更高版本（仅限官方稳定版）并在失败时回退，无需再次输入密码。
+  用户可直接更新的安装无需预授权。
+  pocketctl daemon update-transaction authorize <UUID>   只授权一笔等待中的升级`
+
 // helpEn / helpZh are the full `pocketctl help` body in each language.
 const helpEn = `pocketctl - Remote AI coding agent control
 
@@ -58,11 +76,14 @@ Commands:
   daemon diagnose <session-id>  Diagnose whether a session is remotely controlled
   daemon adopt [options] <session-id>  Manage a native Codex CLI session under its original ID
   daemon update  Update daemon to the latest version
+  daemon update-policy enable|disable|status   Manage unattended remote updates
   daemon service Install/remove a native auto-restart service (launchd/systemd)
   daemon keep-awake on|off|status   Prevent system sleep while agents run (auto-disables on battery)
   uninstall      Remove pocketctl binary and all local data
   version        Print version
   help           Show this help
+
+` + updatePolicyEn + `
 
 Relay Connection (default: production wss://www.pocketctl.me/ws):
   By default, login/daemon connect to the public relay at wss://www.pocketctl.me/ws.
@@ -249,11 +270,14 @@ const helpZh = `pocketctl - 远程 AI 编程代理控制
   daemon diagnose <会话ID>  诊断会话是否已代理及远程控制状态
   daemon adopt [选项] <会话ID>  按原 ID 托管原生 Codex CLI 会话
   daemon update  更新到最新版本
+  daemon update-policy enable|disable|status   管理远程升级预授权
   daemon service 安装/卸载原生自动重启服务（launchd/systemd）
   daemon keep-awake on|off|status   阻止系统休眠（电池供电时自动关闭）
   uninstall      卸载 pocketctl，删除二进制和所有本地数据
   version        打印版本号
   help           显示此帮助
+
+` + updatePolicyZh + `
 
 Relay 连接（默认: 生产环境 wss://www.pocketctl.me/ws）:
   默认情况下，login/daemon 连接到公共 relay wss://www.pocketctl.me/ws。
@@ -608,12 +632,28 @@ var messages = map[string]msg{
 		"Daemon 运行中 (PID %d)，状态不可用",
 	},
 	"daemon.usage_sub": {
-		"usage: pocketctl daemon <start|stop|status|logs|doctor|diagnose|adopt|update|service|keep-awake|task-tools>",
-		"用法: pocketctl daemon <start|stop|status|logs|doctor|diagnose|adopt|update|service|keep-awake|task-tools>",
+		"usage: pocketctl daemon <start|stop|status|logs|doctor|diagnose|adopt|update|update-policy|service|keep-awake|task-tools>",
+		"用法: pocketctl daemon <start|stop|status|logs|doctor|diagnose|adopt|update|update-policy|service|keep-awake|task-tools>",
 	},
 	"daemon.unknown_sub":     {"unknown daemon subcommand: %s", "未知的 daemon 子命令: %s"},
 	"daemon.already_running": {"daemon already running (PID %d)", "守护进程已在运行 (PID %d)"},
 	"daemon.lock_held":       {"another pocketctl daemon instance holds the single-instance lock; if this is wrong, stop it first with `pocketctl daemon stop`", "另一个 pocketctl 守护进程持有单实例锁;如属异常,请先用 `pocketctl daemon stop` 停止它"},
+
+	"update_policy.help":           {updatePolicyEn, updatePolicyZh},
+	"update_policy.usage":          {"Usage: pocketctl daemon update-policy <enable|disable|status>", "用法: pocketctl daemon update-policy <enable|disable|status>"},
+	"update_policy.user":           {"Run as the original daemon user without sudo and with the original HOME.", "请以 daemon 原用户和原 HOME 运行，命令前不要加 sudo。"},
+	"update_policy.tty":            {"Change this setting in an interactive terminal on the host.", "请在宿主机的交互式终端中更改预授权。"},
+	"update_policy.unsafe":         {"Cannot manage updates for %s. Check the installed path, owner and permissions.", "无法为 %s 管理升级授权。请检查安装路径、所有者和权限。"},
+	"update_policy.unsupported":    {"Remote update policies require macOS or Linux.", "远程升级预授权仅支持 macOS 和 Linux。"},
+	"update_policy.direct":         {"This user can update %s directly. No preauthorization is required.", "当前用户可以直接更新 %s，无需预授权。"},
+	"update_policy.enable_notice":  {"Allow UID %d to install verified newer stable releases at %s without further prompts. Waiting updates may resume.", "允许 UID %d 将 %s 无人值守升级到经校验的更高版本（仅限官方稳定版）。等待中的升级可能会继续。"},
+	"update_policy.disable_notice": {"Revoke future unattended installations by UID %d at %s. Already authorized updates can finish or roll back.", "撤销 UID %d 对 %s 的后续升级预授权。已授权任务仍可完成或回退。"},
+	"update_policy.enabled":        {"Remote update preauthorization is enabled for UID %d at %s.", "已启用远程升级预授权（UID %d，%s）。"},
+	"update_policy.disabled":       {"Remote update preauthorization is disabled for UID %d at %s. Use pocketctl daemon update-policy enable to enable it.", "未启用远程升级预授权（UID %d，%s）。运行 pocketctl daemon update-policy enable 可启用。"},
+	"update_policy.incomplete":     {"Cannot verify unattended updates for UID %d at %s. Check the local authorization record and sudoers rules.", "无法确认 UID %d 对 %s 的无人值守升级权限，请检查本机授权记录和 sudoers 规则。"},
+	"update_policy.failed":         {"Could not change the remote update policy. Check administrator access and the error above.", "无法更改远程升级预授权，请检查管理员权限和上方错误。"},
+	"update_policy.sudoers":        {"A trusted /etc/sudoers.d directory included by sudoers is required. Ask your administrator to check visudo -c.", "需要 sudoers 已加载且由 root 控制的 /etc/sudoers.d 目录。请联系管理员用 visudo -c 检查。"},
+	"update_policy.conflict":       {"Refusing to modify an unmanaged or unsafe policy file at %s. Ask the administrator to review it.", "检测到非本命令管理或权限不安全的配置文件 %s，已保留原文件，请联系管理员检查。"},
 
 	// ---- keepawake.* (sleep prevention) ----------------------------------
 	// 用法: pocketctl daemon keep-awake on|off|status

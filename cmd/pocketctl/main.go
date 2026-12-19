@@ -59,7 +59,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.40"
+var version = "0.6.0"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -281,6 +281,11 @@ func cmdDaemon(args []string) {
 		os.Exit(runDaemonAdopt(args[1:], os.Stdout, os.Stderr, agentcontrol.NewAgentClient("", agentcontrol.AgentCodex).AdoptSession))
 	case "update":
 		cmdDaemonUpdate(args[1:])
+	case "update-policy":
+		if err := handleDaemonUpdatePolicy(args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "update-transaction":
 		if err := handleRemoteUpdateCLI(args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
