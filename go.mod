@@ -13,8 +13,11 @@ require (
 	github.com/klauspost/compress v1.20.5
 	github.com/mattn/go-isatty v0.0.24
 	github.com/shirou/gopsutil/v3 v3.24.5
+	github.com/yuin/goldmark v1.7.16
+	golang.org/x/image v0.42.0
+	golang.org/x/net v0.55.0
 	golang.org/x/sys v0.47.0
-	golang.org/x/term v0.41.0
+	golang.org/x/term v0.43.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.56.0
 	mvdan.cc/sh/v3 v3.13.1

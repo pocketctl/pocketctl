@@ -24,6 +24,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/protocol"
+	"github.com/pocketctl/pocketctl/internal/sessionfile"
 )
 
 const (
@@ -157,6 +158,10 @@ func (w *socketWriter) lockContext(ctx context.Context) bool {
 func (w *socketWriter) Unlock() { <-w.slot }
 
 type Client struct {
+	CodexFiles *sessionfile.Manager // set once before Run
+	// Startup snapshot for reconciliation of legacy Desktop observers. Set before Run.
+	EmptyCodexDesktopSessionIDs []string
+
 	syncGate       *sessionSync
 	UpdateInstance string // Process-scoped identity, stable across relay reconnects.
 	// TeamConfigInventory returns available settings and whether discovery timed out.
@@ -678,6 +683,10 @@ func (c *Client) Run(ctx context.Context) error {
 }
 
 func (c *Client) connectAndServe(ctx context.Context) error {
+	if c.CodexFiles != nil {
+		c.CodexFiles.SetToken("")
+		defer c.CodexFiles.SetToken("")
+	}
 	if err := c.waitHostAwake(ctx); err != nil {
 		return err
 	}
@@ -856,6 +865,9 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 
 func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<- error) {
 	defer close(done)
+	if c.CodexFiles != nil {
+		defer c.CodexFiles.SetToken("")
+	}
 	adoptionSupported, registrationSeen := false, false
 	updateSupported := false
 	report := func(err error) {
@@ -935,6 +947,18 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 		// Transport-level delivery control (not session commands): handle here
 		// and don't forward to CommandCh.
 		switch base.Type {
+		case "session_file_retry":
+			// Reject extensions, especially path/url/command, before looking up the
+			// signed ID. Never forward a retry to the session control dispatcher.
+			if c.CodexFiles != nil && len(msg) <= 1024 {
+				var r sessionfile.Retry
+				decoder := json.NewDecoder(strings.NewReader(string(msg)))
+				decoder.DisallowUnknownFields()
+				if decoder.Decode(&r) == nil && !c.syncGate.excluded(r.Session) {
+					c.CodexFiles.Retry(r)
+				}
+			}
+			continue
 		case "session_sync_decision":
 			c.syncGate.resolve(msg)
 			continue
@@ -1015,7 +1039,7 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 		if cmdMsg.Type == "session_sync_detach" || cmdMsg.Type == "session_sync_probe" {
 			probe := cmdMsg.Type == "session_sync_probe"
 			go func(id, request string) {
-				ok := (!probe || c.syncGate.excluded(id)) && c.syncGate.stop(id) && c.waitSyncDrain(ctx)
+				ok := (!probe || c.syncGate.excluded(id)) && c.syncGate.stop(id) && (c.CodexFiles == nil || c.CodexFiles.StopSession(ctx, id)) && c.waitSyncDrain(ctx)
 				data, _ := json.Marshal(map[string]any{"type": "session_sync_detached", "session_id": id, "request_id": request, "ok": ok})
 				_ = c.writeMessageTo(ctx, conn, data)
 			}(cmdMsg.SessionID, cmdMsg.RequestID)
@@ -1595,6 +1619,13 @@ func stableEventIDs(events []bufferedEvent) []string {
 // (no support) gets best-effort delivery: the current buffer is trimmed and
 // subsequent events are trimmed on successful write.
 func (c *Client) onRegisterAck(msg protocol.RegisterAckMessage) {
+	if c.CodexFiles != nil {
+		token := ""
+		if msg.Status == "ok" && msg.CodexSessionFiles {
+			token = msg.SessionFileToken
+		}
+		c.CodexFiles.SetToken(token)
+	}
 	c.syncGate.registered(msg)
 	// Publish readiness only after every capability and flow-control field below
 	// is installed. connectAndServe starts replay/live delivery when it receives

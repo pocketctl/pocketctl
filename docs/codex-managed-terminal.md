@@ -136,7 +136,8 @@ pocketctl daemon service install
 通过 PocketCtl launcher 启动 `codex` 或 `codex "prompt"` 时，daemon 会从当前安装读取版本和协议能力。`codex --version` 可查询终端已安装的版本，`pocketctl agent codex status` 可查看各个 Codex Home 正在服务的版本、generation 和终端租约数。
 
 - 每次新建终端都使用当前安装的 Codex。连续升级时，每个仍有终端或工作的旧版本保留自己的 app-server。daemon 重启后按进程身份和端点接回它们。
-- 原终端的端点重连继续使用原代。关闭终端后，`codex resume <thread-id>`、`codex resume` 选择器和 `codex resume --last` 都用当前安装的版本打开所选历史。原线程仍有终端、回合或待处理交互时，启动提示会说明占用原因。同代的其他会话可以保持打开。
+- 原终端的端点重连继续使用原代。关闭终端后，`codex resume <thread-id>`、`codex resume` 选择器和 `codex resume --last` 都用当前安装的版本打开所选历史。同代的其他会话可以保持打开。
+- Web 或 iOS 创建的个人 Codex 线程可在同一个 `CODEX_HOME` 下用原 ID 恢复。项目运行时有远程端点且版本、程序和协议兼容时，TUI 接入原运行时，可以查看正在执行的回合。已有终端时，先退出旧终端。私有 stdio 或不兼容运行时需要等当前工作结束，再核验并迁移空闲线程。归属冲突或其他进程占用写锁时，先核对原终端和账户，勿删除锁文件或强制结束共享进程。
 - PocketCtl 按发行包内容保存 TUI 和配套资源，各代引用可共享同一份文件。已运行的旧代缺少客户端时，可以在原 `CODEX_HOME` 下运行 `pocketctl agent codex repair 0.174.0` 修复该版本。显式加 `--registry` 可从配置的 npm 源下载并校验。新建最新版终端可以独立进行。
 - 对 npm 安装，在 TUI 中选择 **Update now** 后等 npm 完成，再运行原来的托管命令（例如已配置的 `codexd`）。新终端从更新后的安装入口选择版本。
 
@@ -149,6 +150,10 @@ pocketctl daemon service install
 - 当前不远程展示 provider-specific `openai/form`；该请求保留给官方 TUI 处理。
 
 终端、Web 和 iOS 同时看到同一个请求时，先被接受的回答获胜。其他端收到 `resolved_elsewhere` 后卡片禁用，不能再次提交。
+
+### 停止当前回合
+
+Web 和 iOS 会先请求暂停待执行消息，等待 Codex 确认当前回合的结果。重复点击不会关闭共享运行时。10 秒后仍未确认时，核对最新回合后可重试。已暂停的队列需手动继续。关闭会话、删除历史与停止回合是独立操作。
 
 ## 生命周期、恢复与降级
 

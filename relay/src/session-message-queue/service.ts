@@ -1,6 +1,8 @@
 import type pg from 'pg'
+import { queueCursorLag } from '../metrics.js'
 import { getSessionRuntimePolicy, isSessionDeleted, type SessionRuntimePolicy } from '../db.js'
 import { isCollaborationManagedSession } from '../session-message-admissions.js'
+import { QUEUE_EVENTS, QUEUE_EVENT_FILTER, QUEUE_EVENT_PAGE } from './events.js'
 import { claimQueue, claimSteer, DISPATCH_TIMEOUT_MS, releaseEmptyHold, emptyQueue, mutateQueue, reduceQueueEvent, type QueueState, type QueueItem } from './state.js'
 
 type LockedOperation = (client: pg.PoolClient, state: QueueState, policy: SessionRuntimePolicy) => Promise<void>
@@ -8,7 +10,6 @@ type LockedOperation = (client: pg.PoolClient, state: QueueState, policy: Sessio
 const PAGE_SIZE = 100
 const POLL_MS = 1_000
 const WAKE_DELAY_MS = 25
-const QUEUE_EVENTS = ['turn_status', 'session_status', 'session_discovered', 'queue_dispatch_started', 'user_message_receipt', 'error']
 
 export class MessageQueueService {
   private timer?: NodeJS.Timeout
@@ -98,48 +99,77 @@ export class MessageQueueService {
     return claimed ? this.routeClaim(userId, sessionId, claimed) : result
   }
 
-  async hold(userId: number, sessionId: string): Promise<void> {
-    const found = await this.pool.query('SELECT 1 FROM session_message_queues WHERE session_id=$1 AND user_id=$2', [sessionId, userId])
-    if (!found.rows.length) return
-    await this.lock(userId, sessionId, async (_client, state) => {
-      if (!state.items.length || state.blocked === 'stopped') return
+  // Serialize with enqueue, cancellation and routing, including the first
+  // enqueue when there isn't a row yet. Never replay history on the stop path.
+  async hold(userId: number, sessionId: string) {
+    const started = Date.now()
+    const diagnostics = { queue_length: 0, queue_cursor: null as string | null, events_scanned: 0, pool_wait_ms: 0 }
+    const held = await this.withQueueLock(sessionId, async client => {
+      const { rows } = await client.query<{ state: QueueState }>(
+        'SELECT state FROM session_message_queues WHERE session_id=$1 AND user_id=$2 FOR UPDATE',
+        [sessionId, userId])
+      const state = rows[0]?.state
+      diagnostics.queue_length = state?.items.length ?? 0
+      diagnostics.queue_cursor = state?.cursor ?? null
+      if (!state || !state.items.length || state.blocked === 'stopped') return
+      await this.authorize(client, userId, sessionId, false)
       state.blocked = 'stopped'
       state.version++
-    }, false)
+      await client.query(`UPDATE session_message_queues SET state=$3,updated_at=NOW()
+        WHERE session_id=$1 AND user_id=$2`, [sessionId, userId, JSON.stringify(state)])
+      return state
+    }, () => { diagnostics.pool_wait_ms = Date.now() - started })
+    if (held) this.changed(userId, sessionId, held)
+    return diagnostics
   }
 
-  private async lock(userId: number, sessionId: string, fn: LockedOperation, requireCapability = true): Promise<QueueState> {
+  private async withQueueLock<T>(sessionId: string, work: (client: pg.PoolClient) => Promise<T>, acquired?: () => void): Promise<T> {
     const client = await this.pool.connect()
-    let result: QueueState
-    let changed = false
     try {
+      acquired?.()
       await client.query('BEGIN')
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 742))', [sessionId])
-      const policy = await this.authorize(client, userId, sessionId, requireCapability)
+      const result = await work(client)
+      await client.query('COMMIT')
+      return result
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    } finally {
+      client.release()
+    }
+  }
+
+  private async lock(userId: number, sessionId: string, fn: LockedOperation): Promise<QueueState> {
+    const { result, changed } = await this.withQueueLock(sessionId, async client => {
+      const policy = await this.authorize(client, userId, sessionId)
       const rows = await client.query('SELECT state FROM session_message_queues WHERE session_id=$1 AND user_id=$2 FOR UPDATE', [sessionId, userId])
+      let result: QueueState
       const previousVersion = rows.rows[0]?.state.version ?? 0
       if (rows.rows.length) {
         result = rows.rows[0].state
         releaseEmptyHold(result)
       } else {
-        const max = await client.query('SELECT COALESCE(MAX(id),0)::text AS id FROM events WHERE session_id=$1', [sessionId])
+        const max = await client.query(`SELECT COALESCE(MAX(id),0)::text AS id FROM events
+          WHERE session_id=$1 AND ${QUEUE_EVENT_FILTER}`, [sessionId])
         result = emptyQueue(!['idle', 'completed', 'exited', 'error', 'killed'].includes(policy.status ?? ''), max.rows[0].id)
         if (['error', 'killed'].includes(policy.status ?? '')) result.blocked = policy.status!
       }
       // Drain the entire bounded history window before permitting dispatch. A
       // page boundary must not mistake an intermediate terminal for current idle.
+      let scanned = 0
       let more = true
       while (more) {
-        const events = await client.query(`SELECT id::text AS id,event_type,payload FROM events
-          WHERE session_id=$1 AND id>$2 AND event_type = ANY($3::text[])
-          ORDER BY events.id LIMIT 500`, [sessionId, result.cursor, QUEUE_EVENTS])
+        const events = await client.query(QUEUE_EVENT_PAGE, [sessionId, result.cursor])
         for (const event of events.rows) {
           reduceQueueEvent(result, event)
           result.cursor = event.id
           result.version++
         }
+        scanned += events.rows.length
         more = events.rows.length === 500
       }
+      queueCursorLag.observe(scanned)
       // At first read the cursor may already cover turn/completed while
       // sessions.status still reflects running. For a named turn, require
       // a newer root idle AND the current DB status. This never removes
@@ -155,18 +185,13 @@ export class MessageQueueService {
       if (result.items.length === 0 && rows.rows.length) releaseEmptyHold(result)
       // The first read establishes a ledger cursor. Subsequent reads and
       // successful routing of an already committed claim need no rewrite.
-      changed = result.version !== previousVersion
+      const changed = result.version !== previousVersion
       if (!rows.rows.length || changed) {
         await client.query(`INSERT INTO session_message_queues(session_id,user_id,state) VALUES($1,$2,$3)
           ON CONFLICT(session_id) DO UPDATE SET state=EXCLUDED.state,updated_at=NOW()`, [sessionId, userId, JSON.stringify(result)])
       }
-      await client.query('COMMIT')
-    } catch (error) {
-      await client.query('ROLLBACK')
-      throw error
-    } finally {
-      client.release()
-    }
+      return { result, changed }
+    })
     if (changed) this.changed(userId, sessionId, result)
     return result
   }
@@ -224,7 +249,7 @@ export class MessageQueueService {
           (((q.state->>'busy')::boolean AND s.status IN ('idle','completed','exited')
             AND (q.state->>'busy_turn_id' IS NULL OR q.state->>'idle_after_turn' = q.state->>'busy_turn_id'))
            OR EXISTS (SELECT 1 FROM events e WHERE e.session_id=q.session_id
-             AND e.id > (q.state->>'cursor')::bigint AND e.event_type = ANY($3::text[]))) AS reconcile,
+             AND e.id > (q.state->>'cursor')::bigint AND e.${QUEUE_EVENT_FILTER})) AS reconcile,
           (items.pending AND NOT (q.state->>'busy')::boolean AND q.state->>'blocked'='') AS ready
         FROM page q JOIN sessions s ON s.session_id=q.session_id
         CROSS JOIN LATERAL (
@@ -232,7 +257,7 @@ export class MessageQueueService {
             min((item->>'started_at')::bigint) FILTER (WHERE item->>'state'='dispatching') AS oldest_dispatch
           FROM jsonb_array_elements(q.state->'items') item
         ) items
-        ORDER BY q.session_id`, [this.afterSession, PAGE_SIZE + 1, QUEUE_EVENTS])
+        ORDER BY q.session_id`, [this.afterSession, PAGE_SIZE + 1])
       if (this.afterSession === null) this.activeSessions.clear()
       more = rows.length > PAGE_SIZE
       this.afterSession = more ? rows[PAGE_SIZE - 1].session_id : null

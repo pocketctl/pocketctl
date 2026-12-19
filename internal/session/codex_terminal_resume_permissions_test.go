@@ -16,6 +16,7 @@ func TestCodexResumeFullAccessRequiresSameThreadAndConfirmedNativeSettings(t *te
 		name, approval, sandbox       string
 		wrong, allow, update, success bool
 	}{
+		{"project existing permission", "never", "dangerFullAccess", false, false, false, true},
 		{"existing permission", "never", "dangerFullAccess", false, false, false, true},
 		{"blocked by daemon policy", "on-request", "workspaceWrite", false, false, false, false},
 		{"wrong native thread", "never", "dangerFullAccess", true, true, false, false},
@@ -27,6 +28,9 @@ func TestCodexResumeFullAccessRequiresSameThreadAndConfirmedNativeSettings(t *te
 			c := b.coord
 			c.codexHome = t.TempDir()
 			c.codexHomeID = "test"
+			if tc.name == "project existing permission" {
+				c.projectCwd = c.codexHome
+			}
 			b.sm.SetRemotePermissionPolicy(adapter.RemotePermissionPolicy{AllowDangerous: tc.allow})
 			dir := filepath.Join(c.codexHome, "sessions")
 			if err := os.Mkdir(dir, 0700); err != nil {

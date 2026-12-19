@@ -1,6 +1,8 @@
 package session
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -39,5 +41,42 @@ func TestRestoreCodexObserverStatusPreservesOwnershipAndActivity(t *testing.T) {
 				t.Fatalf("rejected restoration changed lifecycle: %+v", ps)
 			}
 		})
+	}
+}
+
+func TestDesktopMetadataLookupDoesNotPublishOrBlockFirstRealTurn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("POCKETCTL_CODEX_HOMES", "")
+	dir := filepath.Join(home, "sessions", "2026", "12", "18")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-2026-12-18T08-28-09-thread.jsonl")
+	const meta = `{"type":"session_meta","payload":{"id":"thread","originator":"Codex Desktop","cwd":"/project"}}` + "\n"
+	if err := os.WriteFile(path, []byte(meta), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := make(chan protocol.DaemonEvent, 8)
+	sm := NewSessionManager(out)
+	if !sm.EnsureSessionLoaded("thread") {
+		t.Fatal("historical observer classification lost")
+	}
+	sm.ResyncSessions()
+	if len(out) != 0 || len(sm.ListSessions()) != 0 || len(sm.ActiveRootSessionIDs()) != 0 {
+		t.Fatal("lookup published an empty Desktop session")
+	}
+	if err := os.WriteFile(path, []byte(meta+`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		_, start := sm.RegisterObservedSessionForHistory("thread", "/project", protocol.StatusIdle, adapter.AgentCodexDesktop)
+		if start != (attempt == 0) {
+			t.Fatalf("tailer start=%v on attempt %d", start, attempt)
+		}
+	}
+	if len(sm.ActiveRootSessionIDs()) != 1 || len(sm.ListSessions()) != 1 {
+		t.Fatal("real turn missing")
 	}
 }

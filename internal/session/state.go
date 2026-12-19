@@ -312,6 +312,9 @@ func (sm *SessionManager) ListSessions() []SessionInfo {
 	defer sm.mu.RUnlock()
 	var active, exited []SessionInfo
 	for id, ps := range sm.sessions {
+		if ps.desktopLookupOnly {
+			continue
+		}
 		info := SessionInfo{
 			SessionID:      id,
 			Status:         ps.Status,
@@ -322,6 +325,7 @@ func (sm *SessionManager) ListSessions() []SessionInfo {
 			Cwd:            ps.Cwd,
 			Model:          ps.Model,
 			ControlMode:    sessionControlMode(ps),
+			ForkedFromID:   sm.CodexForkOrigin(ps.Agent, ps.CodexHomeID, id),
 			CodexHomeID:    ps.CodexHomeID,
 			CodexHomeLabel: ps.CodexHomeLabel,
 		}
@@ -354,7 +358,7 @@ func (sm *SessionManager) ActiveRootSessionIDs() []string {
 	defer sm.mu.RUnlock()
 	ids := make([]string, 0, len(sm.sessions))
 	for id, ps := range sm.sessions {
-		if !terminalForUpdate(ps.Status) {
+		if !ps.desktopLookupOnly && !terminalForUpdate(ps.Status) {
 			ids = append(ids, id)
 		}
 	}
@@ -528,10 +532,14 @@ func (sm *SessionManager) GetRequestedDocumentCaptureRoot(sessionID string) (str
 // root for generation-time document capture. Isolated sessions always bind to
 // their worktree rather than the same-named file in the original cwd.
 func (sm *SessionManager) GetDocumentCaptureRoot(sessionID string) (string, bool) {
+	return sm.authorizedDocumentRoot(sessionID, false)
+}
+
+func (sm *SessionManager) authorizedDocumentRoot(sessionID string, codex bool) (string, bool) {
 	sm.mu.RLock()
 	ps, ok := sm.sessions[sessionID]
 	policy := sm.cwdPolicy
-	if !ok {
+	if !ok || codex != (ps.Agent == adapter.AgentCodex || ps.Agent == adapter.AgentCodexDesktop) {
 		sm.mu.RUnlock()
 		return "", false
 	}
@@ -540,11 +548,11 @@ func (sm *SessionManager) GetDocumentCaptureRoot(sessionID string) (string, bool
 		root = ps.WorktreePath
 	}
 	sm.mu.RUnlock()
-	if root == "" || policy == nil || policy.Allows(root) != nil {
+	if root == "" || policy == nil {
 		return "", false
 	}
 	canonical, err := filepath.EvalSymlinks(root)
-	if err != nil {
+	if err != nil || !policy.contains(canonical) {
 		return "", false
 	}
 	info, err := os.Stat(canonical)
@@ -668,6 +676,7 @@ func (sm *SessionManager) GetSessionSlashCommands(sessionID string) ([]string, b
 }
 
 type SessionInfo struct {
+	ForkedFromID   string    `json:"forked_from_id,omitempty"`
 	SessionID      string    `json:"session_id"`
 	Status         string    `json:"status"`
 	StartedAt      time.Time `json:"started_at"`

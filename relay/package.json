@@ -31,6 +31,7 @@
     "parse5": "7.3.0",
     "pg": "^8.13.0",
     "prom-client": "15.1.3",
+    "sharp": "0.34.5",
     "tencentcloud-sdk-nodejs-ses": "^4.1.240",
     "tencentcloud-sdk-nodejs-sms": "^4.1.240",
     "uuid": "^11.0.0"

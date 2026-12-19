@@ -12,6 +12,33 @@ import {
 export const registry = new Registry()
 collectDefaultMetrics({ register: registry, prefix: 'pocketctl_' })
 
+export const queueHoldFailures = new Counter({
+  name: 'pocketctl_relay_queue_hold_failed_total',
+  help: 'Failed queue holds before a stop or interrupted retry', registers: [registry],
+})
+export const queueHoldDuration = new Histogram({
+  name: 'pocketctl_relay_queue_hold_duration_ms',
+  help: 'Queue hold duration in milliseconds, including connection and lock waits',
+  buckets: [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000], registers: [registry],
+})
+export const queueCursorLag = new Histogram({
+  name: 'pocketctl_relay_queue_cursor_lag',
+  help: 'Relevant events behind the queue cursor at reconciliation, measured by rows consumed',
+  buckets: [0, 1, 5, 25, 100, 500, 1000, 5000], registers: [registry],
+})
+export const sessionInterruptFailures = new Counter({
+  name: 'pocketctl_relay_session_interrupt_failed_total',
+  help: 'Interrupt requests rejected or unconfirmed by the Relay control path', registers: [registry],
+})
+export const sessionAccessCheckFailures = new Counter({
+  name: 'pocketctl_relay_session_access_check_failed_total',
+  help: 'Session access checks unavailable due to a backend failure, excluding access denials', registers: [registry],
+})
+export const controlPoolTimeouts = new Counter({
+  name: 'pocketctl_relay_db_control_pool_timeout_total',
+  help: 'Control connection checkout timeouts during session control and queue holds', registers: [registry],
+})
+
 export const ephemeralSessionRejections = new Counter({
   name: 'pocketctl_relay_ephemeral_session_rejections_total',
   help: 'Rejected session-scoped ephemeral notifications by known message and reason',

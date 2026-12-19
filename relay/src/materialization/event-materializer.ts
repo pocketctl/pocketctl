@@ -1,3 +1,4 @@
+import { recordWatchEvent } from '../session-watch/progress.js'
 import { loadReplayCanonical, loadReplayCanonicalEvent } from './replay-compatibility.js'
 import { inheritPostgresHistoryBodyReader } from '../session-history/postgres-reader.js'
 import {projectUsageCall} from '../usage-analytics/call-projector.js'
@@ -14,7 +15,6 @@ import {
   interactivePush,
   isHighRiskCommand,
   questionPush,
-  sessionStatusPush,
   summarizeToolInput,
 } from '../push.js'
 import { notifyUser } from '../push.js'
@@ -135,6 +135,14 @@ function delayedCreateHooks(hooks: MaterializationHooks | undefined, afterCommit
     releasePendingOperation: async identity => { afterCommit.push(() => hooks?.releasePendingOperation?.(identity)) },
     clearPendingSession: daemon => { afterCommit.push(() => hooks?.clearPendingSession?.(daemon)) },
   }
+}
+
+// Both live delivery and replay must defer origin identity to the authorized
+// summary. The canonical event retains it for retrying an interrupted upsert.
+export function publicSessionPayload(type: string, payload: Record<string, unknown>) {
+  if ((type !== 'session_created' && type !== 'session_discovered') || !payload || !('forked_from_id' in payload)) return payload
+  const { forked_from_id, ...rest } = payload
+  return { ...rest, has_fork_origin: Boolean(forked_from_id) }
 }
 
 /**
@@ -300,6 +308,7 @@ export class EventMaterializer {
     payload: Record<string, unknown> = input.payload,
     ordinal = 0,
   ): MaterializedDelivery {
+    payload = publicSessionPayload(input.eventType, payload)
     const requestId = typeof payload.request_id === 'string' && payload.request_id
       ? payload.request_id
       : null
@@ -430,6 +439,7 @@ export class EventMaterializer {
       typeof payload.codex_home_label === 'string' ? payload.codex_home_label : undefined,
       typeof payload.session_started_at === 'string' && Number.isFinite(Date.parse(payload.session_started_at))
         ? payload.session_started_at : undefined,
+      payload.forked_from_id,
     )
     if (agentType === 'codex' && !this.options.transactionClient) {
       // Legacy ordered effects run after the original discovery fence has been released.
@@ -563,6 +573,7 @@ export class EventMaterializer {
           Array.isArray(payload.capabilities) ? payload.capabilities as string[] : undefined,
           typeof payload.codex_home_id === 'string' ? payload.codex_home_id : undefined,
           typeof payload.codex_home_label === 'string' ? payload.codex_home_label : undefined,
+          undefined, payload.forked_from_id,
         )
         if (binding?.operation === 'create' && input.userId !== null) {
           await attachReservedSessionProject(this.effectPool, {
@@ -683,10 +694,9 @@ export class EventMaterializer {
       await effect.step(() => this.options.hooks?.broadcastQuota?.(input.userId!))
     }
     if (input.userId !== null && ['completed', 'error', 'killed', 'exited'].includes(status)) {
-      await effect.step(() => this.durableHooks.notifyUser(
-        input.userId!,
-        sessionStatusPush(String(payload.title ?? ''), status, sessionId),
-      ))
+      // Keep the old effect ordinal. Status and turn failures now share a
+      // single persisted identity, claimed by the watch worker after commit.
+      await effect.step(async () => {})
     }
     return true
   }
@@ -1094,6 +1104,9 @@ export class EventMaterializer {
     // key is stable across ledger replay and adds no effect-step ordinal.
     // Canonical content may predate the transport replay marker. Preserve
     // the incoming suppression so historical recovery is not fresh activity.
+    if (event.inserted && transportPayload.resync !== true && input.eventType !== 'agent_text') {
+      await recordWatchEvent(this.options.pool,input,event.rowID)
+    }
     if (transportPayload.resync !== true && (input.eventType !== 'user_text' || event.inserted)) {
       await recordMaterializedActivity(this.options.pool, input, event.rowID)
     }
@@ -1365,6 +1378,15 @@ export class EventMaterializer {
         receivedAt: row.receivedAt, context: row.materializationContext }))
       finishPhase('admission')
       const ids = await db.persistFreshLiveContent(client, sessionId, inputs.map(input => ({ ...input, userId })))
+      // Coalesce a contiguous batch of Desktop tool events to its final phase.
+      if (head.eventType !== 'agent_text') {
+        for (let i=inputs.length-1; i>=0; i--) {
+          if (inputs[i].eventType === 'tool_call' || inputs[i].eventType === 'tool_result') {
+            await recordWatchEvent(scopedPool,inputs[i],ids[i])
+            break
+          }
+        }
+      }
       const scoped = new EventMaterializer({ ...this.options, pool: scopedPool, extensionJournalSink: this.extensionJournalSink })
       finishPhase('persist')
       await recordLiveTextActivity(client, userId, sessionId, inputs, ids)

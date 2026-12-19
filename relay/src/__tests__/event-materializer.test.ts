@@ -41,6 +41,8 @@ function pools() {
 }
 
 describe('EventMaterializer', () => {
+  afterEach(() => vi.restoreAllMocks())
+
   test('keeps MCP decisions and Computer Use outcomes in the session, but routes attempt errors privately', async () => {
     const materializer = new EventMaterializer({ pool: pools() as never })
     const base = { session_id: 'ses-1', request_id: 'grant', interaction_attempt_id: 'attempt-1' }
@@ -535,6 +537,7 @@ describe('EventMaterializer', () => {
       type: 'session_created', session_id: 'ses-new', request_id: 'req-1',
       title: 'Created', model: 'gpt-5', control_mode: 'managed', capabilities: ['approval'],
       codex_home_id: 'codex-home-account-a', codex_home_label: '~/.codex-a',
+      forked_from_id: 'ses-origin',
     })
     input.context!.quotaOperation = 'create'
     const result = await materializer.materialize(input)
@@ -542,6 +545,7 @@ describe('EventMaterializer', () => {
     expect(upsert).toHaveBeenCalledWith(
       pool, 'ses-new', 'daemon-1', 'codex', '/repo', 'running', 'Created', 'daemon',
       undefined, 42, 'gpt-5', 'managed', ['approval'], 'codex-home-account-a', '~/.codex-a',
+      undefined, 'ses-origin',
     )
     expect(bindSession).toHaveBeenCalledWith('ses-new', 'daemon-1')
     expect(releasePendingOperation).toHaveBeenCalledWith({
@@ -552,7 +556,8 @@ describe('EventMaterializer', () => {
       operation: 'create',
       sessionId: 'ses-new',
     })
-    expect(result.deliveries[0]).toMatchObject({ audience: 'user', payload: expect.objectContaining({ type: 'session_created' }) })
+    expect(result.deliveries[0]).toMatchObject({ audience: 'user', payload: { type: 'session_created', has_fork_origin: true } })
+    expect(result.deliveries[0].payload).not.toHaveProperty('forked_from_id')
     upsert.mockRestore()
   })
 
@@ -644,6 +649,7 @@ describe('EventMaterializer', () => {
     expect(upsert).toHaveBeenCalledWith(
       pool, 'ses-restarted', 'daemon-1', 'opencode', '/persisted', 'running',
       undefined, 'daemon', undefined, 42, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined,
     )
     expect(settleQuotaReservationHook).toHaveBeenCalledWith({
       reservationId: 'reservation-restarted',

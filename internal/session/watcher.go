@@ -395,6 +395,14 @@ func (sm *SessionManager) registerObservedSession(sessionID, cwd, status, agent 
 		}
 		if ps.Agent == agent && ps.Source == "observer" &&
 			ps.ControlMode == protocol.ControlLegacyReadOnly && ps.Backend == nil {
+			if agent == adapter.AgentCodexDesktop && ps.Tailer == nil && ps.Status == protocol.StatusExited {
+				// A prior metadata request classified the observer but never
+				// started a tailer. Claim it once for the first real discovery.
+				ps.desktopLookupOnly = false
+				ps.Status = status
+				ps.ExitReason = ""
+				return ObservedSessionNew, true
+			}
 			return ObservedSessionAlreadyKnown, false
 		}
 		startHistoryTailer := ps.Tailer == nil

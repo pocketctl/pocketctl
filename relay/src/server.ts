@@ -1,3 +1,5 @@
+import { privateStore } from './session-files/store.js';
+import { registerFileRoutes } from './session-files/routes.js';
 import { registerWebCacheKey } from './web-cache-key.js';
 import {registerPersonalUsageRoutes,replyPersonalUsage} from './usage-analytics/routes.js'
 import {prepareRelaySchema,type RelaySchemaStrategy} from './schema-runtime.js';
@@ -47,7 +49,9 @@ import {
 import { SessionDocumentRepository } from './session-documents/repository.js';
 import { registerSessionDocumentRoutes } from './session-documents/routes.js';
 import { signAccessToken, signRefreshToken, verifyRefreshToken, decodeToken, resolveRefreshMachineId, stableMachineId, verifyAccessTokenWithRevocation, verifyTokenForRevocation } from './auth.js';
-import { notifyUser, sessionStatusPush, daemonOfflinePush, dailyReportPush, weeklyReportPush } from './push.js';
+import { registerSessionWatchRoutes } from './session-watch/routes.js';
+import { startSessionWatchWorker } from './session-watch/worker.js';
+import { notifyUser, dailyReportPush, weeklyReportPush } from './push.js';
 import { sendEmailCode } from './config/email.js';
 import {
   challengeKey,
@@ -1482,8 +1486,31 @@ async function main() {
     pool,
     broadcast: (userId, payload) => router.broadcastToUser(userId, payload),
   });
+  const fileStore = privateStore();
+  if (fileStore) {
+    router.fileUploadsEnabled = process.env.RELAY_CODEX_SESSION_FILES === 'on';
+    registerFileRoutes(app, {
+      pool, store:fileStore, writable:router.fileUploadsEnabled,
+      host:token=>router.fileHost(token),
+      user:async token=>(await verifyAccessTokenWithRevocation(token,pool))?.userId,
+      notify:(owner,msg)=>router.broadcastToUser(owner,msg),
+      retry:(...args)=>router.retryFile(...args),
+    });
+  }
   registerSessionDocumentRoutes(app, {
     pool,
+    legacyPolicy:async (owner,sid,doc,version)=>{
+      const {rows}=await pool.query(`SELECT CASE
+        WHEN s.agent_type NOT IN ('codex','codex-desktop') THEN 'full'
+        WHEN s.archived_at IS NOT NULL OR s.content_state='deleting' OR EXISTS (
+          SELECT FROM session_file_revocations WHERE owner_id=$1 AND session_id=$2) THEN 'deny'
+        WHEN $3::text IS NULL OR EXISTS(SELECT FROM session_documents d
+          WHERE d.user_id=$1 AND d.session_id=$2 AND d.document_id=$3 AND d.latest_version_id=$4 AND NOT d.owner_retired
+            AND NOT EXISTS(SELECT FROM session_files f WHERE f.owner_id=$1 AND f.session_id=$2 AND f.name=d.display_name))
+          THEN 'preview' ELSE 'deny' END AS mode FROM sessions s WHERE s.user_id=$1 AND s.session_id=$2`,
+        [owner,sid,doc??null,version??null]);
+      return rows[0]?.mode??'deny';
+    },
     repository: new SessionDocumentRepository(pool, runtimeConfig.sessionDocuments),
     config: runtimeConfig.sessionDocuments,
     verifyAccessToken: (token, authPool) => verifyAccessTokenWithRevocation(token, authPool),
@@ -1994,6 +2021,11 @@ async function main() {
     return handleDeleteAccountRequest(req, reply, pool, router);
   });
 
+  registerSessionWatchRoutes(app, {
+    pool, verifyAccessToken: token => verifyAccessTokenWithRevocation(token,pool), ready: () => databaseReady,
+    broadcast: (userId,payload) => router.broadcastToUser(userId,payload),
+  })
+
   // Register device for push notifications
   app.post('/api/devices/register', async (req, reply) => {
     const authHeader = req.headers.authorization;
@@ -2012,8 +2044,9 @@ async function main() {
     return { success: true };
   });
 
-  // Unregister device
-  app.delete('/api/devices/:token', async (req, reply) => {
+  // APNs tokens can exceed Fastify's 100-character named parameter limit.
+  // Bound this one route to a single token, without changing global limits.
+  app.delete<{ Params: { '*': string } }>('/api/devices/*', async (req, reply) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) {
       reply.code(401); return { error: 'authorization required' };
@@ -2022,7 +2055,10 @@ async function main() {
     if (!payload) {
       reply.code(401); return { error: 'invalid token' };
     }
-    const { token } = req.params as any;
+    const token = req.params['*'];
+    if (!token || token.length > 512 || token.includes('/')) {
+      reply.code(400); return { error: 'invalid device token' };
+    }
     const ok = await removeDevice(pool, payload.userId, token);
     if (!ok) { reply.code(404); return { error: 'device not found' }; }
     return { success: true };
@@ -2857,6 +2893,7 @@ async function main() {
   // than the pool's connection timeout. Start the first checkout only once
   // the socket can make progress. Admission stays closed until markReady.
   if (!inherited) void initializeDatabase()
+  const stopSessionWatch = startSessionWatchWorker(pool,() => databaseReady && !shuttingDown)
 
   // Terminate each WebSocket after notifying peers so an unacknowledged close
   // frame cannot delay Fastify shutdown. Bound the Fastify and grant-audit
@@ -2864,7 +2901,7 @@ async function main() {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    stopPlatformStatistics(); stopInlineStatistics();
+    stopPlatformStatistics(); stopInlineStatistics(); stopSessionWatch();
     console.log(`[shutdown] received ${signal}, draining...`);
     router.beginShutdown();
     await router.stopDurableIngress({ flushDeadlineMs: 1_500 });

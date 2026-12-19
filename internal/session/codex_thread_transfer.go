@@ -70,7 +70,7 @@ func (c *codexCoordinator) persistTransferState() error {
 // A crash after recording release but before publishing the new backend leaves
 // an exact successor in the old handoff. Replay only within the same Home.
 func (p *CodexRuntimeProvider) recoverThreadTransfers(ctx context.Context) {
-	for _, old := range p.terminalCoordinators() {
+	for _, old := range p.allCoordinators() {
 		unlock := p.lockHome(old.codexHomeID)
 		for id, target := range old.pendingTransferSnapshot() {
 			next := p.coordinatorForGeneration(target.Generation)
@@ -146,7 +146,7 @@ func (r codexTransferThread) history(home, id string) (os.FileInfo, error) {
 // Until the target is recorded, a retry reopens the same rollout from this
 // receipt. An old event, cached backend or daemon restart cannot reclaim it.
 func (p *CodexRuntimeProvider) transferTerminalThread(ctx context.Context, old, next *codexCoordinator, id string) error {
-	if id == "" || old == next && !old.threadReleased(id) || old.codexHomeID == "" || old.codexHomeID != next.codexHomeID || old.codexHome != next.codexHome || old.projectCwd != "" || next.projectCwd != "" {
+	if id == "" || old == next && !old.threadReleased(id) || old.codexHomeID == "" || old.codexHomeID != next.codexHomeID || old.codexHome != next.codexHome || old.teamProject || old.recoveryProject || next.projectCwd != "" {
 		return errors.New("invalid Codex thread transfer scope")
 	}
 	sourceLock, targetLock := old.threadOperationLock(id), next.threadOperationLock(id)
@@ -163,7 +163,7 @@ func (p *CodexRuntimeProvider) transferTerminalThread(ctx context.Context, old, 
 			return errors.New("Codex thread is bound to a separate adoption")
 		}
 	}
-	for _, c := range p.terminalCoordinators() {
+	for _, c := range p.allCoordinators() {
 		if c != old && c != next && c.codexHomeID == old.codexHomeID && c.ownsTerminalThread(id) {
 			return errors.New("Codex thread already belongs to another generation")
 		}
@@ -197,7 +197,7 @@ func (p *CodexRuntimeProvider) transferTerminalThread(ctx context.Context, old, 
 	if foreign {
 		return errors.New("Codex thread is controlled by another owner")
 	}
-	if old.threadBusy(id, generation, false) {
+	if old.threadBusy(id, generation, old.projectCwd != "") {
 		return fmt.Errorf("Codex thread still has an active turn, interaction or terminal on generation %d", generation)
 	}
 	old.transferFences.Store(id, false)
@@ -215,6 +215,9 @@ func (p *CodexRuntimeProvider) transferTerminalThread(ctx context.Context, old, 
 		original.Thread.ID, original.Thread.Path, original.Thread.Cwd = id, pending.Path, pending.Cwd
 	} else if err := src.Call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &original); err != nil {
 		return fmt.Errorf("read original Codex thread: %w", err)
+	}
+	if old.projectCwd != "" && pending.Path == "" && (original.Thread.Status.Type != "idle" && original.Thread.Status.Type != "notLoaded" || normalizeCwd(original.Thread.Cwd) != normalizeCwd(old.projectCwd)) {
+		return errors.New("cannot verify idle Codex project thread and workspace; retry after the active task finishes")
 	}
 	history, err := original.history(old.codexHome, id)
 	if err != nil {
@@ -243,8 +246,23 @@ func (p *CodexRuntimeProvider) transferTerminalThread(ctx context.Context, old, 
 	if err := old.persistTransferState(); err != nil {
 		return fmt.Errorf("record previous Codex writer release: %w", err)
 	}
+	if err := verifyResumeWriter(ctx, old.codexHome, id, nil); err != nil {
+		return err
+	}
 	var resumed codexTransferThread
 	if err := dst.Call(ctx, "thread/resume", map[string]any{"threadId": id, "excludeTurns": true}, &resumed); err != nil {
+		if old.projectCwd != "" && sourceLive && pending.Path == "" {
+			// A failed RPC may still have acquired the writer. Roll back only
+			// after the destination inventory and lock both rule that out.
+			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			loaded, check := anyLoadedCodexThread(rollback, dst, func(other string) (bool, error) { return id == other, nil })
+			if check == nil && !loaded && verifyResumeWriter(rollback, old.codexHome, id, nil) == nil {
+				if restoreErr := old.restoreProjectWriter(rollback, src, generation, id, history, original.Thread.Cwd); restoreErr != nil {
+					return errors.Join(err, restoreErr)
+				}
+			}
+		}
 		return fmt.Errorf("resume original Codex thread on generation %d: %w", targetGeneration, err)
 	}
 	reopened, err := resumed.history(next.codexHome, id)
@@ -333,4 +351,29 @@ func (old *codexCoordinator) waitForThreadRelease(ctx context.Context, src codex
 		}
 	}
 	return nil
+}
+
+func (c *codexCoordinator) restoreProjectWriter(ctx context.Context, client codexRuntimeClient, generation uint64, id string, history os.FileInfo, cwd string) error {
+	var restored codexTransferThread
+	if err := client.Call(ctx, "thread/resume", map[string]any{"threadId": id, "excludeTurns": true}, &restored); err != nil {
+		return fmt.Errorf("restore project writer: %w", err)
+	}
+	info, err := restored.history(c.codexHome, id)
+	if err != nil || !os.SameFile(history, info) || restored.Thread.Cwd != cwd {
+		_ = client.Call(ctx, "thread/unsubscribe", map[string]string{"threadId": id}, nil)
+		return errors.New("cannot verify restored project history")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.runtime == nil || c.runtime.Client != client || generation != c.generation || c.shuttingDown {
+		return errors.New("project runtime changed during writer restoration")
+	}
+	c.subscribeMu.Lock()
+	delete(c.releasedThreads, id)
+	delete(c.pendingTransfers, id)
+	c.managedThreads[id] = struct{}{}
+	c.subscribed[id] = struct{}{}
+	c.threadStateVersion++
+	c.subscribeMu.Unlock()
+	return c.persistLocked()
 }

@@ -46,7 +46,7 @@ type UpdateOwner struct {
 
 func (plan UpdatePlan) Live() bool { return len(plan.Required) > 0 || len(plan.Servers) > 0 }
 
-func (p *CodexRuntimeProvider) updateCoordinators() []*codexCoordinator {
+func (p *CodexRuntimeProvider) allCoordinators() []*codexCoordinator {
 	coords := p.terminalCoordinators()
 	p.projectsMu.Lock()
 	defer p.projectsMu.Unlock()
@@ -72,7 +72,7 @@ func (sm *SessionManager) UpdatePlan(checkpoint bool) UpdatePlan {
 		if codex.recovering.Load() != 0 {
 			return UpdatePlan{Wait: "waiting_for_sessions"}
 		}
-		for _, c := range codex.updateCoordinators() {
+		for _, c := range codex.allCoordinators() {
 			if wait := c.prepareUpdate(&plan, checkpoint); wait != "" {
 				return UpdatePlan{Wait: wait}
 			}

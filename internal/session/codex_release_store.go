@@ -756,11 +756,26 @@ func (p *CodexRuntimeProvider) reconcileReleaseRefs(home, current string, draini
 		return err
 	}
 	keep := make(map[uint64]bool)
-	for _, c := range p.terminalCoordinators() {
+	for _, c := range p.allCoordinators() {
 		if c.codexHomeID == home {
 			c.mu.Lock()
 			keep[c.generation] = true
 			c.mu.Unlock()
+		}
+	}
+	// During startup terminal recovery runs before the project registry
+	// is populated. Preserve project TUI release pins from the handoff too.
+	projects, err := filepath.Glob(filepath.Join(projectStateDir(), "*.state"))
+	if err != nil {
+		return err
+	}
+	for _, path := range projects {
+		state, err := daemon.ReadCodexAppServerStateAt(path)
+		if err != nil {
+			continue
+		}
+		if state.CodexHomeID == home && hasActiveCodexLease(state.Leases, state.Generation) {
+			keep[state.Generation] = true
 		}
 	}
 	for _, path := range append([]string{current}, draining...) {

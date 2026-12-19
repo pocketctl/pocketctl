@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import OSS from 'ali-oss';
 import { ECSRAMRoleCredentialsProvider, type CredentialsProvider } from '@alicloud/credentials';
 
@@ -24,19 +24,29 @@ export function createReleaseSigner(provider: Pick<CredentialsProvider, 'getCred
 }
 
 export function registerDaemonReleaseDownloads(app: FastifyInstance, sign = configuredReleaseSigner()) {
-  app.get<{ Params: { version: string; asset: string } }>('/releases/:version/:asset', async (request, reply) => {
-    const { version, asset } = request.params;
-    reply.header('Cache-Control', 'no-store');
-    if (!sign || !versionPattern.test(version) || !assetPattern.test(asset)) {
-      return reply.code(404).send();
-    }
+  async function redirect(request: FastifyRequest, reply: FastifyReply, key: string) {
+    if (!sign) return reply.code(404).send();
     try {
-      const location = await sign(request.method === 'HEAD' ? 'HEAD' : 'GET', `releases/${version}/${asset}`);
+      const location = await sign(request.method === 'HEAD' ? 'HEAD' : 'GET', key);
       return reply.code(302).header('Location', location).send();
     } catch {
       request.log.warn('Unable to sign daemon release download');
       return reply.code(503).send();
     }
+  }
+
+  app.get('/releases/latest.json', (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return redirect(request, reply, 'releases/latest.json');
+  });
+
+  app.get<{ Params: { version: string; asset: string } }>('/releases/:version/:asset', (request, reply) => {
+    const { version, asset } = request.params;
+    reply.header('Cache-Control', 'no-store');
+    if (!versionPattern.test(version) || !assetPattern.test(asset)) {
+      return reply.code(404).send();
+    }
+    return redirect(request, reply, `releases/${version}/${asset}`);
   });
 }
 

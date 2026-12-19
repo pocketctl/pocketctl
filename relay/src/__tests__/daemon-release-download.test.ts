@@ -41,6 +41,26 @@ it('returns a bodyless, uncached OSS V4 redirect for the requested method and re
   }
 });
 
+it('signs only the fixed latest release index key for GET and HEAD', async () => {
+  const app = Fastify();
+  const signer = vi.fn(async () => 'https://fixture.example/latest.json');
+  registerDaemonReleaseDownloads(app, signer);
+  try {
+    for (const method of ['GET', 'HEAD'] as const) {
+      const res = await app.inject({ method, url: '/releases/latest.json?key=private' });
+      expect(res.statusCode).toBe(302);
+      expect(res.body).toBe('');
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.headers.location).toBe('https://fixture.example/latest.json');
+      expect(signer).toHaveBeenLastCalledWith(method, 'releases/latest.json');
+    }
+    expect((await app.inject('/releases/latest.json/private')).statusCode).toBe(404);
+    expect(signer).toHaveBeenCalledTimes(2);
+  } finally {
+    await app.close();
+  }
+});
+
 it('does not disclose credential errors or a download location when signing fails', async () => {
   const app = Fastify();
   registerDaemonReleaseDownloads(app, async () => { throw new Error('private credential failure'); });

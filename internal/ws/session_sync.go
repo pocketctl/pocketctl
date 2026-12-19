@@ -397,3 +397,27 @@ func (c *Client) waitSyncDrain(ctx context.Context) bool {
 		}
 	}
 }
+
+// File capture never asks Relay for admission by itself.
+func (c *Client) SessionFileAllowed(id string, admitted bool) bool {
+	g := c.syncGate
+	if g == nil || id == "" || g.excluded(id) {
+		return false
+	}
+	local := g.local != nil && g.local(id)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.roots[id] != "" {
+		return false
+	}
+	switch g.decisions[syncKey(id)] {
+	case "excluded":
+		return false
+	case "live":
+		return true
+	case "history":
+		return admitted
+	default:
+		return !local || g.unmetered
+	}
+}

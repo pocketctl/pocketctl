@@ -22,6 +22,37 @@ describe('APNs HTTP/2 connection failures', () => {
     }
   })
 
+  test('uses the ActivityKit topic and push type independently of ordinary notifications', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'pocketctl-apns-test-'))
+    temporaryDirectories.push(directory)
+    const keyPath = join(directory,'AuthKey.p8')
+    const {privateKey} = generateKeyPairSync('ec',{namedCurve:'prime256v1'})
+    writeFileSync(keyPath,privateKey.export({type:'pkcs8',format:'pem'}))
+    vi.stubEnv('APNS_KEY_PATH',keyPath)
+    vi.stubEnv('APNS_KEY_ID','KEY123')
+    vi.stubEnv('APNS_TEAM_ID','TEAM123')
+    vi.stubEnv('APNS_BUNDLE_ID','com.example.test')
+    const stream = Object.assign(new EventEmitter(), {
+      setEncoding:vi.fn(), write:vi.fn(), end:vi.fn(() => {
+        stream.emit('response',{':status':200})
+        stream.emit('end')
+      }),
+    })
+    const session = Object.assign(new EventEmitter(), {close:vi.fn(),request:vi.fn(()=>stream)})
+    connectMock.mockReturnValue(session)
+    const {sendLiveActivity} = await import('../push.js')
+    await expect(sendLiveActivity({event:'start',token:'activity',state:{
+      sessionID:'s-1',running:1,waiting:0,phase:'running',startedAt:1700000000,
+    }})).resolves.toBe('sent')
+    expect(session.request).toHaveBeenCalledWith(expect.objectContaining({
+      ':path':'/3/device/activity','apns-topic':'com.example.test.push-type.liveactivity',
+      'apns-push-type':'liveactivity','apns-priority':'10',
+    }))
+    expect(JSON.parse(stream.write.mock.calls[0][0])).toMatchObject({aps:{
+      event:'start','attributes-type':'SessionProgressAttributes','input-push-token':1,
+    }})
+  })
+
   test('contains a session-level connection error instead of rejecting the push caller', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'pocketctl-apns-test-'))
     temporaryDirectories.push(directory)

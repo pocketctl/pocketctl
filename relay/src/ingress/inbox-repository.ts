@@ -1,3 +1,4 @@
+import { allowedDocumentHosts, isSessionDocumentArtifactEvent } from '../session-documents/materializer.js'
 import { retiredIngressSessions } from './deleted-sessions.js';
 import { followsLiveBatchMember, OBSERVED_TOOL_MAX_BYTES } from './live-continuation.js'
 import type pg from 'pg'
@@ -274,7 +275,8 @@ async function lockAndFilterExistingReceipts(
   for (const row of existing.rows) {
     const key = receiptTransportKey(row)
     const event = coordinates.get(key)
-    const matchesReceiptOnly = row.inbox_id === null && (event?.receiptOnly === true || (event?.sessionId != null && retired.has(event.sessionId)))
+    const matchesReceiptOnly = row.inbox_id === null && (event?.receiptOnly === true || (event?.sessionId != null && retired.has(event.sessionId))
+      || (event && isSessionDocumentArtifactEvent(event.eventType)))
     const matchesCanonical = row.inbox_id !== null && event?.receiptOnly !== true
       && row.dedup_key !== null
       && canonicalKey(row.user_id, row.dedup_key) === canonicalKey(event?.userId ?? null, event?.dedupKey ?? '')
@@ -379,9 +381,24 @@ export class InboxRepository {
       }
       const retired = await retiredIngressSessions(client, [...sessionIds])
       const unseen = await lockAndFilterExistingReceipts(client, unackedEvents, retired)
-      // Keep the daemon's contiguous ACK, without storing post-deletion content.
-      const pendingEvents = unseen.map(event => event.sessionId && retired.has(event.sessionId)
-        ? { ...event, receiptOnly: true } : event)
+      // Keep the contiguous ACK without retaining retired file payloads.
+      // Ordinary session batches never need an additional database query.
+      const legacyIds = new Set<string>()
+      for (const event of unseen) {
+        if (!event.receiptOnly && event.sessionId && isSessionDocumentArtifactEvent(event.eventType)) {
+          legacyIds.add(event.sessionId)
+        }
+      }
+      const allowed = legacyIds.size ? await allowedDocumentHosts(client, [...legacyIds]) : undefined
+      const pendingEvents = unseen.map(event => {
+        if (event.sessionId && retired.has(event.sessionId)) return { ...event, receiptOnly: true }
+        if (event.receiptOnly || !isSessionDocumentArtifactEvent(event.eventType)) return event
+        const host = event.sessionId && allowed?.get(event.sessionId)
+        if (!host || host.user_id !== event.userId || host.daemon_id !== event.daemonId) {
+          return { ...event, receiptOnly: true }
+        }
+        return event
+      })
 
       const inboxIds = await upsertCanonicalInboxRows(
         client,

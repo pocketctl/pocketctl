@@ -2,6 +2,8 @@ package update
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,17 +30,76 @@ func TestIsNewerVersion(t *testing.T) {
 	}
 }
 
+func TestCheckLatestPrefersMirrorAndFallsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mirrorCode int
+		mirrorBody string
+		want       string
+	}{
+		{"stable index", http.StatusOK, `{"tag_name":"v0.5.40"}`, "v0.5.40"},
+		{"missing index", http.StatusNotFound, "", "v0.5.41"},
+		{"malformed index", http.StatusOK, `{"tag_name":`, "v0.5.41"},
+		{"pre-release", http.StatusOK, `{"tag_name":"v0.5.42-rc1"}`, "v0.5.41"},
+		{"build metadata", http.StatusOK, `{"tag_name":"v0.5.42+test"}`, "v0.5.41"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /releases/latest.json", func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/oss/latest.json", http.StatusFound)
+			})
+			mux.HandleFunc("GET /oss/latest.json", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.mirrorCode)
+				io.WriteString(w, tc.mirrorBody)
+			})
+			mux.HandleFunc("GET /github/latest", func(w http.ResponseWriter, r *http.Request) {
+				if tc.want == "v0.5.40" {
+					t.Error("queried GitHub with a valid OSS index")
+				}
+				io.WriteString(w, `{"tag_name":"v0.5.41"}`)
+			})
+			pointLatestAtFixture(t, mux)
+			if tag, err := CheckLatest(); tag != tc.want || err != nil {
+				t.Fatalf("got (%q, %v), want (%q, nil)", tag, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckLatestFallsBackAfterMirrorTimeout(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /releases/latest.json", func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("GET /github/latest", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"tag_name":"v0.5.41"}`)
+	})
+	pointLatestAtFixture(t, mux)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if tag, err := CheckLatestContext(ctx); tag != "v0.5.41" || err != nil {
+		t.Fatalf("got (%q, %v), want fallback release", tag, err)
+	}
+}
+
 func TestCheckLatestContextDeadline(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
-	defer server.Close()
-	old := githubAPIBase
-	githubAPIBase = server.URL
-	defer func() { githubAPIBase = old }()
+	pointLatestAtFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	if _, err := CheckLatestContext(ctx); err == nil {
-		t.Fatal("expected deadline failure")
+	if _, err := CheckLatestContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want deadline exceeded", err)
 	}
+}
+
+func pointLatestAtFixture(t *testing.T, handler http.Handler) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	oldMirror, oldGitHub := releaseDownloadBase, githubAPIBase
+	t.Cleanup(func() { releaseDownloadBase, githubAPIBase = oldMirror, oldGitHub })
+	releaseDownloadBase, githubAPIBase = server.URL+"/releases", server.URL+"/github"
 }
 
 func TestInstallVerifiedPreservesOldBinaryOnMismatch(t *testing.T) {

@@ -101,7 +101,8 @@ func TestCodexWatcher_ClassifiesFreshDesktopAndTerminalRollouts(t *testing.T) {
 	dayDir := filepath.Join(tmp, "sessions", now.Format("2006"), now.Format("01"), now.Format("02"))
 
 	writeRollout(t, dayDir, "rollout-desktop.jsonl",
-		`{"type":"session_meta","payload":{"id":"desktop","cwd":"/work/desktop","originator":"Codex Desktop"}}`+"\n", now)
+		`{"type":"session_meta","payload":{"id":"desktop","cwd":"/work/desktop","originator":"Codex Desktop"}}`+"\n"+
+			`{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}`+"\n", now)
 	writeRollout(t, dayDir, "rollout-cli.jsonl",
 		`{"type":"session_meta","payload":{"id":"cli","cwd":"/work/cli","originator":"codex-tui"}}`+"\n", now)
 
@@ -117,7 +118,7 @@ func TestCodexWatcher_ClassifiesFreshDesktopAndTerminalRollouts(t *testing.T) {
 		got[event.Session.SessionID] = event.Session
 	}
 	if session := got["desktop"]; session.AgentType != adapter.AgentCodexDesktop ||
-		session.Source != "observer" || session.ControlMode != "legacy_read_only" ||
+		session.Status != "idle" || session.Source != "observer" || session.ControlMode != "legacy_read_only" ||
 		len(session.Capabilities) != 1 || session.Capabilities[0] != "history_sync" {
 		t.Fatalf("desktop projection = %+v", session)
 	}
@@ -454,5 +455,65 @@ func TestCodexWatcherRecoversOldSessionAndRebindsOnResume(t *testing.T) {
 	cw.scan(now)
 	if got := drainEvents(cw.eventsCh); len(got) != 0 {
 		t.Fatalf("duplicate resume %+v", got)
+	}
+}
+
+func TestCodexDesktopWaitsForCompleteConversationBeforeDiscovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("POCKETCTL_CODEX_HOMES", "")
+	now := time.Now()
+	dir := filepath.Join(home, "sessions", now.Format("2006/01/02"))
+	const meta = `{"type":"session_meta","payload":{"id":"desktop","cwd":"/project","originator":"Codex Desktop","source":"vscode","thread_source":"user"}}` + "\n"
+	const init = `{"type":"turn_context","payload":{"model":"gpt-5"}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"text":"instructions"}]}}` + "\n"
+	const message = `{"type":"event_msg","payload":{"type":"user_message","message":"first question"}}`
+	cw := NewCodexSessionWatcher()
+	defer cw.closeHistoryDir()
+	for _, content := range []string{meta, meta + init, meta + init + message} {
+		writeRollout(t, dir, "rollout-desktop.jsonl", content, now)
+		cw.scan(now)
+		if got := drainEvents(cw.eventsCh); len(got) != 0 {
+			t.Fatalf("premature admission: %+v", got)
+		}
+	}
+	later := now.Add(10 * time.Minute)
+	cw.scan(later)
+	writeRollout(t, dir, "rollout-desktop.jsonl", meta+init+message+"\n", later)
+	cw.scan(later)
+	cw.scan(later)
+	got := drainEvents(cw.eventsCh)
+	if len(got) != 1 || got[0].Session.SessionID != "desktop" || got[0].Session.Status != "idle" {
+		t.Fatalf("delayed discovery: %+v", got)
+	}
+}
+
+func TestCodexDesktopRestartDiscoversTaskAndLegacyHistory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("POCKETCTL_CODEX_HOMES", "")
+	now := time.Now()
+	dir := filepath.Join(home, "sessions", now.Format("2006/01/02"))
+	for id, line := range map[string]string{
+		"empty":   "",
+		"started": `{"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}}`,
+		"tool":    `{"type":"response_item","payload":{"type":"function_call","name":"test","call_id":"abc"}}`,
+		"history": `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"answer"}]}}`,
+	} {
+		writeRollout(t, dir, "rollout-"+id+".jsonl", fmt.Sprintf(`{"type":"session_meta","payload":{"id":"%s","originator":"codex_work_desktop"}}`+"\n%s\n", id, line), now)
+	}
+	for n := 0; n < 2; n++ {
+		cw := NewCodexSessionWatcher()
+		cw.scanHistoricalSubagents()
+		cw.scan(now)
+		got := drainEvents(cw.eventsCh)
+		if len(got) != 3 {
+			t.Fatalf("restart %d discoveries: %+v", n, got)
+		}
+		for _, e := range got {
+			if e.Session.SessionID == "empty" || e.Session.Status == "busy" || e.Session.AgentType != adapter.AgentCodexDesktop {
+				t.Fatalf("invalid discovery: %+v", e)
+			}
+		}
 	}
 }

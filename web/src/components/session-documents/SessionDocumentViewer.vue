@@ -23,7 +23,7 @@
             <small v-if="currentDocument">{{ metadataLabel }}</small>
           </div>
           <span class="viewer-safety-badge">◆ {{ t('session.documents.static_isolation') }}</span>
-          <button v-if="viewer.status === 'ready' && currentDocument" type="button" class="viewer-button download" :aria-label="t('session.documents.download')" @click="$emit('download', currentDocument)">
+          <button v-if="viewer.status === 'ready' && currentDocument && !currentDocument.readOnly" type="button" class="viewer-button download" :aria-label="t('session.documents.download')" @click="$emit('download', currentDocument)">
             <span class="desktop-label">{{ t('session.documents.download') }}</span><span class="compact-label">⇩</span>
           </button>
           <button type="button" class="viewer-button close" :aria-label="compact ? t('common.back') : t('common.close')" @click="emitClose">
@@ -41,7 +41,7 @@
           <p v-if="viewer.status === 'loading'" class="viewer-state">{{ t('session.documents.loading_content') }}</p>
           <p v-else-if="viewer.status !== 'ready'" class="viewer-state error">{{ viewerError }}</p>
           <pre v-else-if="tab === 'source'" class="document-source"><code>{{ viewer.text }}</code></pre>
-          <div v-else-if="currentDocument?.format === 'markdown'" class="document-markdown"><MarkdownRenderer :content="viewer.text" /></div>
+          <div v-else-if="currentDocument?.format === 'markdown'" class="document-markdown"><MarkdownRenderer :passive="currentDocument?.readOnly" :content="viewer.text" /></div>
           <iframe
             v-else-if="currentDocument?.format === 'html' && htmlRendering"
             :key="`${currentDocument.documentId}:${currentDocument.versionId}`"

@@ -90,10 +90,21 @@ jobs:
 
       - name: Mirror and read back release assets
         env:
+          GH_TOKEN: ${{ github.token }}
           OSS_ACCESS_KEY_ID: ${{ steps.credentials.outputs.aliyun-access-key-id }}
           OSS_ACCESS_KEY_SECRET: ${{ steps.credentials.outputs.aliyun-access-key-secret }}
           OSS_SESSION_TOKEN: ${{ steps.credentials.outputs.aliyun-security-token }}
-        run: '"$RUNNER_TEMP/oss-sdk/bin/python" scripts/mirror-release-oss.py "$VERSION" bundle'
+        run: |
+          set -euo pipefail
+          args=("$VERSION" bundle)
+          # A manual mirror of a historical release must never move the index.
+          if [[ "$VERSION" != *-rc* ]]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+            if [[ "$latest" == "$VERSION" ]]; then
+              args+=(--publish-latest)
+            fi
+          fi
+          "$RUNNER_TEMP/oss-sdk/bin/python" scripts/mirror-release-oss.py "${args[@]}"
 
       - name: Prune historical OSS releases
         if: inputs.prune_history

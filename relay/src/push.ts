@@ -9,6 +9,8 @@ import * as http2 from 'node:http2';
 import * as fs from 'node:fs';
 import * as crypto from 'node:crypto';
 import { getDevicesByUser, removeInvalidDeviceToken } from './db.js';
+import type { Progress } from './session-watch/progress.js';
+import type { ActivityAction, ActivityEvent } from './session-watch/activity.js';
 import { redact } from './redact-sensitive-text.js';
 
 export interface PushPayload {
@@ -118,7 +120,7 @@ function generateAPNsToken(): string {
 const notificationTitles = new Map([
   ['approval', '需要你的审批'], ['high_risk', '高危操作待审批'],
   ['interactive', 'Agent 需要你的输入'], ['question', 'Agent 需要你的回答'],
-  ['session_status', '会话状态更新'], ['insights', '用量报告已就绪'],
+  ['session_completion', 'Agent 任务已完成'], ['session_status', '会话状态更新'], ['insights', '用量报告已就绪'],
   ['daemon_online', '主机上线'], ['daemon_offline', '主机离线'],
 ]);
 
@@ -132,36 +134,76 @@ export function apnsEnvelope(payload: PushPayload) {
   const route: Record<string, string> = { type };
   // Only the existing iOS deep-link fields. A notification grants no access.
   const session = payload.data?.session_id;
-  if (validRouteId(session) && ['approval', 'interactive', 'question', 'high_risk', 'session_status'].includes(type)) {
+  if (validRouteId(session) && ['approval', 'interactive', 'question', 'high_risk', 'session_status', 'session_completion'].includes(type)) {
     route.session_id = session;
     const request = payload.data?.request_id;
-    if (type !== 'session_status' && validRouteId(request)) route.request_id = request;
+    if (!['session_status','session_completion'].includes(type) && validRouteId(request)) route.request_id = request;
   }
   return {
     aps: {
-      alert: { title: notificationTitles.get(type) ?? 'PocketCTL', body: '打开 PocketCTL 查看详情。' },
+      alert: { title: notificationTitles.get(type) ?? 'PocketCTL', body: type === 'session_completion' ? '点按查看会话详情。' : '打开 PocketCTL 查看详情。' },
       sound: 'default', badge: 1,
     },
     ...route,
   };
 }
 
-/**
- * Send a push notification to a single device via APNs HTTP/2.
- * Returns true on success, false on failure.
- */
-async function sendAPNs(deviceToken: string, payload: PushPayload): Promise<{ ok: boolean; statusCode?: number }> {
+export function sessionCompletionPush(sessionId:string):PushPayload {
+  return {
+    title:'Agent 任务已完成', body:'点按查看会话详情。',
+    data:{type:'session_completion',session_id:sessionId},
+  };
+}
+
+export function liveActivityEnvelope(event:ActivityEvent, state:Progress, timestamp:number) {
+  const positive = (n:number) => Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  const running = positive(state.running);
+  const waiting = positive(state.waiting);
+  return { aps:{
+    timestamp, event,
+    'content-state':{
+      sessionID:validRouteId(state.sessionID) && running + waiting <= 1 ? state.sessionID : '',
+      running, waiting,
+      phase:['running','tool','thinking','approval','question','completed','failed'].includes(state.phase) ? state.phase : 'running',
+      startedAt:positive(state.startedAt),
+    },
+    ...(event === 'start' && {
+      'attributes-type':'SessionProgressAttributes', attributes:{}, 'input-push-token':1,
+      alert:{title:'Agent 任务进行中', body:'点按查看会话详情。'},
+    }),
+    ...(event === 'end' && {'dismissal-date':timestamp-1}),
+  } };
+}
+
+export async function sendLiveActivity(action:ActivityAction):Promise<'sent'|'invalid'|'retry'> {
+  if (!APNS_CONFIG.enabled) return APNS_CONFIG.error ? 'retry' : 'sent';
+  const result = await sendAPNs(action.token,{live:action});
+  if (result.ok) return 'sent';
+  // Invalid Live Activity tokens never invalidate the device's alert token.
+  return result.statusCode === 410 || result.statusCode === 400 ? 'invalid' : 'retry';
+}
+
+async function sendAPNs(deviceToken: string, payload: {alert:PushPayload} | {live:ActivityAction}): Promise<{ ok: boolean; statusCode?: number }> {
   const token = generateAPNsToken();
   const path = `/3/device/${deviceToken}`;
 
-  const apnsPayload = JSON.stringify(apnsEnvelope(payload));
+  const live = 'live' in payload;
+  const apnsPayload = JSON.stringify(live
+    ? liveActivityEnvelope(payload.live.event,payload.live.state,Math.floor(Date.now()/1000))
+    : apnsEnvelope(payload.alert));
 
   return new Promise((resolve) => {
     const session = http2.connect(APNS_HOST);
     let settled = false;
+    const deadline = setTimeout(() => {
+      finish({ok:false},new Error('timeout'));
+      session.destroy();
+    }, 10_000);
+    deadline.unref();
     const finish = (result: { ok: boolean; statusCode?: number }, error?: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadline);
       session.close();
       if (error) console.error('[push] APNs transport failed');
       resolve(result);
@@ -175,9 +217,10 @@ async function sendAPNs(deviceToken: string, payload: PushPayload): Promise<{ ok
       ':method': 'POST',
       ':path': path,
       'authorization': `bearer ${token}`,
-      'apns-topic': APNS_CONFIG.bundleId,
-      'apns-push-type': 'alert',
-      'apns-priority': '10',
+      'apns-topic': live ? APNS_CONFIG.bundleId + '.push-type.liveactivity' : APNS_CONFIG.bundleId,
+      'apns-push-type': live ? 'liveactivity' : 'alert',
+      'apns-priority': live && payload.live.event === 'update' ? '5' : '10',
+      ...(live && {'apns-expiration':'0'}),
       'content-type': 'application/json',
     });
 
@@ -223,7 +266,7 @@ export async function sendPushNotification(
   }
 
   if (platform === 'ios') {
-    const result = await sendAPNs(deviceToken, payload);
+    const result = await sendAPNs(deviceToken, {alert:payload});
     // APNs 410 = token no longer valid, 400 = bad request with bad token
     if (result.statusCode === 410 || result.statusCode === 400) {
       console.log('[push] removing invalid device token');
@@ -240,7 +283,14 @@ export async function notifyUser(
   userId: number,
   payload: PushPayload,
 ): Promise<void> {
-  const devices = await getDevicesByUser(pool, userId);
+  const kind = payload.data?.type;
+  // Only the generation-checked watch outbox can dispatch completion alerts.
+  if (kind === 'session_completion' || kind === 'session_status' && payload.data?.status === 'completed') return;
+  const devices = (await getDevicesByUser(pool, userId)).filter(device => {
+    if (kind === 'daemon_online' || kind === 'daemon_offline') return device.host_enabled !== false;
+    if (kind === 'session_status') return device.failure_enabled !== false;
+    return true;
+  });
   if (devices.length === 0) return;
   // Propagate delivery/setup failures to durable callers. They keep the event
   // effect pending and retry on replay; non-durable callers already attach

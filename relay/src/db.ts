@@ -1,7 +1,8 @@
+import { initSessionWatchSchema } from './session-watch/schema.js';
 import { eventIngressDigests, subagentUsageDigests } from '@pocketctl/session-source';
 import { prepareChatIndexes } from './team/chat-schema.js'
 import {prepareApprovalIndexes} from './team/approval-history-indexes.js'
-import { visibleSubagent } from './session-lifecycle/visibility.js'
+import { visibleDesktopSession, visibleSubagent } from './session-lifecycle/visibility.js'
 import {consolidatePersonalUsage} from './usage-analytics/machine-consolidation.js';
 import {initUsageTeamHistory} from './usage-analytics/team-history.js';
 import { initUsageAnalyticsSchema } from './usage-analytics/schema.js';
@@ -24,6 +25,7 @@ import { initAttentionInboxSchema } from './attention-inbox/schema.js';
 import { initApprovalLifecycleSchema } from './attention-inbox/approval-lifecycle.js';
 import { initExtensionSchema } from './extensions/schema.js';
 import { initSessionDocumentSchema } from './session-documents/schema.js';
+import { initSessionFileSchema } from './session-files/schema.js';
 import { initSessionOrganizationSchema } from './session-organization/schema.js';
 import { initSessionLifecycleSchema } from './session-lifecycle/schema.js';
 import { initSessionHistoryBodySchema } from './session-history/schema.js';
@@ -427,7 +429,9 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
         WHERE user_id=NEW.user_id AND session_id=NEW.session_id AND daemon_id=NEW.daemon_id AND state='pending';
       RETURN NEW;
     END $$;
-    CREATE OR REPLACE TRIGGER settle_session_sync_admission
+    -- PostgreSQL 13 requires both statements in the schema transaction.
+    DROP TRIGGER IF EXISTS settle_session_sync_admission ON sessions;
+    CREATE TRIGGER settle_session_sync_admission
       AFTER INSERT OR UPDATE OF status ON sessions FOR EACH ROW
       -- Rediscovery after reconnect preserves the original daemon source.
       -- Settle its local claim too, or it will survive the end of the session.
@@ -923,12 +927,14 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await initAttentionNotificationSchema(pool);
   await initLifecycleResumeSchema(pool);
   await initLifecycleDeletionSchema(pool);
+  await initSessionFileSchema(pool);
   // ADR-0003: extension tables exist in every flag mode so flipping
   // RELAY_EXTENSIONS never needs a schema deployment window.
   await initExtensionSchema(pool);
   await initMaintenanceSummarySchema(pool);
   // Team Memory bindings reference pre-existing Extension installations.
   await initTeamSchema(pool);
+  await initSessionWatchSchema(pool);
   await initUsageAnalyticsSchema(pool);
   await initHistorySchema(pool);
   await initUsageTeamHistory(pool);
@@ -1333,7 +1339,7 @@ function isStableMachineID(machineId: string | undefined): machineId is string {
   return typeof machineId === 'string' && STABLE_MACHINE_ID.test(machineId);
 }
 
-async function lockTokenRevocationFence(client: pg.PoolClient, jti: string): Promise<void> {
+export async function lockTokenRevocationFence(client: pg.PoolClient, jti: string): Promise<void> {
   await client.query(
     `SELECT pg_advisory_xact_lock($1, hashtext($2))`,
     [TOKEN_REVOCATION_LOCK_NAMESPACE, jti],
@@ -2925,7 +2931,7 @@ export async function listSessionsWithChildren(pool: pg.Pool, whereUser?: number
      FROM sessions s
      LEFT JOIN daemons d ON s.daemon_id = d.daemon_id
      WHERE s.session_id NOT LIKE 'pending-%' AND s.content_state NOT IN ('deleting','deleted')
-       AND s.archived_at IS NULL
+       AND s.archived_at IS NULL AND ${visibleDesktopSession('s')}
        AND COALESCE(s.is_subagent, false) = false ${userClause}
      ORDER BY s.pinned DESC, s.pinned_at DESC NULLS LAST, COALESCE(s.last_activity_at, s.created_at) DESC`,
     baseParams
@@ -3056,7 +3062,7 @@ export async function listSessionsPageByDaemon(pool: pg.Pool, opts: {
      FROM sessions s
      LEFT JOIN daemons d ON s.daemon_id = d.daemon_id
      WHERE s.session_id NOT LIKE 'pending-%' AND s.content_state NOT IN ('deleting','deleted')
-       AND s.archived_at IS NULL
+       AND s.archived_at IS NULL AND ${visibleDesktopSession('s')}
        AND s.daemon_id = $1
        AND COALESCE(s.is_subagent, false) = false
        ${userClause}
@@ -3139,7 +3145,7 @@ export async function getSessionTokenBreakdown(pool: pg.Pool, userId: number, se
   };
 }
 
-export async function upsertSession(pool: pg.Pool, sessionId: string, daemonId: string, agentType: string, cwd: string, status: string, title?: string, source?: string, exitReason?: string, userId?: number, model?: string, controlMode?: string, capabilities?: string[], codexHomeId?: string, codexHomeLabel?: string, terminalStartedAt?: string): Promise<void> {
+export async function upsertSession(pool: pg.Pool, sessionId: string, daemonId: string, agentType: string, cwd: string, status: string, title?: string, source?: string, exitReason?: string, userId?: number, model?: string, controlMode?: string, capabilities?: string[], codexHomeId?: string, codexHomeLabel?: string, terminalStartedAt?: string, forkedFromId?: unknown): Promise<void> {
   if(userId!=null)await pool.query('SELECT public.adopt_native_session_owner($1,$2,$3)',[sessionId,userId,daemonId]);
   await assertDaemonSessionAccess(pool,{sessionId,daemonId,userId:userId??null,policy:'allow_create'});
   const result = await pool.query(
@@ -3191,6 +3197,11 @@ export async function upsertSession(pool: pg.Pool, sessionId: string, daemonId: 
   }
   if (agentType === 'codex' || agentType === 'codex-desktop') {
     await linkCodexSubagentSessions(pool, sessionId);
+    if (agentType === 'codex' && userId != null && typeof forkedFromId === 'string'
+        && /^[a-zA-Z0-9_-]{1,64}$/.test(forkedFromId) && forkedFromId !== sessionId) {
+      await pool.query(`INSERT INTO codex_session_forks(child_id,origin_id) VALUES ($1,$2)
+        ON CONFLICT (child_id) DO NOTHING`, [sessionId, forkedFromId]);
+    }
   }
 }
 
@@ -3636,6 +3647,7 @@ export async function reconcileDaemonSessions(
   activeSessionIds: string[],
   registrationId: string,
   syncCapable = false,
+  emptyDesktopIds: string[] = [],
 ): Promise<string[]> {
   const client = await pool.connect();
   try {
@@ -3670,8 +3682,39 @@ export async function reconcileDaemonSessions(
        RETURNING session_id`,
       [daemonId, activeSessionIds,registrationId,syncCapable],
     );
+    const closed = new Set<string>(res.rows.map(row => row.session_id));
+    if (emptyDesktopIds.length) {
+      // Only the matching daemon generation can retract an obsolete discovery.
+      // A missing active ID alone is never evidence that a conversation is empty.
+      // Keep both the session and its events so delayed input can restore it.
+      const hidden = await client.query(`
+        UPDATE sessions s SET exit_reason='empty_codex_desktop', updated_at=now()
+        WHERE s.daemon_id=$1 AND s.user_id=(SELECT user_id FROM daemons WHERE daemon_id=$1)
+          AND s.session_id=ANY($2::varchar[]) AND s.session_id<>ALL($3::text[])
+          AND s.status='completed' AND s.exit_reason IS NULL AND s.sync_stopped_at IS NULL
+          AND s.agent_type='codex-desktop' AND s.source='observer' AND s.control_mode='legacy_read_only'
+          AND s.content_state='hot' AND s.last_business_activity_at IS NULL
+          AND s.archived_at IS NULL AND NOT s.pinned AND s.project_id IS NULL
+          AND s.title_source IS NULL AND (COALESCE(s.title,'')='' OR s.title='Terminal Session-' || right(s.session_id,8))
+          AND COALESCE(s.model,'')='' AND COALESCE(s.total_tokens,0)=0
+          AND NOT COALESCE(s.is_subagent,false) AND s.parent_session_id IS NULL AND COALESCE(s.subagent_count,0)=0
+          AND NOT EXISTS (SELECT 1 FROM subagents WHERE parent_session_id=s.session_id)
+          AND NOT EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.session_id=s.session_id
+            AND a.user_id=s.user_id AND a.registration_id=$4)
+          AND NOT EXISTS (SELECT 1 FROM event_inbox i WHERE i.session_id=s.session_id AND i.status IN (0,1))
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id=s.session_id
+            AND e.event_type NOT IN ('session_discovered','session_status','session_meta'))
+        RETURNING s.session_id,s.user_id`, [daemonId,emptyDesktopIds,activeSessionIds,registrationId]);
+      if (hidden.rows.length) {
+        // Invalidate cached list pages on all Relay processes.
+        await client.query(`INSERT INTO session_organization_settings(user_id,deletion_revision)
+          VALUES($1,1) ON CONFLICT(user_id) DO UPDATE
+          SET deletion_revision=session_organization_settings.deletion_revision+1`, [hidden.rows[0].user_id]);
+        for (const row of hidden.rows) closed.add(row.session_id);
+      }
+    }
     await client.query('COMMIT');
-    return res.rows.map(r => r.session_id);
+    return [...closed];
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -4463,15 +4506,31 @@ export async function cleanStaleTombstones(pool: pg.Pool): Promise<number> {
 // --- Phase 3: Device management for push notifications ---
 
 export async function registerDevice(pool: pg.Pool, userId: number, deviceToken: string, platform: string, deviceName?: string): Promise<void> {
-  await pool.query(
-    `INSERT INTO devices (user_id, device_token, platform, device_name, last_seen_at)
-     VALUES ($1, $2, $3, $4, NOW())
-     ON CONFLICT (user_id, device_token) DO UPDATE SET last_seen_at = NOW(), device_name = COALESCE($4, devices.device_name)`,
-    [userId, deviceToken, platform, deviceName || null]
-  );
+  if (/^[A-Fa-f0-9]+$/.test(deviceToken)) deviceToken = deviceToken.toLowerCase();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // A token can move between accounts on a shared phone. Serialise the
+    // takeover, revoke the old live capability and leave unrelated devices alone.
+    await client.query('SELECT pg_advisory_xact_lock(1697551,hashtext($1))',[deviceToken]);
+    await client.query(`DELETE FROM session_watch_installations i USING devices d
+      WHERE i.device_id=d.id AND d.device_token=$1 AND d.user_id<>$2`,[deviceToken,userId]);
+    await client.query('DELETE FROM devices WHERE device_token=$1 AND user_id<>$2',[deviceToken,userId]);
+    await client.query(
+      `INSERT INTO devices (user_id, device_token, platform, device_name, last_seen_at)
+       VALUES ($1, $2, $3, $4, NOW())
+       ON CONFLICT (user_id, device_token) DO UPDATE SET last_seen_at = NOW(), device_name = COALESCE($4, devices.device_name)`,
+      [userId, deviceToken, platform, deviceName || null]
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
 }
 
 export async function removeDevice(pool: pg.Pool, userId: number, deviceToken: string): Promise<boolean> {
+  if (/^[A-Fa-f0-9]+$/.test(deviceToken)) deviceToken = deviceToken.toLowerCase();
   // Scope the delete to the caller's own devices — without the user_id predicate
   // any authenticated user could delete another user's push device (DoS: victim
   // stops receiving offline/session-complete pushes).
@@ -4491,7 +4550,13 @@ export async function removeInvalidDeviceToken(pool: pg.Pool, deviceToken: strin
 
 export async function getDevicesByUser(pool: pg.Pool, userId: number): Promise<any[]> {
   const result = await pool.query(
-    `SELECT id, user_id, device_token, platform, device_name, created_at, last_seen_at FROM devices WHERE user_id = $1`,
+    `SELECT d.id,d.user_id,d.device_token,d.platform,d.device_name,d.created_at,d.last_seen_at,
+       COALESCE(i.completion_enabled,false) AS completion_enabled,
+       COALESCE(i.failure_enabled,true) AS failure_enabled, COALESCE(i.host_enabled,true) AS host_enabled
+     FROM (SELECT * FROM devices WHERE user_id=$1) d
+     LEFT JOIN session_watch_installations i ON i.device_id=d.id AND i.user_id=d.user_id
+     WHERE NOT EXISTS(SELECT FROM devices newer WHERE newer.device_token=d.device_token
+       AND (newer.last_seen_at,newer.id)>(d.last_seen_at,d.id))`,
     [userId]
   );
   return result.rows;

@@ -476,3 +476,24 @@ func TestPersonalUsageCodexNativeMCPIdentity(t *testing.T) {
 		t.Fatal("native MCP metadata missing")
 	}
 }
+
+func TestCodexForkDiscoverySurvivesResync(t *testing.T) {
+	out := make(chan protocol.DaemonEvent, 32)
+	sm := NewSessionManager(out)
+	c := newVerifiedTestCodexCoordinator(sm)
+	c.codexHomeID = "home"
+	c.publishProjected(newCodexProjection(2).Project(codexNotification("thread/started", `{"thread":{"id":"child","forkedFromId":"original","cwd":"/repo","status":{"type":"idle"}}}`)))
+	check := func() {
+		t.Helper()
+		e := nextCodexEvent(t, out, "session_discovered")
+		if e.SessionID != "child" || e.ForkedFromID != "original" || e.ParentSessionID != "" || e.RootSessionID != "" {
+			t.Fatalf("bad discovery: %+v", e)
+		}
+	}
+	check()
+	sm.ResyncSessions()
+	check()
+	if rows := sm.ListSessions(); len(rows) != 1 || rows[0].ForkedFromID != "original" || sm.CodexForkOrigin("codex", "other", "child") != "" {
+		t.Fatalf("fork scope: %+v", rows)
+	}
+}

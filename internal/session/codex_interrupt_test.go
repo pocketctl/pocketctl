@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pocketctl/pocketctl/internal/codexapp"
 	"github.com/pocketctl/pocketctl/internal/protocol"
@@ -282,5 +283,69 @@ func TestCodexInterruptStillAttemptsRPCWhenCancellationWriteFails(t *testing.T) 
 	client.lastCall(t, "turn/interrupt")
 	if !broker.HasPending("thread") {
 		t.Fatal("lost retryable confirmation")
+	}
+}
+
+func TestCodexInterruptScopesRequestToOriginalTurn(t *testing.T) {
+	b, client, broker, _ := interruptFixture(t)
+	rec, _ := b.sm.ActiveTurn("thread")
+	broker.Handle(chromeConfirmation(t, `0`, "thread", "turn"))
+	var calls int
+	client.beforeCall = func(string) { calls++ }
+	if err := b.sm.InterruptSessionTurn("thread", "stale", "req-old"); !errors.Is(err, ErrCodexTurnChanged) {
+		t.Fatalf("stale: %v", err)
+	}
+	if calls != 0 || !broker.HasPending("thread") {
+		t.Fatal("stale request affected current turn")
+	}
+	b.coord.setActiveTurn("thread", "next")
+	if err := b.sm.InterruptSessionTurn("thread", rec.TurnID, "wrong-native"); !errors.Is(err, ErrCodexTurnChanged) {
+		t.Fatalf("native mismatch: %v", err)
+	}
+	if calls != 0 || !broker.HasPending("thread") {
+		t.Fatal("new native turn affected")
+	}
+	b.coord.setActiveTurn("thread", "turn")
+	client.results["thread/turns/list"] = json.RawMessage(`{"data":[{"id":"turn","status":"interrupted"}]}`)
+	if err := b.sm.InterruptSessionTurn("thread", rec.TurnID, "req-new"); err != nil {
+		t.Fatal(err)
+	}
+	if broker.HasPending("thread") || b.coord.currentTurn("thread") != "" {
+		t.Fatal("original turn did not stop")
+	}
+}
+
+func TestCodexInterruptRechecksAfterAckWithoutNotification(t *testing.T) {
+	b, client, _, out := interruptFixture(t)
+	b.coord.runtime = &codexAppServerRuntime{Client: client}
+	b.coord.generation = 1
+	rec, _ := b.sm.ActiveTurn("thread")
+	reads := 0
+	client.beforeCall = func(method string) {
+		if method == "thread/turns/list" {
+			reads++
+			status := "inProgress"
+			if reads == 2 {
+				status = "interrupted"
+			}
+			client.results[method] = json.RawMessage(fmt.Sprintf(`{"data":[{"id":"turn","status":%q}]}`, status))
+		}
+	}
+	if err := b.sm.InterruptSessionTurn("thread", rec.TurnID, "slow"); err != nil {
+		t.Fatal(err)
+	}
+	if b.coord.currentTurn("thread") != "turn" {
+		t.Fatal("ack prematurely ended turn")
+	}
+	deadline := time.After(4 * time.Second)
+	for {
+		select {
+		case e := <-out:
+			if e.Type == "turn_status" && e.TurnID == rec.TurnID && e.TurnStatus == "interrupted" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("missing terminal on delayed history read")
+		}
 	}
 }

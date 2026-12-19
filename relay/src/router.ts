@@ -18,9 +18,9 @@ import {
   type MemoryMcpGrantBroker,
 } from './extensions/grant-service.js';
 import type pg from 'pg';
-import { ephemeralSessionRejections, replayPageBytes, replayPageReads } from './metrics.js';
+import { controlPoolTimeouts, queueHoldDuration, queueHoldFailures, sessionAccessCheckFailures, sessionInterruptFailures, ephemeralSessionRejections, replayPageBytes, replayPageReads } from './metrics.js';
 import type { RelayPools } from './db-pools.js';
-import { randomUUID } from 'crypto';
+import { randomUUID, randomBytes } from 'crypto';
 import { admitLocalSync, confirmSessionSyncStop, readSessionSync, syncCapability } from './session-sync.js';
 import { withSessionHistoryScope } from './session-history/postgres-reader.js';
 import { MessageRequestLog, logMessageReceipt } from './message-request-log.js';
@@ -54,7 +54,7 @@ import { negotiateUsageSync, usageCapability, type UsageSync } from './ingress/u
 import { InboxRepository } from './ingress/inbox-repository.js';
 import { IngressController, type IngressTarget } from './ingress/controller.js';
 import { createTeamEventProjector } from './team/event-projector.js';
-import { EventMaterializer } from './materialization/event-materializer.js';
+import { EventMaterializer, publicSessionPayload } from './materialization/event-materializer.js';
 import {
   isSessionDocumentArtifactEvent,
   SessionDocumentArtifactMaterializer,
@@ -321,6 +321,24 @@ function isRelayPools(value: RelayPools | pg.Pool): value is RelayPools {
 export class Router {
   private readonly messageRequestLog = new MessageRequestLog();
   private daemons = new Map<string, DaemonConnection>();
+  private readonly fileTokens = new Map<string, DaemonConnection>();
+  fileUploadsEnabled = false;
+
+  async fileHost(token: string) {
+    const d = this.fileTokens.get(token);
+    if (!this.fileUploadsEnabled || !d?.userId || !d.tokenJti || !this.liveDaemonUpdater(d.daemonId,d.userId)
+      || this.daemons.get(d.daemonId)!==d || await db.isTokenRevoked(this.controlPool,d.tokenJti)) return;
+    const current = await this.controlPool.query("SELECT 1 FROM daemons WHERE daemon_id=$1 AND user_id=$2 AND registration_id=$3 AND status='online'",[d.daemonId,d.userId,d.registrationId]);
+    if (current.rowCount && this.daemons.get(d.daemonId)===d && d.ws.readyState===1)
+      return {userId:d.userId,daemonId:d.daemonId,registrationId:d.registrationId,tokenJti:d.tokenJti};
+  }
+
+  retryFile(user:number,host:string,sid:string,file:string,generation:number):boolean {
+    const d=this.daemons.get(host);
+    if (!d || !this.fileUploadsEnabled || !this.liveDaemonUpdater(host,user) || ![...this.fileTokens.values()].includes(d)) return false;
+    this.send(d.ws,{type:'session_file_retry',session_id:sid,file_id:file,generation});
+    return true;
+  }
   private daemonMetrics = new Map<string, DaemonMetrics>();
   private memoryMcpGrantBroker?: MemoryMcpGrantBroker;
   private memoryContextGrantBroker?: MemoryContextGrantBroker;
@@ -1526,7 +1544,15 @@ export class Router {
 
     // Advertise at-least-once delivery support so the daemon retains an unacked
     // buffer and trims it on our event_ack (rather than legacy trim-on-write).
+    let sessionFileToken: string | undefined;
+    if (userId && tokenJti && this.fileUploadsEnabled && msg.codex_session_files_v1 === true) {
+      const token = randomBytes(32).toString('hex');
+      this.fileTokens.set(token,this.daemons.get(daemonId)!);
+      ws.once('close',()=>this.fileTokens.delete(token));
+      sessionFileToken = token;
+    }
     const streamTransport = {
+      ...(sessionFileToken ? {codex_session_files_v1:true,session_file_token:sessionFileToken} : {}),
       max_event_bytes: this.maxEventBytes,
       max_chunk_bytes: this.maxChunkBytes,
     };
@@ -1587,12 +1613,18 @@ export class Router {
     // mid-turn without a terminal status) gets closed and pushed to clients.
     // Guard on Array so legacy daemons (no active_session_ids) are left untouched.
     if (Array.isArray(msg.active_session_ids)) {
-      db.reconcileDaemonSessions(this.controlPool, daemonId, msg.active_session_ids, registrationId, supportsSessionSync)
+      const emptyDesktopIds: string[] = userId && Array.isArray(msg.empty_codex_desktop_session_ids)
+        ? msg.empty_codex_desktop_session_ids.filter((id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 64)
+        : [];
+      db.reconcileDaemonSessions(this.controlPool, daemonId, msg.active_session_ids, registrationId, supportsSessionSync, emptyDesktopIds)
         .then((closed) => {
           const active = this.daemons.get(daemonId);
           if (!active || active.ws !== ws || active.registrationId !== registrationId) return;
           if (userId) void this.broadcastQuotaStatus(userId).catch(console.error);
           if (!closed.length) return;
+          if (userId && emptyDesktopIds.length && closed.some(id => emptyDesktopIds.includes(id))) {
+            this.broadcastToUser(userId, { type: 'session_organization_changed', daemon_id: daemonId });
+          }
           console.log(`[router] reconciled ${closed.length} zombie session(s) for daemon ${daemonId}`);
           for (const sid of closed) {
             for (const [clientWs, client] of this.clients) {
@@ -3051,22 +3083,44 @@ export class Router {
         reply({ error: 'invalid_request' });
         return;
       }
+      const started = Date.now()
       try {
         const state = await this.messageQueue.command(client.userId, msg.session_id, msg);
         reply({ version: state.version, items: state.items, blocked: state.blocked });
       } catch (error) {
         const known = ['queue_unavailable', 'daemon_offline', 'invalid_request', 'request_id_conflict',
           'queue_limit', 'queue_changed', 'already_started', 'execution_unresolved'];
-        reply({ error: error instanceof Error && known.includes(error.message) ? error.message : 'queue_result_unknown' });
+        const code = error instanceof Error && known.includes(error.message) ? error.message : 'queue_result_unknown'
+        if (code === 'queue_result_unknown') this.reportSessionFailure(msg, code, started, error)
+        reply({ error: code });
       }
       return;
     }
+    if (msg.type === 'session_interrupt' && msg.expected_turn_id !== undefined
+      && (typeof msg.expected_turn_id !== 'string' || !msg.expected_turn_id.trim() || msg.expected_turn_id.length > 128)) {
+      this.send(clientWs, { type: 'error', operation: msg.type, session_id: msg.session_id, request_id: msg.request_id,
+        code: 'invalid_request', error: 'Invalid interrupt target' })
+      return
+    }
     if ((msg.type === 'session_interrupt' || (msg.type === 'user_message' && msg.retry_of_turn_id))
       && client.userId != null && typeof msg.session_id === 'string' && this.messageQueue) {
-      try { await this.messageQueue.hold(client.userId, msg.session_id); }
-      catch {
-        this.send(clientWs, { type: 'error', session_id: msg.session_id, request_id: msg.request_id, error: 'queue_hold_failed' });
+      const started = Date.now()
+      try {
+        const stats = await this.messageQueue.hold(client.userId, msg.session_id)
+        console.info('[router] session queue hold complete', {
+          session_id: msg.session_id.slice(0, 64), request_id: String(msg.request_id ?? '').slice(0, 128),
+          operation: msg.type, duration_ms: Date.now() - started, ...stats,
+        })
+      } catch (error) {
+        queueHoldFailures.inc()
+        if (msg.type === 'session_interrupt') sessionInterruptFailures.inc()
+        this.reportSessionFailure(msg, 'queue_hold_failed', started, error)
+        this.send(clientWs, { type: 'error', session_id: msg.session_id, request_id: msg.request_id,
+          operation: msg.type, code: 'queue_hold_failed', error: 'queue_hold_failed', retryable: true,
+          ...(msg.type === 'user_message' ? { msg_id: msg.msg_id, reason: 'queue_hold_failed' } : {}) });
         return;
+      } finally {
+        queueHoldDuration.observe(Date.now() - started)
       }
     }
     // These envelopes are authored only by the authenticated Team dispatcher.
@@ -3130,6 +3184,7 @@ export class Router {
       await this.handleClientMessageWithRuntimePolicy(clientWs, msg, null);
       return;
     }
+    const started = Date.now()
     try {
       await db.withSessionMaterializationFence(this.controlPool, sessionId, async (lockedClient) => {
         const policy = await db.getSessionRuntimePolicy(
@@ -3138,25 +3193,49 @@ export class Router {
           client.userId!,
         );
         if (!policy) {
-          this.send(clientWs, {
-            type: 'error', session_id: sessionId, error: 'session not found or not owned',
-            ...(msg.type === 'invoke_command' ? { request_id: msg.request_id } : {}),
-          });
+          this.sessionPolicyFailure(clientWs, msg, 'denied');
           return;
         }
         await this.handleClientMessageWithRuntimePolicy(clientWs, msg, policy, lockedClient);
       });
-    } catch {
-      if (['approval_response', 'question_response', 'question_reject', 'interactive_response', 'mcp_elicitation_response'].includes(msg.type)) {
-        this.send(clientWs, { type: 'error', operation: msg.type, session_id: sessionId,
-          request_id: msg.request_id, code: 'session_control_unavailable', error: 'Interaction result unavailable' });
-        return;
-      }
-      this.send(clientWs, {
-        type: 'error', session_id: sessionId, error: 'session not found or not owned',
-        ...(msg.type === 'invoke_command' ? { request_id: msg.request_id, code: 'invocation_timeout' } : {}),
-      });
+    } catch (error) {
+      this.reportSessionFailure(msg, 'session_control_unavailable', started, error)
+      this.sessionPolicyFailure(clientWs, msg, 'unavailable')
     }
+  }
+
+  private reportSessionFailure(msg: any, code: string, started: number, error: unknown): void {
+    if ((code === 'queue_hold_failed' || code === 'session_control_unavailable') && error instanceof Error &&
+        ['timeout exceeded when trying to connect', 'Connection terminated due to connection timeout'].includes(error.message)) {
+      controlPoolTimeouts.inc()
+    }
+    const dbCode = (error as { code?: unknown } | null)?.code
+    // Never log driver messages, query parameters or user content.
+    console.warn('[router] session operation failed', {
+      session_id: typeof msg.session_id === 'string' ? msg.session_id.slice(0, 64) : undefined,
+      request_id: String(msg.request_id ?? msg.req_id ?? '').slice(0, 128),
+      operation: String(msg.type).slice(0, 64), code, error_code: code, duration_ms: Date.now() - started,
+      db_error_code: typeof dbCode === 'string' && /^[A-Z0-9_]{5,24}$/.test(dbCode) ? dbCode : undefined,
+    })
+  }
+
+  private sessionPolicyFailure(ws: WebSocket, msg: any, reason: 'denied' | 'unavailable'): void {
+    const unavailable = reason === 'unavailable'
+    if (unavailable) sessionAccessCheckFailures.inc()
+    if (msg.type === 'session_interrupt') sessionInterruptFailures.inc()
+    const invocation = ['list_invocations', 'invoke_command', 'read_codex_rate_limits'].includes(msg.type)
+    const replay = unavailable && ['replay', 'replay_subagent'].includes(msg.type)
+    const code = !unavailable ? 'session_access_denied'
+      : replay ? 'history_unavailable'
+      : msg.type === 'invoke_command' ? 'invocation_timeout' : 'session_control_unavailable'
+    this.send(ws, {
+      type: invocation ? 'invocation_result' : replay ? 'replay_end' : 'error',
+      operation: msg.type, session_id: msg.session_id, request_id: msg.request_id, req_id: msg.req_id,
+      ...(replay ? { agent_id: msg.agent_id, count: 0, has_more: false, last_seq: msg.last_seq ?? 0 } : {}),
+      code, error: unavailable ? code : 'session not found or not owned',
+      // A transaction error can occur after a mutation has already been forwarded.
+      retryable: unavailable && (replay || ['list_invocations', 'get_session_meta', 'list_commands'].includes(msg.type)),
+    })
   }
 
   private async handleClientMessageWithRuntimePolicy(
@@ -3187,22 +3266,28 @@ export class Router {
             ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}), error: 'forbidden' });
         return;
       }
-      sessionRuntimePolicy = sessionRuntimePolicy ?? await db.getSessionRuntimePolicy(
-        this.pool, msg.session_id, client.userId,
-      ).catch(() => null);
-      if (this.clients.get(clientWs) !== client) return;
       if (!sessionRuntimePolicy) {
-        if (msg.type === 'replay' || msg.type === 'get_session_meta') {
-          const renamed = await readOwnedSessionRename(this.pool, client.userId, msg.session_id);
-          if (this.clients.get(clientWs) !== client) return;
-          if (renamed) {
-            this.send(clientWs, { type: 'session_id_changed', old_session_id: msg.session_id, ...renamed });
-            return;
+        const started = Date.now()
+        try {
+          sessionRuntimePolicy = await db.getSessionRuntimePolicy(this.pool, msg.session_id, client.userId)
+          if (this.clients.get(clientWs) !== client) return
+          if (!sessionRuntimePolicy && (msg.type === 'replay' || msg.type === 'get_session_meta')) {
+            const renamed = await readOwnedSessionRename(this.pool, client.userId, msg.session_id)
+            if (this.clients.get(clientWs) !== client) return
+            if (renamed) {
+              this.send(clientWs, { type: 'session_id_changed', old_session_id: msg.session_id, ...renamed })
+              return
+            }
           }
+        } catch (error) {
+          this.reportSessionFailure(msg, 'session_query_unavailable', started, error)
+          if (this.clients.get(clientWs) === client) this.sessionPolicyFailure(clientWs, msg, 'unavailable')
+          return
         }
-        this.send(clientWs, { type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id,
-            ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}), error: 'session not found or not owned' });
-        return;
+        if (!sessionRuntimePolicy) {
+          this.sessionPolicyFailure(clientWs, msg, 'denied')
+          return
+        }
       }
       if (sessionRuntimePolicy.syncStoppedAt && !['replay','replay_subagent','replay_task_snapshot','get_session_meta','session_pin','session_document_resolve'].includes(msg.type)) {
         // A client opening history may request command metadata before it
@@ -3394,7 +3479,7 @@ export class Router {
       if (client.userId == null || typeof msg.request_id !== 'string' || !msg.request_id || msg.request_id.length > 128
         || !normalizeSessionId(msg.session_id) || typeof msg.path !== 'string' || !msg.path || msg.path.length > 4096 || msg.path.includes('\0')) { reject('invalid_request'); return; }
       // A stopped session exposes only history already held by Relay.
-      if (sessionRuntimePolicy?.syncStoppedAt || this.sessionDocumentsMode !== 'on') { reject('unsupported'); return; }
+      if (['codex','codex-desktop'].includes(sessionRuntimePolicy?.agentType ?? '') || sessionRuntimePolicy?.syncStoppedAt || this.sessionDocumentsMode !== 'on') { reject('unsupported'); return; }
       if (!this.documentResolveLimiter.allow(client.userId, msg.session_id)) { reject('rate_limited'); return; }
       // Runtime policy was loaded by the session ownership gate above. Never
       // trust a client-supplied daemon_id or workspace root for document reads.
@@ -3846,6 +3931,12 @@ export class Router {
             this.send(daemon.ws, outbound);
             await recordHumanDecision(controlTransaction, { userId: client.userId, sessionId: msg.session_id, requestId: msg.request_id, type: msg.type });
           } else this.send(daemon.ws, outbound);
+          if (msg.type === 'session_interrupt') {
+            console.info('[router] session interrupt forwarded', {
+              session_id: msg.session_id, daemon_id: daemonId, request_id: typeof msg.request_id === 'string' ? msg.request_id.slice(0, 128) : undefined,
+              expected_turn_id: msg.expected_turn_id,
+            })
+          }
           // L2 (web-post-send-feedback): ack so the web client clears its ack-timeout.
           if (msg.type === 'user_message' && msg.msg_id) {
             this.send(clientWs, { type: 'user_message_ack', msg_id: msg.msg_id });
@@ -3857,9 +3948,10 @@ export class Router {
         if (msg.type === 'user_message' && msg.msg_id) {
           this.send(clientWs, { type: 'user_message_nack', msg_id: msg.msg_id, reason: 'daemon_offline' });
         } else {
+          if (msg.type === 'session_interrupt') sessionInterruptFailures.inc()
           this.send(clientWs, {
             type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id,
-            ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}),
+            ...(msg.type === 'mcp_elicitation_response' || msg.type === 'session_interrupt' ? { operation: msg.type } : {}),
             code: 'daemon_unreachable',
             error: 'daemon offline or reconnecting',
           });
@@ -3870,9 +3962,10 @@ export class Router {
       if (msg.type === 'user_message' && msg.msg_id) {
         this.send(clientWs, { type: 'user_message_nack', msg_id: msg.msg_id, reason: 'session_not_found' });
       } else {
+        if (msg.type === 'session_interrupt') sessionInterruptFailures.inc()
         this.send(clientWs, {
           type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id,
-            ...(msg.type === 'mcp_elicitation_response' ? { operation: msg.type } : {}),
+          ...(msg.type === 'mcp_elicitation_response' || msg.type === 'session_interrupt' ? { operation: msg.type } : {}),
           code: 'session_not_found',
           error: 'session not found',
         });
@@ -4111,7 +4204,7 @@ export class Router {
       const batchHeader = Buffer.byteLength(JSON.stringify(withReq({ type: 'replay_batch', session_id: sessionId,
         events: [], last_seq: Number.MAX_SAFE_INTEGER, direction: 'backward' })));
       const wireEvents = webHistory && isBackward ? compactCompletedText(events, this.replayBatchMaxBytes - batchHeader) : events;
-      const { frames: batches, bytes } = this.buildReplayBatches<any>(wireEvents, row => row.payload, (payloads, first, last) => withReq({
+      const { frames: batches, bytes } = this.buildReplayBatches<any>(wireEvents, row => publicSessionPayload(row.event_type ?? row.payload?.type, row.payload), (payloads, first, last) => withReq({
         type: 'replay_batch', session_id: sessionId, events: payloads,
         last_seq: isBackward ? (first.replay_first_id ?? first.id) : last.id,
         direction: direction || 'forward',

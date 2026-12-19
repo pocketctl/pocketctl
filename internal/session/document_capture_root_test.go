@@ -9,7 +9,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/protocol"
 )
 
-func TestRequestedDocumentRootLoadsHistoricalCodexAfterRestart(t *testing.T) {
+func TestRequestedDocumentRootBlocksLegacyCodexReadsAfterRestart(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
@@ -38,8 +38,7 @@ func TestRequestedDocumentRootLoadsHistoricalCodexAfterRestart(t *testing.T) {
 		}
 		sm.SetCwdPolicy(policy)
 		got, ok := sm.GetRequestedDocumentCaptureRoot(sid)
-		canonical, _ := filepath.EvalSymlinks(root)
-		if ok != allowed || (ok && got != canonical) {
+		if ok || got != "" {
 			t.Fatalf("allowed=%v root=%q ok=%v", allowed, got, ok)
 		}
 		if sm.sessions[sid] == nil || sm.sessions[sid].Status != protocol.StatusExited || sm.sessions[sid].PTY != nil {

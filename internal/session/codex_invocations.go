@@ -608,14 +608,16 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 		return textResult("已请求代码审查"), err
 	case "new", "fork":
 		if args != "confirm" {
+			if name == "fork" {
+				return choices("分叉会创建独立会话，原会话不会停止。两个会话在同一目录修改文件时可能冲突。", []map[string]any{choice("创建分叉会话", "confirm")}), nil
+			}
 			return choices("当前目录已有本会话，是否继续创建？", []map[string]any{choice("继续创建独立会话", "confirm")}), nil
 		}
-		return map[string]any{"kind": "create", "cwd": b.coord.projectCwd, "force": true, "fork_from": func() string {
-			if name == "fork" {
-				return id
-			}
-			return ""
-		}()}, nil
+		source := ""
+		if name == "fork" {
+			source = id
+		}
+		return map[string]any{"kind": "create", "cwd": b.coord.projectCwd, "force": true, "fork_from": source}, nil
 	case "resume":
 		sm.mu.RLock()
 		var options []map[string]any

@@ -36,6 +36,8 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
  try{
   await c.query('BEGIN READ ONLY');await c.query("SET LOCAL statement_timeout='5s'")
   await assertRelaySharedContract(c as unknown as pg.Pool)
+  await c.query(`SELECT i.registration_digest,i.installation_digest,i.next_send_at,w.watch_id,t.device_ids,t.failure
+    FROM public.session_watch_installations i,public.session_watch_state w,public.session_watch_terminals t LIMIT 0`)
   if(sessionTransportConsumerPolicyEnabled())await assertSessionTransportConsumerPolicy(c)
   if(await relaySharedTarget(c as unknown as pg.Pool)){
    const start=(await c.query("SELECT to_jsonb(contract)->>'input_start_version' AS input_start_version,to_jsonb(contract)->>'offline_projection_version' AS offline_projection_version FROM shared.memory_source_contract contract")).rows

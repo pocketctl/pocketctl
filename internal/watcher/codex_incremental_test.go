@@ -13,6 +13,11 @@ import (
 	"github.com/pocketctl/pocketctl/internal/protocol"
 )
 
+func desktopDialogue(id string) string {
+	return fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"originator":"Codex Desktop"}}`+"\n", id) +
+		`{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}` + "\n"
+}
+
 func TestCodexHistorySweepBoundsAndCatchesLostWrites(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("CODEX_HOME", root)
@@ -27,17 +32,14 @@ func TestCodexHistorySweepBoundsAndCatchesLostWrites(t *testing.T) {
 	recentDir := filepath.Join(root, "sessions", "2026", "12", "11")
 	writeRollout(t, recentDir, "rollout-partial.jsonl", "{}", now)
 	lastDir := filepath.Join(root, "sessions", "2026", "12", "10")
-	meta := func(id string) string {
-		return fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"originator":"Codex Desktop"}}`+"\n", id)
-	}
-	late := writeRollout(t, lastDir, "rollout-late.jsonl", meta("late"), now.Add(-time.Hour))
+	late := writeRollout(t, lastDir, "rollout-late.jsonl", desktopDialogue("late"), now.Add(-time.Hour))
 	cw := NewCodexSessionWatcher()
 	defer cw.closeHistoryDir()
 	cw.scan(now)
 	if got := drainEvents(cw.eventsCh); len(got) != 0 {
 		t.Fatal(got)
 	}
-	writeRollout(t, recentDir, "rollout-partial.jsonl", meta("active"), now.Add(time.Second))
+	writeRollout(t, recentDir, "rollout-partial.jsonl", desktopDialogue("active"), now.Add(time.Second))
 	if err := os.Chtimes(late, now.Add(time.Second), now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +71,7 @@ func TestCodexWatcherActiveNotificationBeforePolling(t *testing.T) {
 	dir := filepath.Join(root, "sessions", time.Now().AddDate(0, 0, -5).Format("2006/01/02"))
 	file := writeRollout(t, dir, "rollout-active.jsonl", "", time.Now())
 	// One complete discovery acts as a barrier for the preceding watch.
-	writeRollout(t, dir, "rollout-ready.jsonl", `{"type":"session_meta","payload":{"id":"ready","originator":"Codex Desktop"}}`+"\n", time.Now())
+	writeRollout(t, dir, "rollout-ready.jsonl", desktopDialogue("ready"), time.Now())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cw := NewCodexSessionWatcher()
@@ -88,7 +90,7 @@ func TestCodexWatcherActiveNotificationBeforePolling(t *testing.T) {
 		}
 	}
 	wait("ready")
-	if err := os.WriteFile(file, []byte(`{"type":"session_meta","payload":{"id":"active","originator":"Codex Desktop"}}`+"\n"), 0600); err != nil {
+	if err := os.WriteFile(file, []byte(desktopDialogue("active")), 0600); err != nil {
 		t.Fatal(err)
 	}
 	wait("active")

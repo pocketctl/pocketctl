@@ -883,3 +883,13 @@ func TestCodexTerminalTurnAbortedKeepsCLIIdle(t *testing.T) {
 		t.Fatalf("abort: %+v", got)
 	}
 }
+
+func TestCodexForkMetadataIsIndependent(t *testing.T) {
+	for _, tc := range []struct{ id, source, want string }{{"original", "cli", "original"}, {"child", "cli", ""}, {"original", "subagent", ""}} {
+		line := fmt.Sprintf(`{"type":"session_meta","payload":{"id":"child","thread_source":%q,"forked_from_id":%q}}`, tc.source, tc.id)
+		m, ok := readCodexMetadata(strings.NewReader(line))
+		if !ok || m.ForkedFromID != tc.want || m.ParentThreadID != "" || m.RootSessionID != "" || m.IsSubagent {
+			t.Fatalf("fork incorrectly classified: %+v", m)
+		}
+	}
+}

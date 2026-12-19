@@ -2,8 +2,10 @@ package adapter
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,6 +165,7 @@ type CodexRolloutMetadata struct {
 	ID             string
 	StartedAt      int64
 	Cwd            string
+	ForkedFromID   string
 	ParentThreadID string
 	RootSessionID  string
 	ThreadSource   string
@@ -181,7 +184,28 @@ func ReadCodexRolloutMetadata(path string) (CodexRolloutMetadata, bool) {
 		return CodexRolloutMetadata{}, false
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return readCodexMetadata(f)
+}
+
+// EmptyCodexDesktopRollout requires positive evidence of a single, fully
+// flushed metadata record. Missing, truncated or unrecognized history is
+// never evidence that a previously published session can be hidden.
+func EmptyCodexDesktopRollout(path, id, cwd string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || int64(len(data)) != info.Size() || !bytes.HasSuffix(data, []byte("\n")) || bytes.Count(data, []byte("\n")) != 1 {
+		return false
+	}
+	meta, ok := readCodexMetadata(bytes.NewReader(data))
+	return ok && meta.ID == id && meta.Cwd == cwd && meta.ThreadSource != "subagent" && meta.ParentThreadID == "" &&
+		ClassifyCodexOrigin(meta).AgentType == AgentCodexDesktop
+}
+
+func readCodexMetadata(r io.Reader) (CodexRolloutMetadata, bool) {
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for i := 0; sc.Scan() && i < 40; i++ {
 		var raw codexLine
@@ -205,7 +229,11 @@ func ReadCodexRolloutMetadata(path string) (CodexRolloutMetadata, bool) {
 			if rootSessionID == "" {
 				rootSessionID = p.ParentThreadID
 			}
+			if p.ThreadSource == "subagent" || p.ID == p.ForkedFromID {
+				p.ForkedFromID = ""
+			}
 			return CodexRolloutMetadata{
+				ForkedFromID:   p.ForkedFromID,
 				ID:             p.ID,
 				StartedAt:      startedAt,
 				Cwd:            p.Cwd,
@@ -303,6 +331,7 @@ type codexPayload struct {
 	// session_meta
 	ID             string          `json:"id,omitempty"`
 	SessionID      string          `json:"session_id,omitempty"`
+	ForkedFromID   string          `json:"forked_from_id,omitempty"`
 	ParentThreadID string          `json:"parent_thread_id,omitempty"`
 	ThreadSource   string          `json:"thread_source,omitempty"`
 	AgentNickname  string          `json:"agent_nickname,omitempty"`

@@ -71,7 +71,7 @@ test('disconnected daemon, authorization denial and canonical lookup errors are 
   expect(records).toContainEqual(expect.objectContaining({ stage: 'rejected', reason: 'daemon_offline' }));
   vi.mocked(db.getSessionRuntimePolicy).mockResolvedValueOnce(null);
   await router.handleClientMessage(client, command);
-  expect(records).toContainEqual(expect.objectContaining({ stage: 'rejected', reason: 'session_not_found_or_not_owned' }));
+  expect(records).toContainEqual(expect.objectContaining({ stage: 'rejected', reason: 'session_access_denied', retryable: false }));
   vi.mocked(resolveMessageSessionId).mockRejectedValueOnce(new Error('lookup failure'));
   await router.handleClientMessage(client, command);
   expect(records).toContainEqual(expect.objectContaining({ stage: 'rejected', reason: 'quota_check_failed' }));

@@ -114,6 +114,83 @@ function deliveryStatus(wrapper: ReturnType<typeof shallowMount>, content: strin
 }
 
 describe('SessionDetail managed Codex terminal control', () => {
+  test('keeps fork navigation, status, conflict and revocation independent of the visible turn', async () => {
+    vi.mocked(getSessionSummary).mockResolvedValueOnce({ session_id: 'thr_1', team_binding: null, fork_relations: [
+      { session_id: 'parent-id', relation: 'origin', same_cwd: true, status: 'running' },
+      { session_id: 'child-id', relation: 'fork', same_cwd: false, status: 'running' },
+    ] })
+    const wrapper = mountSession()
+    websocketMock.handlers.get('session_list')?.({ sessions: [session({ status: 'running', control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })] })
+    websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'running' })
+    await flushPromises()
+    expect(wrapper.get('.session-forks').text()).toContain('session.fork_risk')
+    await wrapper.get('.fork-links button').trigger('click')
+    expect(routeMock.push).toHaveBeenCalledWith('/session/parent-id')
+    websocketMock.handlers.get('session_status')?.({ session_id: 'parent-id', status: 'idle' })
+    await nextTick()
+    expect(wrapper.get('.session-forks').text()).not.toContain('session.fork_risk')
+    expect(wrapper.get('.fork-links button').text()).toContain('session.status.idle')
+    expect(wrapper.find('.stop-btn').exists()).toBe(true)
+    websocketMock.handlers.get('session_access_revoked')?.({ session_id: 'parent-id' })
+    await nextTick()
+    expect(wrapper.get('.fork-links button').text()).toContain('session.fork_child')
+    websocketMock.handlers.get('session_deleted')?.({ session_id: 'child-id' })
+    await nextTick()
+    expect(wrapper.find('.session-forks').exists()).toBe(false)
+  })
+
+  test('keeps historical stop failures out of assistant replies and distinguishes a live service outage', async () => {
+    const wrapper = mountSession()
+    websocketMock.handlers.get('session_list')?.({ sessions: [session({
+      status: 'running', control_mode: 'managed', capabilities: ['message_acceptance_receipt'],
+    })] })
+    websocketMock.handlers.get('replay_batch')?.({ session_id: 'thr_1', events: [
+      { type: 'error', session_id: 'thr_1', error: 'queue_hold_failed', event_id: 'older-error' },
+      { type: 'error', session_id: 'thr_1', error: 'model failed', event_id: 'assistant-error' },
+    ] })
+    websocketMock.handlers.get('replay_end')?.({ session_id: 'thr_1', has_more: false })
+    websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'running' })
+    await nextTick()
+    const errors = (wrapper.vm as any).messages.filter((row: any) => row.type === 'error')
+    expect(errors.map((row: any) => row.content)).toEqual(['model failed'])
+    await wrapper.get('.stop-btn').trigger('click')
+    websocketMock.handlers.get('error')?.({ session_id: 'thr_1', operation: 'session_interrupt', code: 'session_control_unavailable' })
+    await nextTick()
+    expect(wrapper.get('.stop-error-hint').text()).toBe('session.stop_busy')
+  })
+
+  test('scopes stop to the visible Codex turn, deduplicates taps and retries without closing', async () => {
+    const wrapper = mountSession()
+    websocketMock.handlers.get('session_list')?.({ sessions: [session({ status: 'running', control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })] })
+    websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'running' })
+    websocketMock.handlers.get('turn_status')?.({ session_id: 'thr_1', type: 'turn_status', turn_status: 'running', turn_id: 'turn-a' })
+    await nextTick()
+    vi.useFakeTimers()
+    try {
+      const stop = wrapper.get('.stop-btn')
+      await stop.trigger('click')
+      await stop.trigger('click')
+      const stops = () => websocketMock.send.mock.calls.map(([m]) => m).filter(m => m.type === 'session_interrupt' || m.type === 'session_kill')
+      expect(stops()).toEqual([{ type: 'session_interrupt', session_id: 'thr_1', request_id: expect.any(String), expected_turn_id: 'turn-a' }])
+      expect(stop.attributes('aria-label')).toBe('session.stopping')
+      vi.advanceTimersByTime(10000)
+      await nextTick()
+      expect(wrapper.get('.stop-error-hint').text()).toBe('session.stop_unavailable')
+      await stop.trigger('click')
+      expect(stops()[1]).toMatchObject({ type: 'session_interrupt', expected_turn_id: 'turn-a' })
+      expect(stops()[1].request_id).not.toBe(stops()[0].request_id)
+      websocketMock.handlers.get('error')?.({ session_id: 'thr_1', operation: 'session_interrupt', request_id: stops()[0].request_id, code: 'interrupt_turn_changed' })
+      await nextTick()
+      expect(stop.attributes('disabled')).toBeDefined()
+      websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'idle' })
+      await nextTick()
+      expect(wrapper.find('.stop-btn').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
   test.each(['waiting_approval', 'waiting_question'])('keeps stop available while %s and preserves the draft', async (status) => {
     const wrapper = mountSession()
     websocketMock.handlers.get('session_list')?.({ sessions: [session({
@@ -124,7 +201,12 @@ describe('SessionDetail managed Codex terminal control', () => {
     await wrapper.get('.chat-textarea').setValue('Keep this draft')
     expect(wrapper.find('.send-btn').exists()).toBe(false)
     await wrapper.get('.stop-btn').trigger('click')
-    expect(websocketMock.send).toHaveBeenCalledWith({ type: 'session_interrupt', session_id: 'thr_1' })
+    expect(websocketMock.send).toHaveBeenCalledWith({ type: 'session_interrupt', session_id: 'thr_1', request_id: expect.any(String) })
+    websocketMock.handlers.get('error')?.({ operation: 'session_interrupt', session_id: 'thr_1', code: 'queue_hold_failed' })
+    await nextTick()
+    expect(wrapper.get('.stop-error-hint').text()).toBe('session.stop_queue_failed')
+    await wrapper.get('.stop-btn').trigger('click')
+    expect(websocketMock.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'session_interrupt' }))
     expect((wrapper.get('.chat-textarea').element as HTMLTextAreaElement).value).toBe('Keep this draft')
     expect(wrapper.find('.stop-btn').exists()).toBe(true)
     websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'idle' })
@@ -705,7 +787,7 @@ describe('SessionDetail managed Codex terminal control', () => {
 	})
 	await nextTick()
 	expect(deliveryStatus(wrapper, 'accepted then crashed')).toBe('failed')
-	expect(wrapper.text()).toContain('session.execution_failed')
+	expect(wrapper.text()).toContain('session.prompt_execution_failed')
   })
 
   test('does not let a late accepted receipt overwrite a correlated execution failure', async () => {
@@ -937,17 +1019,40 @@ describe('SessionDetail managed Codex terminal control', () => {
 })
 
 describe('managed follow-ups', () => {
-  async function busy(steer: boolean) {
+  async function busy(steer: boolean, initialSnapshot = true) {
     const wrapper = mountSession()
     const capabilities = ['message_acceptance_receipt', 'message_queue_v1']
     if (steer) capabilities.push('message_steer_v1')
     websocketMock.handlers.get('session_list')?.({sessions:[session({status:'running',control_mode:'managed',capabilities})]})
     websocketMock.handlers.get('session_status')?.({session_id:'thr_1',status:'running'})
     await flushPromises()
+    if (!initialSnapshot) return wrapper
     websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1', items:[],version:2, blocked:''})
     await nextTick()
     return wrapper
   }
+  test('a failed initial queue read recovers on refresh without sending or clearing the draft', async () => {
+    const w = await busy(true, false)
+    const input = w.get('.chat-textarea')
+    await input.setValue('keep this draft')
+    const reads = () => websocketMock.send.mock.calls.map(([m]) => m).filter(m => m.action === 'read')
+    const receive = (msg: object) => websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1', ...msg})
+    const first = reads().at(-1).request_id
+    receive({request_id:first, error:'queue_result_unknown'})
+    await nextTick()
+    expect(w.get('.followup-queue [role="status"]').text()).toContain('session.queue.read_failed')
+    expect(w.get('.send-btn').attributes('disabled')).toBeDefined()
+    await w.get('.followup-queue button').trigger('click')
+    const retry = reads().at(-1).request_id
+    expect(retry).not.toBe(first)
+    receive({request_id:retry, version:0, items:[]})
+    receive({request_id:first, error:'queue_result_unknown'})
+    await nextTick()
+    expect(w.find('.followup-queue').exists()).toBe(false)
+    expect(w.get('.send-btn').attributes('disabled')).toBeUndefined()
+    expect((input.element as HTMLTextAreaElement).value).toBe('keep this draft')
+    expect(websocketMock.send.mock.calls.some(([m]) => m.action === 'enqueue' || m.action === 'steer')).toBe(false)
+  })
   test('Enter queues one follow-up and only clears the acknowledged draft', async () => {
     const w = await busy(false)
     expect(w.find('.steer-btn').exists()).toBe(false)

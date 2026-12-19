@@ -99,6 +99,12 @@ func (sm *SessionManager) SetSessionEffort(sessionID, effort string) {
 // sessions it cancels the --resume subprocess. The session stays alive and
 // returns to idle state (driven by the JSONL tailer or the resume goroutine).
 func (sm *SessionManager) InterruptSession(sessionID string) error {
+	return sm.InterruptSessionTurn(sessionID, "", "")
+}
+
+// InterruptSessionTurn accepts the canonical turn ID visible to the caller.
+// Older clients omit it. Never downgrade a scoped request to a PTY interrupt.
+func (sm *SessionManager) InterruptSessionTurn(sessionID, expectedTurnID, requestID string) error {
 	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
 	if gateErr != nil {
 		return gateErr
@@ -109,28 +115,38 @@ func (sm *SessionManager) InterruptSession(sessionID string) error {
 		return err
 	}
 	defer release()
-	sm.cancelTeamStepPreparation(sessionID)
+	if expectedTurnID == "" {
+		sm.cancelTeamStepPreparation(sessionID)
+	}
 	sm.mu.RLock()
 	ps, ok := sm.sessions[sessionID]
-	sm.mu.RUnlock()
 	if !ok {
+		sm.mu.RUnlock()
 		return fmt.Errorf("session not found")
 	}
+	backend, source, pty, cancel := ps.Backend, ps.Source, ps.PTY, ps.Cancel
+	sm.mu.RUnlock()
 
+	if codex, ok := backend.(*CodexAppServerBackend); ok {
+		return codex.interruptTurn(sessionID, expectedTurnID, requestID)
+	}
+	if expectedTurnID != "" {
+		return ErrCodexTurnChanged
+	}
 	// Server-kind sessions (opencode) abort via their backend (HTTP), not a PTY.
 	// The codex managed backend drives its own registry transition inside
 	// Interrupt (typed no-active-turn error, native confirmation).
-	if ps.Backend != nil {
-		return ps.Backend.Interrupt(sessionID)
+	if backend != nil {
+		return backend.Interrupt(sessionID)
 	}
 
-	if ps.Source == "daemon" && ps.PTY != nil {
+	if source == "daemon" && pty != nil {
 		// Ctrl+C (ETX) — Claude TUI stops the current generation and returns
 		// to the input prompt. An interrupted Claude turn does not append a
 		// terminal JSONL record, so the turn moves to interrupt_requested
 		// first and terminalizes via bounded inference before the session
 		// returns to idle.
-		if _, err := ps.PTY.Write([]byte{0x03}); err != nil {
+		if _, err := pty.Write([]byte{0x03}); err != nil {
 			return fmt.Errorf("pty write ctrl+c: %w", err)
 		}
 		if sm.turnEnabled() {
@@ -159,8 +175,8 @@ func (sm *SessionManager) InterruptSession(sessionID string) error {
 			}
 		}
 	}
-	if ps.Cancel != nil {
-		ps.Cancel()
+	if cancel != nil {
+		cancel()
 	}
 	return nil
 }

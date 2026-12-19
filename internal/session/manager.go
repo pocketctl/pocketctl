@@ -17,6 +17,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/platform"
 	"github.com/pocketctl/pocketctl/internal/protocol"
 	"github.com/pocketctl/pocketctl/internal/ptyscan"
+	"github.com/pocketctl/pocketctl/internal/sessionfile"
 	"github.com/pocketctl/pocketctl/internal/turn"
 	"github.com/pocketctl/pocketctl/internal/watcher"
 )
@@ -75,6 +76,7 @@ type ProcessState struct {
 	CodexHomeLabel          string
 	ClaudeChannelInstanceID string
 
+	desktopLookupOnly      bool // Read-only policy lookup, pending the first real Desktop turn.
 	codexQuotaReadUntil    time.Time
 	nativeTitleAttempt     string
 	nativeTitleDenials     int
@@ -124,8 +126,10 @@ var (
 )
 
 type SessionManager struct {
-	cuManifests  sync.Map            // trusted CODEX_HOME -> last verified cuManifest
-	cuRecoveries []*queuedCURecovery // guarded by mu, includes waiting and running requests
+	codexForks   sync.Map             // (Home, thread) -> immutable origin, including before initial admission
+	CodexFiles   *sessionfile.Manager // optional, configured before recovery
+	cuManifests  sync.Map             // trusted CODEX_HOME -> last verified cuManifest
+	cuRecoveries []*queuedCURecovery  // guarded by mu, includes waiting and running requests
 	// Configured before workers start.
 	AdmitLocalSync          func(context.Context, string, string) bool
 	RetireLocalClaim        func(context.Context, string)
@@ -361,6 +365,9 @@ func (sm *SessionManager) ResyncSessions() {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	for sessionID, ps := range sm.sessions {
+		if ps.desktopLookupOnly {
+			continue
+		}
 		event := protocol.DaemonEvent{
 			Type:           "session_discovered",
 			SessionID:      sessionID,
@@ -371,6 +378,7 @@ func (sm *SessionManager) ResyncSessions() {
 			Model:          ps.Model,
 			ControlMode:    ps.ControlMode,
 			Capabilities:   sm.sessionCapabilitiesLocked(ps),
+			ForkedFromID:   sm.CodexForkOrigin(ps.Agent, ps.CodexHomeID, sessionID),
 			CodexHomeID:    ps.CodexHomeID,
 			CodexHomeLabel: ps.CodexHomeLabel,
 			Resync:         true,

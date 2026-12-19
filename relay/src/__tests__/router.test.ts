@@ -10,6 +10,8 @@ process.env.DAEMON_REVOCATION_CHECK_TIMEOUT_MS = '20'
 process.env.DAEMON_REVOCATION_GATE_MAX_MESSAGES = '4'
 process.env.DAEMON_REVOCATION_GATE_MAX_BYTES = '1024'
 import { Router } from '../router.js'
+import { publicSessionPayload } from '../materialization/event-materializer.js'
+import { controlPoolTimeouts, queueHoldFailures, sessionInterruptFailures } from '../metrics.js'
 import * as db from '../db.js'
 import { checkpointKey } from '../ingress/controller.js'
 
@@ -994,6 +996,12 @@ describe('Router - event insertion updates last_activity_at', () => {
     expect(activityUpdate).toBeUndefined()
   })
 
+  test.each(['session_created', 'session_discovered'])('redacts fork origin on %s without losing retry metadata', type => {
+    const payload = { type, session_id: 'new', forked_from_id: 'private-parent' }
+    expect(publicSessionPayload(type, payload)).toEqual({ type, session_id: 'new', has_fork_origin: true })
+    expect(payload.forked_from_id).toBe('private-parent')
+  })
+
   test('replayed discovery restores its source activity time', async () => {
     const daemonWs = createMockWs()
     router.registerDaemon(daemonWs, { type: 'register', daemon_id: 'daemon-1', hostname: 'test', agents: [] }, 1)
@@ -1323,9 +1331,69 @@ describe('Router - session→daemon routing resilience', () => {
 
     expect(daemonWs._sent).toEqual([])
     expect(clientWs._sent).toContainEqual(expect.objectContaining({
-      type: 'error', session_id: 'test-sid', error: 'session not found or not owned',
+      type: 'error', session_id: 'test-sid', code: 'session_control_unavailable',
+      operation: 'session_interrupt', request_id: 'interrupt-policy-outage', retryable: false,
     }))
+    for (const [operation, type, code] of [
+      ['list_invocations', 'invocation_result', 'session_control_unavailable'],
+      ['get_session_meta', 'error', 'session_control_unavailable'],
+      ['replay', 'replay_end', 'history_unavailable'],
+    ]) {
+      await guardedRouter.handleClientMessage(clientWs, {
+        type: operation, session_id: 'test-sid', request_id: 'policy-outage', req_id: 42,
+      })
+      expect(clientWs._sent.at(-1)).toMatchObject({
+        type, operation, session_id: 'test-sid', request_id: 'policy-outage', req_id: 42, code, retryable: true,
+      })
+    }
+    expect(daemonWs._sent).toEqual([])
     expect((guardedRouter as any).clients.get(clientWs).subscribedSessions.has('test-sid')).toBe(false)
+  })
+
+  test('validates stop target before holding and forwards the original turn and request IDs', async () => {
+    const daemon = createMockWs(), client = createMockWs()
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'daemon-1', hostname: 'test',
+      agents: [], active_session_ids: ['test-sid'] }, 1)
+    router.registerClient(client, 1)
+    const hold = vi.fn().mockResolvedValue(undefined)
+    ;(router as any).messageQueue = { hold }
+    const request = { type: 'session_interrupt', session_id: 'test-sid', request_id: 'stop-1', expected_turn_id: 'turn-1' }
+    await router.handleClientMessage(client, { ...request, expected_turn_id: 42 })
+    expect(client._sent.at(-1)).toMatchObject({ code: 'invalid_request', request_id: 'stop-1' })
+    expect(hold).not.toHaveBeenCalled()
+    await router.handleClientMessage(client, request)
+    expect(hold).toHaveBeenCalledWith(1, 'test-sid')
+    expect(daemon._sent.filter((message: any) => message.type === 'session_interrupt')).toEqual([request])
+  })
+
+  test('queue hold failure stops forwarding and reports only safe diagnostics', async () => {
+    const client = createMockWs()
+    router.registerClient(client, 1)
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const hold = vi.fn().mockRejectedValue(Object.assign(new Error('sensitive driver message'), { code: '57014' }))
+    const original = (router as any).messageQueue
+    try {
+      ;(router as any).messageQueue = { hold }
+      const counters = async () => Promise.all([queueHoldFailures, sessionInterruptFailures, controlPoolTimeouts]
+        .map(async metric => (await metric.get()).values[0].value))
+      const [holds, stops, timeouts] = await counters()
+      const request = { type: 'session_interrupt', session_id: 'test-sid', request_id: 'stop-test' }
+      await router.handleClientMessage(client, request)
+      expect(hold).toHaveBeenCalledWith(1, 'test-sid')
+      expect(client._sent.at(-1)).toMatchObject({ type: 'error', operation: request.type,
+        session_id: request.session_id, request_id: request.request_id, code: 'queue_hold_failed', retryable: true })
+      expect(warning).toHaveBeenCalledWith('[router] session operation failed', expect.objectContaining({
+        db_error_code: '57014', code: 'queue_hold_failed', duration_ms: expect.any(Number),
+      }))
+      expect(JSON.stringify([warning.mock.calls, client._sent])).not.toContain('sensitive driver message')
+      expect(await counters()).toEqual([holds + 1, stops + 1, timeouts])
+      hold.mockRejectedValueOnce(new Error('timeout exceeded when trying to connect'))
+      await router.handleClientMessage(client, request)
+      expect(await counters()).toEqual([holds + 2, stops + 2, timeouts + 1])
+    } finally {
+      ;(router as any).messageQueue = original
+      warning.mockRestore()
+    }
   })
 
   test('error for unroutable session includes session_id', async () => {

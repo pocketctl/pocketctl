@@ -199,6 +199,27 @@ ZCode session content sync (read-only):
 
 ` + zcodeQuotaHelpEn + `
 
+Codex session file uploads (off by default, requires Relay support)
+  POCKETCTL_CODEX_FILE_UPLOAD=off    Set to on for Markdown and static HTML.
+  POCKETCTL_CODEX_IMAGE_UPLOAD=off   Compressed images require both settings on.
+
+  To upload documents and images, add or update these lines in
+  ~/.pocketctl/daemon.env
+  POCKETCTL_CODEX_FILE_UPLOAD=on
+  POCKETCTL_CODEX_IMAGE_UPLOAD=on
+
+  For documents only, set the second value to off. Set the first value to
+  off to stop all new uploads. Restart the daemon when idle after saving.
+  Turning uploads off does not delete existing copies.
+  Only verified files generated in Codex CLI or Desktop sessions qualify.
+  Only you can preview them. Directory and source code links are excluded.
+
+  Privacy notice
+  Only you can open uploaded files. Public shares exclude links and files.
+  The oldest remote copies are removed when session or account storage fills up.
+  Local originals remain intact. Image metadata is removed, but screenshots
+  may contain sensitive information. Keep your own originals.
+
 Environment:
   POCKETCTL_RELAY_URL   Relay WebSocket URL (e.g. ws://localhost:8080/ws, wss://relay.example.com/ws)
   POCKETCTL_TOKEN       JWT token for authentication
@@ -364,6 +385,24 @@ ZCode 会话内容同步（只读）:
   说明: ZCode 会话为只读查看，不支持远程发送/审批/恢复/控制。
 
 ` + zcodeQuotaHelpZh + `
+
+Codex 会话文件上传（默认关闭，需 Relay 支持）
+  POCKETCTL_CODEX_FILE_UPLOAD=off    主开关。设为 on 上传 Markdown 和静态 HTML
+  POCKETCTL_CODEX_IMAGE_UPLOAD=off   图片开关。两个开关均为 on 时才上传压缩图片
+
+  在 ~/.pocketctl/daemon.env 中加入或修改以下两行，即可同时开启文档和图片。
+  POCKETCTL_CODEX_FILE_UPLOAD=on
+  POCKETCTL_CODEX_IMAGE_UPLOAD=on
+
+  仅上传文档时将第二行改为 off。将第一行改为 off 可关闭全部新上传。
+  保存后在任务空闲时重启 daemon。关闭不会删除已有副本。
+  仅上传 Codex CLI 或 Desktop 会话中确认生成的文件，只有本人可以预览。
+  不上传目录或代码链接指向的文件。
+
+  隐私提示
+  文件仅本人可读，公开分享移除链接与附件。按会话和账号容量清理最早上传的副本，
+  主机原件保留。图片处理会移除元数据，但截图文字仍可能包含敏感信息。
+  请勿依赖云端副本作为备份。
 
 环境变量:
   POCKETCTL_RELAY_URL   Relay WebSocket URL（如 ws://localhost:8080/ws, wss://relay.example.com/ws）

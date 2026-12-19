@@ -113,6 +113,7 @@ type ClientMessage struct {
 	Unarchive         bool                        `json:"unarchive,omitempty"`
 	TerminalSubmit    bool                        `json:"terminal_submit,omitempty"`
 	QueueSteer        bool                        `json:"queue_steer,omitempty"`
+	ExpectedTurnID    string                      `json:"expected_turn_id,omitempty"`
 	QueueTurnID       string                      `json:"queue_turn_id,omitempty"`
 	QueueDispatch     bool                        `json:"queue_dispatch,omitempty"`
 	MemoryContextHint *MemoryContextHint          `json:"memory_context_hint,omitempty"`
@@ -367,6 +368,7 @@ type DaemonEvent struct {
 	SessionStartedAt       string                     `json:"session_started_at,omitempty"` // trusted native start time for terminal discovery
 	TurnStartedAt          string                     `json:"turn_started_at,omitempty"`    // authoritative start of the currently active turn
 	AgentID                string                     `json:"agent_id,omitempty"`           // sub-agent identifier (e.g. "afa8314e6e3f6e552)
+	ForkedFromID           string                     `json:"forked_from_id,omitempty"`     // independent Codex conversation, never a subagent
 	ParentSessionID        string                     `json:"parent_session_id,omitempty"`  // subagent's parent session (P0 subagent relation)
 	IsSubagent             bool                       `json:"is_subagent,omitempty"`        // true for subagent-scoped events
 	RootSessionID          string                     `json:"root_session_id,omitempty"`    // root session for multi-level aggregation
@@ -654,6 +656,8 @@ type UsageSyncAck struct {
 }
 
 type RegisterMessage struct {
+	CodexSessionFiles bool `json:"codex_session_files_v1,omitempty"`
+
 	UsageStore       string                             `json:"usage_store,omitempty"`
 	UpdateInstance   string                             `json:"update_instance,omitempty"`
 	TeamAgentConfigs map[string]*TeamConfigCapabilities `json:"team_agent_configs,omitempty"`
@@ -678,11 +682,13 @@ type RegisterMessage struct {
 	// Always emitted (no omitempty): an explicit empty list lets the relay
 	// distinguish "daemon has zero live sessions" (reconcile/close all its
 	// lingering running/busy rows) from a legacy daemon that never reports it.
-	ActiveSessionIDs        []string `json:"active_session_ids"`
-	SupportsQuotaGrant      bool     `json:"supports_quota_grant,omitempty"`
-	SupportsDocumentResolve bool     `json:"supports_document_resolve,omitempty"`
-	SupportsDirectoryBrowse bool     `json:"supports_directory_browse,omitempty"`
-	Capabilities            []string `json:"capabilities,omitempty"`
+	ActiveSessionIDs []string `json:"active_session_ids"`
+	// Previously reported Desktop observers whose rollouts contained only session_meta.
+	EmptyCodexDesktopSessionIDs []string `json:"empty_codex_desktop_session_ids,omitempty"`
+	SupportsQuotaGrant          bool     `json:"supports_quota_grant,omitempty"`
+	SupportsDocumentResolve     bool     `json:"supports_document_resolve,omitempty"`
+	SupportsDirectoryBrowse     bool     `json:"supports_directory_browse,omitempty"`
+	Capabilities                []string `json:"capabilities,omitempty"`
 }
 
 // CollaborationAuthorization is a Relay-authored, daemon-enforced binding for
@@ -742,6 +748,9 @@ type QuotaGrant struct {
 }
 
 type RegisterAckMessage struct {
+	CodexSessionFiles bool   `json:"codex_session_files_v1,omitempty"`
+	SessionFileToken  string `json:"session_file_token,omitempty"`
+
 	UsageEpoch   string `json:"usage_epoch,omitempty"`
 	Type         string `json:"type"`
 	Status       string `json:"status"`

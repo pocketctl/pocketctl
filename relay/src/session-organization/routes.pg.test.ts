@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 
 process.env.JWT_SECRET ||= 'session-organization-test-secret'
 
-const { initDB, insertEvent, listSessionsWithChildren, setSessionPin, upsertSession } = await import('../db.js')
+const { initDB, reconcileDaemonSessions, insertEvent, listSessionsWithChildren, setSessionPin, upsertSession } = await import('../db.js')
 const { signAccessToken } = await import('../auth.js')
 const { registerSessionOrganizationRoutes } = await import('./routes.js')
 const { acceptOwnedSessionDeletion } = await import('../session-lifecycle/manual-purge.js')
@@ -46,6 +46,61 @@ testWithDatabase('session projects, archive, and NEW PostgreSQL contract', () =>
     await app.ready()
   }, 30_000)
   afterAll(async () => { await app?.close(); await pool?.end() })
+
+  test('fork links tolerate reversed discovery and stay scoped to owner, host, home and lifecycle', async () => {
+    const host = `org-host-a-${suffix}`, origin = `origin-${suffix}`, child = `child-${suffix}`
+    const ids: string[] = []
+    const save = async (id: string, parent?: string, home = 'homeA', daemon = host) => {
+      ids.push(id)
+      await upsertSession(pool, id, daemon, 'codex', '/repo', id === origin ? 'running' : 'idle',
+        undefined, 'terminal', undefined, userA, undefined, 'managed', [], home, undefined, undefined, parent)
+    }
+    const links = async (id: string) => (await request('GET', `/api/sessions/${id}/summary`, tokenA)).json().fork_relations
+    try {
+      await save(child, origin)
+      expect(await links(child)).toEqual([])
+      await save(origin)
+      await save(child, 'different-origin')
+      await save(`other-home-${suffix}`, origin, 'homeB')
+      await save(`other-host-${suffix}`, origin, 'homeA', `org-host-b-${suffix}`)
+      expect(await links(child)).toEqual([{session_id:origin,relation:'origin',same_cwd:true,status:'running'}])
+      expect(await links(origin)).toEqual([{session_id:child,relation:'fork',same_cwd:true,status:'idle'}])
+      expect((await request('GET', `/api/sessions/${child}/summary`, tokenB)).statusCode).toBe(404)
+      await pool.query('UPDATE sessions SET user_id=$1 WHERE session_id=$2', [userB, origin])
+      expect(await links(child)).toEqual([])
+      await pool.query("UPDATE sessions SET user_id=$1,content_state='deleting' WHERE session_id=$2", [userA,origin])
+      expect(await links(child)).toEqual([])
+    } finally {
+      await pool.query('DELETE FROM sessions WHERE session_id=ANY($1)', [ids])
+    }
+  })
+
+  test('legacy Desktop cleanup removes a cached placeholder from lists and counts without deleting it', async () => {
+    const host = `desktop-host-${suffix}`, id = `desktop-placeholder-${suffix}`
+    await pool.query("INSERT INTO daemons(daemon_id,user_id,registration_id) VALUES($1,$2,'new')",[host,userA])
+    try {
+      await upsertSession(pool,id,host,'codex-desktop','/project','busy',undefined,'observer',undefined,userA,undefined,'legacy_read_only')
+      const get = async (url:string) => (await request('GET',url,tokenA)).json()
+      const refresh = () => get('/api/session-list-refresh?daemon_id='+host)
+      const page = () => get('/api/organized-sessions?view=active&bucket=ungrouped&daemon_id='+host)
+      const counts = () => get('/api/session-projects?daemon_id='+host)
+      expect((await refresh()).sessions).toHaveLength(1)
+      await reconcileDaemonSessions(pool,host,[],'old',true,[id])
+      expect((await page()).sessions).toHaveLength(1)
+      await reconcileDaemonSessions(pool,host,[],'new',true,[id])
+      expect((await page()).sessions).toEqual([])
+      expect(await refresh()).toMatchObject({sessions:[], counts:[]})
+      expect(await counts()).toMatchObject({ungrouped_count:0,archived_count:0})
+      const row = (await pool.query('SELECT status FROM sessions WHERE session_id=$1',[id])).rows[0]
+      expect(row.status).toBe('completed')
+      await upsertSession(pool,id,host,'codex-desktop','/project','idle',undefined,'observer',undefined,userA,undefined,'legacy_read_only')
+      expect((await page()).sessions).toHaveLength(1)
+      expect(await counts()).toMatchObject({ungrouped_count:1})
+    } finally {
+      await pool.query('DELETE FROM sessions WHERE session_id=$1',[id])
+      await pool.query('DELETE FROM daemons WHERE daemon_id=$1',[host])
+    }
+  })
 
   test('receipt lookup reports only durable evidence for the requested owner and session', async () => {
     const sessionId = `org-session-1-${suffix}`

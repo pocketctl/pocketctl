@@ -48,6 +48,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/repositoryidentity"
 	"github.com/pocketctl/pocketctl/internal/session"
 	"github.com/pocketctl/pocketctl/internal/sessiondocument"
+	"github.com/pocketctl/pocketctl/internal/sessionfile"
 	"github.com/pocketctl/pocketctl/internal/sessionmcp"
 	"github.com/pocketctl/pocketctl/internal/sysinfo"
 	"github.com/pocketctl/pocketctl/internal/teamdelivery"
@@ -58,7 +59,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.5.40"
+var version = "0.6.0"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -73,6 +74,9 @@ var (
 const DefaultRelayURL = "wss://www.pocketctl.me/ws"
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == sessionfile.ImageCommand {
+		os.Exit(sessionfile.ImageWorker(os.Args[2], os.Stdin, os.Stdout))
+	}
 	if isClaudeLauncherInvocation(os.Args[0], os.Args[1:]) {
 		args := claudeLauncherArgs(os.Args[0], os.Args[1:])
 		if err := agentcontrol.NewClaudeLauncher().Run(context.Background(), args, ""); err != nil {
@@ -1340,7 +1344,9 @@ func cmdDaemonStart(args []string) {
 		TrustedActionPolicy:             effectiveTrustedActionPolicyValue,
 	}
 	priorTerminalStates := make(map[string]string)
+	var previousSessions []daemon.SessionState
 	if previous, err := daemon.ReadState(); err == nil && previous.DaemonID == id && previous.RelayURL == url && accountID != "" && previous.AccountID == accountID {
+		previousSessions = previous.Sessions
 		for _, old := range previous.Sessions {
 			if old.Agent == adapter.AgentCodex && old.Source == "terminal" && (old.ControlMode == protocol.ControlLegacyReadOnly || old.ControlMode == "") {
 				switch old.Status {
@@ -1390,6 +1396,7 @@ func cmdDaemonStart(args []string) {
 	sm := session.NewSessionManagerWithTrustedActionPolicy(outputCh, effectiveTrustedActionPolicyValue)
 	// Create WebSocket client
 	client := ws.NewClient(url, tok, id, agentTypes, agentVersions, agentLatests, outputCh, logger)
+	client.EmptyCodexDesktopSessionIDs = confirmedEmptyDesktopSessions(previousSessions)
 	syncDir, syncErr := config.ConfigDir()
 	if syncErr == nil {
 		syncErr = client.EnableSessionSync(syncDir, sm.IsLocalSyncSession, sm.DetachLocalSync)
@@ -1403,6 +1410,29 @@ func cmdDaemonStart(args []string) {
 	sm.UpdateBarrier = remoteDaemonUpdateInProgress
 	sm.SetCodexAdoptionOwner(accountID, id)
 	sm.SetMemoryDispatchOwner(url, accountID, id)
+	// Optional TLS certificate pinning: when POCKETCTL_RELAY_PIN is set
+	// (base64 SHA-256 of the relay cert's SPKI), the daemon pins the relay's
+	// public key so a MITM with a trusted-but-malicious cert is rejected.
+	if pin := os.Getenv("POCKETCTL_RELAY_PIN"); pin != "" {
+		client.SetRelayPin(pin)
+		logger.Info("relay certificate pinning enabled")
+	}
+
+	documents, images, invalid := config.CodexFileUploads()
+	for _, key := range invalid {
+		logger.Warn("invalid daemon switch", "name", key, "reason", "expected_on_or_off")
+	}
+	if documents {
+		files, err := sessionfile.New(sessionfile.Options{Relay: url, Owner: accountID, Host: id, Directory: syncDir,
+			Images: images, HTTP: client.RelayHTTPClient(), Resolve: sm.ResolveCodexFileRoot, Allowed: client.SessionFileAllowed})
+		if err != nil {
+			logger.Warn("Codex session file uploads disabled", "reason", "local_authorization_unavailable")
+		} else {
+			defer files.Close()
+			client.CodexFiles = files
+			sm.CodexFiles = files
+		}
+	}
 	// Turn lifecycle journal (stage 2): persists only active-turn identity
 	// (no content). Corruption is logged and startup continues (fail-open).
 	if journalDir, err := config.ConfigDir(); err == nil {
@@ -1709,14 +1739,6 @@ func cmdDaemonStart(args []string) {
 			codexReplayCursor = cursor
 		}
 	}
-	// Optional TLS certificate pinning: when POCKETCTL_RELAY_PIN is set
-	// (base64 SHA-256 of the relay cert's SPKI), the daemon pins the relay's
-	// public key so a MITM with a trusted-but-malicious cert is rejected.
-	if pin := os.Getenv("POCKETCTL_RELAY_PIN"); pin != "" {
-		client.SetRelayPin(pin)
-		logger.Info("relay certificate pinning enabled")
-	}
-
 	// Refresh failures retain their category so the connection loop can decide
 	// whether to retry or persist an actionable paused state.
 	client.OnTokenRefresh = func(ctx context.Context) (string, error) {
@@ -1890,6 +1912,15 @@ func cmdDaemonStart(args []string) {
 		}
 	}
 	client.OnEvent = func(evt protocol.DaemonEvent) []protocol.DaemonEvent {
+		codex := sm.IsCodexEvent(evt)
+		if codex {
+			// A credential can span command-output deltas. For opted-in sessions
+			// publish only the complete, checked result of the command.
+			if documents && evt.Type == "tool_result" && evt.Tool == "commandExecution" && evt.Streaming && !evt.Final {
+				return nil
+			}
+			sessionfile.RedactCodexEvent(&evt)
+		}
 		switch evt.Type {
 		case "session_title_update":
 			if !sm.PrepareNativeTitle(&evt, time.Now()) {
@@ -1913,7 +1944,7 @@ func cmdDaemonStart(args []string) {
 		// Central outgoing classifier: metadata-only enrichment (actor/flow/
 		// content class + unassigned-event counter), never filtering.
 		sm.EnrichOutgoingEvent(&evt)
-		if documentCaptureQueue != nil {
+		if documentCaptureQueue != nil && !codex {
 			if enabled, maxEventBytes, maxChunkBytes := client.SessionDocumentTransport(); enabled {
 				if _, eligible := sessiondocument.CandidateFromEvent(evt); eligible {
 					accepted := documentCaptureQueue.SubmitEventWithLimits(evt, sessiondocument.TransportLimits{
@@ -2461,6 +2492,7 @@ func reconnectDiscoveryEvent(s session.SessionInfo) protocol.DaemonEvent {
 		Model:          s.Model,
 		ControlMode:    s.ControlMode,
 		Capabilities:   s.Capabilities,
+		ForkedFromID:   s.ForkedFromID,
 		CodexHomeID:    s.CodexHomeID,
 		CodexHomeLabel: s.CodexHomeLabel,
 		Resync:         true,
@@ -2586,11 +2618,10 @@ func terminalHydrationStatus(agentType, controlMode, snapshotStatus string) stri
 	return snapshotStatus
 }
 
-// Desktop discovery only knows that a rollout is recent. Unlike a process
-// watcher, its default busy status is not authoritative. Restore the latest
-// native lifecycle in the initial read, then publish a single resync snapshot.
+// A Desktop rollout without native lifecycle evidence is idle. Never replay
+// an older daemon's speculative busy state as an active turn.
 func codexObserverHydrationEvents(sm *session.SessionManager, events []protocol.DaemonEvent, sessionID, currentStatus string) []protocol.DaemonEvent {
-	latestStatus := ""
+	latestStatus := protocol.StatusIdle
 	for _, event := range events {
 		if event.Type == "session_status" && (event.SessionID == "" || event.SessionID == sessionID) &&
 			(event.Status == protocol.StatusIdle || event.Status == protocol.StatusRunning) {
@@ -3396,6 +3427,9 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						evt.Session.SessionID, evt.Session.Cwd, evt.Session.Pid, "", evt.Session.Status, publishedAgent,
 					)
 				}
+				if publishedAgent == adapter.AgentCodex && !evt.Session.IsSubagent {
+					sm.RememberCodexFork(evt.Session.CodexHomeID, evt.Session.SessionID, evt.Session.ForkedFromID)
+				}
 				if evt.Session.CodexHomeID != "" {
 					sm.SetSessionCodexHome(evt.Session.SessionID, evt.Session.CodexHomeID, evt.Session.CodexHomeLabel)
 				}
@@ -3522,6 +3556,7 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						Model:          model,
 						ControlMode:    sm.SessionControlMode(sessionSnapshot.SessionID),
 						Capabilities:   sm.SessionCapabilities(sessionSnapshot.SessionID),
+						ForkedFromID:   sessionSnapshot.ForkedFromID,
 						CodexHomeID:    sessionSnapshot.CodexHomeID,
 						CodexHomeLabel: sessionSnapshot.CodexHomeLabel,
 					}
@@ -3571,6 +3606,7 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 					titlePending := false
 					hydrating := true
 					var lastNativeTitle watcher.CodexTitle
+					var fileWitness adapter.CodexFileWitness
 					for {
 						periodic := false
 						select {
@@ -3590,6 +3626,11 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 								titleSource.collect(sm, parserAgent, sessionSnapshot.SessionID, sessionSnapshot.Cwd)
 							}
 							continue
+						}
+						if parserAgent == adapter.AgentCodex {
+							// A short-lived CLI can finish before the first watcher scan.
+							exited := hydrating && publishedAgent == adapter.AgentCodex && sessionSnapshot.Status == protocol.StatusExited
+							sm.ObserveCodexFiles(&fileWitness, sessionSnapshot.SessionID, rawLines, exited)
 						}
 						initialHydration := hydrating && (len(events) > 0 || len(rawLines) > 0)
 						if initialHydration {
@@ -4290,6 +4331,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 						evt.CodexHomeID = homeID
 						evt.CodexHomeLabel = label
 					}
+					evt.ForkedFromID = sm.CodexForkOrigin(config.Agent, evt.CodexHomeID, sessionID)
 					enrichRepositoryFacts(ctx, &evt)
 					client.SendMsg(evt)
 					sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
@@ -4390,10 +4432,15 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 
 			case "session_interrupt":
-				logger.Info("interrupt session", "session", cmd.SessionID)
-				if err := sm.InterruptSession(cmd.SessionID); err != nil {
-					logger.Error("interrupt session failed", "error", err)
-					client.SendMsg(controlCommandErrorEvent("session_interrupt", cmd.SessionID, cmd.RequestID, err))
+				log := logger.With("session", cmd.SessionID, "request_id", cmd.RequestID, "expected_turn_id", cmd.ExpectedTurnID)
+				log.Info("interrupt session received")
+				if err := sm.InterruptSessionTurn(cmd.SessionID, cmd.ExpectedTurnID, cmd.RequestID); err != nil {
+					log.Error("interrupt session failed", "error", err)
+					event := controlCommandErrorEvent("session_interrupt", cmd.SessionID, cmd.RequestID, err)
+					if errors.Is(err, session.ErrCodexTurnChanged) || errors.Is(err, session.ErrNoActiveCodexTurn) {
+						event.Code = "interrupt_turn_changed"
+					}
+					client.SendMsg(event)
 				}
 
 			case "set_permission_config":
@@ -5234,7 +5281,8 @@ func cmdDaemonUpdate(args []string) {
 	currentVer := strings.TrimPrefix(version, "v")
 	targetVer := strings.TrimPrefix(tag, "v")
 
-	if *versionFlag == "" && currentVer == targetVer {
+	// A published mirror index can lag behind a locally installed release.
+	if *versionFlag == "" && (currentVer == targetVer || update.IsNewerVersion(targetVer, currentVer)) {
 		fmt.Println()
 		fmt.Println(i18n.T("update.already_latest"))
 		return

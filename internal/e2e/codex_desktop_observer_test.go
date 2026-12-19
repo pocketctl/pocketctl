@@ -46,7 +46,7 @@ func TestCodexDesktopRolloutProjectsObserverHistoryWithoutRestartDuplicates(t *t
 		t.Fatalf("watcher event = %+v", discovered)
 	}
 	wantSession := watcher.DiscoveredSession{
-		SessionID: desktopSessionID, Cwd: "/fixture/project", Status: "busy",
+		SessionID: desktopSessionID, Cwd: "/fixture/project", Status: protocol.StatusIdle,
 		AgentType: adapter.AgentCodexDesktop, Source: "observer",
 		ControlMode: protocol.ControlLegacyReadOnly, Capabilities: []string{"history_sync"},
 	}
@@ -86,7 +86,7 @@ func TestCodexDesktopRolloutProjectsObserverHistoryWithoutRestartDuplicates(t *t
 		resync.Agent != adapter.AgentCodexDesktop || resync.Source != "observer" ||
 		resync.ControlMode != protocol.ControlLegacyReadOnly ||
 		!reflect.DeepEqual(resync.Capabilities, []string{"history_sync"}) ||
-		resync.Model != "gpt-5.6-fixture" || resync.Status != "busy" || !resync.Resync ||
+		resync.Model != "gpt-5.6-fixture" || resync.Status != protocol.StatusIdle || !resync.Resync ||
 		resync.LastActivityAt != sourceActivity.Format(time.RFC3339Nano) {
 		t.Fatalf("reconnect discovery = %+v", resync)
 	}

@@ -1,8 +1,10 @@
 package watcher
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/platform"
+	"github.com/pocketctl/pocketctl/internal/protocol"
 )
 
 // Codex stores every session as a persistent append-only rollout file under
@@ -28,6 +31,7 @@ import (
 // It emits the same SessionEvent type as SessionWatcher so the shared discovery
 // handler can register it (with agentType "codex").
 const (
+	codexObserverRecordLimit   = 8 << 20
 	codexScanInterval          = 5 * time.Second
 	codexFreshWindow           = 5 * time.Minute
 	defaultCodexReplayLookback = 24 * time.Hour
@@ -46,6 +50,7 @@ type CodexSessionWatcher struct {
 	PriorTerminalStates     map[string]string
 	HasExitedTerminal       func(string) bool
 	terminalPaths           map[string]terminalRollout
+	pendingDesktop          map[string]os.FileInfo
 	activePaths             map[string]bool // partial files and recently active native terminals
 	historyDirs             []string
 	historyDir              *os.File
@@ -254,6 +259,7 @@ func (cw *CodexSessionWatcher) scanEntries(dir string, entries []os.DirEntry, cu
 
 func (cw *CodexSessionWatcher) forgetActive(path string) {
 	delete(cw.activePaths, path)
+	delete(cw.pendingDesktop, path)
 	if cw.watches[path] {
 		_ = cw.notify.Remove(path)
 		delete(cw.watches, path)
@@ -282,6 +288,10 @@ func (cw *CodexSessionWatcher) checkRollout(path string, cutoff time.Time) {
 			}
 		}
 	}
+	if prev := cw.pendingDesktop[path]; prev != nil && os.SameFile(prev, info) && prev.Size() == info.Size() && prev.ModTime().Equal(info.ModTime()) {
+		return
+	}
+	delete(cw.pendingDesktop, path)
 	cw.inspectRollout(path, true)
 	if _, terminal := cw.terminalPaths[path]; !cw.seen[path] || terminal {
 		if cw.activePaths == nil {
@@ -444,6 +454,20 @@ func (cw *CodexSessionWatcher) inspectRollout(path string, fresh bool) {
 		return
 	}
 	session := cw.projectSession(path, meta)
+	if session.AgentType == adapter.AgentCodexDesktop {
+		// Desktop can flush a metadata-only rollout while closing an unused
+		// thread. Leave it unseen so later writes can still trigger discovery.
+		info, ready := CodexDesktopConversationReady(path)
+		if !ready {
+			if info != nil {
+				if cw.pendingDesktop == nil {
+					cw.pendingDesktop = make(map[string]os.FileInfo)
+				}
+				cw.pendingDesktop[path] = info
+			}
+			return
+		}
+	}
 	if cw.HasExitedTerminal != nil && session.AgentType == adapter.AgentCodex && session.Source == "terminal" {
 		if info, err := os.Stat(path); err == nil {
 			if cw.terminalPaths == nil {
@@ -481,7 +505,11 @@ func (cw *CodexSessionWatcher) projectSession(path string, meta adapter.CodexRol
 		agentType = adapter.AgentCodex
 	}
 	pid := 0
-	status := "busy"
+	status := protocol.StatusBusy
+	if agentType == adapter.AgentCodexDesktop {
+		// Only the native lifecycle replay can establish a running turn.
+		status = protocol.StatusIdle
+	}
 	if agentType == adapter.AgentCodex && source == "terminal" && !meta.IsSubagent && cw.listProcesses != nil {
 		// A fresh file is history evidence; keep a known lifecycle while
 		// establishing the current process binding.
@@ -502,6 +530,7 @@ func (cw *CodexSessionWatcher) projectSession(path string, meta adapter.CodexRol
 		Pid:             pid,
 		Status:          status,
 		ParentSessionID: meta.ParentThreadID,
+		ForkedFromID:    meta.ForkedFromID,
 		RootSessionID:   meta.RootSessionID,
 		IsSubagent:      meta.IsSubagent,
 		AgentNickname:   meta.AgentNickname,
@@ -516,4 +545,48 @@ func (cw *CodexSessionWatcher) projectSession(path string, meta adapter.CodexRol
 		session.CodexHomeLabel = profile.Label
 	}
 	return session
+}
+
+// CodexDesktopConversationReady probes for publishable history using the same
+// complete-record boundary and event parser as history replay.
+// Stop at the first task or conversation event even for very large rollouts.
+// Only cache a clean EOF (including a partial last line), never an I/O error.
+func CodexDesktopConversationReady(path string) (os.FileInfo, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false
+	}
+	reader := bufio.NewReaderSize(f, 64<<10)
+	parser := adapter.NewCodexJSONLParser()
+	for {
+		record, _, err := readCompleteRecord(reader, codexObserverRecordLimit)
+		if err == io.EOF {
+			return info, false
+		}
+		if err != nil {
+			return nil, false
+		}
+		if record == nil {
+			continue
+		}
+		events, err := parser.Parse(string(record))
+		if err != nil {
+			continue
+		}
+		for _, event := range events {
+			switch event.Type {
+			case "session_status", "tool_call", "tool_result":
+				return info, true
+			case "agent_text", "user_text":
+				if strings.TrimSpace(event.Text) != "" || event.Usage != nil && (event.Usage.TotalTokens > 0 || event.Usage.InputTokens > 0 || event.Usage.OutputTokens > 0) {
+					return info, true
+				}
+			}
+		}
+	}
 }

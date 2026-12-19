@@ -1,7 +1,7 @@
 import pg from 'pg'
 import {afterAll, beforeAll, beforeEach, describe, expect, test, vi} from 'vitest'
 import {resetDurableIngressTestDatabase} from './durable-ingress-test-db.js'
-import {initDB,cleanStaleSessions,reconcileDaemonSessions,getSessionRuntimePolicy,assertDaemonSessionAccess,DeletedDaemonSessionError} from '../db.js'
+import {listSessionsByUser,listSessionsPageByDaemon,upsertSession,initDB,cleanStaleSessions,reconcileDaemonSessions,getSessionRuntimePolicy,assertDaemonSessionAccess,DeletedDaemonSessionError} from '../db.js'
 import {admitLocalSync,confirmSessionSyncStop,readSessionSync,syncCapability} from '../session-sync.js'
 import {getQuotaSnapshot,reserveConcurrentSession} from '../quota.js'
 import {resolveEntitlements} from '../entitlements.js'
@@ -26,6 +26,39 @@ const run = process.env.RUN_POSTGRES_INTEGRATION==='1' && process.env.TEST_DATAB
     await pool.query("INSERT INTO daemons(daemon_id,hostname,status,user_id,registration_id) VALUES('alpha','A','online',$1,'alpha'),('beta','B','online',$1,'beta')",[user])
   })
   afterAll(async()=>{vi.unstubAllEnvs();await pool?.end()})
+
+  test('registration hides confirmed metadata-only Desktop rows, keeps evidence and permits late input',async()=>{
+    const ids=['empty','active','history','pinned','usage','managed','child','other-host','prior','no-proof']
+    for (const id of ids) {
+      await pool.query(`INSERT INTO sessions(session_id,user_id,daemon_id,status,source,agent_type,control_mode,title)
+        VALUES($1,$2,$3,'busy','observer','codex-desktop','legacy_read_only','Terminal Session-' || right($1::varchar,8))`,
+        [id,user,id==='other-host'?'beta':'alpha'])
+    }
+    await pool.query("UPDATE sessions SET status='completed' WHERE session_id='prior'")
+    await pool.query("UPDATE sessions SET pinned=true WHERE session_id='pinned'")
+    await pool.query("UPDATE sessions SET total_tokens=42 WHERE session_id='usage'")
+    await pool.query("UPDATE sessions SET control_mode='managed',agent_type='codex',source='daemon' WHERE session_id='managed'")
+    await pool.query("UPDATE sessions SET subagent_count=1 WHERE session_id='child'")
+    await pool.query(`INSERT INTO events(session_id,event_type,payload) VALUES
+      ('history','user_text','{}'), ('empty','session_discovered','{}'), ('empty','session_status','{"status":"busy"}')`)
+    const socket=()=>({readyState:1,sent:[] as any[],send(raw:string){this.sent.push(JSON.parse(raw))},close:vi.fn()})
+    const router=new Router(pool), daemon=socket(),client=socket()
+    router.registerClient(client as any,user)
+    try{
+      await router.registerDaemon(daemon as any,{type:'register',daemon_id:'alpha',hostname:'A',started_at:123,agents:[],
+        capabilities:[syncCapability],supports_quota_grant:true,active_session_ids:['active'],
+        empty_codex_desktop_session_ids:ids.filter(id=>id!=='no-proof')},user)
+      await vi.waitFor(async()=>expect((await usage()).used).toBe(2),{timeout:4000})
+      const list=async()=> (await listSessionsByUser(pool,user)).map(s=>s.session_id).sort()
+      expect(await list()).toEqual(ids.filter(id=>!['empty','prior'].includes(id)).sort())
+      const page=await listSessionsPageByDaemon(pool,{userId:user,daemonId:'alpha',limit:30})
+      expect(page.sessions.map(s=>s.session_id).sort()).toEqual(ids.filter(id=>!['empty','prior','other-host'].includes(id)).sort())
+      expect(client.sent).toContainEqual(expect.objectContaining({type:'session_organization_changed'}))
+      expect((await pool.query("SELECT count(*)::int n FROM events WHERE session_id='empty'")).rows[0].n).toBe(2)
+      await upsertSession(pool,'empty','alpha','codex-desktop','/project','running',undefined,'observer',undefined,user,undefined,'legacy_read_only')
+      expect(await list()).toContain('empty')
+    } finally {router.beginShutdown();await router.stopDurableIngress({flushDeadlineMs:2000});router.stop()}
+  })
 
   test('two hosts race with a remote create for one slot. Pending admission is counted exactly once',async()=>{
     await discover('first','alpha','observer')

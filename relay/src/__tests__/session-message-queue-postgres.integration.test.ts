@@ -2,6 +2,8 @@ import pg from 'pg'
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { initDB, renameOwnedDaemonSession, deleteSession } from '../db.js'
 import { MessageQueueService } from '../session-message-queue/service.js'
+import { QUEUE_EVENT_PAGE } from '../session-message-queue/events.js'
+import { initMessageQueueSchema, migrateQueueEventIndex } from '../session-message-queue/schema.js'
 import { type QueueItem } from '../session-message-queue/state.js'
 import { EventMaterializer } from '../materialization/event-materializer.js'
 import { Router } from '../router.js'
@@ -57,6 +59,105 @@ suite('personal message queue PostgreSQL', () => {
     expect(await snapshot()).toEqual(before)
     expect(changed).toHaveBeenCalledOnce()
   })
+
+  test('hold skips history for missing, empty and populated queues, without advancing the cursor', async () => {
+    const changed = vi.fn()
+    service = new MessageQueueService(pool, () => online, async () => undefined, changed)
+    await service.hold(userId, 'queue-session')
+    expect((await pool.query('SELECT 1 FROM session_message_queues')).rows).toHaveLength(0)
+    const empty = await command('read')
+    await event('turn_status', { turn_id: 'active', turn_status: 'running' })
+    const snapshot = async () => (await pool.query('SELECT state FROM session_message_queues')).rows[0].state
+    await service.hold(userId, 'queue-session')
+    expect(await snapshot()).toEqual(empty)
+    const queued = await enqueue('pending')
+    await event('turn_status', { turn_id: 'active', turn_status: 'completed' })
+    changed.mockClear()
+    await service.hold(userId + 1, 'queue-session')
+    expect(await snapshot()).toEqual(queued)
+    await service.hold(userId, 'queue-session')
+    await service.hold(userId, 'queue-session')
+    expect(changed).toHaveBeenCalledOnce()
+    expect(await snapshot()).toEqual({ ...queued, blocked: 'stopped', version: queued.version + 1 })
+    await service.tick()
+    expect(sent).toEqual([])
+    expect(await command('read')).toMatchObject({ busy: false, blocked: 'stopped' })
+  })
+
+  test('hold serializes with the first uncommitted enqueue', async () => {
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('queue-session',742))")
+      await client.query("INSERT INTO session_message_queues(session_id,user_id,state) VALUES('queue-session',$1,$2)",
+        [userId, { version: 1, items: [{ id: 'first', state: 'pending' }], blocked: '', cursor: '0', busy: false, seen: {} }])
+      const stop = service.hold(userId, 'queue-session')
+      await client.query('COMMIT')
+      await stop
+      expect(await command('read')).toMatchObject({ blocked: 'stopped', version: 2 })
+    } finally {
+      await client.query('ROLLBACK')
+      client.release()
+    }
+  })
+
+  test('a long text tail does not advance the queue past an uncommitted event', async () => {
+    await pool.query("UPDATE sessions SET status='running'")
+    await event('session_status', { status: 'running' })
+    const first = (await pool.query('SELECT id::text FROM events')).rows[0].id
+    const writer = await pool.connect()
+    try {
+      await writer.query('BEGIN')
+      await writer.query(`INSERT INTO events(session_id,event_type,payload) VALUES
+        ('queue-session','turn_status','{"turn_id":"pending","turn_status":"running"}')`)
+      await pool.query(`INSERT INTO events(session_id,event_type,payload)
+        SELECT 'queue-session','agent_text','{}' FROM generate_series(1,24510)`)
+      expect(await command('read')).toMatchObject({ cursor: first, version: 0 })
+      await writer.query('COMMIT')
+      const next = await command('read')
+      expect(next).toMatchObject({ busy_turn_id: 'pending', version: 1 })
+      expect(await command('read')).toEqual(next)
+    } catch (error) {
+      await writer.query('ROLLBACK')
+      throw error
+    } finally {
+      writer.release()
+    }
+  }, 20000)
+
+  test('the online upgrade indexes only queue events, including for generic query plans', async () => {
+    const index = 'idx_events_message_queue'
+    const exists = async () => (await pool.query('SELECT to_regclass($1) AS name', [index])).rows[0].name
+    expect(await exists()).toBe(index)
+    await command('read')
+    await pool.query('DROP INDEX idx_events_message_queue')
+    await pool.query(`INSERT INTO events(session_id,event_type,payload)
+      SELECT 'queue-session','agent_text','{}' FROM generate_series(1,24510)`)
+    await pool.query(`INSERT INTO events(session_id,event_type,payload)
+      SELECT 'queue-session',kind,'{}' FROM unnest(ARRAY['session_discovered','session_status',
+        'queue_dispatch_started','user_message_receipt','error','turn_status','session_status','session_status']) kind`)
+    await initMessageQueueSchema(pool)
+    expect(await exists()).toBeNull()
+    await migrateQueueEventIndex(pool)
+    await migrateQueueEventIndex(pool)
+    await pool.query('ANALYZE events')
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query("SET LOCAL plan_cache_mode='force_generic_plan'")
+      await client.query("SET LOCAL statement_timeout='1s'")
+      await client.query(`PREPARE queue_page AS ${QUEUE_EVENT_PAGE}`)
+      const plan = await client.query("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) EXECUTE queue_page('queue-session',0)")
+      const root = plan.rows[0]['QUERY PLAN'][0].Plan
+      expect(root['Actual Rows']).toBe(8)
+      expect(JSON.stringify(root)).toContain(index)
+      await client.query('DEALLOCATE queue_page')
+    } finally {
+      await client.query('ROLLBACK')
+      client.release()
+    }
+    expect((await command('read')).version).toBe(8)
+  }, 20000)
 
   test('more than 100 stable busy queues cannot hide a ready tail, and a new head is revisited', async () => {
     await pool.query("UPDATE sessions SET status='running'")
@@ -290,6 +391,37 @@ suite('personal message queue PostgreSQL', () => {
     expect(sent).toHaveLength(0)
     expect((await command('read')).blocked).toBe('stopped')
   })
+  test('interrupt reaches the daemon even when the history table cannot be read', async () => {
+    const socket = () => {
+      const sent: any[] = []
+      return { readyState: 1, send: (raw: string) => sent.push(JSON.parse(raw)), close: vi.fn(), sent }
+    }
+    const control = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL, statement_timeout: 1000 })
+    const router = new Router(control), daemon = socket(), client = socket()
+    const blocker = await pool.connect()
+    try {
+      await router.registerDaemon(daemon as any, { type: 'register', daemon_id: 'queue-daemon',
+        hostname: 'test', agents: [], active_session_ids: ['queue-session'] }, userId)
+      router.registerClient(client as any, userId)
+      await sessionStatus('running')
+      await enqueue('retained')
+      await blocker.query('BEGIN')
+      await blocker.query('LOCK TABLE events IN ACCESS EXCLUSIVE MODE')
+      router.startMessageQueue()
+      await router.handleClientMessage(client as any, {
+        type: 'session_interrupt', session_id: 'queue-session', request_id: 'interrupt-busy-history',
+      })
+      expect(daemon.sent).toContainEqual(expect.objectContaining({ type: 'session_interrupt', session_id: 'queue-session' }))
+      expect(client.sent.some(frame => frame.type === 'error')).toBe(false)
+      expect((await pool.query('SELECT state FROM session_message_queues')).rows[0].state.blocked).toBe('stopped')
+    } finally {
+      await blocker.query('ROLLBACK')
+      blocker.release()
+      router.stop()
+      await control.end()
+    }
+  })
+
   test('router admits queue dispatch and steer, and rejects client-supplied queue flags', async () => {
     const socket = () => { const sent: any[] = []; return { readyState: 1, send: vi.fn((raw: string) => sent.push(JSON.parse(raw))), close: vi.fn(), _sent: sent } }
     const router = new Router(pool), daemon = socket(), client = socket()

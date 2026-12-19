@@ -75,3 +75,10 @@ func TestAgentInventoryExternalProviderRequiresExplicitRuntimeAndSurvivesCLIRefr
 		t.Fatal("disabled external installation retained")
 	}
 }
+
+func TestDesktopEmptyEvidenceInRegistration(t *testing.T) {
+	c := &Client{EmptyCodexDesktopSessionIDs: []string{"empty"}}
+	if got := c.agentRegisterMessage().EmptyCodexDesktopSessionIDs; !slices.Equal(got, []string{"empty"}) {
+		t.Fatalf("missing empty desktop evidence: %q", got)
+	}
+}

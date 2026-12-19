@@ -133,7 +133,7 @@ func (sm *SessionManager) codexInteractionBroker(sessionIDs ...string) *codexInt
 	if len(sessionIDs) > 0 {
 		// During recovery the broker can receive an approval before backend attachment.
 		var match *codexInteractions
-		for _, coord := range provider.terminalCoordinators() {
+		for _, coord := range provider.allCoordinators() {
 			if b := coord.interactionBroker(); b != nil && b.HasPending(sessionIDs[0]) {
 				if match != nil {
 					return nil
