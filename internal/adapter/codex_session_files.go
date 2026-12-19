@@ -23,7 +23,7 @@ func (w *CodexFileWitness) Observe(sessionID string, lines []string, submit func
 		if !strings.Contains(line, `"session_meta"`) && !strings.Contains(line, `"task_started"`) &&
 			!strings.Contains(line, `"task_complete"`) && !strings.Contains(line, `"turn_aborted"`) &&
 			!strings.Contains(line, `"patch_apply_end"`) && !strings.Contains(line, `"FileChange"`) &&
-			!strings.Contains(line, `"ImageGeneration"`) {
+			!strings.Contains(line, `"ImageGeneration"`) && !strings.Contains(line, `"image_gen.generation"`) {
 			continue
 		}
 		var raw codexLine
@@ -54,12 +54,14 @@ func (w *CodexFileWitness) Observe(sessionID string, lines []string, submit func
 			Status  string                      `json:"status"`
 			Changes map[string]codexPatchChange `json:"changes"`
 			Item    struct {
-				Type      string                      `json:"type"`
-				ID        string                      `json:"id"`
-				Status    string                      `json:"status"`
-				Changes   map[string]codexPatchChange `json:"changes"`
-				SavedPath string                      `json:"saved_path"`
-				Failure   json.RawMessage             `json:"failure"`
+				Type       string                      `json:"type"`
+				ID         string                      `json:"id"`
+				Status     string                      `json:"status"`
+				Changes    map[string]codexPatchChange `json:"changes"`
+				Kind       string                      `json:"kind"`
+				SavedPath  string                      `json:"savedPath"`
+				LegacyPath string                      `json:"saved_path"`
+				Failure    json.RawMessage             `json:"failure"`
 			} `json:"item"`
 		}
 		if json.Unmarshal(raw.Payload, &p) != nil || p.Thread != "" && p.Thread != sessionID {
@@ -97,9 +99,16 @@ func (w *CodexFileWitness) Observe(sessionID string, lines []string, submit func
 			switch p.Item.Type {
 			case "FileChange":
 				p.Changes = p.Item.Changes
-			case "ImageGeneration":
-				if p.Item.SavedPath != "" && (len(p.Item.Failure) == 0 || string(p.Item.Failure) == "null") {
-					ev.Path, ev.GeneratedImage = p.Item.SavedPath, true
+			case "ImageGeneration", "Extension":
+				path := p.Item.LegacyPath
+				if p.Item.Type == "Extension" {
+					if p.Item.Kind != "image_gen.generation" {
+						continue
+					}
+					path = p.Item.SavedPath
+				}
+				if path != "" && (len(p.Item.Failure) == 0 || string(p.Item.Failure) == "null") {
+					ev.Path, ev.GeneratedImage = path, true
 					submit(ev)
 				}
 				continue
