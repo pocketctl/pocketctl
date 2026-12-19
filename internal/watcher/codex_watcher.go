@@ -530,6 +530,7 @@ func (cw *CodexSessionWatcher) projectSession(path string, meta adapter.CodexRol
 		Pid:             pid,
 		Status:          status,
 		ParentSessionID: meta.ParentThreadID,
+		ForkedFromID:    meta.ForkedFromID,
 		RootSessionID:   meta.RootSessionID,
 		IsSubagent:      meta.IsSubagent,
 		AgentNickname:   meta.AgentNickname,

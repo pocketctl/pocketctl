@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import { queueCursorLag } from '../metrics.js'
 import { getSessionRuntimePolicy, isSessionDeleted, type SessionRuntimePolicy } from '../db.js'
 import { isCollaborationManagedSession } from '../session-message-admissions.js'
 import { QUEUE_EVENTS, QUEUE_EVENT_FILTER, QUEUE_EVENT_PAGE } from './events.js'
@@ -98,25 +99,52 @@ export class MessageQueueService {
     return claimed ? this.routeClaim(userId, sessionId, claimed) : result
   }
 
-  async hold(userId: number, sessionId: string): Promise<void> {
-    const found = await this.pool.query('SELECT 1 FROM session_message_queues WHERE session_id=$1 AND user_id=$2', [sessionId, userId])
-    if (!found.rows.length) return
-    await this.lock(userId, sessionId, async (_client, state) => {
-      if (!state.items.length || state.blocked === 'stopped') return
+  // Serialize with enqueue, cancellation and routing, including the first
+  // enqueue when there isn't a row yet. Never replay history on the stop path.
+  async hold(userId: number, sessionId: string) {
+    const started = Date.now()
+    const diagnostics = { queue_length: 0, queue_cursor: null as string | null, events_scanned: 0, pool_wait_ms: 0 }
+    const held = await this.withQueueLock(sessionId, async client => {
+      const { rows } = await client.query<{ state: QueueState }>(
+        'SELECT state FROM session_message_queues WHERE session_id=$1 AND user_id=$2 FOR UPDATE',
+        [sessionId, userId])
+      const state = rows[0]?.state
+      diagnostics.queue_length = state?.items.length ?? 0
+      diagnostics.queue_cursor = state?.cursor ?? null
+      if (!state || !state.items.length || state.blocked === 'stopped') return
+      await this.authorize(client, userId, sessionId, false)
       state.blocked = 'stopped'
       state.version++
-    }, false)
+      await client.query(`UPDATE session_message_queues SET state=$3,updated_at=NOW()
+        WHERE session_id=$1 AND user_id=$2`, [sessionId, userId, JSON.stringify(state)])
+      return state
+    }, () => { diagnostics.pool_wait_ms = Date.now() - started })
+    if (held) this.changed(userId, sessionId, held)
+    return diagnostics
   }
 
-  private async lock(userId: number, sessionId: string, fn: LockedOperation, requireCapability = true): Promise<QueueState> {
+  private async withQueueLock<T>(sessionId: string, work: (client: pg.PoolClient) => Promise<T>, acquired?: () => void): Promise<T> {
     const client = await this.pool.connect()
-    let result: QueueState
-    let changed = false
     try {
+      acquired?.()
       await client.query('BEGIN')
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 742))', [sessionId])
-      const policy = await this.authorize(client, userId, sessionId, requireCapability)
+      const result = await work(client)
+      await client.query('COMMIT')
+      return result
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    } finally {
+      client.release()
+    }
+  }
+
+  private async lock(userId: number, sessionId: string, fn: LockedOperation): Promise<QueueState> {
+    const { result, changed } = await this.withQueueLock(sessionId, async client => {
+      const policy = await this.authorize(client, userId, sessionId)
       const rows = await client.query('SELECT state FROM session_message_queues WHERE session_id=$1 AND user_id=$2 FOR UPDATE', [sessionId, userId])
+      let result: QueueState
       const previousVersion = rows.rows[0]?.state.version ?? 0
       if (rows.rows.length) {
         result = rows.rows[0].state
@@ -129,6 +157,7 @@ export class MessageQueueService {
       }
       // Drain the entire bounded history window before permitting dispatch. A
       // page boundary must not mistake an intermediate terminal for current idle.
+      let scanned = 0
       let more = true
       while (more) {
         const events = await client.query(QUEUE_EVENT_PAGE, [sessionId, result.cursor])
@@ -137,8 +166,10 @@ export class MessageQueueService {
           result.cursor = event.id
           result.version++
         }
+        scanned += events.rows.length
         more = events.rows.length === 500
       }
+      queueCursorLag.observe(scanned)
       // At first read the cursor may already cover turn/completed while
       // sessions.status still reflects running. For a named turn, require
       // a newer root idle AND the current DB status. This never removes
@@ -154,18 +185,13 @@ export class MessageQueueService {
       if (result.items.length === 0 && rows.rows.length) releaseEmptyHold(result)
       // The first read establishes a ledger cursor. Subsequent reads and
       // successful routing of an already committed claim need no rewrite.
-      changed = result.version !== previousVersion
+      const changed = result.version !== previousVersion
       if (!rows.rows.length || changed) {
         await client.query(`INSERT INTO session_message_queues(session_id,user_id,state) VALUES($1,$2,$3)
           ON CONFLICT(session_id) DO UPDATE SET state=EXCLUDED.state,updated_at=NOW()`, [sessionId, userId, JSON.stringify(result)])
       }
-      await client.query('COMMIT')
-    } catch (error) {
-      await client.query('ROLLBACK')
-      throw error
-    } finally {
-      client.release()
-    }
+      return { result, changed }
+    })
     if (changed) this.changed(userId, sessionId, result)
     return result
   }

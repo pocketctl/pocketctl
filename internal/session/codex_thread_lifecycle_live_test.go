@@ -128,3 +128,37 @@ func TestInstalledCodexThreadReleaseAndResume(t *testing.T) {
 	}
 	t.Log("real app-server: target unloaded and writer lock released; sibling retained; remote resume reacquired target")
 }
+
+func TestCodexProjectResumeDoesNotRemoveForeignLock(t *testing.T) {
+	p, c, req := projectResumeFixture(t)
+	dir := filepath.Join(c.codexHome, "thread-writer-locks")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "project.lock")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	rpc := c.runtime.Client.(*fakeCodexRuntimeClient)
+	rpc.results["thread/loaded/list"] = []byte(`{"data":[]}`)
+	if _, err := p.Acquire(context.Background(), req); err == nil {
+		t.Fatal("selected runtime did not have the writer")
+	}
+	a, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig, _ := f.Stat()
+	if !os.SameFile(orig, a) {
+		t.Fatal("writer lock was replaced")
+	}
+	rpc.results["thread/loaded/list"] = []byte(`{"data":["project"]}`)
+	if out, err := p.Acquire(context.Background(), req); err != nil || out.Generation != c.generation {
+		t.Fatalf("verified owner: %+v %v", out, err)
+	}
+}

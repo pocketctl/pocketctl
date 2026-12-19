@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/codexapp"
@@ -53,4 +54,23 @@ func (b *CodexAppServerBackend) confirmInterruptedTurn(client codexRuntimeClient
 	b.coord.observeTurnNotification(message)
 	b.coord.publishProjected(newCodexProjection(generation).Project(message))
 	return true
+}
+
+func (b *CodexAppServerBackend) recheckInterrupt(client codexRuntimeClient, generation uint64, sessionID, turnID string, log *slog.Logger) {
+	for _, delay := range []time.Duration{500 * time.Millisecond, 2 * time.Second} {
+		time.Sleep(delay)
+		if b.coord.currentTurn(sessionID) != turnID {
+			return
+		}
+		if current, gen, ok := b.coord.backendClient(); !ok || current != client || gen != generation {
+			return
+		}
+		if b.confirmInterruptedTurn(client, generation, sessionID, turnID) {
+			log.Info("Codex native turn terminal confirmed after recheck")
+			return
+		}
+	}
+	if b.coord.currentTurn(sessionID) == turnID {
+		log.Warn("Codex interrupt unconfirmed")
+	}
 }

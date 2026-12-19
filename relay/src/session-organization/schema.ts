@@ -2,6 +2,14 @@ import type pg from 'pg';
 
 export async function initSessionOrganizationSchema(pool: Pick<pg.Pool, 'query'>): Promise<void> {
   await pool.query(`
+    -- The source may be discovered after the fork. Check both sessions at
+    -- read time and keep this edge out of the subagent and control tables.
+    CREATE TABLE IF NOT EXISTS codex_session_forks (
+      child_id varchar(64) PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE ON UPDATE CASCADE,
+      origin_id varchar(64) NOT NULL,
+      CHECK (origin_id <> child_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_codex_forks_origin ON codex_session_forks(origin_id);
     CREATE TABLE IF NOT EXISTS session_organization_cutover (
       key TEXT PRIMARY KEY,
       enabled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

@@ -230,11 +230,12 @@ func (p *codexProjection) project(in codexapp.Inbound, historical bool) (events 
 func (p *codexProjection) projectThreadStarted(raw json.RawMessage) []protocol.DaemonEvent {
 	var params struct {
 		Thread struct {
-			ID     string            `json:"id"`
-			Cwd    string            `json:"cwd"`
-			Path   string            `json:"path"`
-			Name   *string           `json:"name"`
-			Status codexThreadStatus `json:"status"`
+			ID           string            `json:"id"`
+			Cwd          string            `json:"cwd"`
+			ForkedFromID string            `json:"forkedFromId"`
+			Path         string            `json:"path"`
+			Name         *string           `json:"name"`
+			Status       codexThreadStatus `json:"status"`
 		} `json:"thread"`
 	}
 	if json.Unmarshal(raw, &params) != nil || params.Thread.ID == "" {
@@ -260,7 +261,7 @@ func (p *codexProjection) projectThreadStarted(raw json.RawMessage) []protocol.D
 		p.threadStatus[params.Thread.ID] = params.Thread.Status.Type
 	}
 	return []protocol.DaemonEvent{{
-		Type: "session_discovered", SessionID: params.Thread.ID, Cwd: params.Thread.Cwd,
+		Type: "session_discovered", SessionID: params.Thread.ID, ForkedFromID: params.Thread.ForkedFromID, Cwd: params.Thread.Cwd,
 		Title: title, Status: mapCodexThreadStatus(params.Thread.Status.Type),
 		Source: "terminal", Agent: adapter.AgentCodex, ControlMode: protocol.ControlManaged,
 		Capabilities: []string{CodexCapabilityMessageAcceptance},

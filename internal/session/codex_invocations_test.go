@@ -185,6 +185,21 @@ func TestCodexSameScopeSkillSourceLabels(t *testing.T) {
 	}
 }
 
+func TestCodexInvocationForkRequiresIndependentSessionConfirmation(t *testing.T) {
+	sm, _, _, _ := invocationFixture(t)
+	ctx := context.Background()
+	choice, err := sm.InvokeCodexCommand(ctx, "s", "/fork", "")
+	if err != nil || choice["kind"] != "choose" || !strings.Contains(choice["title"].(string), "原会话不会停止") {
+		t.Fatalf("fork confirmation = %v, %v", choice, err)
+	}
+	for cmd, origin := range map[string]string{"/fork confirm": "s", "/new confirm": ""} {
+		result, err := sm.InvokeCodexCommand(ctx, "s", cmd, "")
+		if err != nil || result["kind"] != "create" || result["fork_from"] != origin {
+			t.Fatalf("%s result = %v, %v", cmd, result, err)
+		}
+	}
+}
+
 func TestCodexInvocationModelsAndExportFailure(t *testing.T) {
 	sm, _, rpc, _ := invocationFixture(t)
 	ctx := context.Background()

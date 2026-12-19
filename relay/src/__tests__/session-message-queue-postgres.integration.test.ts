@@ -60,6 +60,47 @@ suite('personal message queue PostgreSQL', () => {
     expect(changed).toHaveBeenCalledOnce()
   })
 
+  test('hold skips history for missing, empty and populated queues, without advancing the cursor', async () => {
+    const changed = vi.fn()
+    service = new MessageQueueService(pool, () => online, async () => undefined, changed)
+    await service.hold(userId, 'queue-session')
+    expect((await pool.query('SELECT 1 FROM session_message_queues')).rows).toHaveLength(0)
+    const empty = await command('read')
+    await event('turn_status', { turn_id: 'active', turn_status: 'running' })
+    const snapshot = async () => (await pool.query('SELECT state FROM session_message_queues')).rows[0].state
+    await service.hold(userId, 'queue-session')
+    expect(await snapshot()).toEqual(empty)
+    const queued = await enqueue('pending')
+    await event('turn_status', { turn_id: 'active', turn_status: 'completed' })
+    changed.mockClear()
+    await service.hold(userId + 1, 'queue-session')
+    expect(await snapshot()).toEqual(queued)
+    await service.hold(userId, 'queue-session')
+    await service.hold(userId, 'queue-session')
+    expect(changed).toHaveBeenCalledOnce()
+    expect(await snapshot()).toEqual({ ...queued, blocked: 'stopped', version: queued.version + 1 })
+    await service.tick()
+    expect(sent).toEqual([])
+    expect(await command('read')).toMatchObject({ busy: false, blocked: 'stopped' })
+  })
+
+  test('hold serializes with the first uncommitted enqueue', async () => {
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('queue-session',742))")
+      await client.query("INSERT INTO session_message_queues(session_id,user_id,state) VALUES('queue-session',$1,$2)",
+        [userId, { version: 1, items: [{ id: 'first', state: 'pending' }], blocked: '', cursor: '0', busy: false, seen: {} }])
+      const stop = service.hold(userId, 'queue-session')
+      await client.query('COMMIT')
+      await stop
+      expect(await command('read')).toMatchObject({ blocked: 'stopped', version: 2 })
+    } finally {
+      await client.query('ROLLBACK')
+      client.release()
+    }
+  })
+
   test('a long text tail does not advance the queue past an uncommitted event', async () => {
     await pool.query("UPDATE sessions SET status='running'")
     await event('session_status', { status: 'running' })
@@ -350,6 +391,37 @@ suite('personal message queue PostgreSQL', () => {
     expect(sent).toHaveLength(0)
     expect((await command('read')).blocked).toBe('stopped')
   })
+  test('interrupt reaches the daemon even when the history table cannot be read', async () => {
+    const socket = () => {
+      const sent: any[] = []
+      return { readyState: 1, send: (raw: string) => sent.push(JSON.parse(raw)), close: vi.fn(), sent }
+    }
+    const control = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL, statement_timeout: 1000 })
+    const router = new Router(control), daemon = socket(), client = socket()
+    const blocker = await pool.connect()
+    try {
+      await router.registerDaemon(daemon as any, { type: 'register', daemon_id: 'queue-daemon',
+        hostname: 'test', agents: [], active_session_ids: ['queue-session'] }, userId)
+      router.registerClient(client as any, userId)
+      await sessionStatus('running')
+      await enqueue('retained')
+      await blocker.query('BEGIN')
+      await blocker.query('LOCK TABLE events IN ACCESS EXCLUSIVE MODE')
+      router.startMessageQueue()
+      await router.handleClientMessage(client as any, {
+        type: 'session_interrupt', session_id: 'queue-session', request_id: 'interrupt-busy-history',
+      })
+      expect(daemon.sent).toContainEqual(expect.objectContaining({ type: 'session_interrupt', session_id: 'queue-session' }))
+      expect(client.sent.some(frame => frame.type === 'error')).toBe(false)
+      expect((await pool.query('SELECT state FROM session_message_queues')).rows[0].state.blocked).toBe('stopped')
+    } finally {
+      await blocker.query('ROLLBACK')
+      blocker.release()
+      router.stop()
+      await control.end()
+    }
+  })
+
   test('router admits queue dispatch and steer, and rejects client-supplied queue flags', async () => {
     const socket = () => { const sent: any[] = []; return { readyState: 1, send: vi.fn((raw: string) => sent.push(JSON.parse(raw))), close: vi.fn(), _sent: sent } }
     const router = new Router(pool), daemon = socket(), client = socket()

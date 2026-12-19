@@ -116,7 +116,7 @@ func (h *DaemonHandoff) captureLogs(sm *SessionManager) error {
 	if logs == nil {
 		logs = make(map[int]*os.File)
 	}
-	for _, c := range provider.updateCoordinators() {
+	for _, c := range provider.allCoordinators() {
 		c.mu.Lock()
 		if rt := c.runtime; rt != nil && rt.stderrPipe != nil {
 			logs[rt.PID] = rt.stderrPipe

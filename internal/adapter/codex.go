@@ -165,6 +165,7 @@ type CodexRolloutMetadata struct {
 	ID             string
 	StartedAt      int64
 	Cwd            string
+	ForkedFromID   string
 	ParentThreadID string
 	RootSessionID  string
 	ThreadSource   string
@@ -228,7 +229,11 @@ func readCodexMetadata(r io.Reader) (CodexRolloutMetadata, bool) {
 			if rootSessionID == "" {
 				rootSessionID = p.ParentThreadID
 			}
+			if p.ThreadSource == "subagent" || p.ID == p.ForkedFromID {
+				p.ForkedFromID = ""
+			}
 			return CodexRolloutMetadata{
+				ForkedFromID:   p.ForkedFromID,
 				ID:             p.ID,
 				StartedAt:      startedAt,
 				Cwd:            p.Cwd,
@@ -326,6 +331,7 @@ type codexPayload struct {
 	// session_meta
 	ID             string          `json:"id,omitempty"`
 	SessionID      string          `json:"session_id,omitempty"`
+	ForkedFromID   string          `json:"forked_from_id,omitempty"`
 	ParentThreadID string          `json:"parent_thread_id,omitempty"`
 	ThreadSource   string          `json:"thread_source,omitempty"`
 	AgentNickname  string          `json:"agent_nickname,omitempty"`

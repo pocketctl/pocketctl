@@ -3145,7 +3145,7 @@ export async function getSessionTokenBreakdown(pool: pg.Pool, userId: number, se
   };
 }
 
-export async function upsertSession(pool: pg.Pool, sessionId: string, daemonId: string, agentType: string, cwd: string, status: string, title?: string, source?: string, exitReason?: string, userId?: number, model?: string, controlMode?: string, capabilities?: string[], codexHomeId?: string, codexHomeLabel?: string, terminalStartedAt?: string): Promise<void> {
+export async function upsertSession(pool: pg.Pool, sessionId: string, daemonId: string, agentType: string, cwd: string, status: string, title?: string, source?: string, exitReason?: string, userId?: number, model?: string, controlMode?: string, capabilities?: string[], codexHomeId?: string, codexHomeLabel?: string, terminalStartedAt?: string, forkedFromId?: unknown): Promise<void> {
   if(userId!=null)await pool.query('SELECT public.adopt_native_session_owner($1,$2,$3)',[sessionId,userId,daemonId]);
   await assertDaemonSessionAccess(pool,{sessionId,daemonId,userId:userId??null,policy:'allow_create'});
   const result = await pool.query(
@@ -3197,6 +3197,11 @@ export async function upsertSession(pool: pg.Pool, sessionId: string, daemonId: 
   }
   if (agentType === 'codex' || agentType === 'codex-desktop') {
     await linkCodexSubagentSessions(pool, sessionId);
+    if (agentType === 'codex' && userId != null && typeof forkedFromId === 'string'
+        && /^[a-zA-Z0-9_-]{1,64}$/.test(forkedFromId) && forkedFromId !== sessionId) {
+      await pool.query(`INSERT INTO codex_session_forks(child_id,origin_id) VALUES ($1,$2)
+        ON CONFLICT (child_id) DO NOTHING`, [sessionId, forkedFromId]);
+    }
   }
 }
 

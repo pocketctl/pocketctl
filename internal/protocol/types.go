@@ -113,6 +113,7 @@ type ClientMessage struct {
 	Unarchive         bool                        `json:"unarchive,omitempty"`
 	TerminalSubmit    bool                        `json:"terminal_submit,omitempty"`
 	QueueSteer        bool                        `json:"queue_steer,omitempty"`
+	ExpectedTurnID    string                      `json:"expected_turn_id,omitempty"`
 	QueueTurnID       string                      `json:"queue_turn_id,omitempty"`
 	QueueDispatch     bool                        `json:"queue_dispatch,omitempty"`
 	MemoryContextHint *MemoryContextHint          `json:"memory_context_hint,omitempty"`
@@ -367,6 +368,7 @@ type DaemonEvent struct {
 	SessionStartedAt       string                     `json:"session_started_at,omitempty"` // trusted native start time for terminal discovery
 	TurnStartedAt          string                     `json:"turn_started_at,omitempty"`    // authoritative start of the currently active turn
 	AgentID                string                     `json:"agent_id,omitempty"`           // sub-agent identifier (e.g. "afa8314e6e3f6e552)
+	ForkedFromID           string                     `json:"forked_from_id,omitempty"`     // independent Codex conversation, never a subagent
 	ParentSessionID        string                     `json:"parent_session_id,omitempty"`  // subagent's parent session (P0 subagent relation)
 	IsSubagent             bool                       `json:"is_subagent,omitempty"`        // true for subagent-scoped events
 	RootSessionID          string                     `json:"root_session_id,omitempty"`    // root session for multi-level aggregation

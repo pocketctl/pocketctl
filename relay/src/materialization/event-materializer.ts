@@ -137,6 +137,14 @@ function delayedCreateHooks(hooks: MaterializationHooks | undefined, afterCommit
   }
 }
 
+// Both live delivery and replay must defer origin identity to the authorized
+// summary. The canonical event retains it for retrying an interrupted upsert.
+export function publicSessionPayload(type: string, payload: Record<string, unknown>) {
+  if ((type !== 'session_created' && type !== 'session_discovered') || !payload || !('forked_from_id' in payload)) return payload
+  const { forked_from_id, ...rest } = payload
+  return { ...rest, has_fork_origin: Boolean(forked_from_id) }
+}
+
 /**
  * The durable event ledger is intentionally owned here rather than by an
  * ingress transport.  Router's legacy path and a future inbox worker therefore
@@ -300,6 +308,7 @@ export class EventMaterializer {
     payload: Record<string, unknown> = input.payload,
     ordinal = 0,
   ): MaterializedDelivery {
+    payload = publicSessionPayload(input.eventType, payload)
     const requestId = typeof payload.request_id === 'string' && payload.request_id
       ? payload.request_id
       : null
@@ -430,6 +439,7 @@ export class EventMaterializer {
       typeof payload.codex_home_label === 'string' ? payload.codex_home_label : undefined,
       typeof payload.session_started_at === 'string' && Number.isFinite(Date.parse(payload.session_started_at))
         ? payload.session_started_at : undefined,
+      payload.forked_from_id,
     )
     if (agentType === 'codex' && !this.options.transactionClient) {
       // Legacy ordered effects run after the original discovery fence has been released.
@@ -563,6 +573,7 @@ export class EventMaterializer {
           Array.isArray(payload.capabilities) ? payload.capabilities as string[] : undefined,
           typeof payload.codex_home_id === 'string' ? payload.codex_home_id : undefined,
           typeof payload.codex_home_label === 'string' ? payload.codex_home_label : undefined,
+          undefined, payload.forked_from_id,
         )
         if (binding?.operation === 'create' && input.userId !== null) {
           await attachReservedSessionProject(this.effectPool, {

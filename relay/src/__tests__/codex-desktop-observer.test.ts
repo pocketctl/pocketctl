@@ -617,6 +617,7 @@ describe('Codex Desktop observer Relay boundary', () => {
     })
     expect(foreign._sent).toContainEqual(expect.objectContaining({
       type: 'error', session_id: 'desktop-session', error: 'session not found or not owned',
+      code: 'session_access_denied', operation: 'session_kill', retryable: false,
     }))
     expect(JSON.stringify(foreign._sent)).not.toContain('observer_read_only')
 

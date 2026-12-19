@@ -250,7 +250,9 @@ async function connect(url?: string) {
           }
         }
         if (data.type === 'quota_status') applyQuotaPayload(data)
-        if (data.type === 'session_deleted' || data.type === 'auth_ok' || data.type?.startsWith('team_collaboration_')) {
+        if (data.type === 'session_deleted' || data.type === 'session_access_revoked'
+          || (data.type === 'error' && data.code === 'session_access_denied')
+          || data.type === 'auth_ok' || data.type?.startsWith('team_collaboration_')) {
           notifySessionListeners(data)
         } else handlers.forEach(h => h(data))
       } catch {}

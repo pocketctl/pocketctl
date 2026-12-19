@@ -298,6 +298,17 @@
       <ZcodeQuota ref="zcodeQuota" variant="session" v-if="currentSessionAgent === 'zcode' && !focusedSubAgentId" :key="'zcode-quota-'+sessionId"
         :daemon-id="currentSession.daemon_id" :hostname="currentSession.daemon_alias || currentSession.hostname" :daemon-online="currentSession.daemon_online" />
       <!-- Messages -->
+      <div v-if="visibleForks.length" class="session-forks">
+        <div class="fork-links">
+          <button v-for="link in visibleForks" :key="link.session_id" type="button"
+            :title="link.session_id" @click="router.push('/session/' + encodeURIComponent(link.session_id))">
+            {{ t(link.relation === 'origin' ? 'session.fork_origin' : 'session.fork_child') }}
+            <code>{{ link.session_id.slice(0, 8) }}</code>
+            <span>{{ sessionStatusLabel(link.status) }}</span> ›
+          </button>
+        </div>
+        <p v-if="forkConflict" role="status">{{ t('session.fork_risk') }}</p>
+      </div>
       <div class="chat-message-viewport">
       <div v-if="adoptionNotice" class="latest-refresh-feedback" role="status">{{ t('adoption.success') }}</div>
       <div v-else-if="latestNotice" class="latest-refresh-feedback" role="status">{{ t(latestNotice) }}</div>
@@ -392,7 +403,10 @@
           :class="reply.kind === 'reply' ? 'unified-reply' : 'reply-message-entry'" :data-reply-id="reply.kind === 'reply' ? reply.id : undefined"
           :aria-label="reply.kind === 'reply' ? replyAgentLabel : undefined">
           <header v-if="reply.kind === 'reply'" class="reply-identity"><span class="reply-mark" aria-hidden="true">{{ replyAgentLabel.slice(0, 1) }}</span>{{ replyAgentLabel }}</header>
-          <p v-if="reply.kind === 'reply' && reply.partial && hasMore" class="reply-partial">{{ t('session.reply_history_partial') }}</p>
+          <p v-if="reply.kind === 'reply' && reply.partial && hasMore" class="reply-partial">
+            {{ t('session.reply_history_partial') }} ·
+            <button type="button" :disabled="isLoading || isLoadingBackward" @click="loadMoreMobileHistory">{{ t('session.load_earlier') }}</button>
+          </p>
         <div v-for="msg in reply.messages" :key="msg.id" class="session-timeline-entry" :data-history-message-id="msg.id">
           <div v-if="turnHeaderFor(msg)" class="turn-group-header" :data-turn-id="msg.turn_id" :data-turn-segment-id="turnHeaderFor(msg)?.id">
 
@@ -781,23 +795,19 @@
                   <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
                 </button>
 
-                <!-- Stop button (executing). 1st click = graceful Ctrl+C;
-                     clicking again within 2.5s escalates to force-kill (SIGKILL).
-                     Disabled while disconnected so a stale "running" status
-                     (relay restart / daemon offline with no status echo) can't
-                     trigger an unroutable session_interrupt that errors out. -->
+                <!-- Codex waits for a native outcome. Only PTY sessions may escalate. -->
                 <button v-else class="action-btn stop-btn" :class="{ escalated: stopEscalated }"
                   @pointerdown="preserveComposerFocus"
                   @click="interruptSession"
-                  :aria-label="t('session.stop_gen')"
-                  :disabled="isDisconnected"
-                  :title="isDisconnected ? t('session.daemon_offline') : (stopEscalated ? t('session.force_stop') : t('session.stop_gen'))">
+                  :aria-label="stopLabel"
+                  :disabled="isDisconnected || stopPending"
+                  :title="isDisconnected ? t('session.daemon_offline') : stopLabel">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
                 </button>
                 <!-- 停止操作错误提示:relay 返回 daemon_unreachable/session_not_found
                      时显示,3.5s 自动消失,不写入消息流。 -->
                 <Transition name="fade">
-                  <span v-if="stopError" class="stop-error-hint">{{ stopError }}</span>
+                  <span v-if="stopError" class="stop-error-hint" role="status">{{ stopError }}</span>
                 </Transition>
               </div>
             </div>
@@ -1040,6 +1050,8 @@ type PersonalTeamBinding = {
   target: { team_id: string; team_session_id: string } | null
 }
 const personalTeamBinding = ref<PersonalTeamBinding | null>(null)
+type ForkRelation = { session_id: string; relation: 'origin' | 'fork'; status: string; same_cwd: boolean }
+const forkRelations = ref<ForkRelation[]>([])
 const teamReturnRoute = computed(() => {
   const binding = personalTeamBinding.value
   const origin = returnTeamID.value && returnTeamSessionID.value
@@ -1068,11 +1080,13 @@ async function refreshTeamBinding(): Promise<boolean> {
   try {
     const summary = await readPersonalSessionSummary(id)
     if (generation !== bindingGeneration || sessionId.value !== id || summary?.session_id !== id) return false
+    forkRelations.value = Array.isArray(summary.fork_relations) ? summary.fork_relations : []
     // Legacy summaries and WebSocket history are not evidence of an unbind.
     if (!Object.prototype.hasOwnProperty.call(summary, 'team_binding')) return false
     personalTeamBinding.value = summary.team_binding
     return true
   } catch {
+    if (generation === bindingGeneration) forkRelations.value = []
     if (generation === bindingGeneration && personalTeamBinding.value) personalTeamBinding.value = { state: 'restricted', target: null }
     return false
   }
@@ -1237,11 +1251,14 @@ const explicitlyRoutedLiveEventTypes = new Set<string>([
   'mcp_elicitation_resolved', 'interactive_prompt', 'turn_status', 'error',
   'command_receipt', 'interaction_result', 'interactive_resolved', 'subagent_discovered',
   'subagent_title_update', 'subagent_usage', 'permission_config_changed',
-  'session_status', 'session_title_update', 'session_deleted', 'session_pinned',
+  'session_status', 'session_title_update', 'session_deleted', 'session_access_revoked', 'session_pinned',
   'session_id_changed', 'session_documents_changed', 'session_files_changed',
 ])
 const listSelection = takeComposerSelection(user.value?.id, sessionId.value)
 const deniedSessions = ref(new Set<string>())
+const deletedSessions = new Set<string>()
+let metaRequestId = ''
+let verifyingAccess: number | undefined
 const accessDenied = computed(() => deniedSessions.value.has(sessionId.value))
 const pendingControl = ref(new Map<string, Record<string, unknown>>())
 function mergePendingControl(row: any) {
@@ -1560,7 +1577,7 @@ function handleInvocationResult(msg: any) {
     const recovered = recoveredDuringCatalogRequest
     finishCatalogRequest()
     catalogError.value = ''
-    if (msg.code === 'daemon_unreachable' || msg.code === 'invocation_timeout') {
+    if (msg.code === 'daemon_unreachable' || msg.code === 'invocation_timeout' || msg.code === 'session_control_unavailable') {
       modelCatalogFresh.value = false
       skillMentionCatalogConfirmed.value = false
       if (!recovered || skillMentionCatalog.value || modelCommandListed.value) catalogConnection.value = msg.code === 'daemon_unreachable' ? 'offline' : 'unconfirmed'
@@ -2843,6 +2860,17 @@ function isExecutingStatus(value: unknown): boolean {
 const isTurnActive = computed(() => runtimeSnapshotReady.value && statusReady.value && isInProgressStatus(status.value))
 const composerTurnActive = computed(() => runtimeSnapshotReady.value ? isTurnActive.value
   : isInProgressStatus(sessionRuntimeStatus(currentSession.value)))
+const visibleForks = computed(() => {
+  if (currentSessionAgent.value !== 'codex' || personalTeamBinding.value || currentSession.value?.team_binding || accessDenied.value ||
+      focusedSubAgentId.value || cachePrivacyBlocked.value || isReadOnlyObserverSession.value) return []
+  return forkRelations.value.filter(link => link.session_id && link.session_id !== sessionId.value &&
+    !deniedSessions.value.has(link.session_id)).map(link => ({
+      ...link, status: !connected.value || isDisconnected.value ? 'disconnected' : link.status,
+    }))
+})
+const forkConflict = computed(() => composerTurnActive.value &&
+  visibleForks.value.some(link => link.same_cwd && isInProgressStatus(link.status)))
+
 const isExecuting = computed(() => runtimeSnapshotReady.value && statusReady.value && isExecutingStatus(status.value))
 const pickerEffortLabel = (effort: string) => codexEffortLabel(effort, t)
 const modelPickerScope = computed(() => JSON.stringify([user.value?.id, currentHostId.value, sessionId.value]))
@@ -3564,10 +3592,11 @@ watch(messagesEl, (element) => {
 function requestSessionMeta() {
   if (sessionId.value === 'default') return false
   try {
+    metaRequestId = `session-meta-${createClientId()}`
     return send({
       type: 'get_session_meta',
       session_id: sessionId.value,
-      request_id: `session-meta-${createClientId()}`,
+      request_id: metaRequestId,
     })
   } catch (error) {
     console.warn('[session-history] auxiliary request failed', { operation: 'get_session_meta', error })
@@ -3642,16 +3671,13 @@ function requestPermission(value: string) {
   }, 10000)
 }
 
-// Switch thinking-effort: inject `/effort <level>` into the PTY via the daemon,
-// then persist it locally so the pill stays in sync across refresh / session switch.
-// Stop button escalation: 1st click sends PTY Ctrl+C (graceful). If clicked
-// again within 2.5s (Ctrl+C didn't reach claude — PTY disconnected), escalate
-// to session_kill (SIGKILL the claude process). This guarantees a stuck session
-// can always be stopped, even when the PTY master is disconnected from claude's
-// stdin (the c5813d2c incident: 11 Ctrl+C writes went into a void PTY).
+// Codex shares a process with other threads. A second tap must never close it.
 const stopEscalated = ref(false)
-/// 停止操作的错误提示（来自 relay 的 daemon_unreachable / session_not_found）。
-/// 区别于普通消息气泡：显示在停止按钮附近,3.5s 后自动消失,不污染消息流。
+const stopRequestId = ref('')
+const isCodexStop = computed(() => currentSessionAgent.value === 'codex')
+const stopPending = computed(() => isCodexStop.value && !!stopRequestId.value)
+const stopLabel = computed(() => stopPending.value ? t('session.stopping')
+  : stopEscalated.value && !isCodexStop.value ? t('session.force_stop') : t('session.stop_gen'))
 const stopError = ref('')
 let stopErrorTimer: ReturnType<typeof setTimeout> | null = null
 let stopResetTimer: ReturnType<typeof setTimeout> | null = null
@@ -3663,24 +3689,48 @@ function endRemoteForSync() {
     send({ type:'session_kill', session_id:sessionId.value })
   }
 }
+function clearStopRequest() {
+  stopRequestId.value = ''
+  stopEscalated.value = false
+  if (stopResetTimer) clearTimeout(stopResetTimer)
+  stopResetTimer = null
+}
+function stopUnconfirmed(key = 'session.stop_unavailable') {
+  clearStopRequest()
+  stopError.value = t(key)
+  if (stopErrorTimer) clearTimeout(stopErrorTimer)
+  stopErrorTimer = setTimeout(() => { stopError.value = '' }, 3500)
+}
+watch([composerTurnActive, isDisconnected], ([active, offline]) => {
+  if (!active || offline) {
+    clearStopRequest()
+    stopError.value = ''
+  }
+})
 function interruptSession() {
-  if (!composerState.value.sendEnabled) return
-  // Defensive guard: the stop button is :disabled while disconnected, but a
-  // stale "running" status (relay restart, missed session_status) could leave
-  // it clickable briefly. Bail instead of firing an unroutable interrupt that
-  // errors out as "session not found or daemon offline".
-  if (isDisconnected.value) return
-  if (stopEscalated.value) {
-    // 2nd click within the window → force kill.
-    send({ type: 'session_kill', session_id: sessionId.value })
-    stopEscalated.value = false
+  if (!composerState.value.sendEnabled || isDisconnected.value || stopPending.value) return
+  if (!isCodexStop.value && stopEscalated.value) {
+    clearStopRequest()
+    send({ type: 'session_kill', session_id: sessionId.value, request_id: createClientId() })
     return
   }
-  // 1st click → graceful Ctrl+C; arm escalation window.
-  send({ type: 'session_interrupt', session_id: sessionId.value })
-  stopEscalated.value = true
+  stopError.value = ''
+  const requestId = createClientId()
+  stopRequestId.value = requestId
+  const latest = isCodexStop.value && currentSession.value?.control_mode === 'managed'
+    ? [...messages.value].reverse().find(m => m.type === 'turn_status') : undefined
+  const target = latest && ['running', 'interrupt_requested'].includes(latest.turn_status || '') && latest.turn_id
   if (stopResetTimer) clearTimeout(stopResetTimer)
-  stopResetTimer = setTimeout(() => { stopEscalated.value = false }, 2500)
+  if (isCodexStop.value) {
+    stopResetTimer = setTimeout(() => {
+      if (stopRequestId.value === requestId) stopUnconfirmed()
+    }, 10000)
+  } else {
+    stopEscalated.value = true
+    stopResetTimer = setTimeout(() => { stopEscalated.value = false }, 2500)
+  }
+  if (!send({ type: 'session_interrupt', session_id: sessionId.value, request_id: requestId,
+    ...(target ? { expected_turn_id: target } : {}) })) stopUnconfirmed('session.stop_daemon_unreachable')
 }
 
 // Tool-call timeout guard (B2): a tool_call that never receives a matching
@@ -4110,7 +4160,8 @@ function userMessageFailureKey(reason: string) {
   if (reason === 'session_identity_unavailable') return 'session.recovery_failed'
   if (reason === 'collaboration_session_requires_team_dispatch') return 'session.team_dispatch_required'
   if (reason === 'observer_read_only') return 'session.control_restricted'
-  if (reason === 'execution_failed') return 'session.execution_failed'
+  if (reason === 'queue_hold_failed') return 'session.retry_queue_failed'
+  if (reason === 'execution_failed') return 'session.prompt_execution_failed'
   return ''
 }
 function restoreInterruptPendingDraft() {
@@ -5204,6 +5255,9 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     // Use the daemon's stable event_id (falling back to message_id) so refresh
     // and reconnect never render the same assistant error twice.
     const code = evt.code || evt.payload?.code
+    // Older relays could persist control errors. They are not assistant replies.
+    if ((evt.operation ?? evt.payload?.operation) === 'session_interrupt' ||
+        (code || evt.error || evt.payload?.error) === 'queue_hold_failed') return
     const errorText = code === 'codex_model_not_found' ? t('session.codex_model_not_found') : evt.error || evt.content || evt.payload?.error || evt.payload?.content || 'Unknown error'
     const eventKey = evt.event_id || evt.payload?.event_id || (evt.message_id || evt.payload?.message_id ? `message:${evt.message_id || evt.payload?.message_id}` : '')
     const existing = eventKey && target.find((m: any) => m.type === 'error' && m.eventKey === eventKey)
@@ -5484,6 +5538,8 @@ watch(loadKey, (newKey, oldKey) => {
   sessionFullscreen.value = false
   if (newKey && newKey !== oldKey) {
     promptReading.value = false
+    clearStopRequest()
+    stopError.value = ''
     clearAllToolTimeouts()   // reset tool timeout guards on session switch
     for (const timer of interactionSubmitTimers.values()) clearTimeout(timer)
     interactionSubmitTimers.clear()
@@ -5573,15 +5629,20 @@ onMounted(() => {
 		send({ type: 'list_sessions' })
 	}))
 	cleanups.push(onEvent('session_discovered', (msg: any) => {
+    if (msg.has_fork_origin && !msg.resync) void refreshTeamBinding()
     if (!msg.resync && isPersonalSidebarRow(msg) && !sidebarRowsById.value.has(msg.session_id)) {
       send({ type: 'list_sessions' })
     }
     applyLiveControlFields(msg)
     void refreshProjects()
   }))
-	cleanups.push(onEvent('session_created', () => { void refreshProjects() }))
+	cleanups.push(onEvent('session_created', (msg: any) => {
+    if (msg.has_fork_origin && !msg.resync) void refreshTeamBinding()
+    void refreshProjects()
+  }))
 	cleanups.push(onEvent('connection_restored', () => {
     invalidateConnectionFacts()
+    if (accessDenied.value) verifySessionAccess()
     skillMentionCatalogConfirmed.value = false
     void refreshTeamBinding()
     rememberRecentView()
@@ -5635,7 +5696,8 @@ onMounted(() => {
           freshSessionIds.value.add(summary.session_id)
         }
       }).catch(error => {
-        if (requested === sessionId.value && generation === controlGeneration && !currentSession.value && cacheReadDenied(error)) denySessionAccess()
+        if (context === loadKey.value && requested === sessionId.value && generation === controlGeneration
+          && !currentSession.value && [403, 404].includes(error?.status)) denySessionAccess()
       })
     }
     // P1a: populate childrenToken from current session's children
@@ -5852,9 +5914,9 @@ onMounted(() => {
     if (msg.session_id !== sessionId.value || accessDenied.value) return
     if (latestRequest.value !== null && msg.req_id === latestRequest.value) {
       const next = normalizeReplayCursor(msg.newest_seq ?? msg.last_seq) ?? 0
-      if (msg.error && cacheReadDenied(msg.error)) { denySessionAccess(); return }
+      if (msg.error && applySessionAccessError(msg)) return
       if (msg.error || (msg.has_more && next <= (latestCursor.value ?? 0))) {
-        finishLatest('session.history_read_failed')
+        finishLatest(msg.error === 'history_unavailable' ? 'session.history_busy' : 'session.history_read_failed')
         return
       }
       flushLiveContent()
@@ -5883,7 +5945,8 @@ onMounted(() => {
     if (accessDenied.value || (msg.req_id !== undefined && msg.req_id !== replayReqId.value)) return
     if (historyPageTimer) clearTimeout(historyPageTimer)
     const resume = pendingResume
-    if (resume && !cacheReadDenied(msg.error) && (msg.history_reset_required || !resume.accepted || !personalReadCache.canShowMemoryPreview(resume.ticket))) {
+    if (msg.error && applySessionAccessError(msg)) return
+    if (resume && (msg.history_reset_required || !resume.accepted || !personalReadCache.canShowMemoryPreview(resume.ticket))) {
       recentViews.delete(sessionId.value)
       if (msg.history_reset_required) void personalReadCache.remove(historyCacheName())
       loadHistory(false)
@@ -5904,12 +5967,10 @@ onMounted(() => {
     if (msg.error) {
       pendingResume = undefined
       warmPages = undefined
-      const denied = cacheReadDenied(msg.error)
-      if (denied) denySessionAccess()
       resetReplayTrustBuffers()
-      finishHistoryViewportFill(historyViewportFill.mode, !denied && isLoadingBackward.value)
+      finishHistoryViewportFill(historyViewportFill.mode, isLoadingBackward.value)
       historyReadFailed.value = true
-      historyFeedback.value = t('session.history_read_failed')
+      historyFeedback.value = t(msg.error === 'history_unavailable' ? 'session.history_busy' : 'session.history_read_failed')
       return
     }
     // Give an authorized disk preview a short chance to supply the reading
@@ -6162,6 +6223,8 @@ onMounted(() => {
     if (msg.session_id===sessionId.value) status.value='completed'
   }))
   cleanups.push(onEvent('session_status', (msg: any) => {
+    const related = forkRelations.value.find(link => link.session_id === msg.session_id)
+    if (related && msg.status && !msg.resync) related.status = msg.status
     const ls = allSessions.value.find((x: any) => x.session_id === msg.session_id)
     // Relays predating the lifecycle split emitted disconnected as a synthetic
     // session_status. Treat it as a connectivity overlay and keep the last
@@ -6231,13 +6294,26 @@ onMounted(() => {
       showSendFailure('session.team_dispatch_required')
     }
     if (msg.session_id && msg.session_id !== sessionId.value) return
-    if (cacheReadDenied(msg.code || msg.error)) {
-      if (msg.session_id === sessionId.value && (!msg.operation || ['replay', 'get_session_meta'].includes(msg.operation))) denySessionAccess()
-      recentViews.delete(sessionId.value)
-      cachedReadingAnchor = undefined
-      resetLatest()
-      cachedHistory.value = []; historyCacheRequest++; historyCacheReady.value = false
-      void personalReadCache.remove(historyCacheName())
+    if (msg.operation === 'session_interrupt' && msg.request_id && msg.request_id !== stopRequestId.value) return
+    if (msg.operation === 'get_session_meta' && msg.request_id && msg.request_id !== metaRequestId) return
+    if (['replay','replay_subagent'].includes(msg.operation) && msg.req_id != null
+      && msg.req_id !== replayReqId.value && msg.req_id !== latestRequest.value) return
+    if (msg.session_id === sessionId.value && applySessionAccessError(msg)) return
+    // 带可区分 code 的错误(来自 relay 路由层):停止操作的失败显示为按钮旁的
+    // 临时提示,而非消息气泡 —— 避免把"daemon 重连中"这类可恢复状态写进消息流。
+    const code = msg.code || msg.error
+    if (msg.operation === 'session_interrupt' || (!msg.operation && (code === 'queue_hold_failed' ||
+        (stopRequestId.value && ['daemon_unreachable', 'session_not_found'].includes(code))))) {
+      if (!msg.operation && msg.request_id && msg.request_id !== stopRequestId.value) return
+      const keys: Record<string, string> = {
+        queue_hold_failed: 'session.stop_queue_failed',
+        session_control_unavailable: 'session.stop_busy',
+        interrupt_turn_changed: 'session.stop_changed',
+        daemon_unreachable: 'session.stop_daemon_unreachable',
+        session_not_found: 'session.stop_session_not_found',
+      }
+      stopUnconfirmed(keys[code])
+      return
     }
     if (msg.operation === 'set_session_model' && msg.request_id === dshSettingsPending.value) { dshSettingsPending.value = ''; dshSettingsError.value = msg.error || t('session.dsh.failed'); requestSessionMeta(); return }
     if (msg.operation === 'user_message' && (msg.msg_id || msg.request_id)) {
@@ -6281,14 +6357,14 @@ onMounted(() => {
       requestSessionMeta()
       return
     }
-    // 带可区分 code 的错误(来自 relay 路由层):停止操作的失败显示为按钮旁的
-    // 临时提示,而非消息气泡 —— 避免把"daemon 重连中"这类可恢复状态写进消息流。
-    const code = msg.code
-    if (code === 'daemon_unreachable' || code === 'session_not_found') {
-      const key = code === 'daemon_unreachable' ? 'session.stop_daemon_unreachable' : 'session.stop_session_not_found'
-      stopError.value = t(key)
-      if (stopErrorTimer) clearTimeout(stopErrorTimer)
-      stopErrorTimer = setTimeout(() => { stopError.value = '' }, 3500)
+    if (code === 'queue_hold_failed') {
+      showSendFailure('session.retry_queue_failed')
+      return
+    }
+    if (code === 'session_control_unavailable' || code === 'daemon_unreachable' || code === 'session_not_found') {
+      const key = code === 'session_control_unavailable' ? 'session.service_busy'
+        : code === 'daemon_unreachable' ? 'session.stop_daemon_unreachable' : 'session.stop_session_not_found'
+      showSendFailure(key)
       return
     }
     // Native assistant errors are durable events and must share the replay
@@ -6300,7 +6376,21 @@ onMounted(() => {
     }
   }))
 
+  cleanups.push(onEvent('session_access_revoked', (msg: any) => {
+    if (!msg.session_id) return
+    if (msg.session_id === sessionId.value) denySessionAccess()
+    else {
+      deniedSessions.value.add(msg.session_id)
+      allSessions.value = allSessions.value.filter(row => row.session_id !== msg.session_id)
+      cachedSessions.value = cachedSessions.value.filter(row => row.session_id !== msg.session_id)
+      clearDraft(msg.session_id)
+      recentViews.delete(msg.session_id)
+      void personalReadCache.evict('navigation')
+      void personalReadCache.remove('history:' + JSON.stringify([msg.session_id, '']))
+    }
+  }))
   cleanups.push(onEvent('session_deleted', (msg: any) => {
+    deletedSessions.add(msg.session_id)
     deniedSessions.value.add(msg.session_id)
     if (msg.session_id === sessionId.value) denySessionAccess()
     else clearDraft(msg.session_id)
@@ -6359,7 +6449,9 @@ onMounted(() => {
 watch([sessionId, () => user.value?.id], ([id]) => {
   bindingGeneration++
   personalTeamBinding.value = null
+  forkRelations.value = []
   if (id && id !== 'default' && !id.startsWith('pending-')) {
+    if (accessDenied.value) verifySessionAccess()
     void refreshTeamBinding()
     void markSessionSeen(id).then(() => {
       const session = allSessions.value.find((s:any) => s.session_id === id)
@@ -6375,10 +6467,50 @@ function onPinned(sessionId: string, pinned: boolean) {
   if (s) (s as any).pinned = pinned
 }
 
+// Only an owner-scoped response may revoke access. Native errors and route
+// failures (including session_not_found) describe an operation, not ownership.
+function applySessionAccessError(msg: any): boolean {
+  if (msg.resync || msg.event_id || msg.message_id || msg.payload?.event_id) return false
+  if (['session_access_denied', 'session_access_revoked', 'access_revoked'].includes(msg.code)) {
+    denySessionAccess()
+    return true
+  }
+  if (msg.code || !['session not found or not owned', 'forbidden'].includes(msg.error)) return false
+  // An older Relay also returned this on database timeouts. Discard the
+  // unverified preview, but don't tombstone a session or erase the draft.
+  recentViews.delete(sessionId.value)
+  cachedReadingAnchor = undefined
+  cachedHistory.value = []
+  historyCacheRequest++
+  historyCacheReady.value = false
+  void personalReadCache.remove(historyCacheName())
+  verifySessionAccess()
+  return msg.type !== 'replay_end' && !msg.operation
+}
+
+function verifySessionAccess() {
+  const id = sessionId.value, generation = bindingGeneration, context = loadKey.value
+  if (verifyingAccess === generation || deletedSessions.has(id) || cachePrivacyBlocked.value) return
+  const current = () => generation === bindingGeneration && context === loadKey.value
+    && !cachePrivacyBlocked.value && !deletedSessions.has(id)
+  // Do not reuse a request that predates the ambiguous failure or revocation.
+  verifyingAccess = generation
+  void getSessionSummary(id).then(summary => {
+    if (!current() || summary?.session_id !== id || !accessDenied.value) return
+    deniedSessions.value.delete(id)
+    forkRelations.value = Array.isArray(summary.fork_relations) ? summary.fork_relations : []
+    send({ type: 'list_sessions' })
+    loadHistory(false)
+  }).catch(error => {
+    if (current() && [403, 404].includes(error?.status)) denySessionAccess()
+  }).finally(() => { if (verifyingAccess === generation) verifyingAccess = undefined })
+}
+
 function denySessionAccess() {
   pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined
   bindingGeneration++
   personalTeamBinding.value = null
+  forkRelations.value = []
   deniedSessions.value.add(sessionId.value)
   allSessions.value = allSessions.value.filter(row => row.session_id !== sessionId.value)
   cachedSessions.value = cachedSessions.value.filter(row => row.session_id !== sessionId.value)
@@ -6401,7 +6533,7 @@ function saveReadingPositionOnHide() {
   if (document.visibilityState === 'hidden') saveHistoryPreview()
   else void refreshTeamBinding()
 }
-onBeforeUnmount(() => rememberRecentView())
+onBeforeUnmount(() => { bindingGeneration++; rememberRecentView() })
 onUnmounted(() => {
   finishCatalogRequest()
   cancelReceiptLookup()
@@ -6427,7 +6559,8 @@ onUnmounted(() => {
   document.removeEventListener('click', closePermMenu)
   window.removeEventListener('keydown', onFileChangePanelKeydown)
   if (turnTimer) { clearInterval(turnTimer); turnTimer = null }
-  if (stopResetTimer) { clearTimeout(stopResetTimer); stopResetTimer = null }
+  clearStopRequest()
+  if (stopErrorTimer) clearTimeout(stopErrorTimer)
   if (sessionAgentListTimer) { clearTimeout(sessionAgentListTimer); sessionAgentListTimer = null }
   if (sessionAgentSwitchTimer) { clearTimeout(sessionAgentSwitchTimer); sessionAgentSwitchTimer = null }
   clearAllToolTimeouts()
@@ -6805,7 +6938,9 @@ onMounted(() => {
 .stop-error-hint {
   font-size: 11px;
   color: var(--fg-tertiary);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 32em;
   margin-right: 4px;
 }
 .opencode-notice {
@@ -7101,14 +7236,13 @@ onMounted(() => {
     position: absolute;
     right: 0;
     bottom: calc(100% + 7px);
+    width: max-content;
     max-width: calc(100vw - 40px);
-    overflow: hidden;
     padding: 6px 8px;
     border: 1px solid var(--border);
     border-radius: 8px;
     background: var(--surface);
     box-shadow: var(--shadow-md);
-    text-overflow: ellipsis;
   }
 }
 @keyframes composer-symbol-in {
@@ -7198,6 +7332,12 @@ onMounted(() => {
 </style>
 
 <style scoped>
+.session-forks { padding: 6px 16px; border-bottom: 1px solid var(--border); font-size: 12px; min-width: 0; }
+.fork-links { display: flex; gap: 16px; overflow-x: auto; }
+.fork-links button, .reply-partial button { color: var(--accent); cursor: pointer; background: transparent; border: 0; padding: 4px 0; font: inherit; white-space: nowrap; }
+.fork-links span { color: var(--fg-secondary); }
+.session-forks p { margin: 3px 0; color: var(--warning, #b46a13); }
+.reply-partial button:disabled { opacity: .55; cursor: wait; }
 .reply-message-entry{display:contents}.unified-reply{width:100%;min-width:0;align-self:stretch;display:flex;flex-direction:column;gap:14px;font-size:15px;line-height:1.75}.reply-identity{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:2px}.reply-mark{display:grid;place-items:center;width:23px;height:23px;border-radius:7px;background:var(--accent-muted);color:var(--accent);font-size:12px}.reply-partial{font-size:12px;color:var(--fg-tertiary);margin:0}.unified-reply .message-body{width:100%}.unified-reply :deep(.agent-body),.unified-reply :deep(.markdown-content){font-size:15px;line-height:1.75}.unified-reply :deep(.agent-block){animation:none}.unified-reply :deep(.md-prose p){margin:0 0 14px}.unified-reply :deep(.md-prose p:last-child){margin-bottom:0}.unified-reply .turn-group-header{margin:0}.unified-reply .turn-group-header:empty{display:none}.unified-reply :deep(.reply-footer){margin-top:8px}.unified-reply + .reply-message-entry{margin-top:12px}@media(max-width:768px){.unified-reply{line-height:1.65}.unified-reply :deep(.agent-body),.unified-reply :deep(.markdown-content){font-size:15px;line-height:1.65}}
 </style>
 

@@ -334,9 +334,7 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 					c.restoreDialogueInputsLocked(state)
 					c.startEventPumpLocked()
 					if c.sm != nil {
-						if c.projectCwd == "" {
-							c.sm.leases.Restore(state.Leases)
-						}
+						c.sm.leases.Restore(state.Leases)
 						if err := c.persistLocked(); err != nil {
 							return codexRuntimeSnapshot{}, err
 						}
@@ -392,7 +390,11 @@ func (c *codexCoordinator) ensureStartedLocked(ctx context.Context, binary, vers
 	c.generation = generation
 	c.dialogueInputs = nil // a replacement process owns none of its predecessor's ACKs
 	c.setHiddenContextProofLocked(binary, version, capabilities)
-	c.restoreReleasedThreads(nil, nil)
+	if stateErr == nil && c.projectCwd != "" {
+		c.restoreReleasedThreads(state.ReleasedThreads, state.PendingTransfers)
+	} else {
+		c.restoreReleasedThreads(nil, nil)
+	}
 	c.restoreManagedThreads(restoredThreads)
 	c.restoreDetachedThreads(restoredDetached)
 	c.startEventPumpLocked()
@@ -915,6 +917,10 @@ func (c *codexCoordinator) publishProjectedAt(events []protocol.DaemonEvent, rec
 		// session_created can announce a daemon-owned thread and its grant.
 		if event.Type == "session_discovered" && event.Source == "terminal" && c.sm.IsDaemonChild(event.SessionID, 0) {
 			continue
+		}
+		if event.Type == "session_discovered" {
+			c.sm.RememberCodexFork(c.codexHomeID, event.SessionID, event.ForkedFromID)
+			event.ForkedFromID = c.sm.CodexForkOrigin(adapter.AgentCodex, c.codexHomeID, event.SessionID)
 		}
 		event.CodexHomeID = c.codexHomeID
 		event.CodexHomeLabel = c.codexHomeLabel
@@ -1881,7 +1887,7 @@ func (c *codexCoordinator) applyProjectedEvent(event protocol.DaemonEvent) (prot
 		}
 		c.sm.sessions[event.SessionID] = ps
 		discovered := protocol.DaemonEvent{
-			Type: "session_discovered", SessionID: event.SessionID, Status: ps.Status,
+			Type: "session_discovered", SessionID: event.SessionID, Status: ps.Status, ForkedFromID: c.sm.CodexForkOrigin(ps.Agent, c.codexHomeID, event.SessionID),
 			Agent: adapter.AgentCodex, Source: ps.Source, ControlMode: ps.ControlMode,
 			Capabilities: c.sm.sessionCapabilitiesLocked(ps),
 			CodexHomeID:  c.codexHomeID, CodexHomeLabel: c.codexHomeLabel,

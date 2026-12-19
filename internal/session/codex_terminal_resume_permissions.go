@@ -17,7 +17,7 @@ import (
 // existing remote thread's permissions also requires the daemon's opt-in.
 func (c *codexCoordinator) confirmTerminalResumeFullAccess(ctx context.Context, id string, generation uint64) (codexRuntimeClient, error) {
 	client, current, ok := c.backendClient()
-	if !ok || current != generation || c.projectCwd != "" || c.teamProject || c.transferBlocked(id) || c.peerOwnsTerminalThread(id) {
+	if !ok || current != generation || c.recoveryProject || c.teamProject || c.transferBlocked(id) || c.peerOwnsTerminalThread(id) {
 		return nil, errors.New("Codex thread owner changed before resume permission verification")
 	}
 	if c.threadBusy(id, generation, false) || c.isCodexObserverOrSubagent(id) {
@@ -55,7 +55,7 @@ func (c *codexCoordinator) confirmTerminalResumeFullAccess(ctx context.Context, 
 	if err := client.Call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &expected); err != nil {
 		return nil, err
 	}
-	if !filepath.IsAbs(expected.Thread.Cwd) || (expected.Thread.Status.Type != "idle" && expected.Thread.Status.Type != "notLoaded") {
+	if !filepath.IsAbs(expected.Thread.Cwd) || (c.projectCwd != "" && normalizeCwd(expected.Thread.Cwd) != normalizeCwd(c.projectCwd)) || (expected.Thread.Status.Type != "idle" && expected.Thread.Status.Type != "notLoaded") {
 		return nil, errors.New("cannot verify an idle native Codex thread and its workspace")
 	}
 	history, err := expected.history(c.codexHome, id)

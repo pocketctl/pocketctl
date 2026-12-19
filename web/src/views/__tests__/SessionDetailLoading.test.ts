@@ -490,6 +490,82 @@ describe('SessionDetail history loading', () => {
     wrapper.unmount()
   })
 
+  test('control failures and old Relay lookup errors keep the draft and visible session', async () => {
+    const wrapper = shallowMount(SessionDetail)
+    const vm = wrapper.vm as any
+    const id = 'session-http-lan'
+    const row = { session_id: id, daemon_id: 'host', title: 'Original', status: 'running', agent_type: 'codex',
+      source: 'terminal', control_mode: 'managed', capabilities: ['message_acceptance_receipt'], daemon_online: true }
+    const emit = (type: string, payload: any) => websocketMock.handlers.get(type)?.({ session_id: id, ...payload })
+    emit('session_list', { sessions: [row] })
+    await flushPromises()
+    await wrapper.get('.chat-textarea').setValue('keep draft')
+    expect(vm.messageInput).toBe('keep draft')
+    const get = vi.mocked(organization.getSessionSummary)
+    get.mockResolvedValueOnce(row)
+    emit('error', { error: 'session not found or not owned' })
+    await flushPromises()
+    expect(get).toHaveBeenLastCalledWith(id)
+    for (const code of ['queue_hold_failed', 'session_control_unavailable', 'session_not_found', 'daemon_unreachable']) {
+      emit('error', { code, operation: 'session_interrupt', error: 'session not found or not owned' })
+    }
+    emit('error', { code: 'session_access_denied', operation: 'replay', req_id: -10 })
+    emit('error', { code: 'session_access_denied', operation: 'get_session_meta', request_id: 'previous' })
+    emit('session_list', { sessions: [row] })
+    await flushPromises()
+    expect(vm.allSessions).toHaveLength(1)
+    expect(vm.accessDenied).toBe(false)
+    expect(vm.messageInput).toBe('keep draft')
+    get.mockRejectedValueOnce({ status: 503, message: 'not found' })
+    emit('error', { error: 'session not found or not owned' })
+    await flushPromises()
+    expect(vm.accessDenied).toBe(false)
+    expect(vm.messageInput).toBe('keep draft')
+    get.mockRejectedValueOnce({ status: 404 })
+    emit('error', { error: 'session not found or not owned' })
+    await flushPromises()
+    expect(vm.accessDenied).toBe(true)
+    expect(vm.allSessions).toEqual([])
+    expect(vm.messageInput).toBe('')
+    wrapper.unmount()
+  })
+
+  test('only a fresh owner check after reconnect restores a revoked session', async () => {
+    const wrapper = shallowMount(SessionDetail)
+    const row = { session_id: 'session-http-lan', title: 'Restored' }
+    const vm = wrapper.vm as any
+    const emit = (type: string, payload: any) => websocketMock.handlers.get(type)?.(payload)
+    emit('session_list', { sessions: [row] })
+    await flushPromises()
+    emit('error', { ...row, code: 'session_access_denied', operation: 'replay' })
+    emit('session_list', { sessions: [row] })
+    expect(vm.accessDenied).toBe(true)
+    expect(vm.allSessions).toEqual([])
+    vi.mocked(organization.getSessionSummary).mockResolvedValueOnce(row)
+    emit('connection_restored', {})
+    await flushPromises()
+    emit('session_list', { sessions: [row] })
+    expect(vm.accessDenied).toBe(false)
+    expect(vm.allSessions).toHaveLength(1)
+    emit('session_access_revoked', row)
+    expect(vm.accessDenied).toBe(true)
+    wrapper.unmount()
+  })
+
+  test('a late access check cannot revoke another session after navigation', async () => {
+    const wrapper = shallowMount(SessionDetail)
+    await flushPromises()
+    let reject!: (reason: any) => void
+    vi.mocked(organization.getSessionSummary).mockReturnValueOnce(new Promise((_, r) => { reject = r }))
+    websocketMock.handlers.get('error')?.({session_id:'session-http-lan',error:'session not found or not owned'})
+    routeMock.current.params.id = 'other'
+    await wrapper.vm.$nextTick()
+    reject({ status: 403 })
+    await flushPromises()
+    expect((wrapper.vm as any).accessDenied).toBe(false)
+    wrapper.unmount()
+  })
+
   test('cache denial removes preview while transient replay errors keep it marked stale', async () => {
     vi.spyOn(personalReadCache, 'valid').mockReturnValue(true)
     vi.spyOn(personalReadCache, 'read').mockImplementation(async name => name.startsWith('history:') ? [{id:'old',type:'agent_text',content:'cached'}] : null)
@@ -623,6 +699,37 @@ describe('SessionDetail history loading', () => {
     wrapper.unmount()
   })
 
+  test('loads a partial reply’s earlier prompt from its history cursor only once', async () => {
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { callback(0); return 1 })
+    const wrapper = shallowMount(SessionDetail)
+    await flushPromises()
+    const sid = 'session-http-lan'
+    const emit = (type: string, data: Record<string, unknown>) =>
+      websocketMock.handlers.get(type)?.({ session_id: sid, ...data })
+    emit('replay_batch', { req_id: 1, direction: 'backward', events: [
+      { type: 'agent_text', session_id: sid, text: 'Earlier reply', turn_id: 't', event_id: 'reply' },
+      ...Array.from({ length: 24 }, (_, i) => ({ type: 'user_text', session_id: sid, text: 'Next ' + i, event_id: 'next-' + i })),
+    ] })
+    emit('replay_end', { req_id: 1, last_seq: 80, newest_seq: 104, has_more: true, status: 'idle' })
+    await flushPromises()
+    const button = wrapper.get('.reply-partial button')
+    const pages = () => websocketMock.send.mock.calls.map(([m]) => m).filter(m => m.type === 'replay')
+    const previous = pages().length
+    await button.trigger('click')
+    await button.trigger('click')
+    expect(pages()).toHaveLength(previous + 1)
+    const request = pages().at(-1)!
+    expect(request).toMatchObject({ direction: 'backward', last_seq: 80 })
+    emit('replay_batch', { req_id: request.req_id, direction: 'backward', events: [
+      { type: 'user_text', session_id: sid, text: 'Earlier question', turn_id: 't', event_id: 'prompt' },
+    ] })
+    emit('replay_end', { req_id: request.req_id, last_seq: 1, has_more: false })
+    await flushPromises()
+    expect(wrapper.find('.reply-partial').exists()).toBe(false)
+    expect((wrapper.vm as any).messages[0].content).toBe('Earlier question')
+    wrapper.unmount()
+  })
+
   test('tool-dense initial pages keep the cached viewport until enough authoritative content is available', async () => {
     vi.stubGlobal('requestAnimationFrame',(callback:FrameRequestCallback)=>{callback(0);return 1})
     vi.spyOn(personalReadCache,'valid').mockReturnValue(true)
@@ -752,7 +859,7 @@ describe('SessionDetail history loading', () => {
     const request = websocketMock.send.mock.calls.map(([msg])=>msg).filter(msg=>msg.type==='replay').at(-1)!
     websocketMock.handlers.get('replay_end')?.({session_id:'session-http-lan',req_id:request.req_id,error:'history_unavailable',retryable:true,count:0,has_more:false})
     await flushPromises()
-    expect(wrapper.text()).toContain('session.history_read_failed')
+    expect(wrapper.text()).toContain('session.history_busy')
     expect(wrapper.find('.chat-empty-state').exists()).toBe(false)
     const vm=wrapper.vm as any
     expect(vm.isLoading).toBe(false)

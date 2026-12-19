@@ -68,8 +68,8 @@ func (p *CodexRuntimeProvider) Recover(ctx context.Context) error {
 	defer p.recovering.Add(-1)
 	drainingErr := p.recoverDraining(ctx)
 	homeErr := p.recoverTerminals(ctx)
-	p.recoverThreadTransfers(ctx)
 	projectErr := p.recoverProjects(ctx)
+	p.recoverThreadTransfers(ctx)
 	return errors.Join(drainingErr, homeErr, projectErr, p.sm.adoptionService().recover())
 }
 
@@ -265,7 +265,7 @@ func (p *CodexRuntimeProvider) profileForHomeID(homeID string) (adapter.CodexHom
 }
 
 func (p *CodexRuntimeProvider) coordinatorForGeneration(generation uint64) *codexCoordinator {
-	for _, coord := range p.terminalCoordinators() {
+	for _, coord := range p.allCoordinators() {
 		coord.mu.Lock()
 		matches := coord.generation == generation && coord.runtime != nil
 		coord.mu.Unlock()
@@ -333,15 +333,35 @@ func (p *CodexRuntimeProvider) Acquire(ctx context.Context, req agentcontrol.Acq
 	if drainingErr != nil && (req.Payload.Intent != agentcontrol.IntentNew || req.Payload.SessionID != "") {
 		return agentcontrol.AcquireResult{}, upgradeError(drainingErr)
 	}
+	var bound *codexCoordinator
 	if id := req.Payload.SessionID; id != "" {
 		p.sm.mu.RLock()
-		var owner *CodexAppServerBackend
+		var recordedHome string
+		busy := p.sm.codexExecWriterActiveLocked(id)
 		if session := p.sm.sessions[id]; session != nil {
-			owner, _ = session.Backend.(*CodexAppServerBackend)
+			recordedHome = session.CodexHomeID
+			if backend, _ := session.Backend.(*CodexAppServerBackend); backend != nil {
+				bound = backend.coord
+			}
 		}
 		p.sm.mu.RUnlock()
-		if owner != nil && owner.coord != nil && owner.coord.codexHomeID != "" && owner.coord.codexHomeID != profile.ID {
+		if busy {
+			slog.Warn("Codex resume blocked by active writer", "thread", id, "operation", req.Payload.OperationID, "metric", "codex_resume_owner_conflict_total", "reason", "active_exec")
+			return agentcontrol.AcquireResult{}, upgradeError(errors.New("Codex thread is in use by an active exec writer"))
+		}
+		if recordedHome != "" && recordedHome != profile.ID || bound != nil && bound.codexHomeID != "" && bound.codexHomeID != profile.ID {
 			return agentcontrol.AcquireResult{}, upgradeError(errors.New("Codex thread belongs to a different CODEX_HOME"))
+		}
+	}
+	var source *codexCoordinator
+	if id := req.Payload.SessionID; req.Payload.Intent == agentcontrol.IntentResume && id != "" {
+		source, err = p.resumeOwner(ctx, req, profile.ID, bound)
+		if err == nil && (source == nil || source.projectCwd == "" || source.threadReleased(id)) {
+			err = verifyResumeWriter(ctx, profile.Home, id, source)
+		}
+		if err != nil {
+			slog.Warn("Codex resume ownership check failed", "thread", id, "home", profile.ID, "operation", req.Payload.OperationID, "metric", "codex_resume_owner_conflict_total", "reason", "ownership_unconfirmed")
+			return agentcontrol.AcquireResult{}, upgradeError(err)
 		}
 	}
 	// Endpoint reconnects follow the original generation. An explicit resume
@@ -370,13 +390,13 @@ func (p *CodexRuntimeProvider) Acquire(ctx context.Context, req agentcontrol.Acq
 	observed.OccupancyUnknown = drainingErr != nil
 	p.observeActiveCodexVersions(profile.ID, &observed)
 	if err != nil {
-		if drainingErr != nil || running || len(p.drainingForHome(profile.ID)) != 0 {
+		if source != nil || drainingErr != nil || running || len(p.drainingForHome(profile.ID)) != 0 {
 			return agentcontrol.AcquireResult{}, upgradeError(err)
 		}
 		_ = agentcontrol.RecordCodexFallback(agentcontrol.CodexFallbackMissing)
 		return agentcontrol.AcquireResult{Mode: string(agentcontrol.LaunchNative), RealBinary: cfg.Codex.RealBinary, Reason: err.Error()}, nil
 	}
-	upgrading := drainingErr != nil || len(p.drainingForHome(profile.ID)) != 0 || running && (previous.Version != version || previous.Binary != binary)
+	upgrading := source != nil && source.projectCwd != "" || drainingErr != nil || len(p.drainingForHome(profile.ID)) != 0 || running && (previous.Version != version || previous.Binary != binary)
 	if !agentcontrol.SupportsManagedCodexVersion(version) {
 		if upgrading {
 			return agentcontrol.AcquireResult{}, upgradeError(fmt.Errorf("Codex %s does not support managed terminals", version))
@@ -409,39 +429,16 @@ func (p *CodexRuntimeProvider) Acquire(ctx context.Context, req agentcontrol.Acq
 		return agentcontrol.AcquireResult{Mode: string(agentcontrol.LaunchNative), RealBinary: binary, Reason: err.Error()}, nil
 	}
 	observed.Stage = agentcontrol.CodexStageAcquire
-	var source *codexCoordinator
-	if id := req.Payload.SessionID; req.Payload.Intent == agentcontrol.IntentResume && id != "" {
-		var released *codexCoordinator
-		for _, candidate := range append(p.drainingForHome(profile.ID), coord) {
-			snap, live := candidate.status()
-			if !live {
-				if candidate.pendingTransferSnapshot()[id].Path != "" {
-					released = candidate
-				}
-				continue
-			}
-			for _, lease := range p.sm.leases.Active(snap.Generation) {
-				if lease.Agent == agentcontrol.AgentCodex && lease.SessionID == id && lease.ID != fmt.Sprintf("codex-%d-%s", req.ClientPID, req.Payload.OperationID) {
-					return agentcontrol.AcquireResult{}, upgradeError(fmt.Errorf("Codex thread already has a terminal on generation %d", snap.Generation))
-				}
-			}
-			if candidate.threadReleased(id) {
-				released = candidate
-				continue
-			}
-			owns, err := candidate.shouldRouteTerminal(ctx, req.Payload, snap.Generation)
-			if err != nil {
-				return agentcontrol.AcquireResult{}, upgradeError(err)
-			}
-			if owns {
-				if source != nil {
-					return agentcontrol.AcquireResult{}, upgradeError(errors.New("ambiguous Codex thread ownership during resume"))
-				}
-				source = candidate
-			}
+	if source != nil && source.projectCwd != "" && !source.threadReleased(req.Payload.SessionID) {
+		snap, live := source.status()
+		if !live {
+			return agentcontrol.AcquireResult{}, upgradeError(errors.New("Codex project owner disconnected; retry resume"))
 		}
-		if source == nil {
-			source = released
+		if snap.RemoteURI != "" && codexRuntimeCompatible(snap.Binary, snap.Version, snap.SchemaHash, binary, version, capabilities.SchemaHash) && p.generationMatchesRelease(ctx, profile.ID, snap.Generation) {
+			return p.acquireProjectOwner(ctx, req, source, snap)
+		}
+		if source.threadInUse(req.Payload.SessionID, snap.Generation) {
+			return agentcontrol.AcquireResult{}, upgradeError(fmt.Errorf("Codex project generation %d cannot share this TUI and has an active turn, interaction or terminal; finish or interrupt the task and detach the terminal before retrying", snap.Generation))
 		}
 	}
 	if (req.Payload.Intent == agentcontrol.IntentNew || req.Payload.Intent == agentcontrol.IntentResume) && (!running || !codexRuntimeCompatible(previous.Binary, previous.Version, previous.SchemaHash, binary, version, capabilities.SchemaHash)) {
@@ -529,13 +526,23 @@ func (p *CodexRuntimeProvider) Acquire(ctx context.Context, req agentcontrol.Acq
 
 func (p *CodexRuntimeProvider) registerTerminalLease(ctx context.Context, req agentcontrol.AcquireRequest, coord *codexCoordinator, snapshot codexRuntimeSnapshot) (agentcontrol.AcquireResult, error) {
 	var permissionsClient codexRuntimeClient
-	if req.Payload.ResumeFullAccess {
+	if req.Payload.ResumeFullAccess || coord.projectCwd != "" {
 		if req.Payload.Intent != agentcontrol.IntentResume || req.Payload.SessionID == "" {
-			return agentcontrol.AcquireResult{}, upgradeError(errors.New("full-access Codex resume requires a thread ID"))
+			return agentcontrol.AcquireResult{}, upgradeError(errors.New("Codex resume requires a thread ID"))
 		}
 		lock := coord.threadOperationLock(req.Payload.SessionID)
 		lock.Lock()
 		defer lock.Unlock()
+		if coord.transferBlocked(req.Payload.SessionID) {
+			return agentcontrol.AcquireResult{}, upgradeError(errors.New("Codex owner changed before lease registration"))
+		}
+		if coord.projectCwd != "" {
+			if err := verifyResumeWriter(ctx, coord.codexHome, req.Payload.SessionID, coord); err != nil {
+				return agentcontrol.AcquireResult{}, upgradeError(err)
+			}
+		}
+	}
+	if req.Payload.ResumeFullAccess {
 		var err error
 		permissionsClient, err = coord.confirmTerminalResumeFullAccess(ctx, req.Payload.SessionID, snapshot.Generation)
 		if err != nil {
@@ -577,7 +584,7 @@ func (p *CodexRuntimeProvider) registerTerminalLease(ctx context.Context, req ag
 		p.sm.leases.Release(leaseID)
 		return agentcontrol.AcquireResult{}, runtimeProtocolError(err)
 	}
-	slog.Info("managed Codex terminal acquired", "home", coord.codexHomeID, "generation", snapshot.Generation, "version", snapshot.Version, "intent", req.Payload.Intent, "operation", req.Payload.OperationID)
+	slog.Info("managed Codex terminal acquired", "home", coord.codexHomeID, "generation", snapshot.Generation, "version", snapshot.Version, "intent", req.Payload.Intent, "operation", req.Payload.OperationID, "thread", lease.SessionID, "lease", leaseID, "project", coord.projectCwd != "")
 	return agentcontrol.AcquireResult{
 		Mode: string(agentcontrol.LaunchManaged), RemoteURI: snapshot.RemoteURI,
 		CodexNPMRoot: npmRoot, TUIBridge: bridge, RealBinary: snapshot.Binary, SelectedVersion: snapshot.Version, LeaseID: leaseID, Generation: snapshot.Generation,
@@ -655,9 +662,9 @@ func (p *CodexRuntimeProvider) Status(ctx context.Context, _ agentcontrol.Runtim
 func (p *CodexRuntimeProvider) generationStatus(ctx context.Context) []agentcontrol.CodexGenerationStatus {
 	var generations []agentcontrol.CodexGenerationStatus
 	counts := p.codexLeaseCounts()
-	for _, coord := range p.terminalCoordinators() {
+	for _, coord := range p.allCoordinators() {
 		coord.mu.Lock()
-		if coord.runtime == nil {
+		if coord.runtime == nil || (coord.projectCwd != "" && counts[coord.generation] == 0) {
 			coord.mu.Unlock()
 			continue
 		}

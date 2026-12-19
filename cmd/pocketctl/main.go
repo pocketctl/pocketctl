@@ -2492,6 +2492,7 @@ func reconnectDiscoveryEvent(s session.SessionInfo) protocol.DaemonEvent {
 		Model:          s.Model,
 		ControlMode:    s.ControlMode,
 		Capabilities:   s.Capabilities,
+		ForkedFromID:   s.ForkedFromID,
 		CodexHomeID:    s.CodexHomeID,
 		CodexHomeLabel: s.CodexHomeLabel,
 		Resync:         true,
@@ -3426,6 +3427,9 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						evt.Session.SessionID, evt.Session.Cwd, evt.Session.Pid, "", evt.Session.Status, publishedAgent,
 					)
 				}
+				if publishedAgent == adapter.AgentCodex && !evt.Session.IsSubagent {
+					sm.RememberCodexFork(evt.Session.CodexHomeID, evt.Session.SessionID, evt.Session.ForkedFromID)
+				}
 				if evt.Session.CodexHomeID != "" {
 					sm.SetSessionCodexHome(evt.Session.SessionID, evt.Session.CodexHomeID, evt.Session.CodexHomeLabel)
 				}
@@ -3552,6 +3556,7 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 						Model:          model,
 						ControlMode:    sm.SessionControlMode(sessionSnapshot.SessionID),
 						Capabilities:   sm.SessionCapabilities(sessionSnapshot.SessionID),
+						ForkedFromID:   sessionSnapshot.ForkedFromID,
 						CodexHomeID:    sessionSnapshot.CodexHomeID,
 						CodexHomeLabel: sessionSnapshot.CodexHomeLabel,
 					}
@@ -4326,6 +4331,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 						evt.CodexHomeID = homeID
 						evt.CodexHomeLabel = label
 					}
+					evt.ForkedFromID = sm.CodexForkOrigin(config.Agent, evt.CodexHomeID, sessionID)
 					enrichRepositoryFacts(ctx, &evt)
 					client.SendMsg(evt)
 					sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
@@ -4426,10 +4432,15 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 
 			case "session_interrupt":
-				logger.Info("interrupt session", "session", cmd.SessionID)
-				if err := sm.InterruptSession(cmd.SessionID); err != nil {
-					logger.Error("interrupt session failed", "error", err)
-					client.SendMsg(controlCommandErrorEvent("session_interrupt", cmd.SessionID, cmd.RequestID, err))
+				log := logger.With("session", cmd.SessionID, "request_id", cmd.RequestID, "expected_turn_id", cmd.ExpectedTurnID)
+				log.Info("interrupt session received")
+				if err := sm.InterruptSessionTurn(cmd.SessionID, cmd.ExpectedTurnID, cmd.RequestID); err != nil {
+					log.Error("interrupt session failed", "error", err)
+					event := controlCommandErrorEvent("session_interrupt", cmd.SessionID, cmd.RequestID, err)
+					if errors.Is(err, session.ErrCodexTurnChanged) || errors.Is(err, session.ErrNoActiveCodexTurn) {
+						event.Code = "interrupt_turn_changed"
+					}
+					client.SendMsg(event)
 				}
 
 			case "set_permission_config":

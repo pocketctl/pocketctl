@@ -325,6 +325,7 @@ func (sm *SessionManager) ListSessions() []SessionInfo {
 			Cwd:            ps.Cwd,
 			Model:          ps.Model,
 			ControlMode:    sessionControlMode(ps),
+			ForkedFromID:   sm.CodexForkOrigin(ps.Agent, ps.CodexHomeID, id),
 			CodexHomeID:    ps.CodexHomeID,
 			CodexHomeLabel: ps.CodexHomeLabel,
 		}
@@ -675,6 +676,7 @@ func (sm *SessionManager) GetSessionSlashCommands(sessionID string) ([]string, b
 }
 
 type SessionInfo struct {
+	ForkedFromID   string    `json:"forked_from_id,omitempty"`
 	SessionID      string    `json:"session_id"`
 	Status         string    `json:"status"`
 	StartedAt      time.Time `json:"started_at"`

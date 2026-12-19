@@ -90,6 +90,8 @@ test('a throwing listener cannot block revocation or deletion, replay a dispatch
     { type: 'team_collaboration_subscription', team_session_id: 'room', subscribed: true },
     { type: 'team_collaboration_access_revoked', team_session_id: 'room' },
     { type: 'session_deleted', session_id: 'live' },
+    { type: 'session_access_revoked', session_id: 'revoked' },
+    { type: 'error', session_id: 'denied', code: 'session_access_denied' },
   ]
   for (const message of messages) lastWs.onmessage({ data: JSON.stringify(message) })
   deliverReconciledSessionDeletion('reconciled')
@@ -97,7 +99,7 @@ test('a throwing listener cannot block revocation or deletion, replay a dispatch
     ...messages, { type: 'session_deleted', session_id: 'reconciled', reason: 'deletion_reconciliation' },
   ])
   expect(revoked).toHaveBeenCalledTimes(1)
-  expect(failed).toHaveBeenCalledTimes(5)
+  expect(failed).toHaveBeenCalledTimes(messages.length + 1)
   expect(warn.mock.calls).toEqual([['A session notification listener failed']])
 })
 

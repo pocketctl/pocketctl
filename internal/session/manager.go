@@ -126,6 +126,7 @@ var (
 )
 
 type SessionManager struct {
+	codexForks   sync.Map             // (Home, thread) -> immutable origin, including before initial admission
 	CodexFiles   *sessionfile.Manager // optional, configured before recovery
 	cuManifests  sync.Map             // trusted CODEX_HOME -> last verified cuManifest
 	cuRecoveries []*queuedCURecovery  // guarded by mu, includes waiting and running requests
@@ -377,6 +378,7 @@ func (sm *SessionManager) ResyncSessions() {
 			Model:          ps.Model,
 			ControlMode:    ps.ControlMode,
 			Capabilities:   sm.sessionCapabilitiesLocked(ps),
+			ForkedFromID:   sm.CodexForkOrigin(ps.Agent, ps.CodexHomeID, sessionID),
 			CodexHomeID:    ps.CodexHomeID,
 			CodexHomeLabel: ps.CodexHomeLabel,
 			Resync:         true,

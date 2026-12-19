@@ -76,6 +76,7 @@ func (c *codexCoordinator) classifyAdmission(id string) codexAdmissionClass {
 			return codexAdmissionSubagent
 		}
 		if !observer && adapter.ClassifyCodexOrigin(meta).AgentType != adapter.AgentCodexDesktop {
+			c.sm.RememberCodexFork(c.codexHomeID, id, meta.ForkedFromID)
 			return codexAdmissionUserThread
 		}
 		return codexAdmissionUnknown
@@ -334,4 +335,21 @@ func (c *codexCoordinator) rejectUnverifiedRequest(message codexapp.Inbound, int
 	if err := interactions.client.Respond(*message.ID, nil, &codexapp.RPCError{Code: -32800, Message: "PocketCtl cannot verify this thread as a persistent user session; retry after persistence"}); err != nil {
 		slog.Warn("Codex admission request rejection failed", "method", message.Method, "error", err)
 	}
+}
+
+// A fork is a top-level session. Never reuse the parent/root fields that
+// drive subagent admission, control, or event routing.
+func (sm *SessionManager) RememberCodexFork(home, id, origin string) {
+	if id != "" && origin != "" && len(origin) <= 64 && id != origin {
+		sm.codexForks.LoadOrStore([2]string{home, id}, origin)
+	}
+}
+
+func (sm *SessionManager) CodexForkOrigin(agent, home, id string) string {
+	if agent != adapter.AgentCodex {
+		return ""
+	}
+	value, _ := sm.codexForks.Load([2]string{home, id})
+	origin, _ := value.(string)
+	return origin
 }

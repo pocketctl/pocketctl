@@ -181,6 +181,7 @@ func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, conf
 		ps.DeferredInitialPrompt = config.Prompt
 	}
 	sm.mu.Lock()
+	sm.RememberCodexFork(coord.codexHomeID, sessionID, config.ForkFrom)
 	sm.sessions[sessionID] = ps
 	sm.mu.Unlock()
 	sm.registerCwd(sessionID, cwd)
@@ -791,8 +792,20 @@ func (b *CodexAppServerBackend) reserveNativeTurn(threadID, nativeTurnID string)
 // most recent turn (plan stage 3).
 var ErrNoActiveCodexTurn = errors.New("no active codex turn to interrupt")
 
+var ErrCodexTurnChanged = errors.New("Codex turn changed; refresh the session before retrying")
+
 func (b *CodexAppServerBackend) Interrupt(sessionID string) error {
+	return b.interruptTurn(sessionID, "", "")
+}
+
+func (b *CodexAppServerBackend) interruptTurn(sessionID, expectedTurnID, requestID string) error {
 	turnID := b.coord.currentTurn(sessionID)
+	if expectedTurnID != "" {
+		rec, ok := b.sm.ActiveTurn(sessionID)
+		if !ok || rec.TurnID != expectedTurnID || rec.SourceTurnID != turnID {
+			return ErrCodexTurnChanged
+		}
+	}
 	if turnID == "" {
 		return ErrNoActiveCodexTurn
 	}
@@ -805,6 +818,10 @@ func (b *CodexAppServerBackend) Interrupt(sessionID string) error {
 		client, generation = runtime.Client, b.coord.generation
 	}
 	b.coord.mu.Unlock()
+	if b.coord.transferBlocked(sessionID) || b.coord.currentTurn(sessionID) != turnID {
+		return ErrCodexTurnChanged
+	}
+	log := slog.With("session", sessionID, "request_id", requestID, "native_turn", turnID, "generation", generation)
 	b.markInterruptRequested(sessionID, turnID)
 	var cancelErr error
 	if broker != nil {
@@ -816,7 +833,14 @@ func (b *CodexAppServerBackend) Interrupt(sessionID string) error {
 	// An ACK can be lost, and cancellation itself can complete the turn. Read
 	// the exact native outcome; never synthesize idle merely from a timeout.
 	if b.confirmInterruptedTurn(client, generation, sessionID, turnID) {
+		log.Info("Codex native turn terminal confirmed")
 		return cancelErr
+	}
+	// ACK only confirms receipt. A completion notification can be lost after
+	// the first history read. Recheck that same turn without blocking commands.
+	if requestID != "" && b.coord.currentTurn(sessionID) == turnID {
+		log.Info("Codex interrupt awaiting native terminal", "ack", err == nil)
+		go b.recheckInterrupt(client, generation, sessionID, turnID, log)
 	}
 	if err != nil {
 		return errors.Join(cancelErr, fmt.Errorf("Codex turn/interrupt: %w", err))

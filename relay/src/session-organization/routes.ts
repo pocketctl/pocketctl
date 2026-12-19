@@ -92,6 +92,24 @@ async function addChildren(pool: Queryable, rows: any[]): Promise<any[]> {
       tokCacheRead:Number(row.tok_cache_read || 0), tokCacheCreate:Number(row.tok_cache_create || 0) };
   });
 }
+// Resolve both directions from the authorized detail row, independently of
+// sidebar pagination. Do not expose an ID from unverified native metadata.
+const codexForksSQL = `CASE WHEN s.agent_type='codex' AND NOT COALESCE(s.is_subagent,false) THEN (
+  SELECT json_agg(json_build_object('session_id',other.session_id,'relation',edge.kind,
+    'status',CASE WHEN d.status='online' THEN other.status ELSE 'disconnected' END,
+    'same_cwd',COALESCE(s.cwd<>'' AND s.cwd=other.cwd,false))
+    ORDER BY edge.kind DESC,other.created_at DESC,other.session_id)
+  FROM (
+    SELECT origin_id AS id,'origin' AS kind FROM codex_session_forks WHERE child_id=s.session_id
+    UNION ALL
+    SELECT child_id AS id,'fork' AS kind FROM codex_session_forks WHERE origin_id=s.session_id
+  ) edge JOIN sessions other ON other.session_id=edge.id
+  WHERE other.user_id=s.user_id AND other.daemon_id=s.daemon_id AND other.agent_type='codex'
+    AND other.codex_home_id IS NOT DISTINCT FROM s.codex_home_id
+    AND NOT COALESCE(other.is_subagent,false) AND other.content_state NOT IN ('deleting','deleted')
+    AND other.session_id NOT LIKE 'pending-%'
+) END`;
+
 const sessionListColumns = `s.session_id,s.daemon_id,s.agent_type,s.active_agent,s.cwd,s.title,s.source,s.status,s.control_mode,s.capabilities,
       s.codex_home_id,s.codex_home_label,s.created_at,s.updated_at,s.last_activity_at,s.turn_started_at,s.sync_stopped_at,s.exit_reason,s.subagent_count,
       s.pinned,s.pinned_at,s.project_id,s.archived_at,s.manual_rank,s.new_badge_pending,s.model,s.effort,s.parent_session_id,s.is_subagent,s.root_session_id,
@@ -337,6 +355,7 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     const id = (req.params as any).id;
     reply.header('Cache-Control', 'no-store, private');
     const row = await readSessionMetadata(pool, userId, id, async currentId => (await pool.query(`SELECT s.*,d.hostname,d.alias AS daemon_alias,p.name AS project_name,
+      COALESCE(${codexForksSQL},'[]'::json) AS fork_relations,
       ${personalTeamBindingSQL} AS team_binding FROM sessions s
       LEFT JOIN daemons d ON d.daemon_id=s.daemon_id LEFT JOIN session_projects p ON p.id=s.project_id
       WHERE s.user_id=$1 AND s.session_id=$2 AND s.content_state NOT IN ('deleting','deleted')`, [userId,currentId])).rows[0]);
