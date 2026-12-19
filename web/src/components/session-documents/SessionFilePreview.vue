@@ -85,6 +85,7 @@ const failed = props.file.state === 'failed',
   offline = ref(false),
   unavailable = ref(false)
 const controller = new AbortController()
+let imageReader: FileReader | undefined
 const snapshot = computed(
   () =>
     `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"><style>body{font:16px/1.7 system-ui;margin:5%;overflow-wrap:anywhere}pre{white-space:pre-wrap}table{border-collapse:collapse}th,td{padding:6px;border:1px solid #ccc}</style>` +
@@ -133,8 +134,19 @@ onMounted(async () => {
     if (response.headers.get('content-type')?.split(';')[0] !== type) throw Error()
     const body = await response.blob()
     if (controller.signal.aborted || body.size > 3 * 1024 * 1024 || body.size !== props.file.size) throw Error()
-    if (type.startsWith('image/')) image.value = URL.createObjectURL(body)
-    else text.value = await body.text()
+    if (type.startsWith('image/')) {
+      // The app CSP allows data: images but blocks blob: URLs.
+      const reader = (imageReader = new FileReader())
+      const src = await new Promise<string>((resolve, reject) => {
+        reader.onload = () => resolve(reader.result as string)
+        reader.onerror = reader.onabort = () => reject(reader.error)
+        reader.readAsDataURL(body)
+      })
+      if (!controller.signal.aborted) image.value = src
+    } else {
+      const content = await body.text()
+      if (!controller.signal.aborted) text.value = content
+    }
   } catch {
     unavailable.value = true
   } finally {
@@ -143,7 +155,8 @@ onMounted(async () => {
 })
 onUnmounted(() => {
   controller.abort()
-  if (image.value) URL.revokeObjectURL(image.value)
+  imageReader?.abort()
+  image.value = ''
   text.value = ''
   dialog.value?.close()
 })

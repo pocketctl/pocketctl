@@ -121,7 +121,7 @@ func (p *codexProjection) observeFileItem(raw json.RawMessage, received time.Tim
 	}
 }
 
-func (sm *SessionManager) ObserveCodexFiles(w *adapter.CodexFileWitness, id string, lines []string) {
+func (sm *SessionManager) ObserveCodexFiles(w *adapter.CodexFileWitness, id string, lines []string, exited bool) {
 	if sm.CodexFiles == nil || len(lines) == 0 {
 		return
 	}
@@ -129,6 +129,7 @@ func (sm *SessionManager) ObserveCodexFiles(w *adapter.CodexFileWitness, id stri
 		if sm.CodexAppServerOwnsInput(id) {
 			return false
 		}
+		ev.ExitedRollout = exited
 		return sm.CodexFiles.Submit(ev)
 	})
 }

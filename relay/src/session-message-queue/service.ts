@@ -1,6 +1,7 @@
 import type pg from 'pg'
 import { getSessionRuntimePolicy, isSessionDeleted, type SessionRuntimePolicy } from '../db.js'
 import { isCollaborationManagedSession } from '../session-message-admissions.js'
+import { QUEUE_EVENTS, QUEUE_EVENT_FILTER, QUEUE_EVENT_PAGE } from './events.js'
 import { claimQueue, claimSteer, DISPATCH_TIMEOUT_MS, releaseEmptyHold, emptyQueue, mutateQueue, reduceQueueEvent, type QueueState, type QueueItem } from './state.js'
 
 type LockedOperation = (client: pg.PoolClient, state: QueueState, policy: SessionRuntimePolicy) => Promise<void>
@@ -8,7 +9,6 @@ type LockedOperation = (client: pg.PoolClient, state: QueueState, policy: Sessio
 const PAGE_SIZE = 100
 const POLL_MS = 1_000
 const WAKE_DELAY_MS = 25
-const QUEUE_EVENTS = ['turn_status', 'session_status', 'session_discovered', 'queue_dispatch_started', 'user_message_receipt', 'error']
 
 export class MessageQueueService {
   private timer?: NodeJS.Timeout
@@ -122,7 +122,8 @@ export class MessageQueueService {
         result = rows.rows[0].state
         releaseEmptyHold(result)
       } else {
-        const max = await client.query('SELECT COALESCE(MAX(id),0)::text AS id FROM events WHERE session_id=$1', [sessionId])
+        const max = await client.query(`SELECT COALESCE(MAX(id),0)::text AS id FROM events
+          WHERE session_id=$1 AND ${QUEUE_EVENT_FILTER}`, [sessionId])
         result = emptyQueue(!['idle', 'completed', 'exited', 'error', 'killed'].includes(policy.status ?? ''), max.rows[0].id)
         if (['error', 'killed'].includes(policy.status ?? '')) result.blocked = policy.status!
       }
@@ -130,9 +131,7 @@ export class MessageQueueService {
       // page boundary must not mistake an intermediate terminal for current idle.
       let more = true
       while (more) {
-        const events = await client.query(`SELECT id::text AS id,event_type,payload FROM events
-          WHERE session_id=$1 AND id>$2 AND event_type = ANY($3::text[])
-          ORDER BY events.id LIMIT 500`, [sessionId, result.cursor, QUEUE_EVENTS])
+        const events = await client.query(QUEUE_EVENT_PAGE, [sessionId, result.cursor])
         for (const event of events.rows) {
           reduceQueueEvent(result, event)
           result.cursor = event.id
@@ -224,7 +223,7 @@ export class MessageQueueService {
           (((q.state->>'busy')::boolean AND s.status IN ('idle','completed','exited')
             AND (q.state->>'busy_turn_id' IS NULL OR q.state->>'idle_after_turn' = q.state->>'busy_turn_id'))
            OR EXISTS (SELECT 1 FROM events e WHERE e.session_id=q.session_id
-             AND e.id > (q.state->>'cursor')::bigint AND e.event_type = ANY($3::text[]))) AS reconcile,
+             AND e.id > (q.state->>'cursor')::bigint AND e.${QUEUE_EVENT_FILTER})) AS reconcile,
           (items.pending AND NOT (q.state->>'busy')::boolean AND q.state->>'blocked'='') AS ready
         FROM page q JOIN sessions s ON s.session_id=q.session_id
         CROSS JOIN LATERAL (
@@ -232,7 +231,7 @@ export class MessageQueueService {
             min((item->>'started_at')::bigint) FILTER (WHERE item->>'state'='dispatching') AS oldest_dispatch
           FROM jsonb_array_elements(q.state->'items') item
         ) items
-        ORDER BY q.session_id`, [this.afterSession, PAGE_SIZE + 1, QUEUE_EVENTS])
+        ORDER BY q.session_id`, [this.afterSession, PAGE_SIZE + 1])
       if (this.afterSession === null) this.activeSessions.clear()
       more = rows.length > PAGE_SIZE
       this.afterSession = more ? rows[PAGE_SIZE - 1].session_id : null

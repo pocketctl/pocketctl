@@ -554,3 +554,45 @@ func TestLocalRelayFileProtocol(t *testing.T) {
 		t.Fatal("accepted code")
 	}
 }
+
+func TestExitedRolloutRequiresFreshEvidenceAndAdmission(t *testing.T) {
+	root := temp(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		fmt.Fprintln(w, "{}")
+	}))
+	defer server.Close()
+	opt := opts(t, server, root)
+	opt.Allowed = func(_ string, admitted bool) bool { return admitted }
+	m, err := New(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	m.SetToken(testToken)
+	path := filepath.Join(root, "short.md")
+	if err := os.WriteFile(path, []byte("fresh"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e := Evidence{Session: "sid", Turn: "turn", Call: "id", Path: path, Expected: SHA([]byte("fresh")), ExitedRollout: true}
+	e.At = m.started.Add(-time.Second)
+	if m.Submit(e) {
+		t.Fatal("accepted historical file")
+	}
+	e.At = time.Now()
+	if !m.Submit(e) {
+		t.Fatal("fresh exited rollout rejected")
+	}
+	wait(t, m)
+	if calls.Load() != 1 {
+		t.Fatalf("expected one reservation, got %d", calls.Load())
+	}
+	e.ExitedRollout = false
+	e.Call, e.At = "next", time.Now()
+	m.Submit(e)
+	wait(t, m)
+	if calls.Load() != 1 {
+		t.Fatal("history admission leaked to next turn")
+	}
+}

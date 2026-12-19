@@ -429,7 +429,9 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
         WHERE user_id=NEW.user_id AND session_id=NEW.session_id AND daemon_id=NEW.daemon_id AND state='pending';
       RETURN NEW;
     END $$;
-    CREATE OR REPLACE TRIGGER settle_session_sync_admission
+    -- PostgreSQL 13 requires both statements in the schema transaction.
+    DROP TRIGGER IF EXISTS settle_session_sync_admission ON sessions;
+    CREATE TRIGGER settle_session_sync_admission
       AFTER INSERT OR UPDATE OF status ON sessions FOR EACH ROW
       -- Rediscovery after reconnect preserves the original daemon source.
       -- Settle its local claim too, or it will survive the end of the session.

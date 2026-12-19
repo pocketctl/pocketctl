@@ -2,6 +2,8 @@ import pg from 'pg'
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { initDB, renameOwnedDaemonSession, deleteSession } from '../db.js'
 import { MessageQueueService } from '../session-message-queue/service.js'
+import { QUEUE_EVENT_PAGE } from '../session-message-queue/events.js'
+import { initMessageQueueSchema, migrateQueueEventIndex } from '../session-message-queue/schema.js'
 import { type QueueItem } from '../session-message-queue/state.js'
 import { EventMaterializer } from '../materialization/event-materializer.js'
 import { Router } from '../router.js'
@@ -57,6 +59,64 @@ suite('personal message queue PostgreSQL', () => {
     expect(await snapshot()).toEqual(before)
     expect(changed).toHaveBeenCalledOnce()
   })
+
+  test('a long text tail does not advance the queue past an uncommitted event', async () => {
+    await pool.query("UPDATE sessions SET status='running'")
+    await event('session_status', { status: 'running' })
+    const first = (await pool.query('SELECT id::text FROM events')).rows[0].id
+    const writer = await pool.connect()
+    try {
+      await writer.query('BEGIN')
+      await writer.query(`INSERT INTO events(session_id,event_type,payload) VALUES
+        ('queue-session','turn_status','{"turn_id":"pending","turn_status":"running"}')`)
+      await pool.query(`INSERT INTO events(session_id,event_type,payload)
+        SELECT 'queue-session','agent_text','{}' FROM generate_series(1,24510)`)
+      expect(await command('read')).toMatchObject({ cursor: first, version: 0 })
+      await writer.query('COMMIT')
+      const next = await command('read')
+      expect(next).toMatchObject({ busy_turn_id: 'pending', version: 1 })
+      expect(await command('read')).toEqual(next)
+    } catch (error) {
+      await writer.query('ROLLBACK')
+      throw error
+    } finally {
+      writer.release()
+    }
+  }, 20000)
+
+  test('the online upgrade indexes only queue events, including for generic query plans', async () => {
+    const index = 'idx_events_message_queue'
+    const exists = async () => (await pool.query('SELECT to_regclass($1) AS name', [index])).rows[0].name
+    expect(await exists()).toBe(index)
+    await command('read')
+    await pool.query('DROP INDEX idx_events_message_queue')
+    await pool.query(`INSERT INTO events(session_id,event_type,payload)
+      SELECT 'queue-session','agent_text','{}' FROM generate_series(1,24510)`)
+    await pool.query(`INSERT INTO events(session_id,event_type,payload)
+      SELECT 'queue-session',kind,'{}' FROM unnest(ARRAY['session_discovered','session_status',
+        'queue_dispatch_started','user_message_receipt','error','turn_status','session_status','session_status']) kind`)
+    await initMessageQueueSchema(pool)
+    expect(await exists()).toBeNull()
+    await migrateQueueEventIndex(pool)
+    await migrateQueueEventIndex(pool)
+    await pool.query('ANALYZE events')
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query("SET LOCAL plan_cache_mode='force_generic_plan'")
+      await client.query("SET LOCAL statement_timeout='1s'")
+      await client.query(`PREPARE queue_page AS ${QUEUE_EVENT_PAGE}`)
+      const plan = await client.query("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) EXECUTE queue_page('queue-session',0)")
+      const root = plan.rows[0]['QUERY PLAN'][0].Plan
+      expect(root['Actual Rows']).toBe(8)
+      expect(JSON.stringify(root)).toContain(index)
+      await client.query('DEALLOCATE queue_page')
+    } finally {
+      await client.query('ROLLBACK')
+      client.release()
+    }
+    expect((await command('read')).version).toBe(8)
+  }, 20000)
 
   test('more than 100 stable busy queues cannot hide a ready tail, and a new head is revisited', async () => {
     await pool.query("UPDATE sessions SET status='running'")

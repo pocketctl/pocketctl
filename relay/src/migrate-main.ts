@@ -8,6 +8,7 @@ import pg from 'pg'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {initDB} from './db.js'
+import {migrateQueueEventIndex} from './session-message-queue/schema.js'
 import {assertUsageCallWriterSchema} from './usage-analytics/schema.js'
 import {repairCodexUsageComponents} from './usage-analytics/codex-components.js'
 import {assertRelaySharedContract,relaySharedTarget} from './schema-runtime.js'
@@ -26,6 +27,7 @@ export async function migrateRelay(args=process.argv.slice(2)):Promise<number>{
   await assertRelaySharedContract(pool)
   if(await relaySharedTarget(pool))await assertRelayCaptureMigrationCompatible(pool)
   await initDB(pool)
+  await migrateQueueEventIndex(pool)
   await assertUsageCallWriterSchema(pool)
   await repairCodexUsageComponents(pool)
   await ensurePlatformStatisticsSchema(pool,process.env,{migrate:true})

@@ -3623,7 +3623,9 @@ func handleWatcherEvents(ctx context.Context, events <-chan watcher.SessionEvent
 							continue
 						}
 						if parserAgent == adapter.AgentCodex {
-							sm.ObserveCodexFiles(&fileWitness, sessionSnapshot.SessionID, rawLines)
+							// A short-lived CLI can finish before the first watcher scan.
+							exited := hydrating && publishedAgent == adapter.AgentCodex && sessionSnapshot.Status == protocol.StatusExited
+							sm.ObserveCodexFiles(&fileWitness, sessionSnapshot.SessionID, rawLines, exited)
 						}
 						initialHydration := hydrating && (len(events) > 0 || len(rawLines) > 0)
 						if initialHydration {

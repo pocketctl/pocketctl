@@ -46,6 +46,9 @@ type Options struct {
 // Evidence exists only for an attributed, successful native write. Expected
 // binds whole-file additions to their exact bytes before any work is queued.
 type Evidence struct {
+	// Only the initial scan of a terminal already admitted as exited. The
+	// event and the file must still postdate this daemon's startup.
+	ExitedRollout                       bool
 	Updated                             bool
 	PostImage                           []PostImage
 	MovedFrom                           string
@@ -313,7 +316,7 @@ func (m *Manager) run(w work) {
 	}()
 	// A watcher can deliver its first native record just before Relay's
 	// admission response. Wait without opening the path or requesting a slot.
-	for n := 0; !m.allowed(sid, w.retry.ID != ""); n++ {
+	for n := 0; !m.allowed(sid, w.retry.ID != "" || w.ev.ExitedRollout); n++ {
 		if n >= 40 {
 			return
 		}

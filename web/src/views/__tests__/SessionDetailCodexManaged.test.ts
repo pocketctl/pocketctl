@@ -937,17 +937,40 @@ describe('SessionDetail managed Codex terminal control', () => {
 })
 
 describe('managed follow-ups', () => {
-  async function busy(steer: boolean) {
+  async function busy(steer: boolean, initialSnapshot = true) {
     const wrapper = mountSession()
     const capabilities = ['message_acceptance_receipt', 'message_queue_v1']
     if (steer) capabilities.push('message_steer_v1')
     websocketMock.handlers.get('session_list')?.({sessions:[session({status:'running',control_mode:'managed',capabilities})]})
     websocketMock.handlers.get('session_status')?.({session_id:'thr_1',status:'running'})
     await flushPromises()
+    if (!initialSnapshot) return wrapper
     websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1', items:[],version:2, blocked:''})
     await nextTick()
     return wrapper
   }
+  test('a failed initial queue read recovers on refresh without sending or clearing the draft', async () => {
+    const w = await busy(true, false)
+    const input = w.get('.chat-textarea')
+    await input.setValue('keep this draft')
+    const reads = () => websocketMock.send.mock.calls.map(([m]) => m).filter(m => m.action === 'read')
+    const receive = (msg: object) => websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1', ...msg})
+    const first = reads().at(-1).request_id
+    receive({request_id:first, error:'queue_result_unknown'})
+    await nextTick()
+    expect(w.get('.followup-queue [role="status"]').text()).toContain('session.queue.read_failed')
+    expect(w.get('.send-btn').attributes('disabled')).toBeDefined()
+    await w.get('.followup-queue button').trigger('click')
+    const retry = reads().at(-1).request_id
+    expect(retry).not.toBe(first)
+    receive({request_id:retry, version:0, items:[]})
+    receive({request_id:first, error:'queue_result_unknown'})
+    await nextTick()
+    expect(w.find('.followup-queue').exists()).toBe(false)
+    expect(w.get('.send-btn').attributes('disabled')).toBeUndefined()
+    expect((input.element as HTMLTextAreaElement).value).toBe('keep this draft')
+    expect(websocketMock.send.mock.calls.some(([m]) => m.action === 'enqueue' || m.action === 'steer')).toBe(false)
+  })
   test('Enter queues one follow-up and only clears the acknowledged draft', async () => {
     const w = await busy(false)
     expect(w.find('.steer-btn').exists()).toBe(false)
