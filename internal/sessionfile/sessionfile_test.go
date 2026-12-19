@@ -48,6 +48,20 @@ func temp(t *testing.T) string {
 	return p
 }
 
+// Give positive upload fixtures the same wall-clock timestamp as their
+// native event. Linux may stamp WriteFile with an earlier coarse clock tick.
+func writeUploadFixture(t *testing.T, path string, data []byte) time.Time {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now()
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	return stamp
+}
+
 func wait(t *testing.T, m *Manager) {
 	t.Helper()
 	until := time.Now().Add(10 * time.Second)
@@ -117,10 +131,9 @@ func TestManagerUploadRetryAndReplay(t *testing.T) {
 	f := filepath.Join(root, "note.md")
 	write := func(text string) Evidence {
 		t.Helper()
-		if err := os.WriteFile(f, []byte(text), 0600); err != nil {
-			t.Fatal(err)
-		}
-		return Evidence{Session: "sid", Turn: "turn", Call: "item", At: time.Now(), Path: f, Expected: SHA([]byte(text))}
+		data := []byte(text)
+		stamp := writeUploadFixture(t, f, data)
+		return Evidence{Session: "sid", Turn: "turn", Call: "item", At: stamp, Path: f, Expected: SHA(data)}
 	}
 	e := write("hello")
 	if m.Submit(e) {
@@ -411,10 +424,8 @@ func TestRecoverUnconfirmedReservation(t *testing.T) {
 	}
 	m.SetToken(testToken)
 	file := filepath.Join(root, "todo.md")
-	if err = os.WriteFile(file, []byte("one"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	m.Submit(Evidence{Session: "sid", Turn: "t", Call: "a", At: time.Now(), Path: file, Expected: SHA([]byte("one"))})
+	stamp := writeUploadFixture(t, file, []byte("one"))
+	m.Submit(Evidence{Session: "sid", Turn: "t", Call: "a", At: stamp, Path: file, Expected: SHA([]byte("one"))})
 	wait(t, m)
 	m.Close()
 	m, err = New(o)
@@ -469,13 +480,11 @@ func TestDiscoveryDelayAndPendingRecovery(t *testing.T) {
 	}
 	m.SetToken(testToken)
 	file := filepath.Join(root, "a.md")
-	if err = os.WriteFile(file, []byte("data"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	stamp := writeUploadFixture(t, file, []byte("data"))
 	// Block before the first network request and disconnect.
 	m.transfer <- struct{}{}
 	m.transfer <- struct{}{}
-	if !m.Submit(Evidence{Session: "sid", Turn: "t", Call: "a", At: time.Now(), Path: file, Expected: SHA([]byte("data"))}) {
+	if !m.Submit(Evidence{Session: "sid", Turn: "t", Call: "a", At: stamp, Path: file, Expected: SHA([]byte("data"))}) {
 		t.Fatal("submit")
 	}
 	until := time.Now().Add(4 * time.Second)
@@ -534,10 +543,8 @@ func TestLocalRelayFileProtocol(t *testing.T) {
 	m.SetToken(testToken)
 	add := func(call, name string, data []byte) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(root, name), data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if !m.Submit(Evidence{Session: sid, Turn: "t-" + call, Call: call, Path: name, At: time.Now(), Expected: SHA(data)}) {
+		stamp := writeUploadFixture(t, filepath.Join(root, name), data)
+		if !m.Submit(Evidence{Session: sid, Turn: "t-" + call, Call: call, Path: name, At: stamp, Expected: SHA(data)}) {
 			t.Fatal("not admitted", name)
 		}
 		wait(t, m)
@@ -572,15 +579,13 @@ func TestExitedRolloutRequiresFreshEvidenceAndAdmission(t *testing.T) {
 	defer m.Close()
 	m.SetToken(testToken)
 	path := filepath.Join(root, "short.md")
-	if err := os.WriteFile(path, []byte("fresh"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	stamp := writeUploadFixture(t, path, []byte("fresh"))
 	e := Evidence{Session: "sid", Turn: "turn", Call: "id", Path: path, Expected: SHA([]byte("fresh")), ExitedRollout: true}
 	e.At = m.started.Add(-time.Second)
 	if m.Submit(e) {
 		t.Fatal("accepted historical file")
 	}
-	e.At = time.Now()
+	e.At = stamp
 	if !m.Submit(e) {
 		t.Fatal("fresh exited rollout rejected")
 	}
