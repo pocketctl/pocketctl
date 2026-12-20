@@ -21,6 +21,18 @@ export const reportSchemaSQL = `
 type DB = Pick<pg.Pool,'query'>
 const ranges: UsageRange[] = ['today','7d','14d','30d','all']
 const hour = 3_600_000
+export function pruneExpiredReports(db: DB, batchSize: number) {
+ // The caller serializes guarded maintenance. Locking the selection with
+ // FOR UPDATE would also require UPDATE on immutable reports.
+ return db.query(`
+   DELETE FROM public.usage_hourly_reports
+   WHERE ctid IN (
+     SELECT ctid FROM public.usage_hourly_reports
+     WHERE as_of<now()-interval '4 hours'
+     ORDER BY as_of LIMIT $1
+   )
+ `, [batchSize])
+}
 
 // Store the range-independent parts just once. Never persist host labels,
 // signatures, request keys, session names or user-supplied search terms.

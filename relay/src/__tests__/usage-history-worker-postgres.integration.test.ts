@@ -7,6 +7,7 @@ import { buildRevisionBase } from '../usage-analytics/revision.js'
 import { queueHistoryDays } from '../usage-analytics/history-backfill-main.js'
 import { assertHistorySchema } from '../usage-analytics/history-schema.js'
 import { createHistoryWorker, refreshHistoryDay, type HistoryDayKey } from '../usage-analytics/history-worker.js'
+import { pruneExpiredReports } from '../usage-analytics/reports.js'
 
 const url = process.env.USAGE_HISTORY_WORKER_TEST_DATABASE_URL
 const test = url ? it : it.skip
@@ -218,6 +219,35 @@ test('write source triggers work for a runtime role before cache privileges are 
     await client.query(`RESET ROLE; GRANT UPDATE,DELETE ON public.usage_history_days TO usage_history_fixture_runtime;
       SET LOCAL ROLE usage_history_fixture_runtime`)
     await expect(assertHistorySchema(client, { write: true })).resolves.toBeUndefined()
+  } finally {
+    await client.query('ROLLBACK')
+    client.release()
+  }
+})
+
+test('prunes expired reports in bounded batches without UPDATE privileges', async () => {
+  const { owner } = await fixture()
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query(`
+      CREATE ROLE usage_report_prune_fixture NOLOGIN;
+      GRANT USAGE ON SCHEMA public TO usage_report_prune_fixture;
+      GRANT SELECT,DELETE ON public.usage_hourly_reports TO usage_report_prune_fixture;
+    `)
+    await client.query(`
+      INSERT INTO public.usage_hourly_reports(owner_user_id,daemon_id,as_of,revision,authority,payload)
+      SELECT $1,i::text,now()-interval '4 hours'-i*interval '1 second',1,'fixture','{}'
+      FROM generate_series(-1,65) i
+    `, [owner])
+    await client.query('SET LOCAL ROLE usage_report_prune_fixture')
+    const access = await client.query("SELECT has_any_column_privilege(current_user,'public.usage_hourly_reports','UPDATE') AS can_update")
+    expect(access.rows[0].can_update).toBe(false)
+    expect((await pruneExpiredReports(client, 64)).rowCount).toBe(64)
+    const retained = () => client.query('SELECT daemon_id FROM public.usage_hourly_reports WHERE owner_user_id=$1 ORDER BY daemon_id', [owner])
+    expect((await retained()).rows.map(r => r.daemon_id)).toEqual(['-1', '0', '1'])
+    expect((await pruneExpiredReports(client, 64)).rowCount).toBe(1)
+    expect((await retained()).rows.map(r => r.daemon_id)).toEqual(['-1', '0'])
   } finally {
     await client.query('ROLLBACK')
     client.release()

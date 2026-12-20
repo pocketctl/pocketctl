@@ -1,6 +1,6 @@
 import {initialDelay,claimHealthyMaintenance} from '../ops/storage-maintenance.js'
 import {buildRevisionBase} from './revision.js'
-import {reportSweep} from './reports.js'
+import {pruneExpiredReports,reportSweep} from './reports.js'
 import type pg from 'pg'
 import { partialDayMark } from './history-query.js'
 import { buildHistoryDay } from './history-build.js'
@@ -199,9 +199,9 @@ export function createHistoryWorker(pool: pg.Pool, delay={online:initialDelay(),
     if(live() && process.env.PERSONAL_USAGE_REPORT_WRITE==='true')await sweep()
     if (!daily || !live()) return
     if(process.env.PERSONAL_USAGE_REPORT_WRITE==='true' && Date.now()>=nextReportPrune){
-      const deleted=await historyBatch(pool, guarded, db => db.query("DELETE FROM usage_hourly_reports WHERE ctid IN (SELECT ctid FROM usage_hourly_reports WHERE as_of<now()-interval '4 hours' ORDER BY as_of LIMIT 64 FOR UPDATE SKIP LOCKED)"))
+      const deleted=await historyBatch(pool, guarded, db => pruneExpiredReports(db, retentionBatchSize))
       if (!deleted) return
-      nextReportPrune=deleted.rowCount===64?0:Date.now()+60_000
+      nextReportPrune=deleted.rowCount===retentionBatchSize?0:Date.now()+60_000
     }
     if (live() && Date.now() >= nextPrune) {
       const pruned = await historyBatch(pool, guarded, pruneHistoryDays)

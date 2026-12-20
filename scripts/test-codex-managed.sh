@@ -13,7 +13,7 @@ run_ios_tests() {
 
     swift ios/Tests/SessionComposerRegressionTests.swift
     (
-      swift_test_dir="$(mktemp -d)"
+      swift_test_dir="$(mktemp -d "${TMPDIR:-/tmp}/pctl-codex.XXXXXXXX")"
       trap 'rm -rf "$swift_test_dir"' EXIT
       swiftc \
         ios/Pocketctl/Models/AgentPlan.swift \
