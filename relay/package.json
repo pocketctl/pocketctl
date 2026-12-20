@@ -10,6 +10,7 @@
     "migrate": "tsx src/migrate-main.ts",
     "start:worker": "node dist/event-worker-main.js",
     "quota:policy": "node dist/quota-main.js policy",
+    "quota:reconcile": "node dist/quota-main.js reconcile",
     "quota:whitelist": "node dist/quota-main.js whitelist",
     "team:access": "node dist/team-access-main.js",
     "extension:provision-provider": "node dist/extensions/provision-provider-main.js",

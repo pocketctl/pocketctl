@@ -19,6 +19,7 @@ import { materializeFixtureSession } from './fixtures/team-v2.js'
 import { getQuotaSnapshot, reserveConcurrentSession } from '../quota.js'
 import { requestIdlePauses, confirmTeamPause } from '../team/sync-pause.js'
 import { readSessionSync } from '../session-sync.js'
+import { reconcileLegacyQuota } from '../quota-reconciliation.js'
 
 test('rejects incomplete policies, implicit unlimited and unknown fields', () => {
   for (const value of [0, -1, '2', undefined, 3.5]) {
@@ -192,6 +193,32 @@ const audit = { operator: 'test', reason: 'integration' }
         [grant.grant.reservationId])).rows[0]).toEqual({ state: 'settled', settlement_reason: 'session_create_failed', session_id: null })
       expect(await readSessionSync(second, user)).toMatchObject([{kind: 'reserved'}])
       expect(await dispatcher.claim(next.calls[0])).toBeTruthy()
+    })
+
+    test('backfills only unbound, identity-matched pre-policy start failures, including exempt owners', async () => {
+      const { calls } = await chat('historical')
+      const claim = (await dispatcher.claim(calls[0]))!
+      const id = claim.grant.reservationId
+      await pool.query(`UPDATE collaboration_calls SET state='failed',outcome='start_fail',
+        dispatched_at=now()-interval '4 days',finished_at=now()-interval '3 days' WHERE call_id=$1`,[claim.callId])
+      const preview = () => reconcileLegacyQuota(pool, {action:'preview'})
+      expect((await preview()).team).toBe(0)
+      await pool.query(`UPDATE quota_reservations SET created_at=now()-interval '4 days',command_hash=NULL WHERE id=$1`,[id])
+      await pool.query('UPDATE users SET whitelist=true WHERE id=$1',[user])
+      const {expected,team} = await preview()
+      expect(team).toBe(1)
+      await pool.query("UPDATE collaboration_calls SET outcome='duplicate_request' WHERE call_id=$1",[claim.callId])
+      expect((await preview()).team).toBe(0)
+      await pool.query("UPDATE collaboration_calls SET outcome='start_fail',accepted_at=now() WHERE call_id=$1",[claim.callId])
+      expect((await preview()).team).toBe(0)
+      await pool.query('UPDATE collaboration_calls SET accepted_at=NULL WHERE call_id=$1',[claim.callId])
+      await pool.query("UPDATE quota_reservations SET request_id='wrong' WHERE id=$1",[id])
+      await expect(reconcileLegacyQuota(pool,{action:'apply',expected,...audit})).rejects.toThrow(/preview changed/)
+      await pool.query('UPDATE quota_reservations SET request_id=$2 WHERE id=$1',[id,claim.providerRequestId])
+      await reconcileLegacyQuota(pool,{action:'apply',expected,...audit})
+      expect((await pool.query('SELECT state,settlement_reason,create_failure_reason FROM quota_reservations WHERE id=$1',[id])).rows)
+        .toEqual([{state:'settled',settlement_reason:'session_create_failed',create_failure_reason:'start_fail'}])
+      expect((await preview()).team).toBe(0)
     })
 
     test.each(['uncertain', 'duplicate_request', 'bound'])('retains the slot for create outcome %s', async scenario => {

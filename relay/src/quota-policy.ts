@@ -124,7 +124,7 @@ export async function accountQuota(db: Query, userId: number, published?: Publis
 }
 
 type Audit = { operator: string; reason: string }
-function audit(input: Audit) {
+export function validateQuotaAudit(input: Audit) {
   if (
     !input.operator?.trim() ||
     input.operator.length > 100 ||
@@ -161,7 +161,7 @@ export async function publishPolicy(
   pool: pg.Pool,
   input: Audit & { expectedVersion: number; policy: QuotaPolicy },
 ) {
-  audit(input)
+  validateQuotaAudit(input)
   const next = validatePolicy(input.policy)
   return quotaTransaction(pool, async (client) => {
     const old = await currentPolicy(client, true)
@@ -178,7 +178,7 @@ export async function publishPolicy(
   })
 }
 export async function setWhitelist(pool: pg.Pool, input: Audit & { userId: number; enabled: boolean }) {
-  audit(input)
+  validateQuotaAudit(input)
   return quotaTransaction(pool, async (client) => {
     await client.query('SELECT pg_advisory_xact_lock($1)', [input.userId])
     const user = (await client.query('SELECT whitelist FROM users WHERE id=$1 FOR UPDATE', [input.userId])).rows[0]

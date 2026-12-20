@@ -1,4 +1,5 @@
 import { initQuotaPolicy } from './quota-policy.js';
+import { LEGACY_LOCAL_SESSION } from './legacy-session.js';
 import { initSessionWatchSchema } from './session-watch/schema.js';
 import { eventIngressDigests, subagentUsageDigests } from '@pocketctl/session-source';
 import { prepareChatIndexes } from './team/chat-schema.js'
@@ -3637,6 +3638,8 @@ export async function cleanStaleSessions(pool: pg.Pool, connected: readonly stri
 
 /**
  * Reconcile a daemon's sessions against the live set it reports on (re)connect.
+ * A sync-capable census can also close missing pre-policy local idle rows
+ * which have no previous registration in session_sync_admissions.
  * Any session this daemon owns that is still 'running'/'busy'/'retry' in the DB but NOT
  * in `activeSessionIds` is a zombie: its agent process ended without a terminal
  * session_status (daemon restart / machine sleep / crash mid-turn), so the row
@@ -3676,6 +3679,8 @@ export async function reconcileDaemonSessions(
        WHERE daemon_id = $1
          AND (status IN ('running', 'busy', 'retry')
              OR ($4::boolean AND source='daemon' AND status IN ('idle','waiting','waiting_approval','waiting_question'))
+             OR ($4::boolean AND status='idle' AND user_id=(SELECT user_id FROM daemons WHERE daemon_id=$1)
+               AND ${LEGACY_LOCAL_SESSION})
              OR (status IN ('idle','waiting','waiting_approval','waiting_question')
               AND EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.session_id=sessions.session_id
                 AND a.user_id=sessions.user_id AND a.state='admitted' AND a.registration_id IS DISTINCT FROM $3)))

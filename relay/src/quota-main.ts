@@ -11,6 +11,7 @@ import {
   type QuotaPolicy,
 } from './quota-policy.js'
 import { UNSETTLED_RESERVATION_COUNT_SQL } from './quota.js'
+import { reconcileLegacyQuota } from './quota-reconciliation.js'
 
 async function preview(pool: pg.Pool, policy: QuotaPolicy) {
   // Use the admission query itself, including de-duplication of pending resumes.
@@ -39,6 +40,17 @@ async function preview(pool: pg.Pool, policy: QuotaPolicy) {
 }
 
 async function run(pool: pg.Pool, [kind, action, ...args]: string[]) {
+  if (kind === 'reconcile') {
+    if (action !== 'preview' && action !== 'apply') throw Error('Usage: reconcile preview | apply --expected DIGEST --operator NAME --reason TEXT')
+    const { values } = parseArgs({ args, options: {
+      'reviewed-create': { type: 'string' }, expected: { type: 'string' },
+      operator: { type: 'string' }, reason: { type: 'string' },
+    } })
+    return reconcileLegacyQuota(pool, {
+      action, reviewedCreate: values['reviewed-create'],
+      expected: values.expected, operator: values.operator, reason: values.reason,
+    })
+  }
   if (kind === 'whitelist') {
     const input = parseTeamAccessArgs([action, ...args])
     const changed =

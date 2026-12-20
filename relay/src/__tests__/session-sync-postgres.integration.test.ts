@@ -106,6 +106,19 @@ const run = process.env.RUN_POSTGRES_INTEGRATION==='1' && process.env.TEST_DATAB
     await reconcileDaemonSessions(pool,'alpha',[],'alpha',true)
     expect(await usage()).toMatchObject({used:0,syncing:0})
   })
+  test('only a current sync census retires missing pre-policy idle local roots without admissions',async()=>{
+    for (const id of ['gone','live','waiting','detached','new']) await discover(id)
+    await discover('desktop','alpha','observer')
+    await pool.query(`UPDATE sessions SET created_at=now()-interval '10 days' WHERE session_id<>'new';
+      UPDATE sessions SET status='waiting_approval' WHERE session_id='waiting';
+      UPDATE sessions SET sync_stopped_at=now() WHERE session_id='detached'`)
+    expect(await reconcileDaemonSessions(pool,'alpha',[],'stale',true)).toEqual([])
+    expect(await reconcileDaemonSessions(pool,'alpha',[],'alpha',false)).toEqual([])
+    const closed=await reconcileDaemonSessions(pool,'alpha',['live'],'alpha',true)
+    expect(closed.sort()).toEqual(['desktop','gone'])
+    expect(await usage()).toMatchObject({used:3})
+    expect(await admit('gone')).toBe('denied')
+  })
   test('a fresh census releases only orphaned claims and inactive sessions of the old registration',async()=>{
     expect(await admit('old')).toBe('allowed')
     expect(await admit('idle')).toBe('allowed')
