@@ -3,14 +3,49 @@ import { describe, test, expect, vi } from 'vitest'
 import { Router } from '../router.js'
 import { classifyDaemonEvent } from '../ingress/event-policy.js'
 function socket(): any { return {readyState:1,sent:[] as any[],send(raw:string){this.sent.push(JSON.parse(raw))}} }
-function fixture(){
+function fixture(control?: any){
  const query=vi.fn(async(sql:string,params:any[]=[])=>nativeAliasUnitResult(sql,params)??({rows:sql.includes('WITH owned_session')&&params[0]==='s'&&params[1]===7?[{daemon_id:'d',agent_type:'codex',control_mode:'managed',source:'daemon',status:'idle',capabilities:[]}]:[]}))
  const pool:any={query};pool.connect=vi.fn(async()=>({query,release:vi.fn()}))
- const router=new Router(pool),r=router as any,a=socket(),b=socket(),d=socket()
+ const router=new Router(control ? {control,query:pool,worker:pool,ingest:pool} : pool),r=router as any,a=socket(),b=socket(),d=socket()
  router.registerClient(a,7);router.registerClient(b,7);r.daemons.set('d',{ws:d,userId:7});r.sessionToDaemon.set('s','d')
  return {router,r,a,b,d,query}
 }
 describe('Codex invocation routing',()=>{
+ test('catalog uses one owned query even when control connections time out, but commands stay fenced', async () => {
+  const timeout = new Error('Connection terminated due to connection timeout')
+  const control = {query:vi.fn().mockRejectedValue(timeout),connect:vi.fn().mockRejectedValue(timeout)}
+  const {router,a,b,d,query} = fixture(control)
+  const warning = vi.spyOn(console,'warn').mockImplementation(()=>{})
+  try {
+   const read = {type:'list_invocations',session_id:'s',request_id:'catalog'}
+   await router.handleClientMessage(a,read)
+   expect(query).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('WITH owned_session'),['s',7])
+   expect(control.query).not.toHaveBeenCalled()
+   expect(control.connect).not.toHaveBeenCalled()
+   expect(d.sent).toHaveLength(1)
+   router.handleDaemonMessage('d',{type:'invocation_result',session_id:'s',request_id:d.sent[0].request_id,invocation:{kind:'catalog',commands:[]}})
+   expect(a.sent.at(-1)).toMatchObject({type:'invocation_result',request_id:'catalog',invocation:{kind:'catalog'}})
+   expect(b.sent).toEqual([])
+   await router.handleClientMessage(a,{...read,type:'invoke_command',request_id:'apply',content:'/compact'})
+   expect(control.query).toHaveBeenCalled()
+   expect(d.sent).toHaveLength(1)
+   expect(a.sent.at(-1)).toMatchObject({request_id:'apply',code:'invocation_timeout',retryable:false})
+   expect(warning).toHaveBeenCalledWith('[router] session operation failed',expect.objectContaining({pool_timeout:'connect'}))
+  } finally {
+   warning.mockRestore()
+   router.unregisterClient(a)
+   router.unregisterClient(b)
+  }
+ })
+ test('catalog keeps observer and stopped-session restrictions on the query path',async()=>{
+  const {router,a,d,query}=fixture()
+  for(const policy of [{agent_type:'codex-desktop'},{agent_type:'codex',sync_stopped_at:new Date()}]){
+   query.mockResolvedValueOnce({rows:[{daemon_id:'d',...policy}],rowCount:1})
+   await router.handleClientMessage(a,{type:'list_invocations',session_id:'s',request_id:'read'})
+   expect(a.sent.at(-1)).toMatchObject({request_id:'read',code:policy.agent_type==='codex'?'invocations_unsupported':'observer_read_only'})
+  }
+  expect(d.sent).toHaveLength(0)
+ })
  test('isolates colliding tab IDs and deduplicates same-client retries',async()=>{
   const {router,r,a,b,d}=fixture();const msg={type:'invoke_command',session_id:'s',request_id:'same',content:'/pwd'}
   for(const client of [a,b,a])await router.handleClientMessage(client,msg)
