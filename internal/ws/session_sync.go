@@ -17,7 +17,7 @@ import (
 const sessionSyncCapability = "session_sync_v1"
 
 // Decisions precede metadata, content enrichment, document capture and spool
-// admission. Only permanent negative decisions survive a process restart.
+// admission. Permanent exclusions and acknowledged Team pauses survive a restart.
 type sessionSync struct {
 	mu        sync.Mutex
 	dir       string
@@ -49,6 +49,9 @@ func (c *Client) EnableSessionSync(dir string, local, detach func(string) bool) 
 		return err
 	}
 	for _, entry := range entries {
+		if !entry.IsDir() && len(entry.Name()) == 69 && entry.Name()[64:] == ".team" && g.decisions[entry.Name()[:64]] != "excluded" {
+			g.decisions[entry.Name()[:64]] = "team-paused"
+		}
 		if !entry.IsDir() && len(entry.Name()) == 64 {
 			g.decisions[entry.Name()] = "excluded"
 		}
@@ -75,7 +78,7 @@ func (g *sessionSync) reconnecting() {
 	g.enabled = false
 	g.unmetered = false
 	for key, state := range g.decisions {
-		if state != "excluded" {
+		if state != "excluded" && state != "team-paused" {
 			delete(g.decisions, key)
 		}
 	}
@@ -109,7 +112,7 @@ func (g *sessionSync) excluded(id string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for depth := 0; id != ""; depth++ {
-		if depth >= 32 || g.decisions[syncKey(id)] == "excluded" {
+		if depth >= 32 || g.decisions[syncKey(id)] == "excluded" || g.decisions[syncKey(id)] == "team-paused" {
 			return true
 		}
 		id = g.roots[id]
@@ -180,6 +183,10 @@ func (c *Client) AdmitLocalSession(ctx context.Context, id, status string) bool 
 	key := syncKey(id)
 	g.mu.Lock()
 	decision := g.decisions[key]
+	if decision == "team-paused" {
+		g.mu.Unlock()
+		return false
+	}
 	if ready != g.ready || decision == "excluded" || !g.enabled || decision == "live" || (!active && decision == "history") {
 		ok := ready == g.ready && (g.enabled || g.unmetered) && decision != "excluded"
 		g.mu.Unlock()
@@ -215,7 +222,7 @@ func (c *Client) AdmitLocalSession(ctx context.Context, id, status string) bool 
 		}
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		if ready != g.ready || g.decisions[key] == "excluded" {
+		if ready != g.ready || g.decisions[key] == "team-paused" || g.decisions[key] == "excluded" {
 			return false
 		}
 		if active {
@@ -272,7 +279,7 @@ func (c *Client) syncEvent(ctx context.Context, e protocol.DaemonEvent) bool {
 		return true
 	}
 	if g.excluded(id) || g.excluded(e.OldSessionID) || g.excluded(e.RootSessionID) || g.excluded(e.ParentSessionID) {
-		if !g.excluded(id) {
+		if !g.excluded(id) && !g.teamPaused(e.OldSessionID) && !g.teamPaused(e.ParentSessionID) && !g.teamPaused(e.RootSessionID) {
 			g.exclude(id)
 		}
 		return false
@@ -353,6 +360,9 @@ func (g *sessionSync) stop(id string) bool {
 	if !enabled {
 		return false
 	}
+	if g.teamPaused(id) {
+		return false
+	}
 	if g.excluded(id) {
 		return g.exclude(id)
 	}
@@ -420,4 +430,62 @@ func (c *Client) SessionFileAllowed(id string, admitted bool) bool {
 	default:
 		return !local || g.unmetered
 	}
+}
+
+// A Team pause is reversible and cannot override a permanent personal stop.
+func (g *sessionSync) teamPaused(id string) bool {
+	if g == nil || id == "" {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for depth := 0; id != "" && depth < 32; depth++ {
+		if g.decisions[syncKey(id)] == "team-paused" {
+			return true
+		}
+		id = g.roots[id]
+	}
+	return false
+}
+
+func (c *Client) PauseTeamSync(ctx context.Context, id string, idle func() bool) (drained, paused bool) {
+	g := c.syncGate
+	if g == nil || id == "" || (!g.teamPaused(id) && !idle()) {
+		return false, g != nil && g.teamPaused(id)
+	}
+	key := syncKey(id)
+	g.mu.Lock()
+	if !g.enabled || g.decisions[key] == "excluded" {
+		g.mu.Unlock()
+		return false, g != nil && g.teamPaused(id)
+	}
+	if err := os.WriteFile(filepath.Join(g.dir, key+".team"), nil, 0600); err != nil {
+		g.mu.Unlock()
+		return false, g != nil && g.teamPaused(id)
+	}
+	g.decisions[key] = "team-paused"
+	g.mu.Unlock()
+	return c.waitSyncDrain(ctx), true
+}
+
+// Called only after a fresh quota grant and collaboration authorization.
+func (c *Client) ResumeTeamSync(id string) bool {
+	g := c.syncGate
+	if g == nil {
+		return true
+	}
+	key := syncKey(id)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.decisions[key] == "excluded" {
+		return false
+	}
+	if g.decisions[key] != "team-paused" {
+		return true
+	}
+	if !g.enabled || os.Remove(filepath.Join(g.dir, key+".team")) != nil {
+		return false
+	}
+	delete(g.decisions, key)
+	return true
 }

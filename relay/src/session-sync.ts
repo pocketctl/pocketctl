@@ -1,6 +1,8 @@
+import { personalTeamBindingSQL } from './team/personal-session-binding.js'
 import type pg from 'pg'
-import { getUserPlanAndWhitelist, lockSessionMaterializationFence } from './db.js'
-import { quotaEnforcementMode, resolveEntitlements } from './entitlements.js'
+import { lockSessionMaterializationFence } from './db.js'
+import { quotaEnforcementMode } from './entitlements.js'
+import { accountQuota } from './quota-policy.js'
 import { SYNC_HOLDS_SQL, UNSETTLED_RESERVATION_COUNT_SQL } from './quota.js'
 
 const live = ['running','busy','retry','idle','waiting','waiting_approval','waiting_question']
@@ -32,15 +34,15 @@ export async function admitLocalSync(pool: pg.Pool, user: number, daemon: string
   return transaction(pool,user,session,async c => {
     const host = await c.query('SELECT 1 FROM daemons WHERE user_id=$1 AND daemon_id=$2 AND registration_id=$3 FOR SHARE',[user,daemon,registration])
     if (!host.rowCount) return 'unavailable'
-    const {plan,whitelist} = await getUserPlanAndWhitelist(c as unknown as pg.Pool,user)
-    const limit = quotaEnforcementMode()==='enforce' ? resolveEntitlements(plan,whitelist).maxConcurrentSessions : null
+    const limit = (await accountQuota(c,user)).enforced.maxConcurrentSessions
     const key = [user,session]
     const prior = (await c.query('SELECT daemon_id,state FROM session_sync_admissions WHERE user_id=$1 AND session_id=$2',key)).rows[0]
     if (prior?.state==='denied' || prior?.state==='stopped') return prior.state
     if (prior && prior.daemon_id!==daemon) return 'unavailable'
-    const row = (await c.query('SELECT daemon_id,user_id,status,sync_stopped_at,source FROM sessions WHERE session_id=$1 FOR UPDATE',[session])).rows[0]
+    const row = (await c.query('SELECT daemon_id,user_id,status,sync_stopped_at,source,team_sync_paused_at,team_pause_request FROM sessions WHERE session_id=$1 FOR UPDATE',[session])).rows[0]
     if (row && (row.user_id!==user || row.daemon_id!==daemon)) return 'unavailable'
     if (row?.sync_stopped_at) return 'stopped'
+    if (row?.team_sync_paused_at || row?.team_pause_request) return 'unavailable'
     if (prior?.state==='pending') {
       await c.query('UPDATE session_sync_admissions SET registration_id=$3 WHERE user_id=$1 AND session_id=$2',[...key,registration])
       return 'allowed'
@@ -71,20 +73,36 @@ export async function readSessionSync(pool: pg.Pool,user: number) {
   const result = await pool.query(`
     WITH active AS (
       SELECT s.session_id,s.daemon_id,s.agent_type,s.title,s.status,s.source,
-        EXISTS (SELECT 1 FROM collaboration_session_agent_bindings b WHERE b.native_session_id=s.session_id) AS team,
+        ${personalTeamBindingSQL} AS team_binding,
+        s.team_pause_request IS NOT NULL AS releasing,
+        CASE WHEN s.status='idle' AND d.collaboration_capabilities ? 'team_sync_pause_v1'
+          AND (s.team_pause_request IS NOT NULL OR ($3::boolean AND NOT COALESCE(u.whitelist,false)
+            AND v.policy->'plans'->(CASE WHEN u.plan='pro' THEN 'pro' ELSE 'free' END)->>'maxConcurrentSessions' IS NOT NULL))
+          THEN
+          (SELECT max(c.finished_at)+make_interval(secs=>(v.policy->>'teamIdleReleaseSeconds')::integer)
+           FROM collaboration_calls c WHERE c.native_session_id=s.session_id
+             AND NOT EXISTS(SELECT 1 FROM collaboration_calls x WHERE x.native_session_id=s.session_id
+               AND x.state IN ('dispatched','accepted','uncertain'))) END AS release_at,
+        (EXISTS (SELECT 1 FROM collaboration_session_agent_bindings b WHERE b.native_session_id=s.session_id)
+          OR EXISTS (SELECT 1 FROM collaboration_calls c JOIN team_agent_offers o USING(offer_id)
+            WHERE c.native_session_id=s.session_id AND o.owner_user_id=s.user_id AND o.daemon_id=s.daemon_id)) AS team,
         EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.user_id=$1 AND a.daemon_id=s.daemon_id AND a.session_id=s.session_id AND a.state='admitted') AS admitted
-      FROM sessions s WHERE s.user_id=$1 AND s.status=ANY($2::text[]) AND NOT COALESCE(s.is_subagent,false)
+      FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN daemons d ON d.daemon_id=s.daemon_id AND d.user_id=s.user_id
+      CROSS JOIN quota_policy_current h JOIN quota_policy_versions v ON v.version=h.version
+      WHERE s.user_id=$1 AND s.status=ANY($2::text[]) AND NOT COALESCE(s.is_subagent,false)
         AND s.session_id NOT LIKE 'pending-%' AND s.sync_stopped_at IS NULL
     ), holds AS (${SYNC_HOLDS_SQL})
     SELECT a.*,COALESCE(NULLIF(d.alias,''),d.hostname) AS host,d.status='online' AS online
     FROM active a LEFT JOIN daemons d ON d.daemon_id=a.daemon_id AND d.user_id=$1
     UNION ALL
-    SELECT NULL,NULL,NULL,NULL,'reserved',NULL,false,false,NULL,false FROM holds h
+    SELECT NULL,NULL,NULL,NULL,'reserved',NULL,NULL,false,NULL,false,false,NULL,false FROM holds h
       WHERE NOT EXISTS (SELECT 1 FROM active a WHERE a.session_id=h.session_id)
-    ORDER BY session_id`,[user,live])
+    ORDER BY session_id`,[user,live,quotaEnforcementMode()==='enforce' && process.env.POCKETCTL_MODE!=='self-hosted'])
   return result.rows.map(row => ({
     session_id:row.session_id, daemon_id:row.daemon_id, host:row.host, title:row.title,
     agent_type:row.agent_type, status:row.status, online:row.online,
+    ...(row.team_binding?.target ? {team_target:row.team_binding.target}:{}),
+    ...(row.team&&row.release_at ? {release_at:row.release_at,releasing:row.releasing}:{}),
     kind: !row.session_id ? 'reserved' : row.team ? 'team' : row.source==='observer' ? 'desktop'
       : row.source==='terminal' ? 'terminal' : 'remote',
     can_stop: !!(row.admitted && row.online && !row.team && ['observer','terminal'].includes(row.source)),

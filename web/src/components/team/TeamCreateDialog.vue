@@ -15,7 +15,8 @@
         <section>
           <h3>{{ t('team.add_my_agents') }} <small>{{ t('team.optional') }}</small></h3>
           <p>{{ t('team.create_agents_copy') }}</p>
-          <TeamAgentPicker v-model="selectedAgentKeys" :candidates="candidates" :loading="candidatesLoading" :disabled="busy" />
+          <p v-if="agentLimit!=null">{{ t('quota.agents') }} {{ selectedAgentKeys.length }}/{{ agentLimit }}</p>
+          <TeamAgentPicker :limit="agentLimit" v-model="selectedAgentKeys" :candidates="candidates" :loading="candidatesLoading" :disabled="busy" />
         </section>
         <section>
           <h3>{{ t('team.invite_members') }} <small>{{ t('team.optional') }}</small></h3>
@@ -31,14 +32,15 @@
       </div>
       <p v-if="error" class="dialog-error" role="alert">{{ error }}</p>
       <footer>
-        <div><button type="button" class="btn btn-secondary" :disabled="busy" @click="emit('close')">{{ t('common.cancel') }}</button><button class="btn btn-primary" :disabled="busy || !name">{{ busy ? t('common.loading') : t('team.create') }}</button></div>
+        <div><button type="button" class="btn btn-secondary" :disabled="busy" @click="emit('close')">{{ t('common.cancel') }}</button><button class="btn btn-primary" :disabled="busy || !name || (agentLimit!=null && selectedAgentKeys.length>agentLimit)">{{ busy ? t('common.loading') : t('team.create') }}</button></div>
       </footer>
     </form>
   </div>
 </template>
 
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import {useQuota} from '../../composables/useQuota'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 import type { TeamAgentCandidate } from '../../types/team'
 import TeamAgentPicker from './TeamAgentPicker.vue'
@@ -67,6 +69,8 @@ const name = ref('')
 const description = ref('')
 const emails = ref('')
 const selectedAgentKeys = ref<string[]>([])
+const {quotaStatus}=useQuota()
+const agentLimit=computed(()=>quotaStatus.value?.max_agents_per_team)
 const candidateKey = (candidate: Pick<TeamAgentCandidate, 'daemon_id' | 'provider'>) => `${candidate.daemon_id}:${candidate.provider}`
 
 watch(() => props.open, async open => {
@@ -80,6 +84,7 @@ watch(() => props.open, async open => {
 })
 
 function submit(): void {
+  if(agentLimit.value!=null&&selectedAgentKeys.value.length>agentLimit.value)return
   const invitationEmails = [...new Set(emails.value.split(/[\s,;]+/).map(value => value.trim().toLowerCase()).filter(Boolean))]
   emit('submit', {
     name: name.value,

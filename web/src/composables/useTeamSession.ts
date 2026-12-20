@@ -935,7 +935,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     pendingMessages,contiguousEventSeq,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
     session, events, calls, context, runContext, runs, latestRun, task, capabilities, draft, loading, sending,
     runBusy, error, runError, connected, subscribed, idlePolling, accessRevoked, callableBindings, autorunEnabled,
-    readOnlyReason, canSend, load, reloadSession, refreshRuns, sendMessage, createRun,
+    readOnlyReason, canSend, load, reloadSession, refreshCalls, refreshRuns, sendMessage, createRun,
     controlRun, supplementRunInput, suggestRunPause, withdrawAgent,
   }
 }

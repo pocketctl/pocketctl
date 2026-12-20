@@ -109,7 +109,12 @@
 
       <footer ref="composerElement" class="composer-shell">
         <div class="composer-container">
-        <TeamRunningAgents v-if="runningAgents.length" :agents="runningAgents" />
+        <TeamQuotaControls v-if="session" :key="sessionID+':'+currentUserID" :user="currentUserID"
+          :session="sessionID" :team="teams.find(t=>t.id===teamID)" :offers="offers" :calls="calls || []"
+          :writable="session.current_user_role!=='viewer' && !accessRevoked" :agent-label="agentLabel"
+          @refresh="loadList" @cancelled="refreshCalls">
+          <TeamRunningAgents v-if="runningAgents.length" :agents="runningAgents" />
+        </TeamQuotaControls>
         <div class="textarea-resize-handle" role="separator" :aria-label="t('workspace.resize_composer')" aria-orientation="horizontal" @pointerdown="beginResize"></div>
         <div v-if="referenceEvent" class="reply-preview"><span>{{ authorLabel(referenceEvent) }} · {{ referenceEvent.content.slice(0,160) }}</span><button type="button" @click="referenceEvent = null">×</button></div>
         <div class="composer-row">
@@ -171,6 +176,7 @@
 import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import ActionList from '../components/ActionList.vue'
 import TeamTaskAssignPanel from '../components/team/TeamTaskAssignPanel.vue'
+import TeamQuotaControls from '../components/team/TeamQuotaControls.vue'
 import TeamRunningAgents from '../components/team/TeamRunningAgents.vue'
 import TeamCallApprovalCard from '../components/team/TeamCallApprovalCard.vue'
 import TeamApprovalList from '../components/team/TeamApprovalList.vue'
@@ -234,7 +240,7 @@ const copied = computed(() => copiedId.value === sessionID.value)
 const copyLabel = computed(() => t(copied.value ? 'common.copied' : 'session.actions.copy_id'))
 function copySessionID() { return copyId(sessionID.value) }
 const {
-  pendingMessages,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
+  refreshCalls,pendingMessages,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
   session, events, calls, context, runContext, latestRun, task, draft, loading, sending, idlePolling, accessRevoked, runBusy, error, runError,
   autorunEnabled, readOnlyReason, canSend, sendMessage, createRun, controlRun, supplementRunInput,
   suggestRunPause, withdrawAgent,
@@ -402,6 +408,8 @@ const placement = computed(() => {
 })
 const approvalsByEvent=computed(()=>placement.value.groups)
 function callLabel(call: TeamCallSummary): string {
+  if(call.state==='cancelled')return t('quota.cancelled')
+  if(call.state==='pending'&&call.queue_reason)return t('quota.'+call.queue_reason)
   if (call.state === 'failed' && call.outcome === 'start_fail') return t('workspace.call_start_failed')
   if (call.state === 'failed' && call.outcome === 'codex_project_skills_invalid') return t('workspace.call_skills_invalid')
   if (call.state === 'failed' && call.outcome === 'memory_adapter_unsupported') return t('workspace.shared_memory_unsupported')

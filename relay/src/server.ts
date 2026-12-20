@@ -39,7 +39,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
 import fastifyCors from '@fastify/cors';
 import type pg from 'pg';
-import { initDB, parseDBUrl, getUserByEmail, getUserById, getUserPlanAndWhitelist, getUserProfile, userExists, deleteUserAccount, registerDevice, removeDevice, cleanStaleTombstones, upsertDaemonAlias, updateDisplayName, addToIOSWaitlist, revokeToken, isTokenRevoked, cleanRevokedTokens, insertAuditLog, bindTokenToDaemon, updateSessionTitle, isSessionOwnedByUser, getSessionAllEvents, getTokenSummary, getTokensByDaemon, backfillSessionTokens, backfillSessionModel, backfillTokenDailyStats, aggregateDayIntoStats, cleanStaleEvents, getTokenDailySeries, getTokenByModel, getTokenByDaemon, getSessionTokenTrend, listProUserIds, getUserDailyTokens, getUserWeeklyTokens, markReportSent, handleRefreshReuse, consumeEmailChallenge, upsertEmailChallenge, cleanExpiredEmailChallenges, cleanStaleAuthRateLimits, bindUserEmailWithChallenge } from './db.js';
+import { initDB, parseDBUrl, getUserByEmail, getUserById, getUserProfile, userExists, deleteUserAccount, registerDevice, removeDevice, cleanStaleTombstones, upsertDaemonAlias, updateDisplayName, addToIOSWaitlist, revokeToken, isTokenRevoked, cleanRevokedTokens, insertAuditLog, bindTokenToDaemon, updateSessionTitle, isSessionOwnedByUser, getSessionAllEvents, getTokenSummary, getTokensByDaemon, backfillSessionTokens, backfillSessionModel, backfillTokenDailyStats, aggregateDayIntoStats, cleanStaleEvents, getTokenDailySeries, getTokenByModel, getTokenByDaemon, getSessionTokenTrend, listProUserIds, getUserDailyTokens, getUserWeeklyTokens, markReportSent, handleRefreshReuse, consumeEmailChallenge, upsertEmailChallenge, cleanExpiredEmailChallenges, cleanStaleAuthRateLimits, bindUserEmailWithChallenge } from './db.js';
 import { closeRelayPools, createRelayPools } from './db-pools.js';
 import { Router, parseDurableIngressFlag, type FlagConfig } from './router.js';
 import {
@@ -63,7 +63,8 @@ import {
 import { validateClient } from './config/clients.js';
 import { createDeviceAuthSessionStore, DeviceAuthStoreCapacityError, type DeviceAuthSessionStore } from './config/auth-sessions.js';
 import { createQrSessionStore, QrSessionStoreCapacityError, type QrSessionStore } from './config/qr-sessions.js';
-import { resolveEntitlements, resolveQuotaEnforcementMode } from './entitlements.js';
+import { accountQuota } from './quota-policy.js';
+import { resolveQuotaEnforcementMode } from './entitlements.js';
 import { checkBoundDaemonSlot, getQuotaSnapshot } from './quota.js';
 import { createPostgresWsTicketPersistence, createWsTicketStore, WsTicketStoreCapacityError } from './config/ws-tickets.js';
 import type { WsTicketPayload } from './config/ws-tickets.js';
@@ -1085,6 +1086,7 @@ async function main() {
   const teamDeliveryProjector = new TeamDeliveryProjector(pool)
   const teamDeliveryStagingCleanup = new TeamDeliveryStagingCleanup(pool,teamConfig.deliveryTeams ?? [])
   const stagingCleanupEnabled = deliveryStagingCleanupEnabled(process.env,teamConfig.deliveryTeams ?? [])
+  let quotaRefresh: ReturnType<typeof setInterval> | undefined
   let teamDispatchService: TeamDispatchService | undefined
   const teamStepWorker = new TeamStepWorker({
     repository: new StepWakeupRepository(pools.worker),
@@ -1180,6 +1182,8 @@ async function main() {
     } : {}),
   });
   teamDispatchService = new TeamDispatchService(pool, {
+    localPauseDaemons: () => router.localPauseDaemons(),
+    quotaChanged: userId => { void router.broadcastQuotaStatus(userId).catch(console.error) },
     ownsDaemon: (daemonId,ownerUserId) => router.ownsTeamDaemon(daemonId,ownerUserId),
     send: input => router.sendTeamCommand(input.daemonId, input.ownerUserId, input.capability, input.command),
   }, {
@@ -1340,6 +1344,21 @@ async function main() {
         isShuttingDown: () => shuttingDown,
         markReady: () => {
           databaseReady = true
+          // A single small revision read also covers missed NOTIFY and pool failover.
+          let lastQuotaRevision:string|undefined, refreshing=false
+          quotaRefresh=setInterval(async()=>{
+            if(refreshing)return
+            refreshing=true
+            try {
+              const revision=(await pool.query('SELECT revision FROM quota_policy_current WHERE singleton')).rows[0].revision
+              if(revision!==lastQuotaRevision){
+                await router.refreshQuotaPolicy()
+                lastQuotaRevision=revision
+              }
+            } catch(error){console.error('[quota] refresh failed',error)}
+            finally{refreshing=false}
+          },5000)
+          quotaRefresh.unref()
           console.log(`[startup] database ready in ${((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tPool).toFixed(0)}ms`)
         },
         repairMetadata: async () => {
@@ -1993,8 +2012,7 @@ async function main() {
     if (!payload) return reply.code(401).send({ error: 'authorization required' });
     const machineId = stableMachineId(payload.machine_id);
     if (!machineId) return reply.code(403).send({ error: 'machine-bound login required' });
-    const { plan, whitelist } = await getUserPlanAndWhitelist(pool, payload.userId);
-    const limit = resolveQuotaEnforcementMode() === 'enforce' ? resolveEntitlements(plan, whitelist).maxBoundDaemons : null;
+    const limit = (await accountQuota(pool, payload.userId)).enforced.maxBoundDaemons;
     const result = await checkBoundDaemonSlot(pool, { userId: payload.userId, daemonId: req.body.daemon_id, machineId, limit });
     return result.allowed ? { allowed: true } : { allowed: false, reason: result.reason };
   });
@@ -2012,9 +2030,9 @@ async function main() {
     if (!profile) {
       reply.code(404); return { error: 'user not found' };
     }
-    const { plan, whitelist } = await getUserPlanAndWhitelist(pool, payload.userId);
-    const quota = await getQuotaSnapshot(pool, payload.userId, resolveEntitlements(plan, whitelist));
-    return { ...profile, quota };
+    const account = await accountQuota(pool, payload.userId);
+    const quota = await getQuotaSnapshot(pool, payload.userId, account.limits);
+    return { ...profile, quota: { ...quota, policy_version:account.version, policy_revision:account.revision, max_agents_per_team:account.enforced.maxAgentsPerTeam } };
   });
 
   app.delete('/api/user/account', async (req, reply) => {
@@ -2921,6 +2939,7 @@ async function main() {
       await teamDeliveryProjector.stop()
       await teamDeliveryStagingCleanup.stop()
       await teamStepWorker.stop()
+      clearInterval(quotaRefresh)
       await teamDispatchService?.stop()
     } catch (e) {
       console.error('[shutdown] team dispatch drain error:', e instanceof Error ? e.name : typeof e)

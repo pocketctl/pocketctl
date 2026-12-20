@@ -382,6 +382,9 @@ describeWithDatabase('Team dispatch state machine (PostgreSQL)', () => {
       sessionId: shared.id, actorUserId: ownerUserId, requestId: 'dispatch-after-reconnect', content: 'Continue',
       targetMode: 'all', targetOfferIds: [], referenceEventId: null,
     })
+    // A continuation now checks the actual native owner within the claim transaction.
+    await upsertSession(pool,'native-team-session','dispatch-daemon',provider,'/fixture','idle',
+      'Team task','daemon',undefined,ownerUserId,undefined,'managed')
     const next = await repository.claim(continuation.call_ids[0])
     expect(next?.nativeSessionId).toBe('native-team-session')
     expect(await activityFrame(115)).toBeNull()

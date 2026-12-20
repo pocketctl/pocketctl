@@ -1,3 +1,4 @@
+import { confirmTeamPause } from './team/sync-pause.js';
 import { compactCompletedText } from './replay-page.js';
 import { makeHistoryWindow, validateHistoryWindows } from './history-window.js';
 import { acceptOwnedSessionDeletion } from './session-lifecycle/manual-purge.js';
@@ -33,7 +34,8 @@ import { sanitizeJSONBPayload } from './jsonb-payload.js';
 import { generateTitle, generateSubagentTitle } from './title.js';
 import { notifyUser, daemonOfflinePush, daemonOnlinePush } from './push.js';
 import { PushDeduper } from './push-deduper.js';
-import { quotaEnforcementMode, resolveEntitlements } from './entitlements.js';
+import { accountQuota } from './quota-policy.js';
+import { quotaEnforcementMode } from './entitlements.js';
 import {
   claimBoundDaemonSlot,
   getQuotaSnapshot,
@@ -99,7 +101,7 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
     }));
 
     const collaborationCapabilities = Array.isArray(msg.capabilities)
-      ? [...new Set(msg.capabilities.filter((capability: unknown) => capability === 'team_collaboration_dispatch_v1' || capability === 'team_collaboration_context_v1' || capability === 'team_collaboration_reconcile_v1' || capability === 'team_collaboration_dsh_v1' || capability === 'team_codex_context_fresh_v1' || capability === 'team_codex_context_idle_v1' || capability === 'team_collaboration_config_v2' || capability === 'team_private_interactions_v2' || capability === 'team_task_delivery_v1' || capability === 'team_task_steps_v1' || capability === 'team_external_agentteams_v1' || capability === 'team_external_agentteams_steps_v1'))] as string[]
+      ? [...new Set(msg.capabilities.filter((capability: unknown) => capability === syncCapability || capability === 'team_sync_pause_v1' || capability === 'team_collaboration_dispatch_v1' || capability === 'team_collaboration_context_v1' || capability === 'team_collaboration_reconcile_v1' || capability === 'team_collaboration_dsh_v1' || capability === 'team_codex_context_fresh_v1' || capability === 'team_codex_context_idle_v1' || capability === 'team_collaboration_config_v2' || capability === 'team_private_interactions_v2' || capability === 'team_task_delivery_v1' || capability === 'team_task_steps_v1' || capability === 'team_external_agentteams_v1' || capability === 'team_external_agentteams_steps_v1'))] as string[]
       : [];
     return { agents, collaborationCapabilities };
 }
@@ -1058,6 +1060,19 @@ export class Router {
     ), pending);
   }
 
+  async refreshQuotaPolicy(): Promise<void> {
+    const users = new Set<number>()
+    for(const client of this.clients.values()) if(client.userId) users.add(client.userId)
+    for(const daemon of this.daemons.values()) if(daemon.userId && !daemon.supportsSessionSync)users.add(daemon.userId)
+    for(const userId of users){
+      const legacy=[...this.daemons.values()].filter(d=>d.userId===userId && !d.supportsSessionSync)
+      if(legacy.length && (await accountQuota(this.controlPool,userId)).enforced.maxConcurrentSessions!==null){
+        for(const d of legacy) d.ws.close(4009,'upgrade_required')
+      }
+      await this.broadcastQuotaStatus(userId)
+    }
+  }
+
   async broadcastQuotaStatus(userId: number, only?: WebSocket): Promise<void> {
     const recipients: ClientConnection[] = [];
     for (const client of this.clients.values()) {
@@ -1066,14 +1081,14 @@ export class Router {
     }
     if (!recipients.length) return;
     const revision = ++this.quotaRevision;
-    const { plan, whitelist } = await db.getUserPlanAndWhitelist(this.pool, userId);
-    const quota = await getQuotaSnapshot(this.pool, userId, resolveEntitlements(plan, whitelist));
+    const {plan, version, revision:policyRevision, limits, enforced} = await accountQuota(this.pool,userId);
+    const quota = await getQuotaSnapshot(this.pool,userId,limits);
     for (const client of recipients) {
       // A slow initial snapshot must not overwrite a newer live update or
       // follow a socket that has changed identity while the reads were in flight.
       if (this.clients.get(client.ws) !== client || (client.lastQuotaRevision ?? 0) > revision) continue;
       client.lastQuotaRevision = revision;
-      this.send(client.ws, { type: 'quota_status', plan, ...quota });
+      this.send(client.ws, { type: 'quota_status', plan, policy_version:version, policy_revision:policyRevision, max_agents_per_team:enforced.maxAgentsPerTeam, ...quota });
     }
   }
 
@@ -1309,8 +1324,7 @@ export class Router {
     // where two machines try to take the final slot simultaneously.
     if (userId) {
       try {
-        const { plan, whitelist } = await db.getUserPlanAndWhitelist(this.controlPool, userId);
-        const entitlements = resolveEntitlements(plan, whitelist);
+        const { plan, limits:entitlements } = await accountQuota(this.controlPool, userId);
         const enforcement = quotaEnforcementMode();
         // A legacy watcher uploads content before an account can decline it.
         // Require preflight only for accounts with a finite sync limit.
@@ -1327,7 +1341,7 @@ export class Router {
         const decision = await claimBoundDaemonSlot(this.controlPool, {
           userId, daemonId, machineId, hostname, agents,
           arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt,
-          limit: enforcement === 'enforce' ? entitlements.maxBoundDaemons : null,
+          publishedLimits:true, limit: enforcement === 'enforce' ? entitlements.maxBoundDaemons : null,
         });
         if (!decision.allowed) {
           this.send(ws, {
@@ -1339,7 +1353,7 @@ export class Router {
             limit: decision.limit,
             retryable: false,
             message: decision.reason === 'host_quota_exceeded'
-              ? `免费版最多连接 ${decision.limit} 台主机`
+              ? `当前套餐最多连接 ${decision.limit} 台主机`
               : decision.reason === 'machine_already_online'
                 ? '该设备已有在线 daemon，请先停止另一实例后重试'
                 : '该主机已绑定其他账号',
@@ -2384,6 +2398,17 @@ export class Router {
         );
         return;
       }
+    }
+    if(msg.type==='team_sync_paused'){
+      const host=this.daemons.get(daemonId)
+      if(host?.userId&&host.ws===originWs&&host.collaborationCapabilities.includes('team_sync_pause_v1')
+        &&normalizeSessionId(msg.request_id)&&normalizeSessionId(msg.session_id)
+        &&(msg.ok===true || (msg.ok===false && msg.paused===false))){
+        const user=host.userId
+        void confirmTeamPause(this.controlPool,user,daemonId,msg.session_id,msg.request_id,msg.ok)
+          .then(async changed=>{if(changed)await this.broadcastQuotaStatus(user)}).catch(console.error)
+      }
+      return
     }
     if (msg.type === 'session_sync_admit' || msg.type === 'session_sync_detached' || msg.type === 'session_sync_retire') {
       const host = this.daemons.get(daemonId)
@@ -3661,8 +3686,7 @@ export class Router {
       let expiresAt: number | null = null;
       let reusedReservation = false;
       if (client.userId !== null) {
-        const { plan, whitelist } = await db.getUserPlanAndWhitelist(this.pool, client.userId);
-        const entitlements = resolveEntitlements(plan, whitelist);
+        const { plan, limits:entitlements } = await accountQuota(this.pool, client.userId);
         const enforcement = quotaEnforcementMode();
         if (enforcement === 'observe' && entitlements.maxConcurrentSessions !== null) {
           const snapshot = await getQuotaSnapshot(this.pool, client.userId, entitlements);
@@ -3684,7 +3708,7 @@ export class Router {
           agentType: createAgentType,
           cwd: msg.cwd || '',
           projectId: requestedProject,
-          limit: enforcement === 'enforce' ? entitlements.maxConcurrentSessions : null,
+          publishedLimits:true, limit: enforcement === 'enforce' ? entitlements.maxConcurrentSessions : null,
         });
         if (!decision.allowed) {
           if (decision.reason === 'invalid_project') {
@@ -3715,7 +3739,7 @@ export class Router {
             retryable: true,
             error: client.locale?.startsWith('en')
               ? `The free plan can sync up to ${decision.limit} sessions at a time.`
-              : `免费版最多同时同步 ${decision.limit} 个会话`,
+              : `当前套餐最多同时同步 ${decision.limit} 个会话`,
           });
           void this.broadcastQuotaStatus(client.userId).catch(console.error);
           return;
@@ -3821,14 +3845,13 @@ export class Router {
               ? msg.request_id
               : (typeof msg.msg_id === 'string' && msg.msg_id ? msg.msg_id : randomUUID());
             this.messageRequestLog.route(msg.session_id, daemonId, requestId);
-            const { plan, whitelist } = await db.getUserPlanAndWhitelist(this.pool, client.userId);
-            const entitlements = resolveEntitlements(plan, whitelist);
+            const { plan, limits:entitlements } = await accountQuota(this.pool, client.userId);
             let admitted: MessageAdmissionDecision;
             try {
               admitted = await admitSessionMessage(this.pool, {
                 userId: client.userId, daemonId, sessionId: msg.session_id, requestId,
                 command: msg,
-                limit: quotaEnforcementMode() === 'enforce' ? entitlements.maxConcurrentSessions : null,
+                publishedLimits:true, limit: quotaEnforcementMode() === 'enforce' ? entitlements.maxConcurrentSessions : null,
               });
             } catch (error) {
               console.error('[router] session message admission failed', {
@@ -4723,6 +4746,11 @@ export class Router {
       await client.query('COMMIT');
       return rows.length;
     }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+  }
+
+  localPauseDaemons(): string[] {
+    return Array.from(this.daemons).filter(([,d]) => d.ws.readyState===1 && d.supportsSessionSync
+      && d.collaborationCapabilities.includes('team_sync_pause_v1')).map(([id])=>id)
   }
 
   ownsTeamDaemon(daemonId:string,ownerUserId:number):boolean {

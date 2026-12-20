@@ -1,3 +1,4 @@
+import { initQuotaPolicy } from './quota-policy.js';
 import { initSessionWatchSchema } from './session-watch/schema.js';
 import { eventIngressDigests, subagentUsageDigests } from '@pocketctl/session-source';
 import { prepareChatIndexes } from './team/chat-schema.js'
@@ -934,6 +935,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await initMaintenanceSummarySchema(pool);
   // Team Memory bindings reference pre-existing Extension installations.
   await initTeamSchema(pool);
+  await initQuotaPolicy(pool);
   await initSessionWatchSchema(pool);
   await initUsageAnalyticsSchema(pool);
   await initHistorySchema(pool);
@@ -3619,7 +3621,9 @@ export async function cleanStaleSessions(pool: pg.Pool, connected: readonly stri
     UPDATE sessions SET status = 'completed', turn_started_at = NULL, updated_at = NOW()
     WHERE status IN ('running', 'busy', 'retry')
       AND NOT EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.user_id=sessions.user_id AND a.session_id=sessions.session_id AND a.state='admitted')
-      AND NOT ($2::boolean AND EXISTS (SELECT 1 FROM users u WHERE u.id=sessions.user_id AND u.plan='free' AND NOT COALESCE(u.whitelist,false)))
+      AND NOT ($2::boolean AND EXISTS (SELECT 1 FROM users u CROSS JOIN quota_policy_current h JOIN quota_policy_versions v USING(version)
+        WHERE u.id=sessions.user_id AND NOT COALESCE(u.whitelist,false)
+          AND v.policy->'plans'->(CASE WHEN u.plan='pro' THEN 'pro' ELSE 'free' END)->>'maxConcurrentSessions' IS NOT NULL))
       AND daemon_id <> ALL($1::varchar[])
       AND daemon_id NOT IN (SELECT daemon_id FROM daemons WHERE status = 'online' AND last_heartbeat > NOW() - INTERVAL '5 minutes')
   `, [connected,process.env.QUOTA_ENFORCEMENT==='enforce' && process.env.POCKETCTL_MODE!=='self-hosted']);

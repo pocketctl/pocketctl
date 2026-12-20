@@ -1,4 +1,5 @@
-import {withCanonicalReplayRows} from './fixtures/canonical-replay-unit.js'
+import { initialPolicy } from '../quota-policy.js'
+import { withCanonicalReplayRows as replayRows } from './fixtures/canonical-replay-unit.js'
 import {nativeAliasUnitResult} from './fixtures/native-alias-unit.js'
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createHash } from 'node:crypto'
@@ -18,6 +19,17 @@ import { checkpointKey } from '../ingress/controller.js'
 function createNamedMockPools() {
   const make = () => createMockPool()
   return { control: make(), ingest: make(), query: make(), worker: make() }
+}
+
+// All SQL fakes for authenticated daemon registration receive the current
+// policy in the same statement as the account's plan and whitelist flag.
+function withCanonicalReplayRows<T extends (sql: string, ...args: any[]) => any>(query: T): T {
+  return replayRows(((sql: string, ...args: any[]) => {
+    if (sql.includes('SELECT plan, whitelist, v.version')) {
+      return Promise.resolve({ rows: [{ plan: 'free', whitelist: false, version: 1, policy: initialPolicy() }], rowCount: 1 })
+    }
+    return query(sql, ...args)
+  }) as T)
 }
 
 // Mock pg.Pool

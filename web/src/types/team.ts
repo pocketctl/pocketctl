@@ -40,6 +40,7 @@ export interface TeamCapabilities {
 }
 
 export interface TeamSummary {
+  agent_limit?:number|null
   description?: string
   id: TeamID
   name: string
@@ -330,11 +331,13 @@ export interface TeamInteractionList {
 }
 
 export interface TeamCallSummary {
+  queue_reason?: 'quota_chats'|'quota_parallel'|'quota_sync'|'quota_confirm'|'queued'|null
+  can_cancel?: boolean
   native_session_id?: string | null
   id: string
   event_id: string
   offer_id: string
-  state: 'pending' | 'dispatched' | 'accepted' | 'completed' | 'failed' | 'blocked' | 'uncertain'
+  state: 'pending' | 'dispatched' | 'accepted' | 'completed' | 'failed' | 'blocked' | 'uncertain' | 'cancelled'
   outcome: 'waiting_owner' | 'memory_adapter_unsupported' | 'start_fail' | 'codex_project_skills_invalid' | null
   created_at: string
   updated_at: string

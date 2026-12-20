@@ -1,0 +1,392 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
+import pg from 'pg'
+import { initDB, upsertSession } from '../db.js'
+import { resetDurableIngressTestDatabase } from './durable-ingress-test-db.js'
+import {
+  accountQuota,
+  currentPolicy,
+  initialPolicy,
+  publishPolicy,
+  setWhitelist,
+  validatePolicy,
+} from '../quota-policy.js'
+import { TeamRepository } from '../team/repository.js'
+import { TeamSessionService } from '../team/session-service.js'
+import { TeamDispatchRepository } from '../team/dispatch-repository.js'
+import { getQuotaSnapshot, reserveConcurrentSession } from '../quota.js'
+import { requestIdlePauses, confirmTeamPause } from '../team/sync-pause.js'
+import { readSessionSync } from '../session-sync.js'
+
+test('rejects incomplete policies, implicit unlimited and unknown fields', () => {
+  for (const value of [0, -1, '2', undefined, 3.5]) {
+    const p = initialPolicy()
+    Object.assign(p.plans.pro, { maxConcurrentSessions: value })
+    expect(() => validatePolicy(p)).toThrow()
+  }
+  expect(() => validatePolicy({ ...initialPolicy(), extra: 1 })).toThrow()
+  expect(validatePolicy(initialPolicy()).plans.pro.maxConcurrentSessions).toBe(6)
+})
+const url = process.env.TEST_DATABASE_URL!
+const audit = { operator: 'test', reason: 'integration' }
+;(url && process.env.RUN_POSTGRES_INTEGRATION === '1' ? describe : describe.skip)(
+  'shared policy admission',
+  () => {
+    const pool = new pg.Pool({ connectionString: url }),
+      second = new pg.Pool({ connectionString: url })
+    const teams = new TeamRepository(pool),
+      rooms = new TeamSessionService(pool)
+    const dispatcher = new TeamDispatchRepository(pool)
+    let user: number, teamId: string, offer: string
+    const share = (provider: 'codex' | 'claude-code' | 'dsh', revision: number) =>
+      teams.addAgentOffer({
+        actorUserId: user,
+        teamId,
+        provider,
+        runtimeProfileId: null,
+        expectedRevision: revision,
+        daemonId: 'host',
+        requestId: 'share-' + provider,
+      })
+    async function chat(id: string, offers = [offer]) {
+      const room = await rooms.createSession({
+        actorUserId: user,
+        teamId,
+        title: id,
+        taskId: null,
+        roundBudget: 8,
+        offerIds: offers,
+        requestId: 'room-' + id,
+      })
+      const msg = await rooms.appendMessage({
+        sessionId: room.id,
+        actorUserId: user,
+        requestId: 'msg-' + id,
+        content: 'test',
+        targetMode: 'all',
+        targetOfferIds: [],
+        referenceEventId: null,
+      })
+      return { room: room.id, calls: msg.call_ids }
+    }
+    beforeAll(async () => {
+      await initDB(pool)
+    }, 30000)
+    beforeEach(async () => {
+      vi.stubEnv('QUOTA_ENFORCEMENT', 'enforce')
+      await resetDurableIngressTestDatabase(pool, url)
+      await pool.query(
+        'UPDATE quota_policy_current SET version=1; DELETE FROM quota_policy_versions WHERE version>1',
+      )
+      user = (
+        await pool.query(
+          "INSERT INTO users(email,password_hash,team_enabled) VALUES('quota@example.test','x',true) RETURNING id",
+        )
+      ).rows[0].id
+      teamId = (await teams.createTeam({ actorUserId: user, name: 'Quota', requestId: 'new-team' })).team.id
+      await pool.query(
+        `INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
+      VALUES('host','h','["codex","claude-code","dsh"]','online',$1,'["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_codex_context_idle_v1","team_collaboration_dsh_v1","team_sync_pause_v1"]')`,
+        [user],
+      )
+      offer = (await share('codex', 1)).id
+    })
+    afterEach(async () => {
+      vi.unstubAllEnvs()
+      await pool.query(
+        'UPDATE quota_policy_current SET version=1; DELETE FROM quota_policy_versions WHERE version>1',
+      )
+    })
+    afterAll(async () => {
+      await resetDurableIngressTestDatabase(pool, url)
+      await pool.end()
+      await second.end()
+    })
+
+    test('updates both readers, rejects stale publishes, keeps existing offers and restores cap after exemption', async () => {
+      const old = await currentPolicy(pool)
+      expect((await teams.getTeam(teamId, user)).agent_limit).toBe(2)
+      await share('claude-code', 2)
+      await expect(share('dsh', 3)).rejects.toMatchObject({ code: 'team_agent_quota_exceeded' })
+      old.policy.plans.free.maxAgentsPerTeam = 1
+      old.policy.plans.pro.maxConcurrentSessions = 8
+      const input = { ...audit, policy: old.policy, expectedVersion: old.version }
+      await publishPolicy(pool, input)
+      await expect(publishPolicy(second, input)).rejects.toThrow(/conflict/)
+      expect((await currentPolicy(second)).policy.plans.pro.maxConcurrentSessions).toBe(8)
+      expect((await teams.listAgentOffers(teamId, user)).length).toBe(2)
+      for (const enabled of [true, true, false]) {
+        await setWhitelist(pool, { ...audit, userId: user, enabled })
+        expect((await accountQuota(second, user)).enforced.maxAgentsPerTeam).toBe(enabled ? null : 1)
+      }
+    })
+    test('personal and team cannot both win the final slot, queued work is cancellable', async () => {
+      await upsertSession(
+        pool,
+        'personal',
+        'host',
+        'codex',
+        '/tmp',
+        'idle',
+        'local',
+        'terminal',
+        undefined,
+        user,
+        undefined,
+        'managed',
+      )
+      const { room, calls } = await chat('a')
+      const [a, b] = await Promise.all([
+        dispatcher.claim(calls[0]),
+        reserveConcurrentSession(second, {
+          userId: user,
+          daemonId: 'host',
+          requestId: 'personal-create',
+          operation: 'create',
+          limit: null,
+          publishedLimits: true,
+        }),
+      ])
+      expect(Number(!!a) + Number(b.allowed)).toBe(1)
+      expect((await readSessionSync(pool, user)).length).toBe(2)
+      if (!a) {
+        expect((await rooms.listCalls(room, user))[0].queue_reason).toBe('quota_sync')
+        await rooms.cancelQueuedCall(room, calls[0], user)
+        expect(await dispatcher.claim(calls[0])).toBeNull()
+      }
+    })
+    test('two chats compete across relays, cancellation cannot dispatch later', async () => {
+      const a = await chat('a'),
+        b = await chat('b')
+      const grants = await Promise.all([
+        dispatcher.claim(a.calls[0]),
+        new TeamDispatchRepository(second).claim(b.calls[0]),
+      ])
+      expect(grants.filter(Boolean)).toHaveLength(1)
+      const wait = grants[0] ? b : a
+      expect((await rooms.listCalls(wait.room, user))[0].queue_reason).toBe('quota_chats')
+      expect((await rooms.queueUsage(wait.room, wait.calls[0], user)).items).toHaveLength(1)
+      await rooms.cancelQueuedCall(wait.room, wait.calls[0], user)
+      expect(await dispatcher.claim(wait.calls[0])).toBeNull()
+    })
+    test('queues one agent without reserving, promotion after live policy takes one slot', async () => {
+      const other = await share('claude-code', 2)
+      const policy = initialPolicy()
+      policy.plans.free.maxParallelAgentsPerTeamSession = 1
+      await publishPolicy(pool, { ...audit, policy, expectedVersion: 1 })
+      const { room, calls } = await chat('a', [offer, other.id])
+      expect(await dispatcher.claim(calls[0])).toBeTruthy()
+      expect(await dispatcher.claim(calls[1])).toBeNull()
+      expect((await rooms.listCalls(room, user)).find((c) => c.id === calls[1]).queue_reason).toBe(
+        'quota_parallel',
+      )
+      expect(
+        (await getQuotaSnapshot(second, user, policy.plans.free)).resources.concurrent_sessions.reserved,
+      ).toBe(1)
+      policy.plans.free.maxParallelAgentsPerTeamSession = 2
+      await publishPolicy(second, { ...audit, policy, expectedVersion: 2 })
+      const promoted = await Promise.all([
+        dispatcher.claim(calls[1]),
+        new TeamDispatchRepository(second).claim(calls[1]),
+      ])
+      expect(promoted.filter(Boolean)).toHaveLength(1)
+    })
+    test('a queued Team task is visible on both APIs and promoted after a personal slot is released', async () => {
+      for (const id of ['p1', 'p2'])
+        await upsertSession(
+          pool,
+          id,
+          'host',
+          'codex',
+          '/tmp',
+          'idle',
+          id,
+          'daemon',
+          undefined,
+          user,
+          undefined,
+          'managed',
+        )
+      const { room, calls } = await chat('queue')
+      expect(await dispatcher.claim(calls[0])).toBeNull()
+      const queue = { id: calls[0], reason: 'quota_sync', can_cancel: true }
+      expect((await rooms.getSession(room, user)).agent_bindings[0].queued_call).toEqual(queue)
+      expect((await rooms.listCalls(room, user))[0]).toMatchObject({
+        queue_reason: 'quota_sync',
+        can_cancel: true,
+      })
+      expect((await pool.query('SELECT 1 FROM quota_reservations WHERE user_id=$1', [user])).rowCount).toBe(0)
+      await pool.query("UPDATE sessions SET status='completed' WHERE session_id='p1'")
+      await pool.query('UPDATE collaboration_calls SET quota_retry_at=now() WHERE call_id=$1', calls)
+      expect(await dispatcher.listPendingCallIds()).toContain(calls[0])
+      expect(await new TeamDispatchRepository(second).claim(calls[0])).toBeTruthy()
+      await expect(rooms.cancelQueuedCall(room, calls[0], user)).rejects.toMatchObject({ code: 'invalid_state' })
+      expect((await rooms.getSession(room, user)).agent_bindings[0].queued_call).toBeUndefined()
+    })
+    test('each agent uses its provider account and only that account sees the personal wait reason', async () => {
+      const other = (
+        await pool.query(
+          "INSERT INTO users(email,password_hash,team_enabled) VALUES('other@example.test','x',true) RETURNING id",
+        )
+      ).rows[0].id
+      await pool.query(
+        "INSERT INTO collaboration_team_memberships(membership_id,team_id,user_id,role) VALUES('member',$1,$2,'member')",
+        [teamId, other],
+      )
+      await pool.query(
+        `INSERT INTO daemons(daemon_id,hostname,agents,status,user_id,collaboration_capabilities)
+      SELECT 'host-b','another',agents,'online',$1,collaboration_capabilities FROM daemons WHERE daemon_id='host'`,
+        [other],
+      )
+      const secondOffer = await teams.addAgentOffer({
+        actorUserId: other,
+        teamId,
+        provider: 'claude-code',
+        runtimeProfileId: null,
+        expectedRevision: 2,
+        daemonId: 'host-b',
+        requestId: 'share-other',
+      })
+      for (const id of ['private1', 'private2'])
+        await upsertSession(
+          pool,
+          id,
+          'host-b',
+          'codex',
+          '/tmp',
+          'idle',
+          id,
+          'daemon',
+          undefined,
+          other,
+          undefined,
+          'managed',
+        )
+      await setWhitelist(second, { ...audit, userId: user, enabled: true })
+      const { room } = await chat('mixed', [offer, secondOffer.id])
+      const calls = await rooms.listCalls(room, user)
+      const own = calls.find((c) => c.offer_id === offer)!,
+        waiting = calls.find((c) => c.offer_id === secondOffer.id)!
+      expect(await dispatcher.claim(own.id)).toBeTruthy()
+      expect(await dispatcher.claim(waiting.id)).toBeNull()
+      const view = async (actor: number) => (await rooms.listCalls(room, actor)).find((c) => c.id === waiting.id)
+      expect(await view(user)).toMatchObject({ queue_reason: 'queued', can_cancel: true })
+      expect(await view(other)).toMatchObject({ queue_reason: 'quota_sync', can_cancel: true })
+      const snapshot = await rooms.getSession(room, user)
+      expect(snapshot.agent_bindings.find((b) => b.offer_id === secondOffer.id)?.queued_call?.reason).toBe(
+        'queued',
+      )
+      await expect(rooms.queueUsage(room, waiting.id, user)).rejects.toBeTruthy()
+      await setWhitelist(pool, { ...audit, userId: other, enabled: true })
+      expect(await dispatcher.claim(waiting.id)).toBeTruthy()
+    })
+    test('Pro applies a finite slot cap; exemption is immediate and removal preserves existing usage', async () => {
+      await pool.query("UPDATE users SET plan='pro' WHERE id=$1", [user])
+      const policy = initialPolicy()
+      policy.plans.pro.maxConcurrentSessions = 1
+      await publishPolicy(pool, { ...audit, expectedVersion: 1, policy })
+      await upsertSession(
+        pool,
+        'p1',
+        'host',
+        'codex',
+        '/tmp',
+        'idle',
+        'local',
+        'daemon',
+        undefined,
+        user,
+        undefined,
+        'managed',
+      )
+      const { calls } = await chat('pro')
+      expect(await dispatcher.claim(calls[0])).toBeNull()
+      await setWhitelist(second, { ...audit, userId: user, enabled: true })
+      expect(await dispatcher.claim(calls[0])).toBeTruthy()
+      await setWhitelist(second, { ...audit, userId: user, enabled: false })
+      const snapshot = await getQuotaSnapshot(pool, user, policy.plans.pro)
+      expect(snapshot.resources.concurrent_sessions).toMatchObject({ limit: 1, used: 1, reserved: 1 })
+      expect(
+        await reserveConcurrentSession(second, {
+          userId: user,
+          daemonId: 'host',
+          requestId: 'personal-create',
+          operation: 'create',
+          limit: null,
+          publishedLimits: true,
+        }),
+      ).toMatchObject({ allowed: false })
+    })
+    test('idle root remains charged until confirmed by its own daemon', async () => {
+      const { calls } = await chat('a')
+      await upsertSession(
+        pool,
+        'native',
+        'host',
+        'codex',
+        '/tmp',
+        'idle',
+        'team',
+        'daemon',
+        undefined,
+        user,
+        undefined,
+        'managed',
+      )
+      await pool.query(
+        "UPDATE collaboration_calls SET state='completed',native_session_id='native',finished_at=now()-interval '90 seconds' WHERE call_id=$1",
+        calls,
+      )
+      await pool.query(
+        "UPDATE collaboration_session_agent_bindings SET native_session_id='native' WHERE offer_id=$1",
+        [offer],
+      )
+      let ticket = ''
+      await setWhitelist(second, { ...audit, userId: user, enabled: true })
+      await requestIdlePauses(pool, {
+        send() {
+          throw Error('Unlimited slots must not trigger a pause')
+        },
+      })
+      expect((await readSessionSync(pool, user))[0].release_at).toBeUndefined()
+      await setWhitelist(second, { ...audit, userId: user, enabled: false })
+      await requestIdlePauses(pool, {
+        send({ command }) {
+          ticket = String(command.request_id)
+          return true
+        },
+      })
+      expect(ticket).toBeTruthy()
+      expect((await readSessionSync(pool, user))[0]).toMatchObject({ kind: 'team', releasing: true })
+      expect(await confirmTeamPause(pool, user, 'wrong', 'native', ticket)).toBe(false)
+      const first = ticket
+      expect(await confirmTeamPause(pool, user, 'host', 'native', first, false)).toBe(true)
+      expect((await readSessionSync(pool, user))[0]).toMatchObject({ kind: 'team', releasing: false })
+      await pool.query("UPDATE sessions SET team_pause_sent_at=NULL WHERE session_id='native'")
+      await requestIdlePauses(pool, {
+        localPauseDaemons: () => ['host'],
+        send({ command }) {
+          ticket = String(command.request_id)
+          return true
+        },
+      })
+      expect(ticket).not.toBe(first)
+      expect(await confirmTeamPause(pool, user, 'host', 'native', first)).toBe(false)
+      expect(await confirmTeamPause(pool, user, 'host', 'native', ticket)).toBe(true)
+      expect(await readSessionSync(pool, user)).toEqual([])
+      const sessionId = (
+        await pool.query('SELECT team_session_id FROM collaboration_calls WHERE call_id=$1', calls)
+      ).rows[0].team_session_id
+      const next = await rooms.appendMessage({
+        sessionId,
+        actorUserId: user,
+        requestId: 'next',
+        content: 'next',
+        targetMode: 'all',
+        targetOfferIds: [],
+        referenceEventId: null,
+      })
+      expect(await dispatcher.claim(next.call_ids[0])).toMatchObject({ nativeSessionId: 'native' })
+      expect((await readSessionSync(pool, user))[0]).toMatchObject({ kind: 'reserved' })
+    })
+  },
+)

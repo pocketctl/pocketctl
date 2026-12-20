@@ -1,3 +1,4 @@
+import { initialPolicy } from '../quota-policy.js';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 vi.mock('../db.js', async original => ({
@@ -19,7 +20,8 @@ let records: any[];
 const command = { type: 'user_message', session_id: 's1', msg_id: 'm-u16', content: 'private prompt' };
 function socket(): any { return { readyState: 1, send: vi.fn(), close: vi.fn() }; }
 function setup() {
-  const router = new Router({ query: vi.fn(async () => ({ rows: [] })) } as any);
+  const router = new Router({ query: vi.fn(async (sql: string) => ({ rows: sql.includes('SELECT plan, whitelist')
+    ? [{plan:'free',whitelist:false,version:1,policy:initialPolicy()}] : [] })) } as any);
   const client = socket(), daemon = socket();
   router.registerClient(client, 16);
   (router as any).daemons.set('d1', { ws: daemon, daemonId: 'd1', userId: 16 });

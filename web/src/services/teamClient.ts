@@ -340,6 +340,16 @@ export async function updateTeamSession(session: TeamSession, input: Partial<Tea
   })).session
 }
 
+function teamCallPath(session:string,call:string) {
+  return `/api/team/sessions/${encodeURIComponent(session)}/calls/${encodeURIComponent(call)}`
+}
+export function cancelQueuedCall(session:string,call:string){
+  return teamRequest(teamCallPath(session,call)+'/cancel',{method:'POST',body:{}})
+}
+export function teamQueueUsage(session:string,call:string){
+  return teamRequest<{limit:number;items:{title:string;provider?:string}[]}>(teamCallPath(session,call)+'/usage')
+}
+
 export async function listTeamCalls(sessionID: string): Promise<TeamCallSummary[]> {
   return (await teamRequest<{ calls: TeamCallSummary[] }>(`/api/team/sessions/${encodeURIComponent(sessionID)}/calls?include_own_native=1`)).calls
 }

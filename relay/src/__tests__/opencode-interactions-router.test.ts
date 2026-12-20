@@ -1,3 +1,4 @@
+import { initialPolicy } from '../quota-policy.js'
 import {nativeAliasUnitResult} from './fixtures/native-alias-unit.js'
 import { describe, expect, test, vi } from 'vitest'
 import { Router } from '../router.js'
@@ -23,6 +24,7 @@ function pool(): any {
     query: vi.fn(async (sql: string, params: any[] = []) => {
       const native=nativeAliasUnitResult(sql,params);if(native)return native
       calls.push({ sql, params })
+      if (sql.includes('SELECT plan, whitelist')) return {rows:[{plan:'free',whitelist:false,version:1,policy:initialPolicy()}]}
       if(sql.includes('session_allowed'))return {rows:[{session_exists:true,session_allowed:true,session_retired:false}],rowCount:1}
       if (/SELECT 1 FROM deleted_sessions/i.test(sql)) return { rows: [], rowCount: 0 }
       if (/SELECT 1 FROM sessions/i.test(sql)) return { rows: [{ ok: 1 }], rowCount: 1 }
@@ -289,7 +291,7 @@ describe('OpenCode interaction router', () => {
       const pending = new Promise<void>(resolve => { release = resolve })
       db.query.mockImplementationOnce(async () => {
         await pending
-        return { rows: [{ plan: 'pro', whitelist: false }] }
+        return { rows: [{ plan: 'pro', whitelist: false, version: 1, policy: initialPolicy() }] }
       })
       const result = router.broadcastQuotaStatus(7, first)
       return async () => { release(); await result }

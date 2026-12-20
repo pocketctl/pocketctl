@@ -295,6 +295,7 @@ export type TeamErrorCode =
   | 'revision_conflict'
   | 'context_revision_conflict'
   | 'idempotency_conflict'
+  | 'team_agent_quota_exceeded'
   | 'daemon_team_conflict'
   | 'agent_unavailable'
   | 'capability_not_supported'

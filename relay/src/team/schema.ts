@@ -320,6 +320,18 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       UNIQUE (event_id, offer_id)
     );
+    ALTER TABLE sessions ADD COLUMN IF NOT EXISTS team_sync_paused_at TIMESTAMPTZ;
+    ALTER TABLE sessions ADD COLUMN IF NOT EXISTS team_pause_request TEXT;
+    ALTER TABLE sessions ADD COLUMN IF NOT EXISTS team_pause_sent_at TIMESTAMPTZ;
+    CREATE INDEX IF NOT EXISTS idx_team_idle_by_host ON sessions(daemon_id,session_id)
+      WHERE (status='idle' OR team_pause_request IS NOT NULL) AND sync_stopped_at IS NULL AND team_sync_paused_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_team_native_finish ON collaboration_calls(native_session_id,finished_at DESC) WHERE native_session_id IS NOT NULL;
+    ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS quota_retry_at TIMESTAMPTZ;
+    ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS quota_waited_at TIMESTAMPTZ;
+    CREATE INDEX IF NOT EXISTS idx_collaboration_calls_running ON collaboration_calls(team_session_id,binding_id)
+      WHERE state IN ('accepted','dispatched','uncertain');
+    CREATE INDEX IF NOT EXISTS idx_collaboration_calls_queue ON collaboration_calls(binding_id,created_at,call_id)
+      WHERE state='pending';
     CREATE INDEX IF NOT EXISTS idx_collaboration_calls_pending
       ON collaboration_calls(state, created_at) WHERE state = 'pending';
     CREATE UNIQUE INDEX IF NOT EXISTS uq_collaboration_run_step
