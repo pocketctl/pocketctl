@@ -38,11 +38,23 @@ func staticDocument(src []byte, format string) ([]byte, string) {
 	return staticHTML(src)
 }
 
-// Never load external resources. Reject raw HTML and image embeds. Check
+// Never load external resources. Reject raw HTML and remaining image embeds. Check
 // rendered text too so formatting cannot split a token.
 func markdown(src []byte) ([]byte, string) {
-	parser := goldmark.New().Parser()
-	tree := parser.Parse(text.NewReader(src))
+	p := goldmark.New().Parser()
+	var alt altText
+	if bytes.Contains(src, []byte("![")) {
+		alt.Extend(p)
+	}
+	tree := p.Parse(text.NewReader(src))
+	if alt.last > 0 {
+		alt.out.Write(src[alt.last:])
+		src = alt.out.Bytes()
+		if len(src) > maxDocument || Risky(string(src)) {
+			return nil, "unsafe"
+		}
+		tree = goldmark.New().Parser().Parse(text.NewReader(src))
+	}
 	var visible bytes.Buffer
 	invalid := false
 	_ = ast.Walk(tree, func(n ast.Node, enter bool) (ast.WalkStatus, error) {

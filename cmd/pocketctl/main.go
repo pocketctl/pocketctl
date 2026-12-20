@@ -125,6 +125,11 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "files":
+		if err := runFiles(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "task-tools":
 		cmdTaskTools(os.Args[2:])
 	case "agent":
@@ -1429,7 +1434,7 @@ func cmdDaemonStart(args []string) {
 	}
 	if documents {
 		files, err := sessionfile.New(sessionfile.Options{Relay: url, Owner: accountID, Host: id, Directory: syncDir,
-			Images: images, HTTP: client.RelayHTTPClient(), Resolve: sm.ResolveCodexFileRoot, Allowed: client.SessionFileAllowed})
+			Images: images, HTTP: client.RelayHTTPClient(), Resolve: sm.ResolveCodexFileRoot, Worktree: sm.CodexFileWorktree, Allowed: client.SessionFileAllowed})
 		if err != nil {
 			logger.Warn("Codex session file uploads disabled", "reason", "local_authorization_unavailable")
 		} else {
@@ -1453,6 +1458,13 @@ func cmdDaemonStart(args []string) {
 	// H-7: remote session cwd and dangerous-permission gates are configured by
 	// the local operator only; relay clients cannot extend them.
 	sm.SetCwdPolicy(cwdPolicy)
+	if sm.CodexFiles != nil {
+		if listener, err := sm.CodexFiles.ListenLocal(); err != nil {
+			logger.Warn("local file confirmation unavailable", "reason", "private_socket")
+		} else {
+			defer listener.Close()
+		}
+	}
 	sm.SetRemotePermissionPolicy(adapter.RemotePermissionPolicy{AllowDangerous: *allowDangerousRemotePermissions})
 	documentCaptureEnabled, documentCaptureConfigErr := sessiondocument.CaptureEnabled(config.DaemonSwitch("POCKETCTL_SESSION_DOCUMENT_CAPTURE"))
 	var documentCaptureQueue *sessiondocument.CaptureQueue

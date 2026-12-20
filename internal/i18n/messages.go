@@ -65,6 +65,7 @@ Commands:
   agent codex enable|disable|status      Manage Codex CLI terminal control (Desktop is read-only)
   agent zcode sync enable|disable|status Sync ZCode sessions read-only (view in Web/iOS)
   agent zcode quota bind|status|unbind   Manage a personal Coding Plan quota key
+  files          Confirm a Codex file or linked worktree locally (files --help)
   memory scopes     List Memory scope names and installation UUIDs
   memory sync-repo  Sync committed source for Code Graph (see memory --help)
   task-tools status|enable|disable|reset  Configure native task tools (see task-tools --help)
@@ -232,7 +233,9 @@ Codex session file uploads (off by default, requires Relay support)
   For documents only, set the second value to off. Set the first value to
   off to stop all new uploads. Restart the daemon when idle after saving.
   Turning uploads off does not delete existing copies.
-  Only verified files generated in Codex CLI or Desktop sessions qualify.
+  Automatic capture requires a verified write in Codex CLI or Desktop.
+  To attach one file or approve a linked worktree on this host, see
+  pocketctl files --help. A chat link alone never grants file access.
   Only you can preview them. Directory and source code links are excluded.
 
   Privacy notice
@@ -259,6 +262,7 @@ const helpZh = `pocketctl - 远程 AI 编程代理控制
   agent codex enable|disable|status      管理 Codex CLI 终端控制（Desktop 只读）
   agent zcode sync enable|disable|status 只读同步 ZCode 会话（在 Web/iOS 查看）
   agent zcode quota bind|status|unbind   管理个人 Coding Plan 额度 Key
+  files          在本机确认 Codex 文件补传或额外工作树（files --help）
   memory scopes     查询 Memory 范围与安装 UUID
   memory sync-repo  同步已提交源码到代码图谱（详见 memory --help）
   task-tools status|enable|disable|reset  配置原生任务工具（详见 task-tools --help）
@@ -420,7 +424,9 @@ Codex 会话文件上传（默认关闭，需 Relay 支持）
 
   仅上传文档时将第二行改为 off。将第一行改为 off 可关闭全部新上传。
   保存后在任务空闲时重启 daemon。关闭不会删除已有副本。
-  仅上传 Codex CLI 或 Desktop 会话中确认生成的文件，只有本人可以预览。
+  自动上传限 Codex CLI 或 Desktop 会话中可核实的写入，只有本人可以预览。
+  主机终端可确认补传单个文件或授权额外工作树，详见 pocketctl files --help。
+  仅在对话中提及路径不会触发读取。
   不上传目录或代码链接指向的文件。
 
   隐私提示

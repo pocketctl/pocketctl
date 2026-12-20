@@ -40,12 +40,15 @@ type Options struct {
 	HTTP                          *http.Client
 	// Resolve returns only a live, locally authorized workspace. The optional
 	// output root is the configured Codex home's generated_images/<thread>.
-	Resolve func(sessionID string, retry bool) (workspace, outputRoot string, ok bool)
+	Resolve  func(sessionID string, retry bool) (workspace, outputRoot string, ok bool)
+	Worktree func(workspace, candidate string) bool
 }
 
-// Evidence exists only for an attributed, successful native write. Expected
-// binds whole-file additions to their exact bytes before any work is queued.
+// Evidence describes a verified write or an explicitly selected local file.
+// Expected binds complete documents to their exact bytes before upload.
 type Evidence struct {
+	// Only set by the local confirmation handler, never by remote retry or Codex.
+	approval *localApproval
 	// Only the initial scan of a terminal already admitted as exited. The
 	// event and the file must still postdate this daemon's startup.
 	ExitedRollout                       bool
@@ -85,6 +88,7 @@ type runningFile struct {
 type Manager struct {
 	reconcile         chan struct{}
 	inflight          map[*lease]runningFile
+	worktrees         map[string]rootGrant
 	options           Options
 	origin, directory string
 	key               []byte
@@ -178,6 +182,7 @@ func (m *Manager) SetToken(token string) {
 		m.active.cancel()
 		m.active = nil
 		clear(m.pending)
+		clear(m.worktrees)
 	}
 	if digestRE.MatchString(token) {
 		select {
@@ -221,8 +226,13 @@ func (m *Manager) Submit(e Evidence) bool {
 	if len(e.Session) > 64 || strings.HasPrefix(filepath.Base(e.Path), ".") || strings.ContainsAny(filepath.Base(e.Path), "?#") || format == "" || image && !m.options.Images || e.GeneratedImage && !image {
 		return false
 	}
-	// Root binding and all filesystem access stay on the bounded workers.
-	key := SHA([]byte(e.Session + "\x00" + filepath.Clean(e.Path)))
+	// Keep snapshots on the image worker independently of an in-flight
+	// HTML write. Their shared target is serialized by the file ID lock.
+	keyPath := filepath.Clean(e.Path)
+	if e.approval != nil && e.approval.snapshotFor != "" {
+		keyPath += "\x00snapshot/" + e.approval.snapshotFor
+	}
+	key := SHA([]byte(e.Session + "\x00" + keyPath))
 	return m.enqueue(key, work{ev: e}, image)
 }
 
@@ -239,12 +249,12 @@ func (m *Manager) Retry(r Retry) bool {
 func (m *Manager) enqueue(key string, w work, image bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.active == nil {
+	if m.active == nil || w.ev.approval != nil && m.active != w.ev.approval.connection {
 		return false
 	}
 	w.lease = m.active
 	if prior, ok := m.pending[key]; ok && !prior.ev.At.Before(w.ev.At) {
-		return true
+		return w.ev.approval == nil
 	}
 	if !m.processing[key] {
 		q := m.text
@@ -316,7 +326,7 @@ func (m *Manager) run(w work) {
 	}()
 	// A watcher can deliver its first native record just before Relay's
 	// admission response. Wait without opening the path or requesting a slot.
-	for n := 0; !m.allowed(sid, w.retry.ID != "" || w.ev.ExitedRollout); n++ {
+	for n := 0; !m.allowed(sid, w.retry.ID != "" || w.ev.ExitedRollout || w.ev.approval != nil); n++ {
 		if n >= 40 {
 			return
 		}
@@ -336,6 +346,7 @@ func (m *Manager) run(w work) {
 func (m *Manager) StopSession(ctx context.Context, sid string) bool {
 	m.mu.Lock()
 	var drains []chan struct{}
+	delete(m.worktrees, sid)
 	for key, w := range m.pending {
 		if w.session() == sid {
 			delete(m.pending, key)

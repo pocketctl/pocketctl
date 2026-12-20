@@ -10,7 +10,7 @@ import (
 )
 
 // CodexFileWitness is scoped to one admitted terminal/desktop tailer. It never
-// examines chat text, tool arguments, command output or view_image inputs.
+// uses chat text, command output or view_image inputs as evidence.
 type CodexFileWitness struct {
 	session string
 	active  string
@@ -23,6 +23,7 @@ func (w *CodexFileWitness) Observe(sessionID string, lines []string, submit func
 		if !strings.Contains(line, `"session_meta"`) && !strings.Contains(line, `"task_started"`) &&
 			!strings.Contains(line, `"task_complete"`) && !strings.Contains(line, `"turn_aborted"`) &&
 			!strings.Contains(line, `"patch_apply_end"`) && !strings.Contains(line, `"FileChange"`) &&
+			!(strings.Contains(line, `"CommandExecution"`) && strings.Contains(line, "cat ")) &&
 			!strings.Contains(line, `"ImageGeneration"`) && !strings.Contains(line, `"image_gen.generation"`) {
 			continue
 		}
@@ -60,6 +61,9 @@ func (w *CodexFileWitness) Observe(sessionID string, lines []string, submit func
 				Changes    map[string]codexPatchChange `json:"changes"`
 				Kind       string                      `json:"kind"`
 				SavedPath  string                      `json:"savedPath"`
+				Command    json.RawMessage             `json:"command"`
+				Cwd        string                      `json:"cwd"`
+				Exit       *int                        `json:"exit_code"`
 				LegacyPath string                      `json:"saved_path"`
 				Failure    json.RawMessage             `json:"failure"`
 			} `json:"item"`
@@ -97,6 +101,11 @@ func (w *CodexFileWitness) Observe(sessionID string, lines []string, submit func
 			}
 			ev.Call = p.Item.ID
 			switch p.Item.Type {
+			case "CommandExecution":
+				if file, ok := sessionfile.ShellDocument(ev, p.Item.Command, p.Item.Cwd, p.Item.Exit); ok {
+					submit(file)
+				}
+				continue
 			case "FileChange":
 				p.Changes = p.Item.Changes
 			case "ImageGeneration", "Extension":

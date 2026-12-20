@@ -48,3 +48,17 @@ func TestCodexFileWitnessNativeRollout(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexFileShellRollout(t *testing.T) {
+	var w CodexFileWitness
+	var got []sessionfile.Evidence
+	lines := []string{
+		"{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid\"}}",
+		"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t\"}}",
+		"{\"timestamp\":\"2026-12-18T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"turn_id\":\"t\",\"thread_id\":\"sid\",\"item\":{\"id\":\"cmd\",\"type\":\"CommandExecution\",\"command\":[\"/bin/zsh\",\"-lc\",\"cat > README.md <<'END'\\n# view\\nEND\"],\"exit_code\":0,\"status\":\"completed\",\"cwd\":\"file:///repo/ui\"}}}",
+	}
+	w.Observe("sid", lines, func(e sessionfile.Evidence) bool { got = append(got, e); return true })
+	if len(got) != 1 || got[0].Path != "/repo/ui/README.md" || got[0].Expected != sessionfile.SHA([]byte("# view\n")) {
+		t.Fatalf("%+v", got)
+	}
+}

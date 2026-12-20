@@ -99,6 +99,25 @@ export function fileBadge(file: SessionFile, en: boolean) {
   el.append(icon)
   return el
 }
+function unavailableFile(path: string, label: string, en: boolean) {
+  const name = path.split('/').pop() ?? ''
+  if (
+    !name ||
+    name.startsWith('.') ||
+    new TextEncoder().encode(name).length > 255 ||
+    /[\u007f\u202a-\u202e\u2066-\u2069]/.test(name)
+  )
+    return
+  const el = document.createElement('span')
+  el.className = 'codex-file unavailable'
+  el.textContent = label && label !== name && !/[/\\]/.test(label) ? label + ' · ' + name : name
+  const state = document.createElement('span')
+  state.className = 'codex-file-state'
+  state.textContent = en ? ' No preview available' : ' 暂无预览'
+  el.append(state)
+  return el
+}
+
 export function decorateFiles(
   html: string,
   resolve: (path: string) => SessionFile | undefined,
@@ -113,7 +132,9 @@ export function decorateFiles(
     if (!image && !readOnly && external(href)) continue
     const path = filePath(href)
     const file = !readOnly && path ? resolve(path) : undefined
+    const hint = !readOnly && path && !file ? unavailableFile(path, el.textContent ?? '', en) : undefined
     if (file) el.replaceWith(fileBadge(file, en))
+    else if (hint) el.replaceWith(hint)
     else if (image) {
       let name = href.split(/[?#]/)[0]?.split(/[\\/]/).pop() || el.textContent || ''
       try {

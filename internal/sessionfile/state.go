@@ -17,9 +17,12 @@ type record struct {
 	Unconfirmed                                        bool
 	ID, Session, Root, Relative, Turn, Call, SourceSHA string
 	GeneratedImage                                     bool
-	At                                                 time.Time
-	Generation                                         int64
-	Removed                                            bool
+	// Workspace is set only for an additional Git worktree. SnapshotFor
+	// associates an explicitly selected image with the original HTML link.
+	Workspace, SnapshotFor string
+	At                     time.Time
+	Generation             int64
+	Removed                bool
 }
 
 func privateRead(path string, limit int64) ([]byte, error) {
@@ -80,19 +83,29 @@ func (m *Manager) save(r record) error {
 	return os.Rename(f.Name(), filepath.Join(m.directory, r.ID))
 }
 
-func (r record) logical() string {
-	if r.GeneratedImage {
-		return "\x00output/" + r.Relative
+func (r record) target() string {
+	if r.SnapshotFor != "" {
+		return r.SnapshotFor
 	}
 	return r.Relative
 }
 
+func (r record) logical() string {
+	if r.Workspace != "" {
+		return "\x00worktree/" + filepath.Join(r.Root, r.target())
+	}
+	if r.GeneratedImage {
+		return "\x00output/" + r.Relative
+	}
+	return r.target()
+}
+
 func (r record) hashes() []string {
 	prefix := r.Session + "\x00"
-	absolute := filepath.ToSlash(filepath.Join(r.Root, r.Relative))
+	absolute := filepath.ToSlash(filepath.Join(r.Root, r.target()))
 	hashes := []string{SHA([]byte(prefix + absolute))}
-	if !r.GeneratedImage {
-		hashes = append([]string{SHA([]byte(prefix + r.Relative))}, hashes...)
+	if !r.GeneratedImage && r.Workspace == "" {
+		hashes = append([]string{SHA([]byte(prefix + r.target()))}, hashes...)
 	}
 	return hashes
 }
@@ -143,11 +156,11 @@ func (m *Manager) process(w work) {
 	if retry {
 		sid = w.retry.Session
 	} else {
-		root, external, ok := m.options.Resolve(sid, false)
+		root, external, ok := m.options.Resolve(sid, w.ev.approval != nil)
 		if !ok || w.lease.Err() != nil {
 			return
 		}
-		r, ok = bind(w.ev, root, external)
+		r, ok = m.bindFile(w.ev, root, external)
 		if !ok {
 			return
 		}
@@ -186,7 +199,7 @@ func (m *Manager) process(w work) {
 			return
 		}
 		root, external, ok := m.options.Resolve(sid, true)
-		if !ok || (!old.GeneratedImage && root != old.Root) || (old.GeneratedImage && external != old.Root) {
+		if !ok || !m.validRoot(old, root, external) {
 			return
 		}
 		r = old
@@ -204,7 +217,7 @@ func (m *Manager) process(w work) {
 	if isImage(format) {
 		limit = maxSource
 	}
-	data, reason := readSource(r, limit, m.started, retry)
+	data, reason := readSource(r, limit, m.started, retry || w.ev.approval != nil)
 	if reason == "" {
 		actual := SHA(data)
 		if w.ev.Updated && len(w.ev.PostImage) > 0 && !verifyPatch(data, w.ev.PostImage) {
@@ -214,6 +227,11 @@ func (m *Manager) process(w work) {
 		} else {
 			r.SourceSHA = actual
 		}
+	}
+	// A changed or inaccessible manual selection must not overwrite
+	// a previously valid generation, even with failure metadata.
+	if w.ev.approval != nil && reason != "" {
+		return
 	}
 	// A failed read never turns a future arbitrary replacement into a grant.
 	// Keep a recoverable grant before expensive work. A disconnect while
