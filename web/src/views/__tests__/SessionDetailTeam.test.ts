@@ -45,6 +45,7 @@ vi.mock('../../composables/useTeamSession', () => ({ useTeamSession: () => {
   const session = ref<any>({ ...teamSession, agent_bindings: teamSession.agent_bindings.map(item => ({ ...item, active_call: activeCalls.get(item.offer_id) })) })
   return {
     accessRevoked, idlePolling,
+    latestRun: ref(null), runContext: ref(null), runBusy: ref(false), runError: ref(''), autorunEnabled: ref(false),
     pendingMessages:ref([]),retryMessage:vi.fn(),reconcileMessage:vi.fn(),markRead:vi.fn(async()=>{}),
     session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), mentions: ref([]), referenceID: ref(null), loading: sessionLoading, sending: ref(false), error: ref(''),
     readOnlyReason: computed(() => ''), canSend: computed(() => true), sendMessage,
