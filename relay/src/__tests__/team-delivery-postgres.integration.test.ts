@@ -14,7 +14,7 @@ import { TeamDeliveryProjector } from '../attention-inbox/team-delivery-projecto
 import { TeamContextDeliveryService } from '../team/context-delivery.js'
 import { TeamDispatchRepository } from '../team/dispatch-repository.js'
 import { TeamDeliveryStagingCleanup } from '../team/delivery-staging-cleanup.js'
-import { humanTeamFixture } from './fixtures/team-v2.js'
+import { humanTeamFixture, materializeFixtureSession } from './fixtures/team-v2.js'
 
 const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.env.TEST_DATABASE_URL)
 ;(enabled ? describe : describe.skip)('Team delivery authority (isolated PostgreSQL)', () => {
@@ -317,6 +317,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
 
   test('session cards paginate without duplicates and reading never dispatches', async () => {
     const f = await fixture()
+    await pool.query('UPDATE collaboration_sessions SET round_budget=60 WHERE team_session_id=$1',[f.session.id])
     for(let i=0;i<51;i++){
       const next=await f.service.assignTask({...f.assignment,requestId:'page-'+i,instruction:'Task '+i})
       await pool.query("UPDATE collaboration_calls SET state='completed' WHERE task_id=$1",[next.task_id])
@@ -753,6 +754,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
   })
   test('revised task dispatch freezes the new spec, replays once and blocks uncertain execution', async () => {
     const f = await fixture()
+    await materializeFixtureSession(pool, f.calls[0].call_id)
     await f.delivery.reviseSpec(f.taskId, f.users[0], { request_id: 'spec', expected_revision: 1, goal: 'New goal', acceptance: 'New check', policy: { reviewer_user_id: f.users[1], primary_offer_id: f.offers[0], required_checks: ['unit'] } })
     const input = { sessionId: f.session.id, taskId: f.taskId, actorUserId: f.users[0], request_id: 'execute', expected_revision: 2, spec_revision: 2, context_version: 0, target_offer_ids: f.offers }
     const results = await Promise.all(Array.from({ length: 5 }, () => f.service.executeTask(input)))

@@ -26,10 +26,10 @@ describe('resolveEntitlements', () => {
     })
   })
 
-  test('treats non-free, whitelisted, and self-hosted users as unlimited', () => {
+  test('caps Pro sync and exempts whitelisted and self-hosted users', () => {
     expect(resolveEntitlements('pro', false, 'saas')).toEqual({
       maxBoundDaemons: null,
-      maxConcurrentSessions: null,
+      maxConcurrentSessions: 6,
     })
     expect(resolveEntitlements('free', true, 'saas').maxBoundDaemons).toBeNull()
     expect(resolveEntitlements('free', false, 'self-hosted').maxConcurrentSessions).toBeNull()

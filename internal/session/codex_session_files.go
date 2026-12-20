@@ -11,7 +11,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/sessionfile"
 )
 
-// ResolveCodexFileRoot is called only by capture workers. A retry may restore
+// ResolveCodexFileRoot is local to capture and confirmation. A retry may restore
 // metadata after a restart, after verifying the private ID record. Never start,
 // resume or write to the observed native application.
 func (sm *SessionManager) ResolveCodexFileRoot(id string, retry bool) (string, string, bool) {
@@ -51,10 +51,11 @@ func (sm *SessionManager) ResolveCodexFileRoot(id string, retry bool) (string, s
 }
 
 // Only live app-server item/completed notifications from an admitted,
-// explicitly started turn are authority. Hydration, git diffs, commands and
-// successful tools merely referencing local paths are never promoted.
+// explicitly started turn are authority. A literal shell write must prove the complete
+// post-image. Hydration, diffs and mentions never grant file access.
 func (p *codexProjection) observeFileItem(raw json.RawMessage, received time.Time, submit func(sessionfile.Evidence) bool) {
-	if !bytes.Contains(raw, []byte(`"fileChange"`)) && !bytes.Contains(raw, []byte(`"imageGeneration"`)) {
+	if !bytes.Contains(raw, []byte(`"fileChange"`)) && !bytes.Contains(raw, []byte(`"imageGeneration"`)) &&
+		!(bytes.Contains(raw, []byte(`"commandExecution"`)) && bytes.Contains(raw, []byte("cat "))) {
 		return
 	}
 	var params struct {
@@ -66,6 +67,9 @@ func (p *codexProjection) observeFileItem(raw json.RawMessage, received time.Tim
 			Status    string          `json:"status"`
 			SavedPath string          `json:"savedPath"`
 			Failure   json.RawMessage `json:"failure"`
+			Command   json.RawMessage `json:"command"`
+			Cwd       string          `json:"cwd"`
+			Exit      *int            `json:"exitCode"`
 			Changes   []codexFileEdit `json:"changes"`
 		} `json:"item"`
 	}
@@ -80,6 +84,10 @@ func (p *codexProjection) observeFileItem(raw json.RawMessage, received time.Tim
 	}
 	ev := sessionfile.Evidence{Session: params.Thread, Turn: logicalCodexTurnID(params.Thread, params.Turn), Call: params.Item.ID, At: received}
 	switch params.Item.Type {
+	case "commandExecution":
+		if file, ok := sessionfile.ShellDocument(ev, params.Item.Command, params.Item.Cwd, params.Item.Exit); ok {
+			submit(file)
+		}
 	case "fileChange":
 		if len(params.Item.Changes) > 256 {
 			return

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/pocketctl/pocketctl/internal/i18n"
 	"github.com/pocketctl/pocketctl/internal/session"
 )
 
@@ -22,3 +23,5 @@ func Admission(context.Context, *session.SessionManager, func() error) {}
 
 func BeginLocalUpdate() (func(), error)                 { return func() {}, nil }
 func BeginProtectedLocalInstall(string) (func(), error) { return func() {}, nil }
+
+func UpdatePolicy(string) error { return errors.New(i18n.T("update_policy.unsupported")) }

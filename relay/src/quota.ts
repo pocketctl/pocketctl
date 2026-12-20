@@ -1,3 +1,4 @@
+import { accountQuota } from './quota-policy.js'
 import { randomUUID } from 'crypto'
 import type pg from 'pg'
 import type { Entitlements } from './entitlements.js'
@@ -20,6 +21,7 @@ export interface QuotaTransitionResult {
 }
 
 export interface ReserveConcurrentSessionInput {
+  publishedLimits?: boolean
   commandHash?: string
   projectId?: string | null
   userId: number
@@ -75,6 +77,7 @@ export interface QuotaSnapshot {
 }
 
 export interface ClaimBoundDaemonInput {
+  publishedLimits?: boolean
   userId: number
   daemonId: string
   machineId?: string
@@ -185,7 +188,7 @@ function transitionResult(row: Record<string, unknown> | undefined): QuotaTransi
  * carry the reserved session id.
  */
 export async function settleQuotaReservation(
-  pool: pg.Pool,
+  pool: Pick<pg.Pool, 'query'>,
   binding: QuotaReservationBinding,
   reason: QuotaSettlementReason,
 ): Promise<QuotaTransitionResult> {
@@ -459,6 +462,7 @@ export async function claimBoundDaemonSlot(pool: pg.Pool, input: ClaimBoundDaemo
   try {
     await client.query('BEGIN')
     await client.query('SELECT pg_advisory_xact_lock($1)', [input.userId])
+    if (input.publishedLimits) input = {...input,limit:(await accountQuota(client,input.userId)).enforced.maxBoundDaemons}
     const decision = await inspectBoundDaemonSlot(client, input, true)
     // Admission owns only the durable account binding. Connection metadata,
     // online status, incarnation, and token are committed later by Router's
@@ -505,6 +509,7 @@ export async function reserveConcurrentSessionInTransaction(
   if (input.operation === 'resume' && !input.sessionId) {
     throw new Error('resume quota reservation requires a session binding')
   }
+  if (input.publishedLimits) input = {...input,limit:(await accountQuota(client,input.userId)).enforced.maxConcurrentSessions}
   const now = input.now ?? new Date()
   const ttlMs = input.ttlMs ?? 20_000
   const expiresAt = new Date(now.getTime() + ttlMs)

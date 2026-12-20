@@ -77,7 +77,7 @@ function mapError(error: unknown, reply: Reply): unknown {
     revision_conflict: 409,
     context_revision_conflict: 409,
     idempotency_conflict: 409,
-    daemon_team_conflict: 409,
+    team_agent_quota_exceeded:409, daemon_team_conflict: 409,
     agent_unavailable: 423,
     capability_not_supported: 422,
     no_callable_agent: 409,

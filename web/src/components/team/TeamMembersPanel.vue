@@ -16,11 +16,12 @@
     </table></div></section>
 
     <section ref="myAgentsSection" class="card reference-team-agents" data-testid="team-my-agents">
-      <header class="card-head"><h3>{{ t('replica.my_agents') }}</h3><span class="sub">{{ t('replica.shared_to_current_team') }}</span></header>
+      <p v-if="remaining===0" class="notice" role="status">{{ t('quota.full') }}</p>
+      <header class="card-head"><h3>{{ t('replica.my_agents') }}</h3><span class="sub">{{ t('quota.agents') }} {{ activeOffers.length }}/{{ team.agent_limit ?? t('quota.unlimited') }}</span></header>
       <div v-for="agent in myAgents" :key="agent.key" class="setting-row" :data-agent-key="agent.key">
         <AgentBadge :agent="agent.provider" size="md" /><span class="sub grow">{{ agent.hostname }}</span>
         <span class="badge" :class="agent.offer?availabilityTone(agent.offer.availability):''">{{ agent.offer?t(agent.offer.managed_callable?'replica.agent_available':`team.availability.${agent.offer.availability}`):t('replica.agent_not_shared') }}</span>
-        <button v-if="writesEnabled" class="btn small" :disabled="!agent.offer && (!agent.candidate?.installed || agent.candidate.availability==='occupied')" @click="openAgent(agent,$event)">{{ t(agent.offer?'replica.manage_sharing':'replica.share_to_team') }}</button>
+        <button v-if="writesEnabled" class="btn small" :disabled="!agent.offer && (remaining===0 || !agent.candidate?.installed || agent.candidate.availability==='occupied')" @click="openAgent(agent,$event)">{{ t(agent.offer?'replica.manage_sharing':'replica.share_to_team') }}</button>
       </div>
       <div v-if="!myAgents.length" class="card-body sub">{{ t('team.agents_empty') }}</div>
     </section>
@@ -39,13 +40,13 @@
       <div class="share-agents-content">
         <p class="share-agents-help">{{ t('replica.share_agents_copy') }}</p>
         <div class="share-agents-summary"><span>{{ t('team.choose_by_host') }}</span><span>{{ t('team.agent_inventory_count', { hosts: availableHostCount, agents: availableCandidates.length }) }}</span></div>
-        <TeamAgentPicker v-model="selectedAgentKeys" :candidates="availableCandidates" :disabled="busy" />
+        <TeamAgentPicker :limit="remaining" v-model="selectedAgentKeys" :candidates="availableCandidates" :disabled="busy" />
         <p v-if="error" class="panel-error" role="alert">{{ error }}</p>
       </div>
       <template #footer>
         <span class="share-agents-selected" role="status">{{ t('team.agents_selected_count', { count: selectedAgentKeys.length }) }}</span>
         <button type="button" class="btn" :disabled="busy" @click="showAgents=false">{{ t('common.cancel') }}</button>
-        <button type="button" class="btn primary" :disabled="busy || !selectedAgentKeys.length" @click="addAgents">{{ t('team.add_selected_agents') }}</button>
+        <button type="button" class="btn primary" :disabled="busy || !selectedAgentKeys.length || selectedAgentKeys.length>remaining" @click="addAgents">{{ t('team.add_selected_agents') }}</button>
       </template>
     </TeamOverlay>
     <ActionList v-if="managedMember" :anchor="managementAnchor" :title="managedMember.display_label" @close="managedMember=null">
@@ -99,6 +100,7 @@ const isAdmin=computed(()=>isCreator.value || props.members.find(member=>member.
 async function updateRole(role:string){if(managedMember.value && roles.includes(role as TeamRole) && await action(()=>changeTeamMemberRole(props.team.id,managedMember.value!,role as TeamRole)))managedMember.value=null}
 const isCreator = computed(() => props.team.creator_user_id === props.currentUserId)
 const activeOffers = computed(() => props.offers.filter(offer => offer.state === 'active'))
+const remaining=computed(()=>Math.max(0,(props.team.agent_limit??Infinity)-activeOffers.value.length))
 const myOffers = computed(() => activeOffers.value.filter(offer => offer.owner_user_id === props.currentUserId))
 const key = (candidate: Pick<TeamAgentCandidate, 'daemon_id' | 'provider'>) => `${candidate.daemon_id}:${candidate.provider}`
 type MyAgent = { key:string; hostname:string; provider:TeamAgentCandidate['provider']; candidate?:TeamAgentCandidate; offer?:TeamAgentOffer }
@@ -116,7 +118,7 @@ function memberOffers(userID:number):TeamAgentOffer[]{return activeOffers.value.
 function openMember(member:TeamMember,event:MouseEvent):void{error.value='';managementAnchor.value=event.currentTarget as HTMLElement;managedMember.value=member}
 function openAgent(agent:MyAgent,event:MouseEvent):void{error.value='';managementAnchor.value=event.currentTarget as HTMLElement;managedAgent.value=agent}
 function openMyAgents():void{
-  if(props.writesEnabled && availableCandidates.value.length){selectedAgentKeys.value=[];showAgents.value=true}
+  if(props.writesEnabled && remaining.value>0 && availableCandidates.value.length){selectedAgentKeys.value=[];showAgents.value=true}
   else myAgentsSection.value?.scrollIntoView({block:'nearest',behavior:'smooth'})
 }
 async function removeManagedMember():Promise<void>{if(managedMember.value && await removeMember(managedMember.value))managedMember.value=null}
@@ -126,13 +128,19 @@ async function applyAgentSharing():Promise<void>{
   if(agent.offer){if(await action(()=>revokeTeamAgentOffer(agent.offer!)))managedAgent.value=null}
   else if(agent.candidate && agent.candidate.installed && agent.candidate.availability!=='occupied'){if(await action(()=>addTeamAgentOffer(props.team.id,agent.candidate!,props.team.revision)))managedAgent.value=null}
 }
-function failureMessage(failure: unknown): string { return failure instanceof Error ? failure.message : t('common.error') }
+function failureMessage(failure: unknown): string { if ((failure as {code?:string})?.code==='team_agent_quota_exceeded') return t('quota.full'); return failure instanceof Error ? failure.message : t('common.error') }
 async function action(run: () => Promise<unknown>, refresh = true): Promise<boolean> { busy.value = true; error.value = ''; try { await run(); if (refresh) emit('refresh'); return true } catch (failure) { error.value = failureMessage(failure); return false } finally { busy.value = false } }
 async function invite(): Promise<void> { if (await action(() => inviteTeamMember(props.team.id, inviteEmail.value, props.team.revision, inviteRole.value))) { inviteEmail.value = ''; showInvite.value = false } }
 async function addAgents(): Promise<void> {
   let revision = props.team.revision
   const agents = props.candidates.filter(candidate => selectedAgentKeys.value.includes(key(candidate)))
-  const ok = await action(async () => { for (const candidate of agents) { await addTeamAgentOffer(props.team.id, candidate, revision); revision++ } })
+  if(agents.length>remaining.value)return
+  const ok = await action(async () => { for (const candidate of agents) {
+    await addTeamAgentOffer(props.team.id, candidate, revision)
+    revision++
+    selectedAgentKeys.value=selectedAgentKeys.value.filter(k=>k!==key(candidate))
+  } })
+  if(!ok)emit('refresh')
   if (ok) { selectedAgentKeys.value = []; showAgents.value = false }
 }
 async function removeMember(member: TeamMember): Promise<boolean> { return confirm(t('team.remove_member_confirm')) ? action(() => removeTeamMember(props.team.id, member)) : false }

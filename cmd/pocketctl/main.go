@@ -59,7 +59,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.6.0"
+var version = "0.6.1"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -125,6 +125,11 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "files":
+		if err := runFiles(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "task-tools":
 		cmdTaskTools(os.Args[2:])
 	case "agent":
@@ -281,6 +286,11 @@ func cmdDaemon(args []string) {
 		os.Exit(runDaemonAdopt(args[1:], os.Stdout, os.Stderr, agentcontrol.NewAgentClient("", agentcontrol.AgentCodex).AdoptSession))
 	case "update":
 		cmdDaemonUpdate(args[1:])
+	case "update-policy":
+		if err := handleDaemonUpdatePolicy(args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "update-transaction":
 		if err := handleRemoteUpdateCLI(args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -1424,7 +1434,7 @@ func cmdDaemonStart(args []string) {
 	}
 	if documents {
 		files, err := sessionfile.New(sessionfile.Options{Relay: url, Owner: accountID, Host: id, Directory: syncDir,
-			Images: images, HTTP: client.RelayHTTPClient(), Resolve: sm.ResolveCodexFileRoot, Allowed: client.SessionFileAllowed})
+			Images: images, HTTP: client.RelayHTTPClient(), Resolve: sm.ResolveCodexFileRoot, Worktree: sm.CodexFileWorktree, Allowed: client.SessionFileAllowed})
 		if err != nil {
 			logger.Warn("Codex session file uploads disabled", "reason", "local_authorization_unavailable")
 		} else {
@@ -1448,6 +1458,13 @@ func cmdDaemonStart(args []string) {
 	// H-7: remote session cwd and dangerous-permission gates are configured by
 	// the local operator only; relay clients cannot extend them.
 	sm.SetCwdPolicy(cwdPolicy)
+	if sm.CodexFiles != nil {
+		if listener, err := sm.CodexFiles.ListenLocal(); err != nil {
+			logger.Warn("local file confirmation unavailable", "reason", "private_socket")
+		} else {
+			defer listener.Close()
+		}
+	}
 	sm.SetRemotePermissionPolicy(adapter.RemotePermissionPolicy{AllowDangerous: *allowDangerousRemotePermissions})
 	documentCaptureEnabled, documentCaptureConfigErr := sessiondocument.CaptureEnabled(config.DaemonSwitch("POCKETCTL_SESSION_DOCUMENT_CAPTURE"))
 	var documentCaptureQueue *sessiondocument.CaptureQueue
@@ -4162,6 +4179,13 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 			case "memory_mcp_grant_result", "memory_mcp_grant_error":
 				memoryMcpBroker.Dispatch(cmd)
 				continue
+			case "team_sync_pause":
+				pause := cmd
+				daemon.Go("team-sync-pause", logger, func() {
+					ok, paused := client.PauseTeamSync(ctx, pause.SessionID, func() bool { return sm.TeamIdle(pause.SessionID, pause.MsgID, pause.Content) })
+					client.SendMsg(map[string]any{"type": "team_sync_paused", "request_id": pause.RequestID, "session_id": pause.SessionID, "ok": ok, "paused": paused})
+				})
+				continue
 			case "collaboration_session_create":
 				duplicate, grantErr := quotaGrants.Validate(cmd.RequestID, cmd.QuotaGrant, "create", time.Now())
 				if grantErr != nil || duplicate || session.ValidateCollaborationAuthorization(cmd.Collaboration, "create") != nil {
@@ -4183,7 +4207,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				continue
 			case "collaboration_user_message":
 				duplicate, grantErr := quotaGrants.Validate(cmd.RequestID, cmd.QuotaGrant, "resume", time.Now())
-				if grantErr != nil || duplicate || session.ValidateCollaborationAuthorization(cmd.Collaboration, "message") != nil {
+				if grantErr != nil || duplicate || session.ValidateCollaborationAuthorization(cmd.Collaboration, "message") != nil || !client.ResumeTeamSync(cmd.SessionID) {
 					reason := "collaboration_authorization_invalid"
 					if duplicate {
 						reason = "duplicate_request"

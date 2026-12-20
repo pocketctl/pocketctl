@@ -1,3 +1,5 @@
+import {accountQuota, effectiveLimits} from '../quota-policy.js'
+import {quotaEnforcementMode} from '../entitlements.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type pg from 'pg'
 
@@ -29,6 +31,7 @@ export class TeamRepositoryError extends Error {
 class CommittedInvitationExpiry {}
 
 export interface CollaborationTeamView {
+  agent_limit?: number | null
   description?: string
   id: string
   name: string
@@ -285,7 +288,9 @@ export class TeamRepository {
   async listTeams(actorUserId: number): Promise<CollaborationTeamView[]> {
     await requireTeamAccess(this.pool, actorUserId)
     const result = await this.pool.query(
-      `SELECT t.*, COUNT(active_members.membership_id)::int AS member_count
+      `SELECT t.*, (SELECT jsonb_build_object('plan',u.plan,'whitelist',u.whitelist,'policy',v.policy)
+          FROM users u CROSS JOIN quota_policy_current h JOIN quota_policy_versions v USING(version)
+          WHERE u.id=t.creator_user_id) AS owner_policy, COUNT(active_members.membership_id)::int AS member_count
        FROM collaboration_teams t
        JOIN collaboration_team_memberships mine
          ON mine.team_id = t.team_id AND mine.user_id = $1 AND mine.state = 'active'
@@ -302,7 +307,9 @@ export class TeamRepository {
   async getTeam(teamId: string, actorUserId: number): Promise<CollaborationTeamView> {
     await this.requireTeam(this.pool, teamId, actorUserId)
     const result = await this.pool.query(
-      `SELECT t.*, COUNT(m.membership_id)::int AS member_count
+      `SELECT t.*, (SELECT jsonb_build_object('plan',u.plan,'whitelist',u.whitelist,'policy',v.policy)
+          FROM users u CROSS JOIN quota_policy_current h JOIN quota_policy_versions v USING(version)
+          WHERE u.id=t.creator_user_id) AS owner_policy, COUNT(m.membership_id)::int AS member_count
        FROM collaboration_teams t
        LEFT JOIN collaboration_team_memberships m
          ON m.team_id = t.team_id AND m.state = 'active'
@@ -835,6 +842,12 @@ export class TeamRepository {
         [input.teamId, input.actorUserId, input.daemonId, input.provider, input.runtimeProfileId],
       )
       if (existing.rows[0]) return this.offerView(existing.rows[0])
+      // requireTeam locked the team, including simultaneous offers from other members.
+      const limit=(await accountQuota(client,Number(team.creator_user_id))).enforced.maxAgentsPerTeam
+      if(limit!==null){
+        const {rows}=await client.query("SELECT count(*)::int AS used FROM team_agent_offers WHERE team_id=$1 AND state='active'",[input.teamId])
+        if(rows[0].used>=limit) throw new TeamRepositoryError('team_agent_quota_exceeded','Team agent limit reached')
+      }
       const inserted = await client.query(
         `INSERT INTO team_agent_offers
            (offer_id, team_id, owner_user_id, daemon_id, provider, runtime_profile_id)
@@ -970,6 +983,8 @@ export class TeamRepository {
   private teamView(row: any): CollaborationTeamView {
     return {
       id: row.team_id,
+      ...(row.owner_policy ? {agent_limit: quotaEnforcementMode()==='enforce'
+        ? effectiveLimits(row.owner_policy.policy,row.owner_policy.plan,row.owner_policy.whitelist).maxAgentsPerTeam : null} : {}),
       name: row.name,
       description: row.description ?? '',
       creator_user_id: Number(row.creator_user_id),

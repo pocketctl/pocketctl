@@ -227,7 +227,7 @@ describe('SessionList latest iOS mobile parity', () => {
     expect(wrapper.get('.mobile-session-back').attributes('aria-label')).toBe('打开导航')
   })
 
-  test('shortens host status only while the sync counter is visible', async () => {
+  test('keeps the mobile usage entry for unlimited accounts and expands host status only without quota data', async () => {
     const wrapper = mount(SessionList)
     emitEvent?.({ type: 'daemon_list', daemons: [{ daemon_id: 'daemon-1', daemon_online: true }] })
     const previous = quotaStatus.value
@@ -243,6 +243,12 @@ describe('SessionList latest iOS mobile parity', () => {
       expect(wrapper.get('.mobile-daemon-status-copy').text()).toBe('在线')
       expect(wrapper.get('.mobile-host-scope .sync-control').text()).toContain('2/2')
       quotaStatus.value.resources.concurrent_sessions.limit = null
+      await nextTick()
+      const unlimited = wrapper.get('.mobile-host-scope .sync-control')
+      expect(unlimited.text()).toContain('2/不限')
+      expect(unlimited.attributes('aria-haspopup')).toBe('dialog')
+      expect(wrapper.get('.mobile-daemon-status-copy').text()).toBe('在线')
+      quotaStatus.value = null
       await nextTick()
       expect(wrapper.find('.sync-control').exists()).toBe(false)
       expect(wrapper.get('.mobile-daemon-status-copy').text()).toContain('在线 · 最后心跳 刚刚')

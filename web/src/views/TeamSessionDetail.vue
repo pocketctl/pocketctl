@@ -47,7 +47,7 @@
           <button type="button" :class="{ active: showParticipants }" @click="showParticipants = !showParticipants; showContext = false; showRun = false"> {{ t('workspace.my_agents') }} </button>
       </div>
       <div v-if="returnNotice" class="return-notice"> {{ t('workspace.returned_shared_session') }} </div>
-      <div v-if="error" class="error-banner" role="status">{{ error }}</div>
+      <div v-if="error || directoryError" class="error-banner" role="status">{{ error || directoryError }}</div>
       <section ref="messagesElement" class="messages" @scroll="saveReadingPosition"
         @wheel.passive="noteReadingGesture" @touchmove.passive="noteReadingGesture" @pointerdown.self="noteReadingGesture"
         @keydown="noteReadingGesture">
@@ -109,9 +109,18 @@
 
       <footer ref="composerElement" class="composer-shell">
         <div class="composer-container">
-        <TeamRunningAgents v-if="runningAgents.length" :agents="runningAgents" />
+        <TeamQuotaControls v-if="session" :key="sessionID+':'+currentUserID" :user="currentUserID"
+          :session="sessionID" :team="teams.find(t=>t.id===teamID)" :offers="offers" :calls="calls || []"
+          :writable="session.current_user_role!=='viewer' && !accessRevoked" :agent-label="agentLabel"
+          @refresh="loadList" @cancelled="refreshCalls">
+          <TeamRunningAgents v-if="runningAgents.length" :agents="runningAgents" />
+        </TeamQuotaControls>
         <div class="textarea-resize-handle" role="separator" :aria-label="t('workspace.resize_composer')" aria-orientation="horizontal" @pointerdown="beginResize"></div>
-        <div v-if="referenceEvent" class="reply-preview"><span>{{ authorLabel(referenceEvent) }} · {{ referenceEvent.content.slice(0,160) }}</span><button type="button" @click="referenceEvent = null">×</button></div>
+        <div v-if="referenceID" class="reply-preview">
+          <span v-if="referenceEvent">{{ authorLabel(referenceEvent) }} · {{ referenceEvent.content.slice(0,160) }}</span>
+          <span v-else>{{ t('workspace.reference_unavailable') }}</span>
+          <button type="button" @click="referenceID = null">×</button>
+        </div>
         <div class="composer-row">
           <TeamAgentTargetPicker v-model="mentions" v-model:text="draft" :height="textareaHeight" :disabled="!!readOnlyReason || sending" :placeholder="readOnlyReason || t('workspace.team_composer_placeholder')"
             :bindings="session?.agent_bindings ?? []" :agent-label="agentLabel" :members="members" :participant-ids="session?.participants.filter(p=>p.state==='active').map(p=>p.user_id) ?? []" @send="send" />
@@ -134,7 +143,7 @@
         <button class="action-item" v-if="session?.group_assignments && messageActions.kind==='member_message'" @click="groupSource=messageActions;messageActions=null">方案与分工</button>
         <button class="action-item" v-if="messageActions.kind==='agent_message' && !readOnlyReason" @click="openTaskDraft(messageActions);messageActions=null">{{ t('workspace.draft_task') }}</button>
         <button class="action-item" v-if="messageActions.target_mode==='readonly_offer' && messageActions.target_offer_ids.length>1 && !readOnlyReason" :disabled="!!draft || sending" @click="draftPeerReview(messageActions)">{{ t('workspace.peer_review') }}</button>
-        <button class="action-item" @click="referenceEvent=messageActions;messageActions=null">{{ t('workspace.references') }}</button>
+        <button class="action-item" @click="referenceID=messageActions.id;messageActions=null">{{ t('workspace.references') }}</button>
       </div>
     </TeamOverlay>
     <TeamGroupAssignment v-if="session && groupSource" :key="groupSource.id" :source="groupSource" :session="session" :members="members" :events="events" :actor="currentUserID" :can-edit="!readOnlyReason" @close="groupSource=null" @task="groupSource=null;deliveryTaskID=$event"/>
@@ -171,6 +180,7 @@
 import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import ActionList from '../components/ActionList.vue'
 import TeamTaskAssignPanel from '../components/team/TeamTaskAssignPanel.vue'
+import TeamQuotaControls from '../components/team/TeamQuotaControls.vue'
 import TeamRunningAgents from '../components/team/TeamRunningAgents.vue'
 import TeamCallApprovalCard from '../components/team/TeamCallApprovalCard.vue'
 import TeamApprovalList from '../components/team/TeamApprovalList.vue'
@@ -204,8 +214,7 @@ import TeamSessionParticipants from '../components/team/TeamSessionParticipants.
 import TeamRunPanel from '../components/team/TeamRunPanel.vue'
 import { useTeamAccess } from '../composables/useTeamAccess'
 import { useAuth } from '../composables/useAuth'
-import { getRelayOrigin } from '../composables/useEnv'
-import { useScopedSessionDraft, getScopedReadingPosition, setScopedReadingPosition, type SessionScope } from '../composables/useScopedSessionState'
+import { getScopedReadingPosition, setScopedReadingPosition, type SessionScope } from '../composables/useScopedSessionState'
 import { useTeamSession } from '../composables/useTeamSession'
 import { getTeamContext, listTeamAgentOffers, listTeamMembers, listTeams, updateTeamSession } from '../services/teamClient'
 import { isTeamProvider } from '../types/team'
@@ -234,8 +243,8 @@ const copied = computed(() => copiedId.value === sessionID.value)
 const copyLabel = computed(() => t(copied.value ? 'common.copied' : 'session.actions.copy_id'))
 function copySessionID() { return copyId(sessionID.value) }
 const {
-  pendingMessages,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
-  session, events, calls, context, runContext, latestRun, task, draft, loading, sending, idlePolling, accessRevoked, runBusy, error, runError,
+  refreshCalls,pendingMessages,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
+  session, events, calls, context, runContext, latestRun, task, draft, mentions, referenceID, loading, sending, idlePolling, accessRevoked, runBusy, error, runError,
   autorunEnabled, readOnlyReason, canSend, sendMessage, createRun, controlRun, supplementRunInput,
   suggestRunPause, withdrawAgent,
 } = useTeamSession(teamID, sessionID)
@@ -282,21 +291,14 @@ async function openContextVersion(version:number) {
   catch(failure) {if(generation===historyGeneration)error.value=failure instanceof Error?failure.message:'Context unavailable'}
 }
 const teams = ref<TeamSummary[]>([]), members = ref<TeamMember[]>([]), offers = ref<TeamAgentOffer[]>([])
-const daemonID = ref(''), provider = ref<'' | TeamProvider>(''), showContext = ref(false), showParticipants = ref(false), showRun = ref(false), referenceEvent = ref<TeamEvent | null>(null)
+const daemonID = ref(''), provider = ref<'' | TeamProvider>(''), showContext = ref(false), showParticipants = ref(false), showRun = ref(false)
 const composerElement=ref<HTMLElement|null>(null),composerHeight=ref(190),textareaHeight=ref(64)
 let composerObserver:ResizeObserver|null=null,resizeCleanup:(()=>void)|null=null
 function beginResize(event:PointerEvent){event.preventDefault();resizeCleanup?.();const start=event.clientY,height=textareaHeight.value;const move=(next:PointerEvent)=>{textareaHeight.value=Math.max(64,Math.min(400,height+start-next.clientY))};const finish=()=>{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',finish);resizeCleanup=null};resizeCleanup=finish;window.addEventListener('pointermove',move);window.addEventListener('pointerup',finish,{once:true})}
 onMounted(()=>{if(typeof ResizeObserver!=='undefined'&&composerElement.value){composerObserver=new ResizeObserver(()=>{composerHeight.value=composerElement.value?.offsetHeight??190});composerObserver.observe(composerElement.value)}})
 onBeforeUnmount(()=>{composerObserver?.disconnect();resizeCleanup?.()})
-const recipientScope = computed(()=>JSON.stringify([getRelayOrigin(),user.value?.id ?? null,teamID.value,sessionID.value]))
-const {draft:recipientDraft}=useScopedSessionDraft(scope,sessionID,recipientScope,'recipients')
-const mentions = computed<TeamMention[]>({
-  get: () => {
-    const saved = recipientDraft.value && JSON.parse(recipientDraft.value)
-    return Array.isArray(saved) ? saved.filter(m => draft.value.startsWith(m.token, m.start)) : []
-  },
-  set: value => { recipientDraft.value = value.length ? JSON.stringify(value) : '' },
-})
+const referenceEvent = computed(() => referenceID.value
+  ? events.value.find(event => event.id === referenceID.value) : undefined)
 const remainingRounds = computed(() => (session.value?.round_budget ?? Infinity) - (session.value?.rounds_used ?? 0))
 const budgetExhausted = computed(() => remainingRounds.value <= 0)
 const budgetWarning = computed(() => {
@@ -307,6 +309,7 @@ const budgetWarning = computed(() => {
 const target = computed(() => teamMentionTarget(mentions.value))
 const messagesElement = ref<HTMLElement | null>(null)
 const targetUnavailableReason = computed(() => {
+  if (referenceID.value && !referenceEvent.value) return t('workspace.reference_unavailable')
   if (target.value.mode === 'discussion') return ''
   if (budgetExhausted.value) return t('team.round_spent')
   const callable = session.value?.agent_bindings.filter(binding => binding.state === 'active' && binding.availability === 'online') ?? []
@@ -402,6 +405,8 @@ const placement = computed(() => {
 })
 const approvalsByEvent=computed(()=>placement.value.groups)
 function callLabel(call: TeamCallSummary): string {
+  if(call.state==='cancelled')return t('quota.cancelled')
+  if(call.state==='pending'&&call.queue_reason)return t('quota.'+call.queue_reason)
   if (call.state === 'failed' && call.outcome === 'start_fail') return t('workspace.call_start_failed')
   if (call.state === 'failed' && call.outcome === 'codex_project_skills_invalid') return t('workspace.call_skills_invalid')
   if (call.state === 'failed' && call.outcome === 'memory_adapter_unsupported') return t('workspace.shared_memory_unsupported')
@@ -452,6 +457,10 @@ function targetLabel(event: TeamEvent): string {
 }
 function changeScope(next: SessionScope): void { browseScope.value=next }
 
+const directoryError = ref('')
+function retryDirectory() {
+  if (directoryError.value) void loadList()
+}
 async function loadList(): Promise<void> {
   if (accessRevoked.value) return
   const current = ++listGeneration
@@ -460,8 +469,11 @@ async function loadList(): Promise<void> {
       listTeams(), listTeamMembers(teamID.value), listTeamAgentOffers(teamID.value),
     ])
     if (current !== listGeneration) return
+    directoryError.value = ''
     teams.value = nextTeams; members.value = nextMembers; offers.value = nextOffers
-  } catch (failure) { if (current === listGeneration && !error.value) error.value = failure instanceof Error ? failure.message : t('workspace.session_list_load_failed') }
+  } catch (failure) {
+    if (current === listGeneration) directoryError.value = failure instanceof Error ? failure.message : t('workspace.session_list_load_failed')
+  }
 }
 async function togglePaused(): Promise<void> {
   if (!session.value || !isCreator.value || !['active', 'paused'].includes(session.value.state)) return
@@ -479,13 +491,13 @@ function draftPeerReview(event: TeamEvent) {
   }
   draft.value = text + t('workspace.peer_prompt')
   mentions.value = selected
-  referenceEvent.value = event
+  referenceID.value = event.id
   messageActions.value = null
 }
 async function send(): Promise<void> {
   if (targetUnavailableReason.value) return
-  const sent = await sendMessage({ targetMode: !mentions.value.length && session.value?.auto_reply !== undefined ? 'session_default' : target.value.mode, targetOfferIDs: target.value.offerIDs, referenceEventID: referenceEvent.value?.id ?? null })
-  if (sent) { mentions.value = []; referenceEvent.value = null; await nextTick(); scrollToBottom() }
+  const sent = await sendMessage({ targetMode: !mentions.value.length && session.value?.auto_reply !== undefined ? 'session_default' : target.value.mode, targetOfferIDs: target.value.offerIDs, referenceEventID: referenceID.value })
+  if (sent) { mentions.value = []; referenceID.value = null; await nextTick(); scrollToBottom() }
 }
 function scrollToEvent(eventID: string): void {
   const target = timeline.value.anchorById.get(eventID) ?? eventID
@@ -595,25 +607,27 @@ function restoreReadingPosition(): void {
 watch([teamID, daemonID, provider, accessRevoked], () => { void loadList() })
 watch(accessRevoked, revoked => {
   if (!revoked) return
+  directoryError.value = ''
   listGeneration++
   historyGeneration++
   teams.value = []
   members.value = []
   offers.value = []
   deliveryTaskID.value = ''
-  messageActions.value = groupSource.value = taskSource.value = referenceEvent.value = null
+  messageActions.value = groupSource.value = taskSource.value = null
   historyContext.value = null
   moreOpen.value = showTask.value = showParticipants.value = showRun.value = false
   assignTaskOpen.value = showContext.value = sessionFullscreen.value = false
 }, { flush: 'sync' })
-watch([teamID, sessionID], () => { sessionFullscreen.value=false; readingAnchor=undefined;readingDuringBackfill=false; groupSource.value=null;messageActions.value=null;historyGeneration++;newMessageCount.value=0;atBottom.value=true;assignTaskOpen.value=false; taskSource.value=null; historyContext.value=null; restoredSessionID = ''; referenceEvent.value = null; browseScope.value={type:'team',teamId:teamID.value} })
+watch([teamID, sessionID], () => { sessionFullscreen.value=false; readingAnchor=undefined;readingDuringBackfill=false; groupSource.value=null;messageActions.value=null;historyGeneration++;newMessageCount.value=0;atBottom.value=true;assignTaskOpen.value=false; taskSource.value=null; historyContext.value=null; restoredSessionID = ''; browseScope.value={type:'team',teamId:teamID.value} })
 watch([loading, () => events.value.length], restoreReadingPosition)
 onMounted(() => {
+  window.addEventListener('online', retryDirectory)
   daemonID.value = typeof route.query.daemon === 'string' ? route.query.daemon : ''
   provider.value = isTeamProvider(route.query.provider) ? route.query.provider : ''
   void loadList()
 })
-onBeforeUnmount(()=>{historyGeneration++;saveReadingPosition()})
+onBeforeUnmount(()=>{window.removeEventListener('online', retryDirectory);historyGeneration++;saveReadingPosition()})
 </script>
 
 <style scoped>

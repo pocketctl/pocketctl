@@ -12,8 +12,13 @@ export function useCodexFiles(
   const selected = shallowRef<SessionFile>()
   const hashes = ref(new Map<string, string>())
   const lookup = computed(() => {
-    const map = new Map<string, SessionFile>()
-    for (const f of files.value) for (const h of f.pathHashes) map.set(h, f)
+    // A conflicting alias must never silently select another worktree.
+    const map = new Map<string, SessionFile | undefined>()
+    for (const f of files.value) {
+      for (const h of new Set(f.pathHashes)) {
+        map.set(h, map.has(h) ? undefined : f)
+      }
+    }
     return map
   })
   const { accessToken, user } = useAuth()

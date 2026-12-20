@@ -21,6 +21,7 @@ vi.mock('../quota.js', async (importOriginal) => {
 })
 
 import { Router } from '../router.js'
+import { initialPolicy } from '../quota-policy.js'
 import { EventMaterializer } from '../materialization/event-materializer.js'
 import { reserveConcurrentSession, reserveConcurrentSessionInTransaction } from '../quota.js'
 import * as db from '../db.js'
@@ -120,6 +121,9 @@ function sessionPool(
     query: vi.fn(withCanonicalReplayRows(async (sql: string, params: any[] = []) => {
       queries.push({ sql, params })
       const native=nativeAliasUnitResult(sql,params);if(native)return native
+      if (sql.includes('SELECT plan, whitelist') && params[0] === state.userId) {
+        return { rows: [{ plan: 'free', whitelist: false, version: 1, revision: 1, policy: initialPolicy() }], rowCount: 1 }
+      }
       if (sql.includes('SELECT 1 FROM daemons')) return { rows: [{ owned: true }], rowCount: 1 }
       if (sql.includes('WITH owned_session')) {
         const owned = sessionExists && !state.deleted

@@ -3,11 +3,15 @@ import { describe, expect, test, vi } from 'vitest';
 import { agentEventContracts, turnEnrichmentFields, turnInterruptPendingReceipt } from './fixtures/agent-event-contracts.js';
 import { buildDedupKey, classifyDaemonEvent } from '../ingress/event-policy.js';
 import { Router } from '../router.js';
+import { initialPolicy } from '../quota-policy.js';
 
 function createRouterPool(): any {
   const pool: any = {
     query: vi.fn(async (sql: string, nativeParams: any[] = []) => {
       const native=nativeAliasUnitResult(sql,nativeParams);if(native)return native
+      if (sql.includes('SELECT plan, whitelist') && nativeParams[0] === 1) {
+        return { rows: [{ plan: 'free', whitelist: false, version: 1, revision: 1, policy: initialPolicy() }], rowCount: 1 };
+      }
       if (/INSERT INTO events/i.test(sql)) return { rows: [{ id: 1 }], rowCount: 1 };
       return { rows: [], rowCount: 1 };
     }),

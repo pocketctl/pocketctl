@@ -1,3 +1,4 @@
+import {accountQuota} from '../quota-policy.js'
 import {codeGrants,type CodeGrant} from './code-step.js'
 import {TeamGroupAssignments, type TaskDispatch} from './group-assignments.js'
 import {TeamPlanService} from './plan-service.js'
@@ -43,7 +44,7 @@ export interface TeamSessionView {
   unread_count?: number
   preview?: string | null
   participants: Array<{ id: string; user_id: number; state: string; revision: number }>
-  agent_bindings: Array<{ active_call?: { id: string; accepted_at: string | null; waiting_owner: boolean }; id: string; offer_id: string; owner_user_id: number; daemon_id: string; provider: TeamProvider; state: string; revision: number; native_session_id: string | null; availability: string; read_only_question?: boolean; code_workspaces?:CodeGrant[]; config?: SessionAgentConfig }>
+  agent_bindings: Array<{ queued_call?:{id:string;reason:string;can_cancel:boolean}; active_call?: { id: string; accepted_at: string | null; waiting_owner: boolean }; id: string; offer_id: string; owner_user_id: number; daemon_id: string; provider: TeamProvider; state: string; revision: number; native_session_id: string | null; availability: string; read_only_question?: boolean; code_workspaces?:CodeGrant[]; config?: SessionAgentConfig }>
   created_at: string
   updated_at: string
 }
@@ -722,11 +723,48 @@ export class TeamSessionService {
   async sharedHighWater(userId:number,sessionId:string):Promise<number> {
     return Number((await this.sessionFor(this.pool,sessionId,userId)).latest_event_seq)
   }
+  async queueUsage(sessionId:string,callId:string,actor:number){
+    const session=await this.sessionFor(this.pool,sessionId,actor)
+    const pending=await this.pool.query(`SELECT outcome FROM collaboration_calls WHERE team_session_id=$1 AND call_id=$2
+      AND state='pending' AND outcome IN ('quota_chats','quota_parallel')`,[sessionId,callId])
+    if(session.creator_user_id!==actor||!pending.rowCount)throw new TeamRepositoryError('team_not_found','Queue entry no longer available')
+    const groups=pending.rows[0].outcome==='quota_chats'
+    const {enforced}=await accountQuota(this.pool,actor)
+    const items=await this.pool.query(`SELECT DISTINCT s.team_session_id, s.title,
+      CASE WHEN NOT $3 THEN o.provider END AS provider, CASE WHEN NOT $3 THEN c.binding_id END AS binding
+      FROM collaboration_sessions s JOIN collaboration_calls c USING(team_session_id)
+      JOIN team_agent_offers o ON c.offer_id=o.offer_id
+      JOIN collaboration_team_memberships m ON m.team_id=s.team_id AND m.user_id=$1 AND m.state='active'
+      JOIN collaboration_session_participants p ON p.team_session_id=s.team_session_id AND p.user_id=$1 AND p.state='active'
+      WHERE s.creator_user_id=$1 AND ($3::boolean OR s.team_session_id=$2)
+        AND c.state IN ('accepted','dispatched','uncertain')`,[actor,sessionId,groups])
+    return {items:items.rows,limit:groups?enforced.maxConcurrentTeamSessions:enforced.maxParallelAgentsPerTeamSession}
+  }
+
+  async cancelQueuedCall(sessionId:string,callId:string,actor:number) {
+    return this.transaction(async client=>{
+      await this.sessionFor(client,sessionId,actor,true)
+      const result=await client.query(`UPDATE collaboration_calls c SET state='cancelled',outcome='queue_cancelled',
+        updated_at=now(),finished_at=now(),quota_retry_at=NULL
+        FROM collaboration_events e,team_agent_offers o WHERE c.team_session_id=$1 AND c.call_id=$2
+          AND e.event_id=c.event_id AND o.offer_id=c.offer_id AND c.state='pending'
+          AND c.outcome IN ('quota_chats','quota_parallel','quota_sync','quota_confirm')
+          AND (e.author_user_id=$3 OR o.owner_user_id=$3) RETURNING c.call_id`,[sessionId,callId,actor])
+      if(!result.rowCount)throw new TeamRepositoryError('invalid_state','Task is no longer queued or cannot be cancelled')
+      return {cancelled:true}
+    })
+  }
+
   async listCalls(sessionId: string, actorUserId: number, includeOwnNative = false) {
-    await this.sessionFor(this.pool, sessionId, actorUserId)
+    const session=await this.sessionFor(this.pool, sessionId, actorUserId)
     const result = await this.pool.query(
       `SELECT c.call_id AS id, c.event_id, c.offer_id, c.state,
          ${includeOwnNative ? 'CASE WHEN o.owner_user_id=$2 THEN c.native_session_id END AS native_session_id,' : ''}
+         CASE WHEN c.state='pending' AND c.outcome IN ('quota_chats','quota_parallel','quota_sync','quota_confirm') THEN
+           CASE WHEN c.outcome IN ('quota_sync','quota_confirm') AND o.owner_user_id=$2 THEN c.outcome
+                WHEN c.outcome IN ('quota_parallel','quota_chats') AND $2::int=$3::int THEN c.outcome ELSE 'queued' END END AS queue_reason,
+         (c.state='pending' AND c.outcome IN ('quota_chats','quota_parallel','quota_sync','quota_confirm')
+           AND (o.owner_user_id=$2 OR e.author_user_id=$2) AND $4::boolean) IS TRUE AS can_cancel,
          CASE WHEN c.outcome = 'waiting_owner' THEN 'waiting_owner'
               WHEN c.state = 'failed' AND d.outcome = 'team_memory_context_unsupported_adapter'
                 THEN 'memory_adapter_unsupported'
@@ -735,10 +773,12 @@ export class TeamSessionService {
               ELSE NULL END AS outcome,
          c.created_at, c.updated_at
        FROM collaboration_calls c
-       ${includeOwnNative ? 'JOIN team_agent_offers o ON o.offer_id=c.offer_id' : ''}
+       JOIN team_agent_offers o ON o.offer_id=c.offer_id
+       JOIN collaboration_events e ON e.event_id=c.event_id
        LEFT JOIN collaboration_context_deliveries d ON d.call_id = c.call_id
        WHERE c.team_session_id = $1
-       ORDER BY c.created_at DESC, c.call_id DESC LIMIT 100`, includeOwnNative ? [sessionId, actorUserId] : [sessionId],
+       ORDER BY c.state IN ('pending','accepted','dispatched','uncertain') DESC, c.created_at DESC, c.call_id DESC LIMIT 100`,
+      [sessionId,actorUserId,Number(session.creator_user_id),session.actor_team_role!=='viewer'],
     )
     return result.rows
   }
@@ -788,14 +828,20 @@ export class TeamSessionService {
     return (await db.query<SessionBindingRow>(
       `SELECT binding.*, offer.daemon_id, offer.provider, owner.team_enabled AS owner_team_enabled, daemon.hostname, daemon.status, daemon.agents,
                 daemon.collaboration_capabilities, team_binding.team_id AS occupied_team_id
-                ${includeActiveCalls ? ", active.call_id, active.accepted_at, active.outcome = 'waiting_owner' AS waiting_owner" : ''}
+                ${includeActiveCalls ? ", active.call_id, active.accepted_at, active.outcome = 'waiting_owner' AS waiting_owner,queued.queue_id,queued.queue_reason,queued.author_user_id" : ''}
          FROM collaboration_session_agent_bindings binding
          JOIN team_agent_offers offer ON offer.offer_id = binding.offer_id
          JOIN users owner ON owner.id = offer.owner_user_id
          JOIN daemons daemon ON daemon.daemon_id = offer.daemon_id
          LEFT JOIN collaboration_team_daemon_bindings team_binding ON team_binding.daemon_id = offer.daemon_id
          ${includeActiveCalls ? `LEFT JOIN collaboration_calls active ON active.binding_id = binding.binding_id
-           AND active.team_session_id = binding.team_session_id AND active.state = 'accepted'` : ''}
+           AND active.team_session_id = binding.team_session_id AND active.state = 'accepted'
+           LEFT JOIN LATERAL (
+             SELECT q.call_id AS queue_id,q.outcome AS queue_reason,e.author_user_id FROM collaboration_calls q
+             JOIN collaboration_events e ON e.event_id=q.event_id WHERE q.binding_id=binding.binding_id
+               AND q.state='pending' AND q.outcome IN ('quota_sync','quota_chats','quota_parallel','quota_confirm')
+             ORDER BY q.created_at,q.call_id LIMIT 1
+           ) queued ON true` : ''}
          WHERE binding.team_session_id = ANY($1::text[]) AND binding.state = 'active' ORDER BY binding.created_at, binding.binding_id`, [ids],
     )).rows
   }
@@ -830,6 +876,10 @@ export class TeamSessionService {
       group_plans:this.plansEnabledForTeam(row.team_id),
       participants: participants.map(participant => ({ id: participant.participant_id, user_id: Number(participant.user_id), state: participant.state, revision: Number(participant.revision) })),
       agent_bindings: bindings.map(binding => ({
+        ...(binding.queue_id ? {queued_call:{id:binding.queue_id,
+          reason:(['quota_sync','quota_confirm'].includes(binding.queue_reason)?binding.owner_user_id:row.creator_user_id)===actorUserId
+            ? binding.queue_reason:'queued',
+          can_cancel:role!=='viewer' && (binding.owner_user_id===actorUserId || binding.author_user_id===actorUserId)}}:{}),
         ...(binding.call_id ? { active_call: { id: binding.call_id,
           accepted_at: binding.accepted_at ? iso(binding.accepted_at) : null, waiting_owner: binding.waiting_owner === true } } : {}),
         config: bindingConfigView(binding),

@@ -11,12 +11,16 @@ vi.mock('../title.js', () => ({
 }))
 
 import { Router } from '../router.js'
+import { initialPolicy } from '../quota-policy.js'
 
 // Minimal pool: hasDefaultTitle → true (default placeholder), updateTitleIfDefault → updated.
 function createMockPool(): any {
   const pool: any = {
-    query: vi.fn((sql: string) => {
+    query: vi.fn((sql: string, params: unknown[] = []) => {
       let result: any = { rows: [], rowCount: 0 }
+      if (sql.includes('SELECT plan, whitelist') && params[0] === 1) {
+        return { rows: [{ plan: 'free', whitelist: false, version: 1, revision: 1, policy: initialPolicy() }], rowCount: 1 }
+      }
       if (sql.includes('RETURNING daemon_id')) {
         result = { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
       } else if (sql.includes('session_allowed')) {

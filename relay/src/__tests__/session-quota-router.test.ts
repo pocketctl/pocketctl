@@ -1,3 +1,4 @@
+import { initialPolicy } from '../quota-policy.js'
 import {nativeAliasUnitResult} from './fixtures/native-alias-unit.js'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -59,7 +60,7 @@ function pool(): any {
         return { rows: [{ effect_status: 'pending', effect_step: 0 }], rowCount: 1 }
       }
       if (sql.includes('RETURNING daemon_id')) return { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
-      if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false }] }
+      if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false, version: 1, policy: initialPolicy() }] }
       if (sql.includes('SELECT alias FROM daemons')) return { rows: [] }
       if (sql.includes('SELECT daemon_id FROM sessions')) return { rows: [] }
       if (sql.includes('UPDATE sessions') && sql.includes('RETURNING session_id')) return { rows: [] }
@@ -75,7 +76,7 @@ function exitedSessionPool(): any {
   value.query = vi.fn(async (sql: string, nativeParams: any[] = []) => {
       const native=nativeAliasUnitResult(sql,nativeParams);if(native)return native
     if (sql.includes('RETURNING daemon_id')) return { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
-    if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false }] }
+    if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false, version: 1, policy: initialPolicy() }] }
     if (sql.includes('SELECT 1 FROM sessions')) return { rows: [{ '?column?': 1 }], rowCount: 1 }
     if (sql.includes('SELECT status FROM sessions')) return { rows: [{ status: 'exited' }] }
     if (sql.includes('SELECT daemon_id FROM sessions')) return { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
@@ -88,6 +89,7 @@ function exitedSessionPool(): any {
 function activeSessionPool(): any {
   const value = pool()
   value.query = vi.fn(async (sql: string, nativeParams: any[] = []) => {
+    if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false, version: 1, policy: initialPolicy() }] }
       const native=nativeAliasUnitResult(sql,nativeParams);if(native)return native
     if (sql.includes('RETURNING daemon_id')) return { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
     if (sql.includes('SELECT 1 FROM sessions')) return { rows: [{ '?column?': 1 }], rowCount: 1 }
@@ -114,7 +116,7 @@ function observerSessionPool(): any {
       }
     }
     if (sql.includes('RETURNING daemon_id')) return { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
-    if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false }] }
+    if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false, version: 1, policy: initialPolicy() }] }
     if (sql.includes('SELECT 1 FROM sessions')) return { rows: [{ '?column?': 1 }], rowCount: 1 }
     if (sql.includes('SELECT status FROM sessions')) return { rows: [{ status: 'exited' }] }
     if (sql.includes('SELECT daemon_id FROM sessions')) return { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
@@ -216,7 +218,7 @@ describe('Router active-session quota', () => {
     const value = pool()
     value.query = vi.fn(async (sql: string, nativeParams: any[] = []) => {
       const native=nativeAliasUnitResult(sql,nativeParams);if(native)return native
-      if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false }] }
+      if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false, version: 1, policy: initialPolicy() }] }
       if (sql.includes('INSERT INTO events')) {
         return { rows: [{ id: 11, inserted: true, effect_status: 'pending', effect_step: 0 }] }
       }
@@ -531,7 +533,7 @@ describe('Router unresolved quota grants fail closed (M-4)', () => {
     const value = pool()
     value.query = vi.fn(async (sql: string, nativeParams: any[] = []) => {
       const native=nativeAliasUnitResult(sql,nativeParams);if(native)return native
-      if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false }] }
+      if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false, version: 1, policy: initialPolicy() }] }
       if (sql.includes('INSERT INTO events')) {
         return { rows: [{ id: 21, inserted: true, effect_status: 'pending', effect_step: 0 }] }
       }

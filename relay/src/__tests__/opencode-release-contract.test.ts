@@ -3,6 +3,7 @@ import { describe, expect, test, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { Router } from '../router.js'
+import { initialPolicy } from '../quota-policy.js'
 
 type ReleaseCase = { id: string; payload: Record<string, any>; web_type: string; status: string; dedup_key: string }
 
@@ -22,6 +23,9 @@ function deduplicatingPool(): any {
   const query = vi.fn(async (sql: string, params: any[] = []) => {
       const native=nativeAliasUnitResult(sql,params);if(native)return native
     calls.push({ sql, params })
+    if (sql.includes('SELECT plan, whitelist') && params[0] === 7) {
+      return { rows: [{ plan: 'free', whitelist: false, version: 1, revision: 1, policy: initialPolicy() }], rowCount: 1 }
+    }
     if (sql.includes('AS session_allowed')) return { rows: [{ session_exists: true, session_allowed: true }], rowCount: 1 }
     if (/SELECT 1 FROM sessions/i.test(sql)) return { rows: [{ ok: 1 }], rowCount: 1 }
     if (/SELECT daemon_id FROM sessions/i.test(sql)) return { rows: [{ daemon_id: 'd1' }], rowCount: 1 }
@@ -71,7 +75,12 @@ describe('OpenCode shared release contract', () => {
     const router = new Router(db)
     const daemon = socket()
     const client = socket()
-    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: ['opencode'] }, 7)
+    const registered = await router.registerDaemon(
+      daemon,
+      { type: 'register', daemon_id: 'd1', hostname: 'host', agents: ['opencode'] },
+      7,
+    )
+    expect(registered, 'OpenCode daemon registered before sending events').toBe(true)
     router.registerClient(client, 7)
     ;(router as any).clients.get(client).subscribedSessions.add(contract.session_id)
     ;(router as any).sessionToDaemon.set(contract.session_id, 'd1')

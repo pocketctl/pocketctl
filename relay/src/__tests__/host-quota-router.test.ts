@@ -1,3 +1,4 @@
+import { initialPolicy } from '../quota-policy.js'
 import { describe, expect, test, vi } from 'vitest'
 import { Router } from '../router.js'
 
@@ -16,7 +17,7 @@ function ws(): any {
 function hostQuotaPool() {
   const bindings = new Map<string, number>()
   const query = vi.fn(async (sql: string, params: any[] = []) => {
-    if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false }] }
+    if (sql.includes('SELECT plan, whitelist')) return { rows: [{ plan: 'free', whitelist: false, version: 1, policy: initialPolicy() }] }
     if (sql.includes('SELECT user_id FROM daemons')) {
       const owner = bindings.get(params[0])
       return { rows: owner === undefined ? [] : [{ user_id: owner }] }

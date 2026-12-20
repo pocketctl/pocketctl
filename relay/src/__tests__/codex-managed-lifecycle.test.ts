@@ -2,6 +2,7 @@ import {nativeAliasUnitResult} from './fixtures/native-alias-unit.js'
 import { describe, expect, test, vi } from 'vitest'
 
 import { Router } from '../router.js'
+import { initialPolicy } from '../quota-policy.js'
 
 type RecordedQuery = {
   sql: string
@@ -15,6 +16,9 @@ function createRecordingPool(): any {
     query: vi.fn(async (sql: string, params?: any[]) => {
       const native=nativeAliasUnitResult(sql,params??[]);if(native)return native
       queries.push({ sql, params: params || [] })
+      if (sql.includes('SELECT plan, whitelist') && params?.[0] === 1) {
+        return { rows: [{ plan: 'free', whitelist: false, version: 1, revision: 1, policy: initialPolicy() }], rowCount: 1 }
+      }
       if (sql.includes('INSERT INTO daemons') && sql.includes('RETURNING daemon_id')) {
         return { rows: [{ daemon_id: 'daemon-1' }], rowCount: 1 }
       }

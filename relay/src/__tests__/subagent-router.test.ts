@@ -15,6 +15,12 @@ vi.mock('../quota.js', async (importOriginal) => {
   }
 })
 
+vi.mock('../quota-policy.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../quota-policy.js')>()
+  const limits = actual.initialPolicy().plans.pro
+  return { ...actual, accountQuota: vi.fn(async () => ({ plan: 'pro', limits, enforced: limits, version: 1 })) }
+})
+
 vi.mock('../db.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../db.js')>()
   return {

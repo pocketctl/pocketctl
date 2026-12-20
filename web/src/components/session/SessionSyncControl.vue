@@ -1,13 +1,13 @@
 <template>
-  <button v-if="limit != null" type="button" class="sync-control" :class="{ inline: !origin }" aria-haspopup="dialog"
-    :aria-label="t('sync.usage',{used,limit})" :title="t('sync.usage',{used,limit})" @click="open">
+  <button v-if="concurrentSessions" type="button" class="sync-control" :class="{ inline: !origin }" aria-haspopup="dialog"
+    :aria-label="limit==null?t('sync.title'):t('sync.usage',{used,limit})" :title="limit==null?t('sync.title'):t('sync.usage',{used,limit})" @click="open">
     <svg v-if="!origin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10a9 9 0 0 1 15.4-4.4L21 9M21 3v6h-6M21 14a9 9 0 0 1-15.4 4.4L3 15m0 6v-6h6"/></svg>
-    <template v-if="!origin">{{ t((concurrentSessions?.syncing ?? concurrentSessions?.used) ? 'sync.active':'sync.idle') }} <strong>{{ used }}/{{ limit }}</strong></template>
+    <template v-if="!origin">{{ t((concurrentSessions?.syncing ?? concurrentSessions?.used) ? 'sync.active':'sync.idle') }} <strong>{{ used }}/{{ limit ?? t("quota.unlimited") }}</strong></template>
     <template v-else>{{ t('sync.manage') }} ›</template>
   </button>
   <Teleport to="body">
     <dialog ref="dialog" class="sync-panel" :class="{ confirm: target }" :aria-label="t(target?'sync.ask':'sync.title')"
-      @cancel.prevent="back" @click.self="back" @keydown.stop @close="clearRequest">
+      @cancel.prevent="back" @click.self="back" @keydown.stop @close="clearRequest();stopClock()">
       <section v-if="target">
         <h2>{{ t('sync.ask') }}</h2>
         <div class="subject"><strong>{{ name(target) }}</strong><small>{{ meta(target) }}</small></div>
@@ -20,8 +20,10 @@
       </section>
       <section v-else>
         <header><h2>{{ t('sync.title') }}</h2><button type="button" :aria-label="t('sync.close')" @click="back">×</button></header>
-        <div class="spread"><span>{{ t('sync.plan') }}</span><strong>{{ used }} / {{ limit }}</strong></div>
-        <div class="capacity" aria-hidden="true"><span v-for="i in Math.min(limit || 0,50)" :key="i" :class="{filled:i<=used, pending:i<=used && (items[i-1]?.kind==='reserved' || items[i-1]?.online===false)}" /></div>
+        <div class="spread"><span>{{ limit==null?t('quota.current'):quotaStatus?.plan==='pro'?'Pro':t('quota.free') }} · {{ t('quota.shared') }}</span><strong>{{ used }} / {{ limit ?? t("quota.unlimited") }}</strong></div>
+        <p v-if="limit!=null && used>limit" class="quota-hint">{{ t('quota.lower') }}</p>
+        <p v-else-if="waiting" class="quota-hint">{{ t('quota.auto') }}</p>
+        <div v-if="limit!=null" class="capacity" aria-hidden="true"><span v-for="i in Math.min(limit || 0,50)" :key="i" :class="{filled:i<=used, pending:i<=used && (items[i-1]?.kind==='reserved' || items[i-1]?.online===false)}" /></div>
         <div v-if="released" class="result spread" role="status">{{ t('sync.success') }}<button @click="view(released)">{{ t('sync.history') }}</button></div>
         <div v-if="failed" role="alert">{{ t('sync.unavailable') }} <button @click="load">{{ t('sync.retry') }}</button></div>
         <p v-else-if="busy" role="status">{{ t('common.loading') }}</p>
@@ -30,6 +32,10 @@
             <div class="spread"><strong>{{ name(item) }}</strong><span class="state">{{ status(item) }}</span></div>
             <small v-if="item.session_id">{{ meta(item) }} · {{ t('sync.'+item.kind) }}</small>
             <p v-if="hint(item)">{{ hint(item) }}</p>
+            <div v-if="item.kind==='team' && item.team_target" class="actions spread">
+              <button @click="viewTeam(item.team_target)">{{ t('quota.chat') }} ›</button>
+              <span>{{ releaseText(item) }}</span>
+            </div>
             <div v-if="item.session_id && item.kind!=='team'" class="actions spread">
               <button @click="view(item)">{{ t('sync.view') }} ›</button>
               <button v-if="item.can_stop && item.online && (item.kind==='terminal'||item.kind==='desktop')" class="danger" @click="target=item">{{ t('sync.stop') }}</button>
@@ -37,7 +43,7 @@
           </article>
           <div v-if="!items.length" class="empty"><strong>{{ t('sync.empty') }}</strong><p>{{ t('sync.emptyBody') }}</p></div>
           <p>{{ t(!released && items.some(i=>i.can_stop)?'sync.notice':'sync.private') }}</p>
-          <footer v-if="origin || (limit!=null && used<limit)">
+          <footer v-if="!team && (origin || limit==null || used<limit)">
             <button class="primary" @click="finish">{{ t(origin==='form'?'sync.back':origin==='resume'?'sync.draft':'sync.new') }}</button>
           </footer>
         </template>
@@ -54,13 +60,15 @@ import { useQuota } from '../../composables/useQuota'
 import { createClientId } from '../../utils/clientId'
 import { agentDisplayName } from '../../utils/agentDisplay'
 
+interface TeamTarget {team_id:string; team_session_id:string}
 interface Item {
+  team_target?:TeamTarget;release_at?:string;releasing?:boolean
   session_id:string; daemon_id:string; title:string; status:string; host:string; agent_type:string
   kind:'terminal'|'desktop'|'team'|'remote'|'reserved'; online:boolean; can_stop:boolean
 }
-const props=defineProps<{origin?:'form'|'resume'}>()
+const props=defineProps<{origin?:'form'|'resume';waiting?:boolean;team?:boolean}>()
 const emit=defineEmits<{new:[]}>()
-const { concurrentSessions }=useQuota()
+const { concurrentSessions,quotaStatus }=useQuota()
 const {send,onEvent}=useWebSocket()
 const {t}=useLocale()
 const router=useRouter()
@@ -106,7 +114,25 @@ function request(type:string,id:string|undefined,done:(reply:any)=>void) {
   timer=setTimeout(fail,12000)
   if(!send({type,session_id:id,request_id})) fail()
 }
+const clock=ref(Date.now())
+let ticker:ReturnType<typeof setInterval>|undefined
+function stopClock(){clearInterval(ticker)}
+onBeforeUnmount(stopClock)
+function releaseText(item:Item){
+  if(!item.release_at)return t('quota.managed')
+  const seconds=Math.ceil((Date.parse(item.release_at)-clock.value)/1000)
+  return item.releasing||seconds<=0?t('quota.quota_confirm'):t('quota.release',{seconds})
+}
+function viewTeam(target:TeamTarget){
+  const route={name:'team-session',params:{teamId:target.team_id,id:target.team_session_id}}
+  if(props.origin)window.open(router.resolve(route).href,'_blank','noopener')
+  else {dialog.value?.close();void router.push(route)}
+}
+defineExpose({open})
 function open(){
+  stopClock()
+  clock.value=Date.now()
+  ticker=setInterval(()=>{clock.value=Date.now()},1000)
   target.value=released.value=undefined
   items.value=[]
   dialog.value?.showModal()
@@ -150,6 +176,8 @@ function finish(){dialog.value?.close();if(!props.origin)emit('new')}
 </script>
 
 <style scoped>
+.quota-hint{padding:10px 12px;background:color-mix(in srgb,var(--warning,#b77509) 9%,transparent);border-radius:8px}
+.actions span{font-size:12px;color:var(--fg-secondary)}
 .sync-control{display:inline-flex;align-items:center;gap:4px;flex:none;white-space:nowrap;color:var(--accent);background:none;border:0;padding:0;cursor:pointer;font:inherit;font-weight:500}
 .sync-control.inline{position:relative;font-size:12px;line-height:1.3;height:26px;padding-left:10px;margin-left:auto}
 .inline::before{content:'';position:absolute;left:0;height:13px;width:1px;background:var(--border)}

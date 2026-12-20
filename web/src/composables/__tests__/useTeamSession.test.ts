@@ -4,7 +4,7 @@ import { defineComponent, h, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 const api = vi.hoisted(() => ({
-  appendTeamMessage: vi.fn(), controlTeamRun: vi.fn(), createTeamRun: vi.fn(), getTeamCapabilities: vi.fn(),
+  appendTeamMessage: vi.fn(), findTeamMessage: vi.fn(), controlTeamRun: vi.fn(), createTeamRun: vi.fn(), getTeamCapabilities: vi.fn(),
   getTeamContext: vi.fn(), getTeamSession: vi.fn(), getTeamTask: vi.fn(), listTeamEvents: vi.fn(),
   markTeamRead: vi.fn(), listTeamCalls: vi.fn(), listTeamRuns: vi.fn(), setTeamSessionAgentBinding: vi.fn(), supplementTeamRun: vi.fn(),
 }))
@@ -22,6 +22,7 @@ vi.mock('../useWebSocket', () => ({
 }))
 
 import { useTeamSession } from '../useTeamSession'
+import { clearTeamDrafts } from '../useTeamDraft'
 import { getRelayOrigin } from '../useEnv'
 import { TeamApiError } from '../../services/teamClient'
 import { teamOutbox } from '../../services/teamOutbox'
@@ -401,6 +402,7 @@ describe('useTeamSession run recovery', () => {
   })
   beforeEach(() => {
     vi.useFakeTimers()
+    clearTeamDrafts()
     ws.handlers.clear()
     outboxFixture.data.clear()
     api.getTeamCapabilities.mockResolvedValue({ schema_version: 1, contract_version: 'team-collaboration.v1', collaboration: true, autorun: true, memory_bridge: false, writes_enabled: true })
@@ -414,8 +416,185 @@ describe('useTeamSession run recovery', () => {
   })
 
   afterEach(() => {
+    clearTeamDrafts()
     vi.useRealTimers()
     vi.clearAllMocks()
+  })
+
+  const offline = (message: string) => new TeamApiError(0, {
+    error: { code: 'network_error', message, retryable: true },
+  })
+
+  test('an unchanged calls snapshot clears its own outage after reconnect, not a history failure', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      state.draft.value = 'keep this text'
+      api.listTeamCalls.mockRejectedValueOnce(offline('calls offline'))
+      await state.refreshCalls()
+      expect(state.error.value).toBe('calls offline')
+      api.listTeamEvents.mockRejectedValueOnce(offline('history offline'))
+      ws.handlers.get('connection_restored')?.({})
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(state.error.value).toBe('history offline')
+      ws.handlers.get('team_collaboration_subscription')?.({ team_session_id: roomID, subscribed: true })
+      await flushPromises()
+      expect(state.error.value).toBe('')
+      expect(state.draft.value).toBe('keep this text')
+    } finally { wrapper.unmount() }
+  })
+
+  test('refreshes failed metadata on reconnect and never clears an operation error with a poll', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      api.getTeamSession.mockRejectedValueOnce(offline('metadata offline'))
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(state.error.value).toBe('metadata offline')
+      ws.handlers.get('connection_restored')?.({})
+      await vi.advanceTimersByTimeAsync(0)
+      expect(state.error.value).toBe('')
+      api.appendTeamMessage.mockRejectedValueOnce(new TeamApiError(409, { error: { code: 'failed', message: 'send rejected' } }))
+      state.draft.value = 'do not retry'
+      await state.sendMessage({ targetMode: 'discussion' })
+      await flushPromises()
+      api.listTeamCalls.mockRejectedValueOnce(offline('another outage'))
+      await state.refreshCalls()
+      await vi.advanceTimersByTimeAsync(8000)
+      expect(state.error.value).toBe('send rejected')
+      expect(api.appendTeamMessage).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  test('retrying a restored send clears its lookup failure and leaves other failed messages intact', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    const scope = JSON.stringify([getRelayOrigin(), 7, 'ctm_1', roomID])
+    const row = { scope, session_id: roomID, author_user_id: 7, target_mode: 'discussion', target_offer_ids: [] }
+    outboxFixture.data.set('a', { ...row, key: 'a', request_id: 'a', content: 'first', state: 'sending' })
+    outboxFixture.data.set('b', { ...row, key: 'b', request_id: 'b', content: 'second', state: 'failed', error: 'second rejected' })
+    api.findTeamMessage.mockRejectedValueOnce(new TeamApiError(404, { error: { message: 'message not found' } }))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      expect(api.findTeamMessage).toHaveBeenCalledWith(roomID, 'a')
+      expect(state.error.value).toBe('message not found')
+      expect(api.appendTeamMessage).not.toHaveBeenCalled()
+      for (const [request, seq] of [['a', 1], ['b', 2]] as const) {
+        api.appendTeamMessage.mockResolvedValueOnce({ event: { ...event(seq), request_id: request, author_user_id: 7 } })
+        await state.retryMessage(request)
+        expect(api.appendTeamMessage).toHaveBeenLastCalledWith(roomID, expect.objectContaining({ requestID: request }))
+        expect(state.error.value).toBe(request === 'a' ? 'second rejected' : '')
+      }
+      expect(api.appendTeamMessage).toHaveBeenCalledTimes(2)
+      expect(state.pendingMessages.value).toEqual([])
+      expect(outboxFixture.data.size).toBe(0)
+      expect(state.events.value.map(e => e.request_id)).toEqual(['a', 'b'])
+    } finally { wrapper.unmount() }
+  })
+
+  test('a matching socket receipt clears only the send error, even if a lookup fails later', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    api.appendTeamMessage.mockRejectedValueOnce(offline('send offline'))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      state.draft.value = 'pending'
+      await state.sendMessage({ targetMode: 'discussion' })
+      await flushPromises()
+      const request = state.pendingMessages.value[0].request_id
+      api.listTeamCalls.mockRejectedValueOnce(offline('calls offline'))
+      await state.refreshCalls()
+      let rejectLookup!: (reason: Error) => void
+      api.findTeamMessage.mockImplementationOnce(() => new Promise((_, reject) => { rejectLookup = reject }))
+      const lookup = state.reconcileMessage(request)
+      await flushPromises()
+      const deliver = ws.handlers.get('team_collaboration_event')!
+      deliver({ team_session_id: roomID, event: { ...event(1), request_id: request, author_user_id: 9 } })
+      expect(state.error.value).toBe('send offline')
+      deliver({ team_session_id: roomID, event: { ...event(2), request_id: request, author_user_id: 7 } })
+      expect(state.error.value).toBe('calls offline')
+      rejectLookup(new TeamApiError(404, { error: { message: 'message not found' } }))
+      await lookup
+      expect(state.error.value).toBe('calls offline')
+      expect(state.pendingMessages.value).toEqual([])
+      expect(outboxFixture.data.size).toBe(0)
+    } finally { wrapper.unmount() }
+  })
+
+  test('a confirmed lookup preserves a newer operation error and does not send again', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    api.appendTeamMessage.mockRejectedValueOnce(offline('lost receipt'))
+    const { state, wrapper } = mountBackfill()
+    try {
+      await flushPromises()
+      state.draft.value = 'already delivered'
+      await state.sendMessage({ targetMode: 'discussion' })
+      await flushPromises()
+      const request = state.pendingMessages.value[0].request_id
+      expect(state.error.value).toBe('lost receipt')
+      state.error.value = 'copy failed'
+      api.findTeamMessage.mockResolvedValueOnce({ event: { ...event(1), request_id: request, author_user_id: 7 } })
+      expect(await state.reconcileMessage(request)).toBe(true)
+      expect(api.appendTeamMessage).toHaveBeenCalledTimes(1)
+      expect(state.error.value).toBe('copy failed')
+      state.error.value = ''
+      expect(state.error.value).toBe('')
+    } finally { wrapper.unmount() }
+  })
+
+  test('restores text, routing and quote after reauthorization and clears them after durable enqueue', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    const snapshot = { ...session(roomID), agent_bindings: [{ offer_id: 'o', state: 'active', availability: 'online' }] }
+    api.getTeamSession.mockResolvedValue(snapshot)
+    const mention = { kind: 'agent' as const, id: 'o', token: '@Code', start: 0 }
+    const first = mountBackfill()
+    await flushPromises()
+    first.state.draft.value = '@Code still editing'
+    first.state.mentions.value = [mention]
+    first.state.referenceID.value = 'e1'
+    first.wrapper.unmount()
+    let allow!: () => void
+    api.getTeamSession.mockImplementationOnce(() => new Promise(resolve => { allow = () => resolve(snapshot) }))
+    const second = mountBackfill()
+    await flushPromises()
+    expect(second.state.draft.value).toBe('')
+    allow()
+    await flushPromises()
+    expect(second.state.draft.value).toBe('@Code still editing')
+    expect(second.state.mentions.value).toEqual([mention])
+    expect(second.state.referenceID.value).toBe('e1')
+    expect(api.appendTeamMessage).not.toHaveBeenCalled()
+    api.appendTeamMessage.mockResolvedValueOnce({ event: event(1) })
+    expect(await second.state.sendMessage({ targetMode: 'offers', targetOfferIDs: ['o'], referenceEventID: 'e1' })).toBe(true)
+    await flushPromises()
+    second.wrapper.unmount()
+    const third = mountBackfill()
+    await flushPromises()
+    expect(third.state.draft.value).toBe('')
+    expect(third.state.mentions.value).toEqual([])
+    expect(third.state.referenceID.value).toBeNull()
+    third.wrapper.unmount()
+  })
+
+  test('deletes a saved draft when the next visit is denied before the room loads', async () => {
+    api.listTeamRuns.mockResolvedValue([])
+    const first = mountBackfill()
+    await flushPromises()
+    first.state.draft.value = 'former member'
+    first.wrapper.unmount()
+    api.getTeamSession.mockRejectedValueOnce(new TeamApiError(403, { error: { code: 'team_access_denied' } }))
+    const denied = mountBackfill()
+    await flushPromises()
+    expect(denied.state.accessRevoked.value).toBe(true)
+    expect(denied.state.draft.value).toBe('')
+    denied.wrapper.unmount()
+    const restored = mountBackfill()
+    await flushPromises()
+    expect(restored.state.draft.value).toBe('')
+    restored.wrapper.unmount()
   })
 
   test('backs off stable subscribed snapshots and wakes on an event or a lost subscription', async () => {

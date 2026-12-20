@@ -43,3 +43,20 @@ test('plain text cannot inject private controls or navigation', () => {
   )[0].html
   expect(decorateFiles(html, () => undefined, true)).not.toMatch(/href=|<img|<button/)
 })
+
+test('unresolved local links keep the label and basename without private controls or a directory', () => {
+  const text =
+    '[打开交互设计稿](/work/team/index.html) · [评审说明](/work/team/README.md) ![图](./screen.png) [code](a.ts)'
+  const source = parseMarkdownSegments(text, false, true)[0].html
+  const html = decorateFiles(source, () => undefined, false)
+  expect(html).toContain('打开交互设计稿 · index.html')
+  expect(html).toContain('评审说明 · README.md')
+  expect(html.match(/暂无预览/g)).toHaveLength(3)
+  expect(html).not.toMatch(/href=|data-file=|<img|<button|\/work\/|a\.ts/)
+  expect(decorateFiles(source, () => undefined, true)).toContain('No preview available')
+  expect(decorateFiles(source, () => file, false, true)).not.toMatch(/codex-file|暂无预览|href=|README\.md/)
+  const ready = decorateFiles(source, (p) => (p === '/work/team/index.html' ? { ...file, name: 'index.html.png' } : undefined), false)
+  expect(ready).toContain('index.html.png')
+  expect(ready).toContain(file.previewUrl)
+  expect(ready.match(/暂无预览/g)).toHaveLength(2)
+})

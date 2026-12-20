@@ -11,6 +11,9 @@ export interface QuotaResource {
 }
 
 export interface QuotaStatus {
+  policy_version?:number
+  policy_revision?:string
+  max_agents_per_team?:number|null
   plan: string
   resources: Record<QuotaResourceName, QuotaResource>
 }
@@ -22,6 +25,9 @@ export function applyQuotaPayload(payload: any): void {
   const resources = source?.resources
   if (!resources?.bound_hosts || !resources?.concurrent_sessions) return
   quotaStatus.value = {
+    policy_version:source.policy_version,
+    policy_revision:source.policy_revision,
+    max_agents_per_team:source.max_agents_per_team,
     plan: payload?.plan || source?.plan || 'free',
     resources: {
       bound_hosts: resources.bound_hosts,

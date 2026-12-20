@@ -48,7 +48,7 @@ func (c *Client) agentRegisterMessage() protocol.RegisterMessage {
 	defer c.agentMu.RUnlock()
 	capabilities := []string{protocol.CodexSessionAdoptionCapability, protocol.CapabilityTeamDispatchV1, protocol.CapabilityTeamContextV1, protocol.CapabilityTeamReconcileV1, protocol.CapabilityTeamPrivateInteractionsV2}
 	if c.syncGate != nil {
-		capabilities = append(capabilities, sessionSyncCapability)
+		capabilities = append(capabilities, sessionSyncCapability, "team_sync_pause_v1")
 	}
 	var store string
 	if c.usageAvailable() && c.startedAt > 0 {

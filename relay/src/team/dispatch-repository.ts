@@ -1,3 +1,5 @@
+import {deferCall,reserveTeamCall,settleRejectedTeamDispatch} from './quota.js'
+import type {QuotaDecision} from '../quota.js'
 import { sessionAgentConfigFlag } from './config.js'
 import {CODEX_FRESH_TEAM_CONTEXT, supportsProviderContext} from './agent-offers.js'
 import {workspaceReceipt} from './code-workspace-receipt.js'
@@ -132,10 +134,15 @@ export class TeamDispatchRepository {
       `SELECT c.call_id FROM collaboration_calls c
        JOIN collaboration_sessions s ON s.team_session_id=c.team_session_id
        LEFT JOIN team_task_step_attempts a ON a.call_id=c.call_id
-       WHERE c.state='pending' AND (a.attempt_id IS NULL OR s.team_id=ANY($2::text[]))
+       WHERE c.state='pending' AND (c.quota_retry_at IS NULL OR c.quota_retry_at<=now())
+       AND NOT EXISTS(SELECT 1 FROM collaboration_calls earlier WHERE earlier.binding_id=c.binding_id
+         AND earlier.state='pending' AND earlier.quota_waited_at IS NOT NULL
+         AND (s.team_id=ANY($2::text[]) OR NOT EXISTS(SELECT 1 FROM team_task_step_attempts a0 WHERE a0.call_id=earlier.call_id))
+         AND (earlier.created_at,earlier.call_id)<(c.created_at,c.call_id))
+       AND (a.attempt_id IS NULL OR s.team_id=ANY($2::text[]))
        AND NOT (EXISTS(SELECT 1 FROM team_session_assignment_items i WHERE i.event_id=c.event_id)
          AND EXISTS(SELECT 1 FROM collaboration_calls previous WHERE previous.binding_id=c.binding_id AND previous.state IN ('dispatched','accepted','uncertain')))
-       ORDER BY c.created_at,c.call_id LIMIT $1`,
+       ORDER BY COALESCE(c.quota_retry_at,c.created_at),c.created_at,c.call_id LIMIT $1`,
       [Math.max(1, Math.min(500, Math.trunc(limit))), enabledTeams],
     )
     return result.rows.map(row => row.call_id)
@@ -154,11 +161,11 @@ export class TeamDispatchRepository {
     } finally { client.release() }
   }
 
-  async claim(callId: string): Promise<ClaimedDispatch | null> {
+  async claim(callId: string): Promise<(ClaimedDispatch & {grant:Extract<QuotaDecision,{allowed:true}>}) | null> {
     return this.transaction(async client => {
       await client.query(`SELECT s.team_session_id FROM collaboration_sessions s JOIN collaboration_calls c ON c.team_session_id=s.team_session_id WHERE c.call_id=$1 FOR UPDATE OF s`,[callId])
       const result = await client.query(
-        `SELECT call.*, event.content, COALESCE(run.initiator_user_id, event.author_user_id) AS initiator_user_id, session.state AS session_state, team.state AS team_state,
+        `SELECT call.*, event.content, COALESCE(run.initiator_user_id, event.author_user_id) AS initiator_user_id, session.creator_user_id AS creator_id, run.deadline_at, session.state AS session_state, team.state AS team_state,
                 binding.binding_id, binding.revision AS current_binding_revision, binding.state AS binding_state,
                 binding.native_session_id AS binding_native_session_id, binding.applied_revision AS binding_applied_revision, binding.applied_config AS binding_applied_config, binding.owner_user_id AS binding_owner_user_id,
                 offer.revision AS current_offer_revision, offer.state AS offer_state, offer.provider,
@@ -188,6 +195,16 @@ export class TeamDispatchRepository {
         await client.query(`UPDATE collaboration_calls SET state = 'blocked', outcome = 'team_access_revoked', updated_at = NOW(), finished_at = NOW() WHERE call_id = $1`, [callId])
         return null
       }
+      if(row.deadline_at && new Date(row.deadline_at).getTime()<=Date.now()){
+        await client.query("UPDATE collaboration_calls SET state='cancelled',outcome='run_deadline',finished_at=now(),updated_at=now() WHERE call_id=$1",[callId])
+        return null
+      }
+      if(row.session_state==='paused')return deferCall(client,callId,'session_paused')
+      if ((await client.query(`SELECT 1 FROM collaboration_calls earlier
+        WHERE earlier.binding_id=$1 AND earlier.state='pending'
+          AND ($3::boolean OR NOT EXISTS(SELECT 1 FROM team_task_step_attempts a WHERE a.call_id=earlier.call_id))
+          AND (earlier.created_at,earlier.call_id)<(SELECT created_at,call_id FROM collaboration_calls WHERE call_id=$2)
+        LIMIT 1`,[row.binding_id,callId,this.stepsEnabledForTeam(row.dispatch_team_id)])).rowCount) return null
       const unavailable = row.session_state !== 'active' || row.team_state !== 'active' || row.binding_state !== 'active'
         || row.offer_state !== 'active' || row.membership_state !== 'active' || row.daemon_status !== 'online'
         || Number(row.binding_owner_user_id) !== Number(row.owner_user_id)
@@ -235,19 +252,14 @@ export class TeamDispatchRepository {
       // A fresh native thread needs the full bounded Team history. Keep the previous
       // binding until the authenticated session_created receipt commits its replacement.
       if (freshCodex) row.binding_native_session_id = null
+      let replaceBinding=false
       if (frozen && (Number(row.binding_applied_revision) !== frozen.config_revision || !row.binding_applied_config || runtimeConfigHash(row.binding_applied_config)!==frozen.config_hash) && row.binding_native_session_id) {
-        await client.query(`UPDATE collaboration_session_agent_bindings SET native_session_id=NULL WHERE binding_id=$1`,[row.binding_id])
+        replaceBinding=true
         row.binding_native_session_id = null
       }
       const operation: 'create' | 'message' = row.binding_native_session_id ? 'message' : 'create'
       const providerRequestId = `team-${callId}`
-      await client.query(
-        `UPDATE collaboration_calls SET state = 'dispatched', operation = $2, provider_request_id = $3,
-           binding_revision = $4, offer_revision = $5, native_session_id = $6, codex_fresh_thread=$7, previous_native_session_id=$8,
-           dispatched_at = NOW(), updated_at = NOW() WHERE call_id = $1`,
-        [callId, operation, providerRequestId, Number(row.current_binding_revision), Number(row.current_offer_revision), row.binding_native_session_id, freshCodex, previousNativeSessionId],
-      )
-      return {
+      const call:ClaimedDispatch={
         callId,
         runId: row.run_id ?? null,
         content: String(row.content),
@@ -272,6 +284,16 @@ export class TeamDispatchRepository {
           daemon_id: row.daemon_id,
         },
       }
+      const grant=await reserveTeamCall(client,call,Number(row.creator_id))
+      if(!grant)return null
+      if(replaceBinding)await client.query(`UPDATE collaboration_session_agent_bindings SET native_session_id=NULL WHERE binding_id=$1`,[row.binding_id])
+      await client.query(
+        `UPDATE collaboration_calls SET state = 'dispatched', outcome=NULL,quota_retry_at=NULL,quota_reservation_id=$9::uuid, operation = $2, provider_request_id = $3,
+           binding_revision = $4, offer_revision = $5, native_session_id = $6, codex_fresh_thread=$7, previous_native_session_id=$8,
+           dispatched_at = NOW(), updated_at = NOW() WHERE call_id = $1`,
+        [callId, operation, providerRequestId, Number(row.current_binding_revision), Number(row.current_offer_revision), row.binding_native_session_id, freshCodex, previousNativeSessionId, grant.reservationId],
+      )
+      return {...call,grant}
     })
   }
 
@@ -280,24 +302,27 @@ export class TeamDispatchRepository {
   // context/quota preparation that started earlier. Receipts never use this gate.
   async sendIfEnabled(callId: string, send: () => boolean): Promise<'sent' | 'unavailable' | 'access_denied'> {
     return this.transaction(async client => {
-      const row = (await client.query(`SELECT call.state, offer.owner_user_id, offer.team_id, offer.provider,
+      const row = (await client.query(`SELECT call.state, s.state AS session_state, offer.state AS offer_state, b.state AS binding_state, run.deadline_at, offer.owner_user_id, offer.team_id, offer.provider,
           COALESCE(run.initiator_user_id, event.author_user_id) AS initiator_user_id
         FROM collaboration_calls call
+        JOIN collaboration_sessions s ON s.team_session_id=call.team_session_id
+        JOIN collaboration_session_agent_bindings b ON b.binding_id=call.binding_id
         JOIN team_agent_offers offer ON offer.offer_id = call.offer_id
         JOIN collaboration_events event ON event.event_id = call.event_id
         LEFT JOIN collaboration_runs run ON run.run_id = call.run_id
-        WHERE call.call_id = $1 FOR UPDATE OF call`, [callId])).rows[0]
+        WHERE call.call_id = $1 FOR UPDATE OF call FOR SHARE OF s,b,offer`, [callId])).rows[0]
       if (!row || row.state !== 'dispatched') return 'unavailable'
+      if(row.session_state!=='active'||row.offer_state!=='active'||row.binding_state!=='active'
+        || row.deadline_at&&new Date(row.deadline_at).getTime()<=Date.now())return 'unavailable'
       if (row.provider === 'agentteams' && !this.externalEnabledForTeam(row.team_id)) return 'unavailable'
       if (!await teamAccountsEnabled(client, [Number(row.initiator_user_id), Number(row.owner_user_id)], true)) return 'access_denied'
       const members = await client.query(`SELECT user_id, role FROM collaboration_team_memberships WHERE team_id = $1 AND user_id = ANY($2::int[]) AND state = 'active' ORDER BY user_id FOR SHARE`, [row.team_id, [...new Set([Number(row.initiator_user_id), Number(row.owner_user_id)])]])
       if (members.rows.length !== new Set([Number(row.initiator_user_id), Number(row.owner_user_id)]).size || members.rows.some(member => member.role === 'viewer')) return 'access_denied'
-      return send() ? 'sent' : 'unavailable'
+      const sent=send()
+      if(sent)await client.query(`UPDATE sessions SET team_sync_paused_at=NULL WHERE team_sync_paused_at IS NOT NULL
+        AND session_id=(SELECT native_session_id FROM collaboration_calls WHERE call_id=$1)`,[callId])
+      return sent ? 'sent' : 'unavailable'
     })
-  }
-
-  async attachReservation(callId: string, reservationId: string | null): Promise<void> {
-    await this.pool.query(`UPDATE collaboration_calls SET quota_reservation_id = $2::uuid, updated_at = NOW() WHERE call_id = $1 AND state = 'dispatched'`, [callId, reservationId])
   }
 
   async stop(callId: string, state: 'blocked' | 'failed' | 'uncertain', outcome: string): Promise<void> {
@@ -402,10 +427,24 @@ export class TeamDispatchRepository {
            finished_at = CASE WHEN $4::varchar = 'failed' THEN NOW() ELSE finished_at END
          FROM team_agent_offers offer
          WHERE call.call_id = $1 AND offer.offer_id = call.offer_id AND offer.daemon_id = $2 AND offer.owner_user_id = $3
-           AND call.state IN ('dispatched', 'accepted', 'uncertain') RETURNING call.call_id`,
+           AND call.state IN ('dispatched', 'accepted', 'uncertain')
+           AND ($4::varchar <> 'failed' OR call.accepted_at IS NULL)
+         RETURNING call.operation, call.native_session_id, call.provider_request_id, call.quota_reservation_id`,
         [callId, daemonId, ownerUserId, state, reason],
       )
-      return Boolean(result.rows[0])
+      const call = result.rows[0]
+      // Use the locked call, not an earlier read or a daemon-supplied grant.
+      // A retry after a crash must see both the terminal call and its settlement.
+      if (call?.quota_reservation_id && state === 'failed' && status === 'rejected') {
+        const released = await settleRejectedTeamDispatch(client, callId, {
+          userId: ownerUserId, daemonId, reservationId: call.quota_reservation_id,
+          requestId: call.provider_request_id, operation: call.operation === 'create' ? 'create' : 'resume',
+          sessionId: call.native_session_id,
+        })
+        // A standalone worker has no client sockets. Wake all Relays after commit.
+        if (released) await client.query("SELECT pg_notify('team_quota_changed',$1)", [String(ownerUserId)])
+      }
+      return Boolean(call)
     })
   }
 

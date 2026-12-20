@@ -49,10 +49,11 @@ export function resolveEntitlements(
   whitelist: boolean,
   mode = process.env.POCKETCTL_MODE || 'saas',
 ): Entitlements {
-  if (mode === 'self-hosted' || whitelist || plan !== 'free') {
+  if (mode === 'self-hosted' || whitelist) {
     return { maxBoundDaemons: null, maxConcurrentSessions: null }
   }
 
+  if (plan === 'pro') return { maxBoundDaemons: null, maxConcurrentSessions: 6 }
   return {
     maxBoundDaemons: positiveInt(process.env.FREE_MAX_BOUND_DAEMONS, 2),
     maxConcurrentSessions: positiveInt(process.env.FREE_MAX_CONCURRENT_SESSIONS, 2),

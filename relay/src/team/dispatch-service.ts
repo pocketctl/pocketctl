@@ -1,16 +1,14 @@
+import {requestIdlePauses} from './sync-pause.js'
 import type pg from 'pg'
 
-import * as db from '../db.js'
-import { quotaEnforcementMode, resolveEntitlements } from '../entitlements.js'
+import { dispatchCommand, settleRejectedTeamDispatch } from './quota.js'
 import {
-  admitSessionMessage,
   claimContinueAdmissionOutcome,
   completeContinueAdmission,
   recoverContinueAdmission,
 } from '../session-message-admissions.js'
 import {
   markQuotaReservationUncertain,
-  reserveConcurrentSession,
   settleQuotaReservation,
   type QuotaOperation,
 } from '../quota.js'
@@ -34,6 +32,8 @@ import {
 } from '../metrics.js'
 
 export interface TeamDispatchTransport {
+  localPauseDaemons?(): string[]
+  quotaChanged?(ownerUserId: number): void
   ownsDaemon?(daemonId:string,ownerUserId:number):boolean
   send(input: { daemonId: string; ownerUserId: number; capability: string; command: Record<string, unknown> }): boolean
 }
@@ -103,8 +103,13 @@ export class TeamDispatchService {
     this.pollTimer.unref?.()
   }
 
+  private nextPauseCheck=0
   private async pollPending(): Promise<void> {
     this.enqueue(await this.repository.listPendingCallIds())
+    if(Date.now()>=this.nextPauseCheck){
+      this.nextPauseCheck=Date.now()+3000
+      await requestIdlePauses(this.pool,this.transport)
+    }
   }
 
   start(): void {
@@ -132,12 +137,23 @@ export class TeamDispatchService {
     if (!claimed) return
     const metricOperation = claimed.authorization.operation
     const ownerUserId = claimed.authorization.owner_user_id
+    this.transport.quotaChanged?.(ownerUserId)
     console.info('[team-observability] call correlation', {
       requestId: claimed.providerRequestId,
       runId: claimed.runId,
       callId: claimed.callId,
       operation: metricOperation,
     })
+    const {reservationId,expiresAt,reused}=claimed.grant
+    const operation:QuotaOperation=claimed.nativeSessionId?'resume':'create'
+    if (reused) {
+      await this.repository.stop(callId, 'uncertain', 'request_already_admitted')
+      teamDuplicateSuppressedTotal.inc({ source: 'admission' })
+      teamUncertainTotal.inc({ reason: 'already_admitted' })
+      teamDispatchTotal.inc({ operation: metricOperation, outcome: 'duplicate' })
+      teamDispatchLatencySeconds.observe({ operation: metricOperation, outcome: 'duplicate' }, Number(process.hrtime.bigint() - startedAt) / 1e9)
+      return
+    }
     let teamContext
     let contextFailureStage: 'memory_prepare' | 'context_prepare' = 'memory_prepare'
     try {
@@ -155,99 +171,23 @@ export class TeamDispatchService {
       teamContext = await this.contextDelivery.prepare(callId, memoryContext)
     } catch (error) {
       if (contextFailureStage === 'context_prepare') teamContextInjectionFailuresTotal.inc({ stage: 'context_prepare' })
+      await this.settleNotSent(claimed,reservationId,operation)
       await this.repository.stop(callId, 'blocked', error instanceof TeamContextBudgetError ? 'context_budget_exceeded' : 'context_snapshot_unavailable')
       teamDispatchTotal.inc({ operation: metricOperation, outcome: 'context_blocked' })
       teamDispatchLatencySeconds.observe({ operation: metricOperation, outcome: 'context_blocked' }, Number(process.hrtime.bigint() - startedAt) / 1e9)
       console.error('[team-dispatch] context preparation failed', { callId, error })
       return
     }
-    const { plan, whitelist } = await db.getUserPlanAndWhitelist(this.pool, ownerUserId)
-    const entitlements = resolveEntitlements(plan, whitelist)
-    const limit = quotaEnforcementMode() === 'enforce' ? entitlements.maxConcurrentSessions : null
-    const baseCommand: Record<string, unknown> = {
-      type: claimed.nativeSessionId ? 'collaboration_user_message' : 'collaboration_session_create',
-      session_id: claimed.nativeSessionId ?? undefined,
-      agent: claimed.provider,
-      content: claimed.content,
-      request_id: claimed.providerRequestId,
-      msg_id: claimed.callId,
-      collaboration: claimed.authorization,
-      team_context: teamContext,
-    }
-
-    let reservationId: string | null = null
-    let expiresAt: number | null = null
-    let operation: QuotaOperation = claimed.nativeSessionId ? 'resume' : 'create'
-    let reused = false
-    if (!claimed.nativeSessionId) {
-      const decision = await reserveConcurrentSession(this.pool, {
-        userId: ownerUserId, requestId: claimed.providerRequestId, operation: 'create',
-        daemonId: claimed.authorization.daemon_id, agentType: claimed.provider,
-        cwd: `team-binding:${claimed.authorization.binding_id}`, limit,
-      })
-      if (!decision.allowed) {
-        await this.contextDelivery.stop(callId, 'failed', decision.reason)
-        await this.repository.stop(callId, 'blocked', decision.reason)
-        teamDispatchTotal.inc({ operation: metricOperation, outcome: 'quota_blocked' })
-        teamDispatchLatencySeconds.observe({ operation: metricOperation, outcome: 'quota_blocked' }, Number(process.hrtime.bigint() - startedAt) / 1e9)
-        return
-      }
-      reservationId = decision.reservationId
-      expiresAt = decision.expiresAt
-      reused = decision.reused
-    } else {
-      const admitted = await admitSessionMessage(this.pool, {
-        userId: ownerUserId,
-        daemonId: claimed.authorization.daemon_id,
-        sessionId: claimed.nativeSessionId,
-        requestId: claimed.providerRequestId,
-        command: baseCommand,
-        limit,
-      })
-      if (admitted.kind === 'conflict' || admitted.kind === 'forbidden') {
-        const reason = admitted.kind === 'conflict' ? 'admission_conflict' : admitted.reason ?? 'session_not_found'
-        await this.contextDelivery.stop(callId, 'failed', reason)
-        await this.repository.stop(callId, 'blocked', reason)
-        teamDispatchTotal.inc({ operation: metricOperation, outcome: 'admission_blocked' })
-        teamDispatchLatencySeconds.observe({ operation: metricOperation, outcome: 'admission_blocked' }, Number(process.hrtime.bigint() - startedAt) / 1e9)
-        return
-      }
-      const decision = admitted.kind === 'resume' ? admitted.decision : {
-        allowed: true as const,
-        reservationId: admitted.admission.id,
-        expiresAt: admitted.admission.expiresAt.getTime(),
-        reused: admitted.reused,
-      }
-      if (!decision.allowed) {
-        await this.contextDelivery.stop(callId, 'failed', decision.reason)
-        await this.repository.stop(callId, 'blocked', decision.reason)
-        teamDispatchTotal.inc({ operation: metricOperation, outcome: 'quota_blocked' })
-        teamDispatchLatencySeconds.observe({ operation: metricOperation, outcome: 'quota_blocked' }, Number(process.hrtime.bigint() - startedAt) / 1e9)
-        return
-      }
-      reservationId = decision.reservationId
-      expiresAt = decision.expiresAt
-      reused = decision.reused
-    }
-    await this.repository.attachReservation(callId, reservationId)
-    if (reused) {
-      await this.contextDelivery.stop(callId, 'uncertain', 'request_already_admitted')
-      await this.repository.stop(callId, 'uncertain', 'request_already_admitted')
-      teamDuplicateSuppressedTotal.inc({ source: 'admission' })
-      teamUncertainTotal.inc({ reason: 'already_admitted' })
-      teamDispatchTotal.inc({ operation: metricOperation, outcome: 'duplicate' })
-      teamDispatchLatencySeconds.observe({ operation: metricOperation, outcome: 'duplicate' }, Number(process.hrtime.bigint() - startedAt) / 1e9)
-      return
-    }
     const command = {
-      ...baseCommand,
+      ...dispatchCommand(claimed),
+      team_context:teamContext,
       quota_grant: {
         reservation_id: reservationId ?? `unlimited-${claimed.providerRequestId}`,
         expires_at: expiresAt ?? Date.now() + 20_000,
         operation,
       },
     }
-    const sendResult = await this.repository.sendIfEnabled(callId, () => this.transport.send({
+    const sendResult = await this.repository.sendIfEnabled(callId, () => (!expiresAt || expiresAt>Date.now()) && this.transport.send({
       daemonId: claimed.authorization.daemon_id,
       ownerUserId,
       capability: 'team_collaboration_dispatch_v1',
@@ -284,19 +224,8 @@ export class TeamDispatchService {
       operation,
       sessionId: claimed.nativeSessionId,
     }
-    const admission = claimed.nativeSessionId
-      ? await recoverContinueAdmission(this.pool, {
-        userId: binding.userId, daemonId: binding.daemonId, sessionId: claimed.nativeSessionId, requestId: binding.requestId,
-      }, claimed.callId, 'rejected')
-      : null
-    if (admission) {
-      await claimContinueAdmissionOutcome(this.pool, admission, 'rejected')
-      await completeContinueAdmission(this.pool, admission, 'rejected')
-    } else if (operation === 'create') {
-      await settleQuotaReservation(this.pool, { ...binding, sessionId: null }, 'session_create_failed')
-    } else {
-      await settleQuotaReservation(this.pool, binding, 'session_active')
-    }
+    await settleRejectedTeamDispatch(this.pool, claimed.callId, binding)
+    this.transport.quotaChanged?.(binding.userId)
   }
 
   private async markTimedOut(claimed: ClaimedDispatch, reservationId: string | null, operation: QuotaOperation): Promise<void> {
@@ -363,7 +292,12 @@ export class TeamDispatchService {
       return
     }
     if (message.type !== 'collaboration_dispatch_receipt') return
-    const status = message.status === 'accepted' ? 'accepted' : message.status === 'uncertain' ? 'uncertain' : 'rejected'
+    const status = message.status
+    if (status !== 'accepted' && status !== 'rejected' && status !== 'uncertain') return
+    if (authorization.operation !== accounting.operation || authorization.team_session_id !== accounting.team_session_id
+      || (message.request_id !== undefined && message.request_id !== accounting.provider_request_id)
+      || (message.session_id != null && typeof message.session_id !== 'string')
+      || (authorization.operation === 'message' && nativeSessionId !== accounting.native_session_id)) return
     const reason = typeof message.reason === 'string' ? message.reason : null
     if (message.code_workspace_receipt !== undefined) {
       const workspace = message.code_workspace_receipt as Record<string, unknown> | null

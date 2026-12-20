@@ -98,6 +98,9 @@ func (m *Manager) upload(l *lease, r record, data []byte, format, reason string)
 	if len(data) > 0 {
 		meta.SHA = SHA(data)
 	}
+	if r.SnapshotFor != "" {
+		meta.Name = filepath.Base(r.SnapshotFor) + filepath.Ext(r.Relative)
+	}
 	raw, _ := json.Marshal(meta)
 	// A new session's discovery travels over the durable event channel and
 	// may still be pending. Only repeat fresh metadata, never a PUT body.

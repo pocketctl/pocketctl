@@ -43,6 +43,7 @@ import type { TeamAgentCandidate, TeamProvider } from '../../types/team'
 const props = withDefaults(defineProps<{
   candidates: TeamAgentCandidate[]
   modelValue: string[]
+  limit?: number|null
   loading?: boolean
   disabled?: boolean
 }>(), { loading: false, disabled: false })
@@ -64,7 +65,8 @@ function candidateKey(candidate: Pick<TeamAgentCandidate, 'daemon_id' | 'provide
 }
 
 function selectable(candidate: TeamAgentCandidate): boolean {
-  return candidate.installed && candidate.availability !== 'occupied'
+  return candidate.installed && candidate.availability !== 'occupied' &&
+    (props.limit==null || props.modelValue.length<props.limit || props.modelValue.includes(candidateKey(candidate)))
 }
 
 function providerLabel(provider: TeamProvider): string {
@@ -80,6 +82,7 @@ function availabilityCopy(candidate: TeamAgentCandidate): string {
 }
 
 function toggle(candidate: TeamAgentCandidate): void {
+  if(!selectable(candidate))return
   const key = candidateKey(candidate)
   const next = props.modelValue.includes(key)
     ? props.modelValue.filter(value => value !== key)

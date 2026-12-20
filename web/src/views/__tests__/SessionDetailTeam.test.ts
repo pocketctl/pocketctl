@@ -46,7 +46,7 @@ vi.mock('../../composables/useTeamSession', () => ({ useTeamSession: () => {
   return {
     accessRevoked, idlePolling,
     pendingMessages:ref([]),retryMessage:vi.fn(),reconcileMessage:vi.fn(),markRead:vi.fn(async()=>{}),
-    session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), loading: sessionLoading, sending: ref(false), error: ref(''),
+    session, calls, events: ref([...events, ...extraEvents].map(event => ({ ...event }))), context: ref(null), draft: ref(''), mentions: ref([]), referenceID: ref(null), loading: sessionLoading, sending: ref(false), error: ref(''),
     readOnlyReason: computed(() => ''), canSend: computed(() => true), sendMessage,
   }
 } }))

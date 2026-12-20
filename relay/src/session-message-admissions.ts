@@ -29,60 +29,63 @@ export function messageCommandHash(command: Record<string, unknown>): string {
   return createHash('sha256').update(JSON.stringify(canonical(semantic))).digest('hex')
 }
 
-export async function admitSessionMessage(pool: pg.Pool, input: {
+export interface MessageAdmissionInput {
   userId: number; daemonId: string; sessionId: string; requestId: string
-  command: Record<string, unknown>; limit: number | null
-}): Promise<MessageAdmissionDecision> {
+  command: Record<string, unknown>; limit: number | null; publishedLimits?: boolean
+}
+export async function admitSessionMessage(pool: pg.Pool, input: MessageAdmissionInput): Promise<MessageAdmissionDecision> {
   // Standalone maintenance commits before acquiring any session/account locks.
   // Quota snapshots remain read-only, including while effects hold a fence.
   await pool.query("UPDATE session_message_admissions SET state = 'uncertain' WHERE user_id = $1 AND state = 'issued' AND expires_at <= NOW()",[input.userId])
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
-    // Quota -> account/daemon rows -> session fence/row -> grants. Account
-    // deletion locks the account first; machine migration locks daemon first.
-    await client.query('SELECT pg_advisory_xact_lock($1)', [input.userId])
-    await client.query('SELECT id FROM users WHERE id = $1 FOR KEY SHARE', [input.userId])
-    const owner = await client.query('SELECT 1 FROM daemons WHERE daemon_id = $1 AND user_id = $2 FOR SHARE', [input.daemonId, input.userId])
-    await lockSessionMaterializationFence(client, input.sessionId)
-    await client.query('SELECT session_id FROM sessions WHERE session_id = $1 FOR UPDATE', [input.sessionId])
-    const scoped = client as unknown as pg.Pool
-    const policy = await getSessionRuntimePolicy(scoped, input.sessionId, input.userId)
-    if (!policy || policy.syncStoppedAt || policy.daemonId !== input.daemonId || !owner.rows[0]
-      || isObserverAgentType(policy.agentType) || await isSessionDeleted(scoped, input.sessionId)
-      || policy.controlMode === 'legacy_read_only') {
-      await client.query('COMMIT')
-      return { kind: 'forbidden', reason: policy && isObserverAgentType(policy.agentType) ? 'observer_read_only' : 'session_not_found' }
-    }
-    const hash = messageCommandHash(input.command)
-    const msgId = typeof input.command.msg_id === 'string' ? input.command.msg_id : null
-    const previous = await client.query('SELECT * FROM session_message_admissions WHERE user_id = $1 AND request_id = $2', [input.userId, input.requestId])
-    if (previous.rows[0]) {
-      const row = previous.rows[0]
-      await client.query('COMMIT')
-      if (row.daemon_id !== input.daemonId || (row.canonical_session_id ?? row.session_id) !== input.sessionId || row.command_hash !== messageCommandHash({...input.command,session_id:row.session_id}) || row.msg_id !== msgId) return { kind: 'conflict' }
-      return { kind: 'continue', reused: true, admission: { id: row.id, userId: input.userId, daemonId: input.daemonId, sessionId: row.session_id, canonicalSessionId: row.canonical_session_id ?? row.session_id, requestId: input.requestId, state: row.state, expiresAt: new Date(row.expires_at) } }
-    }
-    const reservation = await client.query('SELECT id FROM quota_reservations WHERE user_id = $1 AND request_id = $2', [input.userId, input.requestId])
-    const active = ['running','busy','retry','idle','waiting','waiting_approval','waiting_question'].includes(policy.status ?? '')
-    if (!active || reservation.rows[0]) {
-      const decision = await reserveConcurrentSessionInTransaction(client, { ...input, operation: 'resume', commandHash: hash })
-      if (decision.allowed && !decision.reused) {
-        await client.query('UPDATE sessions SET activity_epoch=activity_epoch+1 WHERE session_id=$1', [input.sessionId])
-      }
-      await client.query('COMMIT')
-      return { kind: 'resume', decision }
-    }
-    const admission: ContinueAdmission = { id: randomUUID(), userId: input.userId, daemonId: input.daemonId, sessionId: input.sessionId, requestId: input.requestId, state: 'issued', expiresAt: new Date(Date.now() + 20_000) }
-    await client.query(`INSERT INTO session_message_admissions(id,user_id,daemon_id,session_id,request_id,msg_id,command_hash,expires_at,canonical_session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$4)`, [admission.id,input.userId,input.daemonId,input.sessionId,input.requestId,msgId,hash,admission.expiresAt])
-    await client.query('UPDATE sessions SET activity_epoch=activity_epoch+1 WHERE session_id=$1', [input.sessionId])
+    const decision=await admitSessionMessageInTransaction(client,input)
     await client.query('COMMIT')
-    return { kind: 'continue', admission, reused: false }
+    return decision
   } catch (error) { await client.query('ROLLBACK'); throw error }
   finally { client.release() }
 }
 
-export async function recoverContinueAdmission(pool: pg.Pool, input: { userId: number; daemonId: string; sessionId: string; requestId: string }, msgId?: string | null, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<ContinueAdmission | null> {
+export async function admitSessionMessageInTransaction(client:pg.PoolClient,input:MessageAdmissionInput):Promise<MessageAdmissionDecision> {
+  // Quota -> account/daemon rows -> session fence/row -> grants. Account
+  // deletion locks the account first; machine migration locks daemon first.
+  await client.query('SELECT pg_advisory_xact_lock($1)', [input.userId])
+  await client.query('SELECT id FROM users WHERE id = $1 FOR KEY SHARE', [input.userId])
+  const owner = await client.query('SELECT 1 FROM daemons WHERE daemon_id = $1 AND user_id = $2 FOR SHARE', [input.daemonId, input.userId])
+  await lockSessionMaterializationFence(client, input.sessionId)
+  await client.query('SELECT session_id FROM sessions WHERE session_id = $1 FOR UPDATE', [input.sessionId])
+  const scoped = client as unknown as pg.Pool
+  const policy = await getSessionRuntimePolicy(scoped, input.sessionId, input.userId)
+  if (!policy || policy.syncStoppedAt || policy.daemonId !== input.daemonId || !owner.rows[0]
+    || isObserverAgentType(policy.agentType) || await isSessionDeleted(scoped, input.sessionId)
+    || policy.controlMode === 'legacy_read_only') {
+    return { kind: 'forbidden', reason: policy && isObserverAgentType(policy.agentType) ? 'observer_read_only' : 'session_not_found' }
+  }
+  const hash = messageCommandHash(input.command)
+  const msgId = typeof input.command.msg_id === 'string' ? input.command.msg_id : null
+  const previous = await client.query('SELECT * FROM session_message_admissions WHERE user_id = $1 AND request_id = $2', [input.userId, input.requestId])
+  if (previous.rows[0]) {
+    const row = previous.rows[0]
+    if (row.daemon_id !== input.daemonId || (row.canonical_session_id ?? row.session_id) !== input.sessionId || row.command_hash !== messageCommandHash({...input.command,session_id:row.session_id}) || row.msg_id !== msgId) return { kind: 'conflict' }
+    return { kind: 'continue', reused: true, admission: { id: row.id, userId: input.userId, daemonId: input.daemonId, sessionId: row.session_id, canonicalSessionId: row.canonical_session_id ?? row.session_id, requestId: input.requestId, state: row.state, expiresAt: new Date(row.expires_at) } }
+  }
+  const reservation = await client.query('SELECT id FROM quota_reservations WHERE user_id = $1 AND request_id = $2', [input.userId, input.requestId])
+  const active = ['running','busy','retry','idle','waiting','waiting_approval','waiting_question'].includes(policy.status ?? '')
+  if (!active || reservation.rows[0]) {
+    const decision = await reserveConcurrentSessionInTransaction(client, { ...input, operation: 'resume', commandHash: hash })
+    if (decision.allowed && !decision.reused) {
+      await client.query('UPDATE sessions SET activity_epoch=activity_epoch+1 WHERE session_id=$1', [input.sessionId])
+    }
+    return { kind: 'resume', decision }
+  }
+  const admission: ContinueAdmission = { id: randomUUID(), userId: input.userId, daemonId: input.daemonId, sessionId: input.sessionId, requestId: input.requestId, state: 'issued', expiresAt: new Date(Date.now() + 20_000) }
+  await client.query(`INSERT INTO session_message_admissions(id,user_id,daemon_id,session_id,request_id,msg_id,command_hash,expires_at,canonical_session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$4)`, [admission.id,input.userId,input.daemonId,input.sessionId,input.requestId,msgId,hash,admission.expiresAt])
+  await client.query('UPDATE sessions SET activity_epoch=activity_epoch+1 WHERE session_id=$1', [input.sessionId])
+  return { kind: 'continue', admission, reused: false }
+}
+
+export async function recoverContinueAdmission(pool: Pick<pg.Pool, 'query'>, input: { userId: number; daemonId: string; sessionId: string; requestId: string }, msgId?: string | null, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<ContinueAdmission | null> {
   const result = await pool.query(`SELECT a.*, a.state='completed' AND EXISTS (
       SELECT 1 FROM deleted_sessions d WHERE d.session_id=COALESCE(a.canonical_session_id,a.session_id)
     ) AS session_deleted FROM session_message_admissions a
@@ -94,7 +97,7 @@ export async function recoverContinueAdmission(pool: pg.Pool, input: { userId: n
   return { id: row.id, ...input, sessionId: row.session_id, canonicalSessionId: row.canonical_session_id ?? row.session_id, state: row.state, expiresAt: new Date(row.expires_at) }
 }
 
-export async function completeContinueAdmission(pool: pg.Pool, admission: ContinueAdmission, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<void> {
+export async function completeContinueAdmission(pool: Pick<pg.Pool, 'query'>, admission: ContinueAdmission, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<void> {
   const result = await pool.query(`UPDATE session_message_admissions a
     SET state = CASE WHEN $6 = 'accepted' AND NOT EXISTS (
       SELECT 1 FROM sessions WHERE session_id = COALESCE(a.canonical_session_id,a.session_id) AND status IN ('running','busy','retry','idle','waiting','waiting_approval','waiting_question')
@@ -128,7 +131,7 @@ export async function resolveMessageSessionId(pool: pg.Pool, userId: number, com
 export class AdmissionSessionMovedError extends Error {}
 
 /** Claim compatibility inside the canonical fence; accounting stays unresolved. */
-export async function claimContinueAdmissionOutcome(pool: pg.Pool, admission: ContinueAdmission, outcome: 'accepted' | 'rejected' | 'session_active'): Promise<void> {
+export async function claimContinueAdmissionOutcome(pool: Pick<pg.Pool, 'query'>, admission: ContinueAdmission, outcome: 'accepted' | 'rejected' | 'session_active'): Promise<void> {
   await pool.query('SELECT session_id FROM sessions WHERE session_id=$1 FOR UPDATE',[admission.canonicalSessionId ?? admission.sessionId])
   const row = (await pool.query('SELECT canonical_session_id,session_id FROM session_message_admissions WHERE id=$1 FOR UPDATE',[admission.id])).rows[0]
   if (row && (row.canonical_session_id ?? row.session_id) !== (admission.canonicalSessionId ?? admission.sessionId)) throw new AdmissionSessionMovedError('session renamed during admission recovery')

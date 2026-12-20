@@ -105,7 +105,7 @@ test('zero usage, offline and unlimited cases, complete English labels',async()=
   expect(dialog().querySelector('.danger')).toBeNull()
   quota(8,0,null)
   await nextTick()
-  expect(w.find('.sync-control').exists()).toBe(false)
+  expect(w.get('.sync-control').text()).toContain('8/')
   w.unmount()
   const keys=(catalog:Record<string,string>)=>Object.keys(catalog).filter(key=>key.startsWith('sync.')).sort()
   expect(keys(zh).length).toBeGreaterThan(40)

@@ -310,6 +310,7 @@ func supervise(id string) error {
 		return err
 	}
 	defer owner.Close()
+	watch := policyWatch{path: markerPath(os.Getuid())}
 	for {
 		l, err := lock(base, "lock")
 		if err != nil {
@@ -341,7 +342,8 @@ func supervise(id string) error {
 		}
 		if r.Phase == "preparing" && r.Detail == "requesting_authorization" {
 			l.Close()
-			granted := tryDelegated(base, &r) == nil
+			now := time.Now()
+			granted := now.Before(r.WaitUntil) && watch.due(now) && tryDelegated(base, &r) == nil
 			l, err = lock(base, "lock")
 			if err != nil {
 				return err
@@ -353,6 +355,13 @@ func supervise(id string) error {
 				err = r.transition(base, "awaiting_authorization", "local_sudo_required")
 			}
 			l.Close()
+		} else if r.retryAuthorization(time.Now(), &watch) {
+			// Never regress the phase reported to Relay. The next step reads
+			// the durable permit regardless of the sudo exit status.
+			l.Close()
+			if _, e := r.healthy(r.Source, r.OldSHA, true); e == nil && time.Now().Before(r.Deadline) {
+				_ = tryDelegated(base, &r)
+			}
 		} else if r.Phase == "preparing" && r.NewSHA == "" {
 			l.Close() // Downloads may take minutes. Status and replay must stay responsive.
 			err = candidate(base, &r)
@@ -491,6 +500,9 @@ func authorize(id string) error {
 func Command(args []string, installedVersion string) error {
 	if len(args) == 2 && args[0] == "probe-sandbox" {
 		return sandboxProbe(args[1])
+	}
+	if len(args) == 2 && args[0] == "install-policy" {
+		return installPolicy(args[1])
 	}
 	if len(args) == 1 && args[0] == "install-enroll" {
 		return delegatedEnroll(installedVersion)

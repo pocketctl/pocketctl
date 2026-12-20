@@ -12,7 +12,7 @@ import pg from 'pg'
 import Fastify from 'fastify'
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { initDB, deleteUserAccount } from '../db.js'
-import { humanTeamFixture } from './fixtures/team-v2.js'
+import { humanTeamFixture, materializeFixtureSession } from './fixtures/team-v2.js'
 import { TeamSessionService } from '../team/session-service.js'
 import { TeamPlanService } from '../team/plan-service.js'
 import { initTeamSchema } from '../team/schema.js'
@@ -53,6 +53,8 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
   afterAll(async () => { await pool?.end() })
   async function fixture() {
     const f = await humanTeamFixture(pool), offer = `plan-offer-${randomUUID()}`, daemon = `plan-daemon-${randomUUID()}`
+    // Several synthetic plans run more than the default three directed rounds.
+    await pool.query('UPDATE collaboration_sessions SET round_budget=64 WHERE team_session_id=$1',[f.session.id])
     await pool.query(`INSERT INTO daemons(daemon_id,hostname,status,user_id,agents,collaboration_capabilities) VALUES($1,'plan-test','online',$2,
       '[{"type":"codex","manageable":true}]','["team_collaboration_dispatch_v1","team_collaboration_context_v1","team_task_delivery_v1","team_codex_context_idle_v1"]')`, [daemon, f.users[0]])
     await pool.query("INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$2,$3,$4,'codex')", [offer, f.teamId, f.users[0], daemon])
@@ -231,7 +233,10 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     async function complete(call: string) {
       const claimed = await dispatcher.claim(call)
       expect(claimed).not.toBeNull()
-      if (claimed!.authorization.operation === 'create') expect(await dispatcher.bindNativeSession(call, f.daemon, f.users[0], `fixture-${randomUUID()}`)).toBe(true)
+      if (claimed!.authorization.operation === 'create') {
+        expect(await dispatcher.bindNativeSession(call, f.daemon, f.users[0], `fixture-${randomUUID()}`)).toBe(true)
+        await materializeFixtureSession(pool,call)
+      }
       await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=NOW() WHERE call_id=$1", [call])
     }
     const firstCall = (await pool.query('SELECT call_id FROM collaboration_calls WHERE task_id=$1', [f.task])).rows[0].call_id
@@ -577,6 +582,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     const dispatch = new TeamDispatchRepository(pool)
     expect(await dispatch.claim(call)).not.toBeNull()
     expect(await dispatch.bindNativeSession(call, f.daemon, f.users[0], `control-fixture-${randomUUID()}`)).toBe(true)
+    await materializeFixtureSession(pool,call)
     await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=NOW() WHERE call_id=$1", [call])
     // Only the fixture advertises this capability; real daemon activation is gated.
     await pool.query(`UPDATE daemons SET collaboration_capabilities=collaboration_capabilities||'["team_task_steps_v1"]'::jsonb WHERE daemon_id=$1`, [f.daemon])
@@ -729,6 +735,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
           expect(frozen.inputs[0].code_input_heads).toEqual([firstInput!.code_revision])
         }
         await dispatcher.bindNativeSession(reserved.call_id!,host.daemon,f.users[0],'test-native-'+randomUUID())
+        await materializeFixtureSession(pool,reserved.call_id!,true)
         await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=NOW() WHERE call_id=$1",[reserved.call_id])
         const spec=claim!.authorization.delivery!.spec_revision,service=new TeamDeliveryService(pool,{writesEnabledForTeam:()=>true,stepWritesEnabledForTeam:()=>true}).forAttempt(reserved.attempt_id!)
         const metadata = {scope:claim!.authorization.delivery!.code,repository:step.repository,base_sha:base,head_sha:head,source_call_id:reserved.call_id,attempt_id:reserved.attempt_id,bundle_sha256:artifactDigest(bundle),bundle_bytes:bundle.length}
@@ -1789,6 +1796,7 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && Boolean(process.
     const legacy=await sessions.appendMessage({sessionId:f.session.id,actorUserId:f.users[0],requestId:'later-legacy',content:'Ordinary legacy message',targetMode:'offers',targetOfferIds:[f.offer],referenceEventId:null})
     expect(await new TeamDispatchRepository(pool).listPendingCallIds()).toEqual(legacy.call_ids)
     expect(await new TeamDispatchRepository(pool,undefined,id=>id===f.teamId).listPendingCallIds()).toEqual(steps)
+    expect(await new TeamDispatchRepository(pool).claim(legacy.call_ids[0])).not.toBeNull()
     expect((await pool.query("SELECT count(*)::int n FROM collaboration_calls WHERE call_id=ANY($1::text[]) AND state='pending'",[steps])).rows[0].n).toBe(50)
   })
   test('plan activation requires explicit limit, current authority, feature and step capability', async () => {

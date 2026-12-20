@@ -216,6 +216,7 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
   constructor(private readonly pool: pg.Pool, private readonly team?: {
     events(): void
     commands(): void
+    quotaChanged?(userId: number): void
   }) {}
 
   async claimUndelivered(
@@ -314,10 +315,14 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
 
   async subscribe(wake: () => void): Promise<() => Promise<void>> {
     const client = await this.pool.connect()
-    const onNotification = (notification: { channel: string }) => {
+    const onNotification = (notification: { channel: string; payload?: string }) => {
       if (notification.channel === 'pocketctl_realtime') wake()
       if (notification.channel === 'team_events') this.team?.events()
       if (notification.channel === 'team_private_commands') this.team?.commands()
+      if (notification.channel === 'team_quota_changed') {
+        const userId = Number(notification.payload)
+        if (Number.isSafeInteger(userId) && userId > 0) this.team?.quotaChanged?.(userId)
+      }
     }
     const onError = (error: Error) => {
       console.error('[realtime-outbox] listener unavailable', { errorName: error.name })
@@ -326,7 +331,7 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
     client.on('error', onError)
     try {
       await client.query('LISTEN pocketctl_realtime')
-      if (this.team) await client.query('LISTEN team_events; LISTEN team_private_commands')
+      if (this.team) await client.query('LISTEN team_events; LISTEN team_private_commands; LISTEN team_quota_changed')
     } catch (error) {
       client.off('notification', onNotification)
       client.off('error', onError)
@@ -337,7 +342,7 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
       client.off('notification', onNotification)
       client.off('error', onError)
       try {
-        if (this.team) await client.query('UNLISTEN team_events; UNLISTEN team_private_commands')
+        if (this.team) await client.query('UNLISTEN team_events; UNLISTEN team_private_commands; UNLISTEN team_quota_changed')
         await client.query('UNLISTEN pocketctl_realtime')
       } catch (error) {
         client.release(true)

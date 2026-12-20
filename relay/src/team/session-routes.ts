@@ -218,10 +218,26 @@ export function registerTeamSessionRoutes(app: FastifyInstance, deps: Dependenci
     try{return await deps.readStateService!.advance(param(request.params,'sessionId'),identity.userId,Number(b.event_seq))}catch(e){return mapError(e,reply)}
   })
 
+  app.get('/api/team/sessions/:sessionId/calls/:callId/usage', async (request,reply)=>{
+    const identity=await actor(request.headers.authorization,reply,deps)
+    if('error' in identity)return identity.error
+    reply.header('Cache-Control','private, no-store')
+    try{return await deps.service.queueUsage(param(request.params,'sessionId'),param(request.params,'callId'),identity.userId)}
+    catch(error){return mapError(error,reply)}
+  })
+
+  app.post('/api/team/sessions/:sessionId/calls/:callId/cancel', async (request,reply)=>{
+    const identity=await actor(request.headers.authorization,reply,deps)
+    if('error' in identity)return identity.error
+    const disabled=writable(reply,deps);if(disabled)return disabled
+    try{return await deps.service.cancelQueuedCall(param(request.params,'sessionId'),param(request.params,'callId'),identity.userId)}
+    catch(error){return mapError(error,reply)}
+  })
+
   app.get('/api/team/sessions/:sessionId/calls', async (request, reply) => {
     const identity = await actor(request.headers.authorization, reply, deps); if ('error' in identity) return identity.error
     const includeOwnNative = (request.query as {include_own_native?: string})?.include_own_native === '1'
-    if (includeOwnNative) reply.header('Cache-Control','private, no-store')
+    reply.header('Cache-Control','private, no-store')
     try { return { calls: await deps.service.listCalls(param(request.params, 'sessionId'), identity.userId, includeOwnNative) } }
     catch (error) { return mapError(error, reply) }
   })

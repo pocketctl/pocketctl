@@ -1045,7 +1045,8 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 			}(cmdMsg.SessionID, cmdMsg.RequestID)
 			continue
 		}
-		if c.syncGate.excluded(cmdMsg.SessionID) {
+		if c.syncGate.excluded(cmdMsg.SessionID) && !(c.syncGate.teamPaused(cmdMsg.SessionID) &&
+			(cmdMsg.Type == "team_sync_pause" || cmdMsg.Type == "collaboration_user_message")) {
 			continue
 		}
 		switch cmdMsg.Type {
