@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type pg from 'pg'
-import { TeamAgentConfigService } from './agent-config-service.js'
+import { TeamAgentConfigService, readOnlyQuestionsEnabled } from './agent-config-service.js'
 
 import { requireTeamAccess, teamAccountsEnabled } from './access.js'
 import { candidateForProvider, type DaemonAgentEvidence } from './agent-offers.js'
@@ -78,6 +78,7 @@ function budget(value: unknown): TeamRunBudget {
 
 export function teamRunView(row: any): TeamRun {
   return {
+    ...(row.strategy?{strategy:row.strategy,topic:row.topic}:{}),
     mode:row.mode??null,participant_offer_ids:row.participant_offer_ids??null,max_rounds:row.max_rounds==null?null:Number(row.max_rounds),
     rounds_used:Number(row.rounds_used??0),no_progress_count:Number(row.no_progress_count??0),structured_result:row.structured_result??null,
     id: row.run_id,
@@ -205,6 +206,8 @@ export class TeamRunRepository {
     coordinatorOfferId: string
     contextVersion: number
     mode?:import('./types.js').TeamRunMode
+    strategy?:'peer_review_v1'
+    topic?:string
     participantOfferIds?:string[]
     maxRounds?:number
     budget: TeamRunBudget
@@ -213,7 +216,7 @@ export class TeamRunRepository {
     return this.transaction(async client => {
       const operation = `team.run.create:${input.sessionId}`
       await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`${input.actorUserId}:${operation}:${input.requestId}`])
-      const requestHash = canonicalHash({ coordinator_offer_id: input.coordinatorOfferId, context_version: input.contextVersion, budget: input.budget,...(input.mode?{mode:input.mode,participants:[...(input.participantOfferIds??[])].sort(),max_rounds:input.maxRounds??3}:{}) })
+      const requestHash = canonicalHash({ ...(input.strategy?{strategy:input.strategy,topic:input.topic,order:input.participantOfferIds}:{}),coordinator_offer_id: input.coordinatorOfferId, context_version: input.contextVersion, budget: input.budget,...(input.mode?{mode:input.mode,participants:[...(input.participantOfferIds??[])].sort(),max_rounds:input.maxRounds??3}:{}) })
       const session = await this.authorizedSession(client, input.sessionId, input.actorUserId)
       if (Number(session.creator_user_id) !== input.actorUserId) throw new TeamRepositoryError('creator_required', 'shared session creator authority required')
       const prior = await client.query<{ request_hash: string; response: TeamRunMutation }>(
@@ -245,6 +248,15 @@ export class TeamRunRepository {
       const participantConfigs:Record<string,unknown>={}
       if(input.mode){
         const ids=input.participantOfferIds??[]
+        if(input.strategy){
+          if(!readOnlyQuestionsEnabled(session.team_id)||process.env.TEAM_PEER_REVIEW==='off'||process.env.TEAM_AGENT_ROLES==='off')throw new TeamRepositoryError('team_feature_disabled','Peer review disabled')
+          const roles=await client.query(`SELECT o.offer_id FROM team_agent_offers o
+            JOIN collaboration_session_agent_bindings b ON b.offer_id=o.offer_id AND b.team_session_id=$1
+            WHERE b.state='active' AND o.state='active' AND o.provider='codex' AND o.role_name IS NOT NULL AND o.offer_id=ANY($2::text[])
+            ORDER BY o.offer_id FOR SHARE OF o`,[input.sessionId,ids])
+          if(roles.rowCount!==2||ids.length!==2||input.mode!=='discussion'||input.budget.max_calls!==5)
+            throw new TeamRepositoryError('invalid_request','Two active Codex bindings required')
+        }
         if(!['discussion','review','execute'].includes(input.mode)||ids.length<2||new Set(ids).size!==ids.length||!ids.includes(input.coordinatorOfferId)||!Number.isSafeInteger(input.maxRounds??3)||(input.maxRounds??3)<1||(input.maxRounds??3)>20)throw new TeamRepositoryError('invalid_state','at least two distinct participants and a valid round limit required')
         for(const offer of [...ids].sort()){
           const frozen=await new TeamAgentConfigService(this.pool).freeze(client,input.sessionId,offer,input.actorUserId,input.mode)
@@ -255,17 +267,17 @@ export class TeamRunRepository {
       const runId = `crn_${randomUUID()}`
       const inserted = await client.query(
         `INSERT INTO collaboration_runs
-          (run_id, team_session_id, initiator_user_id, coordinator_offer_id, context_version, budget, deadline_at,mode,participant_offer_ids,max_rounds,input_through_event_seq,participant_configs)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW() + ($7 * INTERVAL '1 second'),$8,$9::jsonb,$10,$11,$12::jsonb) RETURNING *`,
+          (run_id, team_session_id, initiator_user_id, coordinator_offer_id, context_version, budget, deadline_at,mode,participant_offer_ids,max_rounds,input_through_event_seq,participant_configs,strategy,topic)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW() + ($7 * INTERVAL '1 second'),$8,$9::jsonb,$10,$11,$12::jsonb,$13,$14) RETURNING *`,
         [runId, input.sessionId, input.actorUserId, input.coordinatorOfferId, input.contextVersion,
-          JSON.stringify(input.budget), input.budget.max_duration_seconds,input.mode??null,input.mode?JSON.stringify(input.participantOfferIds):null,input.mode?(input.maxRounds??3):null,input.mode?Number(session.latest_event_seq):null,input.mode?JSON.stringify(participantConfigs):null],
+          JSON.stringify(input.budget), input.budget.max_duration_seconds,input.mode??null,input.mode?JSON.stringify(input.participantOfferIds):null,input.mode?(input.maxRounds??3):null,input.mode?Number(session.latest_event_seq):null,input.mode?JSON.stringify(participantConfigs):null,input.strategy??null,input.topic??null],
       ).catch(error => {
         if ((error as { code?: string }).code === '23505') throw new TeamRepositoryError('invalid_state', 'shared session already has an active run')
         throw error
       })
       const event = await this.appendEvent(client, {
         sessionId: input.sessionId, contextVersion: input.contextVersion, authorUserId: input.actorUserId,
-        content: `Automatic collaboration run ${runId} created with a frozen budget of ${input.budget.max_calls} calls.`,
+        content: input.strategy?`讨论议题 · ${input.topic}`:`Automatic collaboration run ${runId} created with a frozen budget of ${input.budget.max_calls} calls.`,
       })
       const response = { run: teamRunView(inserted.rows[0]), event, participantUserIds: await this.participants(client, input.sessionId) }
       await client.query(
@@ -327,6 +339,9 @@ export class TeamRunRepository {
       }
       if (Number(run.revision) !== input.expectedRevision) throw new TeamRepositoryError('revision_conflict', 'revision mismatch', Number(run.revision))
       if (['completed', 'failed', 'cancelled'].includes(run.state)) throw new TeamRepositoryError('invalid_state', 'collaboration run is terminal')
+      if (run.strategy && run.stop_requested && input.action !== 'cancel') {
+        throw new TeamRepositoryError('invalid_state', 'discussion is stopping')
+      }
       if (input.action === 'resume') {
         if(run.terminal_reason==='no_progress')throw new TeamRepositoryError('invalid_state','supplement new input before resuming a no-progress Run')
         if (session.state !== 'active') throw new TeamRepositoryError('invalid_state', 'shared session is not active')
@@ -373,7 +388,8 @@ export class TeamRunRepository {
         return { ...prior.rows[0].response, replayed: true }
       }
       if (session.state !== 'active') throw new TeamRepositoryError('invalid_state', 'shared session is not active')
-      if (run.state !== 'waiting_input' && !(run.state==='blocked'&&run.terminal_reason==='no_progress')) throw new TeamRepositoryError('invalid_state', 'collaboration run is not waiting for input')
+      if (run.strategy && Number(run.initiator_user_id)!==input.actorUserId)throw new TeamRepositoryError('creator_required','Initiator required')
+      if (!(run.strategy && run.state==='paused' && !run.stop_requested) && run.state !== 'waiting_input' && !(run.state==='blocked'&&run.terminal_reason==='no_progress')) throw new TeamRepositoryError('invalid_state', 'collaboration run is not waiting for input')
       if (Number(run.revision) !== input.expectedRevision) throw new TeamRepositoryError('revision_conflict', 'revision mismatch', Number(run.revision))
       const sequence = await client.query<{ latest_event_seq: string }>(
         `UPDATE collaboration_sessions SET latest_event_seq = latest_event_seq + 1, updated_at = NOW()
@@ -386,13 +402,14 @@ export class TeamRunRepository {
         [`cev_${randomUUID()}`, run.team_session_id, Number(sequence.rows[0].latest_event_seq), input.actorUserId,
           Number(run.context_version), input.content],
       )
+      if(run.strategy)await client.query("UPDATE collaboration_runs SET topic=left(topic || E'\\n' || $2,2400) WHERE run_id=$1",[input.runId,input.content])
       const updated = await client.query(
         `UPDATE collaboration_runs SET state = 'running', waiting_question = NULL, terminal_reason = NULL,no_progress_count=0,progress_hash=NULL,
            revision = revision + 1, next_wake_at = NOW(), lease_owner = NULL,
            lease_token = lease_token + 1, lease_expires_at = NULL, updated_at = NOW()
          WHERE run_id = $1 RETURNING *`, [input.runId],
       )
-      await client.query(`UPDATE collaboration_runs SET input_through_event_seq=$2 WHERE run_id=$1 AND mode IS NOT NULL`,[input.runId,Number(sequence.rows[0].latest_event_seq)])
+      await client.query(`UPDATE collaboration_runs SET input_through_event_seq=$2 WHERE run_id=$1 AND mode IS NOT NULL AND strategy IS NULL`,[input.runId,Number(sequence.rows[0].latest_event_seq)])
       const response = { run: teamRunView(updated.rows[0]), event: teamEventView(insertedEvent.rows[0]), participantUserIds: await this.participants(client, run.team_session_id) }
       await client.query(
         `INSERT INTO collaboration_team_idempotency (user_id, operation, request_id, request_hash, response)
@@ -502,6 +519,7 @@ export class TeamRunRepository {
       if (!run || (Number(run.lease_token) !== input.leaseToken || (!run.lease_expires_at || new Date(run.lease_expires_at).getTime()<=Date.now()))) throw new Error('run lease lost')
       if (!['ready', 'running'].includes(run.state) || run.stop_requested) throw new TeamRepositoryError('invalid_state', 'run no longer accepts calls')
       await this.continuationSession(client, run)
+      if(run.strategy && process.env.TEAM_PEER_REVIEW==='off')throw new TeamRepositoryError('team_feature_disabled','Peer review disabled')
       if(run.mode && process.env.TEAM_DISCUSSIONS_V2!=='on')throw new TeamRepositoryError('team_feature_disabled','Discussion modes disabled')
       const frozenBudget = budget(run.budget)
       if (Number(run.calls_used) >= frozenBudget.max_calls) throw new TeamRunBudgetError('calls')
@@ -538,6 +556,7 @@ export class TeamRunRepository {
       )
       await client.query(
         `UPDATE collaboration_runs SET state = 'running', calls_used = calls_used + 1, next_step = next_step + 1,
+           rounds_used = CASE WHEN strategy = 'peer_review_v1' THEN (next_step + 1) / 2 ELSE rounds_used END,
            processed_call_step = GREATEST(processed_call_step, $2), started_at = COALESCE(started_at, NOW()),
            revision = revision + 1, lease_owner = NULL, lease_expires_at = NULL,
            next_wake_at = NOW() + INTERVAL '500 milliseconds', updated_at = NOW() WHERE run_id = $1`,

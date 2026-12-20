@@ -268,7 +268,7 @@ function originalAgent() {
 }
 function agentIdentity(id:string) {
   const agent=props.session.agent_bindings.find(b=>b.offer_id===id)
-  return agent ? [teamProviderLabel(agent.provider), memberName(agent.owner_user_id), agent.daemon_id].join(' · ') : id || '待选 Agent'
+  return agent ? [agent.role?.name || teamProviderLabel(agent.provider), memberName(agent.owner_user_id), agent.daemon_id].join(' · ') : id || '待选 Agent'
 }
 function add() {
   const item=newItem()

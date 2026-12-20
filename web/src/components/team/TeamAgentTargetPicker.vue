@@ -6,22 +6,23 @@
     <div v-if="range && !disabled" class="mention-menu" :id="listId" role="listbox" :aria-label="t('workspace.mention_people_agents')">
       <button v-for="(option,index) in options" :id="optionId(index)" :key="option.key" :data-kind="option.kind" role="option" type="button" tabindex="-1" :aria-selected="index===active"
         @pointerdown.prevent @click="choose(option)" @pointermove="active=index">
-        <AgentBadge v-if="option.provider" :agent="option.provider" size="sm" />
+        <TeamRoleAvatar v-if="option.avatar" :avatar="option.avatar"/><AgentBadge v-else-if="option.provider" :agent="option.provider" size="sm" />
         <span v-else class="mention-avatar" aria-hidden="true">{{ option.name.slice(0,1) }}</span>
-        <span class="mention-label">{{ option.name }}<small>{{ option.detail }}</small></span>
+        <span class="mention-label">{{ option.name }}<small>{{ option.detail }}{{ option.source ? ' · Codex · ' + option.source : '' }}</small></span>
       </button>
       <p v-if="!options.length" role="status">{{ t('workspace.mention_no_match') }}</p>
     </div>
   </div>
 </template>
 <script setup lang="ts">
+import TeamRoleAvatar from './TeamRoleAvatar.vue'
 import { computed, nextTick, ref, useId } from 'vue'
 import AgentBadge from '../AgentBadge.vue'
 import { useLocale } from '../../composables/useLocale'
 import type { TeamMember, TeamSessionAgentBinding } from '../../types/team'
 
 import { moveTeamMentions, teamMentionTarget, type TeamMention } from '../../utils/teamMentions'
-type Option = {key:string; kind:'member'|'agent'|'question'|'all'; id:string; name:string; detail:string; provider?:string}
+type Option = {source?:string;avatar?:string;key:string; kind:'member'|'agent'|'question'|'all'; id:string; name:string; detail:string; provider?:string}
 const props=defineProps<{modelValue:TeamMention[]; text:string; bindings:TeamSessionAgentBinding[]; agentLabel:(offerID:string)=>string; members:TeamMember[]; participantIds:number[]; disabled:boolean; height:number; placeholder:string}>()
 const emit=defineEmits<{'update:modelValue':[value:TeamMention[]];'update:text':[value:string];send:[]}>()
 const {t}=useLocale()
@@ -40,11 +41,12 @@ const options=computed(()=>{
   const online=props.bindings.filter(b=>b.state==='active' && b.availability==='online')
   for(const b of online){
     if(target.value.mode==='discussion' || target.value.mode==='offers')
-      roster.push({kind:'agent',key:'a'+b.offer_id,id:b.offer_id,name:props.agentLabel(b.offer_id),detail:t('workspace.mention_execute'),provider:b.provider})
+      roster.push({kind:'agent',key:'a'+b.offer_id,id:b.offer_id,name:props.agentLabel(b.offer_id),detail:t('workspace.mention_execute'),avatar:b.role?.avatar,source:b.role?b.daemon_id:undefined,provider:b.provider})
     if(b.read_only_question && (target.value.mode==='discussion' || (target.value.mode==='readonly_offer' && (target.value.offerIDs.length < 16 || target.value.offerIDs.includes(b.offer_id)))))
-      roster.push({kind:'question',key:'q'+b.offer_id,id:b.offer_id,name:props.agentLabel(b.offer_id),detail:t('workspace.mention_readonly'),provider:b.provider})
+      roster.push({kind:'question',key:'q'+b.offer_id,id:b.offer_id,name:props.agentLabel(b.offer_id),detail:t('workspace.mention_readonly'),avatar:b.role?.avatar,source:b.role?b.daemon_id:undefined,provider:b.provider})
   }
   if(online.length && (target.value.mode==='discussion' || target.value.mode==='all')) roster.push({kind:'all',key:'all',id:'all',name:t('workspace.mention_all_agents'),detail:t('workspace.mention_execute')})
+  roster.sort((a,b)=>Number(!!b.avatar&&b.kind==='question')-Number(!!a.avatar&&a.kind==='question'))
   const query=(range.value?.query??'').toLocaleLowerCase()
   return roster.filter(o=>(o.name+' '+o.detail).toLocaleLowerCase().includes(query))
 })
@@ -67,7 +69,7 @@ async function choose(option:Option){
   const at=range.value, el=input.value
   if(!at||!el||props.disabled)return
   const suffix=el.value.slice(at.end)
-  const token = '@' + (option.kind === 'question' ? option.detail + ' · ' : '') + option.name
+  const token = '@' + (option.kind === 'question' && !option.avatar ? option.detail + ' · ' : '') + option.name
   const mention = token + (/^\s/.test(suffix) ? '' : ' ')
   const text = el.value.slice(0, at.start) + mention + suffix
   const mentions = [...moveTeamMentions(props.modelValue, el.value, text, at.start)]

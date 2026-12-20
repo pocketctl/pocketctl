@@ -41,7 +41,7 @@
       <div class="people-strip">
         <div class="participant-avatars"><span v-for="member in members.filter(item => session?.participants.some(participant => participant.user_id === item.user_id && participant.state === 'active'))" :key="member.id">{{ member.display_label.slice(0,1) }}</span></div>
         <button @click="showParticipants = !showParticipants; showContext = false; showRun = false">{{ t('workspace.participants_count', {count:session?.participants.filter(item => item.state === 'active').length || 0}) }}</button>
-        <span class="strip-divider"></span><button v-for="binding in session?.agent_bindings.filter(item => item.state === 'active')" :key="binding.id" class="agent-chip" @click="showParticipants = true; showContext = false; showRun = false"><i :class="{online:binding.availability === 'online'}"></i><template v-if="binding.owner_user_id === implicitAgentOwnerID">{{ agentLabel(binding.offer_id) }}</template><template v-else>{{ teamProviderLabel(binding.provider) }} · {{ members.find(member => member.user_id === binding.owner_user_id)?.display_label || t('team.member') }}</template></button>
+        <span class="strip-divider"></span><button v-for="binding in session?.agent_bindings.filter(item => item.state === 'active')" :key="binding.id" class="agent-chip" @click="showParticipants = true; showContext = false; showRun = false"><i :class="{online:binding.availability === 'online'}"></i><template v-if="binding.role"><TeamRoleAvatar :avatar="binding.role.avatar"/> {{binding.role.name}}</template><template v-else-if="binding.owner_user_id === implicitAgentOwnerID">{{ agentLabel(binding.offer_id) }}</template><template v-else>{{ teamProviderLabel(binding.provider) }} · {{ members.find(member => member.user_id === binding.owner_user_id)?.display_label || t('team.member') }}</template></button>
         <span class="strip-divider"></span>
           <button v-if="autorunEnabled || latestRun" type="button" :class="{ active: showRun }" @click="showRun = !showRun; showContext = false; showParticipants = false"> {{ t('workspace.autorun') }} </button>
           <button type="button" :class="{ active: showParticipants }" @click="showParticipants = !showParticipants; showContext = false; showRun = false"> {{ t('workspace.my_agents') }} </button>
@@ -54,7 +54,8 @@
         <div v-if="loading && !events.length" class="empty"> {{ t('workspace.loading_collaboration') }} </div>
         <div v-else-if="!events.length && !interactions.items.value.length && !interactions.sharedApprovals.value.length" class="empty"><strong> {{ t('workspace.start_team_discussion') }} </strong><span> {{ t('workspace.team_discussion_hint') }} </span></div>
         <article v-for="event in displayEvents" :id="`team-event-${event.id}`" :key="event.id" :class="['event', event.kind, { 'own-message': event.kind === 'member_message' && event.author_user_id === currentUserID }]">
-          <span v-if="event.kind === 'member_message' || event.kind === 'agent_message'" :class="['message-avatar',{agent:event.kind === 'agent_message'}]">{{ authorLabel(event).slice(0,1) }}</span>
+          <TeamRoleAvatar v-if="event.kind==='agent_message' && event.author_role" :avatar="event.author_role.avatar"/>
+          <span v-else-if="event.kind === 'member_message' || event.kind === 'agent_message'" :class="['message-avatar',{agent:event.kind === 'agent_message'}]">{{ authorLabel(event).slice(0,1) }}</span>
           <div class="event-body">
           <div class="event-meta">
             <span>{{ authorLabel(event) }}</span><time :datetime="event.completedAt || event.shownAt">{{ event.kind === 'agent_message' ? t(event.completedAt ? 'workspace.reply_completed' : 'workspace.last_output') : t('workspace.sent_at') }} {{ formatTime(event.completedAt || event.shownAt) }}</time>
@@ -65,7 +66,7 @@
           <MessageAgent v-else-if="event.kind === 'agent_message'" :content="event.content" :agent-type="agentProvider(event.author_offer_id)" />
           <div v-else-if="event.content !== 'waiting_owner' || (!placement.byAnchor.has(event.id) && !approvalsByEvent.get(event.id)?.every(settled))" class="system-event" :class="{'active-activity':event.active}"><strong>{{ kindLabel(event.kind) }}</strong><span><template v-if="event.kind === 'status' && event.author_offer_id">{{ authorLabel(event) }} · </template>{{ event.noFinalText ? t('workspace.no_final_text') : event.kind === 'status' ? (event.active === false ? t('workspace.activity_' + event.content) : statusLabel(event.content)) : teamSystemEventText(event) }}<template v-if="event.activityOutcome"> · {{ statusLabel(event.activityOutcome) }}</template></span><template v-if="event.kind === 'status'"><span v-if="event.occurrences > 1" class="status-count"> ×{{ event.occurrences }}</span> <time :datetime="event.shownAt">{{ formatTime(event.shownAt) }}</time></template></div>
           <div v-for="call in callsByEvent.get(event.id) ?? []" :key="call.id" :class="['call-status', call.state]" role="status">
-            <span>{{ agentProvider(call.offer_id) }} · {{ callLabel(call) }}</span>
+            <span>{{ agentLabel(call.offer_id) }} · {{ callLabel(call) }}</span>
             <small v-if="call.state === 'uncertain'"> {{ t('workspace.call_result_unknown') }} </small>
             <RouterLink v-if="call.native_session_id" :to="nativeSessionRoute(call.native_session_id)"> {{ t('workspace.open_own_native_session') }} </RouterLink>
           </div>
@@ -81,6 +82,7 @@
             <span v-if="event.target_mode">{{ targetLabel(event) }}</span>
             <button v-if="event.context_version" class="context-receipt" @click="openContextVersion(event.context_version)">Context v{{ event.context_version }}</button>
             <button v-if="session?.group_assignments && event.kind==='agent_message'" class="post-assignment" @click="groupSource=event">方案与分工</button>
+            <button v-if="event.author_role && event.kind==='agent_message' && !readOnlyReason && !draft && eligiblePeers.some(b=>b.offer_id===event.author_offer_id)" @click="followRole(event)">{{ t('roles.follow') }}</button>
             <button type="button" :aria-label="t('workspace.message_actions')" @click="messageActions=event">···</button>
           </div>
           </div>
@@ -112,9 +114,22 @@
         <TeamQuotaControls v-if="session" :key="sessionID+':'+currentUserID" :user="currentUserID"
           :session="sessionID" :team="teams.find(t=>t.id===teamID)" :offers="offers" :calls="calls || []"
           :writable="session.current_user_role!=='viewer' && !accessRevoked" :agent-label="agentLabel"
-          @refresh="loadList" @cancelled="refreshCalls">
+          :room="session" :can-join="isCreator" :roles-enabled="teamAccess.capabilities.value?.agent_roles_v1"
+          @refresh="refreshRoster" @cancelled="refreshCalls">
           <TeamRunningAgents v-if="runningAgents.length" :agents="runningAgents" />
         </TeamQuotaControls>
+        <div v-if="peerRun" class="peer-strip" role="status">
+          <strong>{{peerRun.state==='paused'?t('roles.paused'):peerRun.state==='blocked'?t('roles.blocked'):peerRun.calls_used<3?t('roles.independent'):peerRun.calls_used<5?t('roles.review'):t('roles.summary')}} · {{peerRun.calls_used}}/5</strong>
+          <template v-if="isCreator && !peerRun.stop_requested">
+            <button v-if="peerRun.state==='paused'" :disabled="runBusy" @click="resumePeer">{{ t('roles.resume') }}</button>
+            <button v-else-if="peerRun.state!=='blocked'" :disabled="runBusy" @click="controlRun('pause')">{{ t('roles.pause') }}</button>
+            <button :disabled="runBusy" @click="stopPeer">{{ t('roles.stop') }}</button>
+          </template>
+          <span v-else-if="peerRun.stop_requested">{{ t('roles.stopping') }}</span>
+        </div>
+        <div v-else-if="readyReview && !draft && !readOnlyReason" class="peer-strip">
+          <strong>{{ t('roles.answered') }}</strong><button @click="draftPeerReview(readyReview)">{{ t('roles.both') }}</button>
+        </div>
         <div class="textarea-resize-handle" role="separator" :aria-label="t('workspace.resize_composer')" aria-orientation="horizontal" @pointerdown="beginResize"></div>
         <div v-if="referenceID" class="reply-preview">
           <span v-if="referenceEvent">{{ authorLabel(referenceEvent) }} · {{ referenceEvent.content.slice(0,160) }}</span>
@@ -125,7 +140,7 @@
           <TeamAgentTargetPicker v-model="mentions" v-model:text="draft" :height="textareaHeight" :disabled="!!readOnlyReason || sending" :placeholder="readOnlyReason || t('workspace.team_composer_placeholder')"
             :bindings="session?.agent_bindings ?? []" :agent-label="agentLabel" :members="members" :participant-ids="session?.participants.filter(p=>p.state==='active').map(p=>p.user_id) ?? []" @send="send" />
         </div>
-        <div class="composer-controls"><button type="button" class="composer-tool" :disabled="!!readOnlyReason||!session?.agent_bindings.some(b=>b.availability==='online')" @click="openTaskDraft()">分派任务</button><span class="composer-context">Context v{{ session?.current_context_version || 0 }}</span><button class="materials-button" @click="historyContext = null; showContext = true; showParticipants = false; showRun = false"> {{ t('workspace.materials') }} </button>
+        <div class="composer-controls"><button type="button" class="composer-tool" v-if="isCreator && teamAccess.capabilities.value?.peer_review_v1 && !peerRun" :disabled="!!readOnlyReason || eligiblePeers.length<2" @click="openPeer">{{ t('roles.discuss') }}</button><button type="button" class="composer-tool" :disabled="!!readOnlyReason||!session?.agent_bindings.some(b=>b.availability==='online')" @click="openTaskDraft()">分派任务</button><span class="composer-context">Context v{{ session?.current_context_version || 0 }}</span><button class="materials-button" @click="historyContext = null; showContext = true; showParticipants = false; showRun = false"> {{ t('workspace.materials') }} </button>
           <button type="button" class="send-button" :disabled="!canSend || !draft.trim() || !!targetUnavailableReason" data-testid="team-session-send" @click="send">{{ sending ? '…' : '↑' }}</button>
         </div>
         </div>
@@ -154,6 +169,27 @@
     <TeamOverlay actions v-if="showTask && task" :title="t('team.tab.tasks')" drawer @close="showTask = false"><h2>{{ task.title }}</h2><p style="white-space:pre-wrap;line-height:1.8;font-size:12px;color:var(--fg-secondary)">{{ task.background }}</p></TeamOverlay>
     <TeamContextPanel v-if="showContext && session" :context="historyContext || context" :read-only="!!historyContext || session.current_user_role === 'viewer' || teamAccess.capabilities.value?.writes_enabled !== true" :session="session" :current-user-id="currentUserID" @saved="context = $event" @close="showContext = false; historyContext = null" />
     <TeamSessionParticipants :agent-config-enabled="teamAccess.capabilities.value?.agent_config_v2===true" v-if="showParticipants && session" :session="session" :members="members" :offers="offers" :writes-enabled="teamAccess.capabilities.value?.writes_enabled === true && session.current_user_role!=='viewer'" :current-user-id="currentUserID" @updated="session = $event" @close="showParticipants = false" />
+    <Teleport to="body">
+      <TeamOverlay v-if="peerOpen" :title="t('roles.discuss')" @close="peerOpen=false">
+        <div class="peer-editor">
+          <label>{{ t('roles.topic') }}<textarea v-model="peerTopic" maxlength="1200" rows="3" :placeholder="t('roles.question')"/></label>
+          <template v-if="eligiblePeers.length>2">
+            {{ t('roles.choose') }}
+            <label v-for="b in eligiblePeers" :key="b.id"><input type="checkbox" v-model="pair" :value="b.offer_id" :disabled="pair.length>=2&&!pair.includes(b.offer_id)"> {{agentLabel(b.offer_id)}}</label>
+          </template>
+          <strong>{{ t('roles.participants') }} · {{pair.length}}　{{ t('roles.pick') }}</strong>
+          <button v-for="b in eligiblePeers.filter(b=>pair.includes(b.offer_id))" :key="b.id" :aria-pressed="chair===b.offer_id" @click="chair=b.offer_id">
+            <TeamRoleAvatar :avatar="b.role?.avatar||'layers'"/> {{ agentLabel(b.offer_id) }}
+            <small>Codex · {{offers.find(o=>o.id===b.offer_id)?.host_display_name||b.daemon_id}}</small>
+            <span v-if="chair===b.offer_id">{{ t('roles.chair') }} ✓</span>
+          </button>
+          <strong>{{ t('roles.phases') }}</strong>
+          <small>{{ t('roles.budget') }}</small>
+          <p v-if="runError" role="alert">{{runError}}</p>
+        </div>
+        <template #footer><button class="role-action" @click="peerOpen=false">{{ t('roles.cancel') }}</button><button class="role-action primary" :disabled="runBusy||!peerTopic.trim()||pair.length!==2||!pair.includes(chair)" @click="startPeer">{{ t('roles.start') }}</button></template>
+      </TeamOverlay>
+    </Teleport>
     <TeamRunPanel
       v-if="showRun && session"
       :session="session"
@@ -181,6 +217,7 @@ import { useSessionIdCopy } from '../composables/useSessionIdCopy'
 import ActionList from '../components/ActionList.vue'
 import TeamTaskAssignPanel from '../components/team/TeamTaskAssignPanel.vue'
 import TeamQuotaControls from '../components/team/TeamQuotaControls.vue'
+import TeamRoleAvatar from '../components/team/TeamRoleAvatar.vue'
 import TeamRunningAgents from '../components/team/TeamRunningAgents.vue'
 import TeamCallApprovalCard from '../components/team/TeamCallApprovalCard.vue'
 import TeamApprovalList from '../components/team/TeamApprovalList.vue'
@@ -243,7 +280,7 @@ const copied = computed(() => copiedId.value === sessionID.value)
 const copyLabel = computed(() => t(copied.value ? 'common.copied' : 'session.actions.copy_id'))
 function copySessionID() { return copyId(sessionID.value) }
 const {
-  refreshCalls,pendingMessages,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
+  reloadSession,refreshCalls,pendingMessages,cancelFailedQuestion,retryMessage,reconcileMessage,markRead,
   session, events, calls, context, runContext, latestRun, task, draft, mentions, referenceID, loading, sending, idlePolling, accessRevoked, runBusy, error, runError,
   autorunEnabled, readOnlyReason, canSend, sendMessage, createRun, controlRun, supplementRunInput,
   suggestRunPause, withdrawAgent,
@@ -431,7 +468,7 @@ const timestampFormat = new Intl.DateTimeFormat(undefined, { month: '2-digit', d
 function formatTime(value: string): string { return Number.isFinite(Date.parse(value)) ? timestampFormat.format(new Date(value)) : '—' }
 function authorLabel(event: TeamEvent): string {
   if (event.author_user_id) return members.value.find(member => member.user_id === event.author_user_id)?.display_label ?? t('workspace.member_id', {id:event.author_user_id})
-  if (event.author_offer_id) return agentLabel(event.author_offer_id)
+  if (event.author_offer_id) return event.author_role?.name ?? (offers.value.find(o=>o.id===event.author_offer_id)?.role ? teamProviderLabel('codex') : agentLabel(event.author_offer_id))
   return t('hosts.os')
 }
 function referenceLabel(id: string): string {
@@ -444,6 +481,7 @@ function agentLabel(offerID: string): string {
   const offer = offers.value.find(item => item.id === offerID)
   const agent = offer ?? session.value?.agent_bindings.find(item => item.offer_id === offerID)
   if (!agent) return 'Agent'
+  if(agent.role)return agent.role.name
   const owner = members.value.find(member => member.user_id === agent.owner_user_id)
   const ownerLabel = agent.owner_user_id === implicitAgentOwnerID.value ? null : owner?.display_label || t('workspace.member_id', { id: agent.owner_user_id })
   return [teamProviderLabel(agent.provider), ownerLabel, offer?.host_display_name].filter(Boolean).join(' · ')
@@ -480,12 +518,46 @@ async function togglePaused(): Promise<void> {
   try { session.value = await updateTeamSession(session.value, { state: session.value.state === 'paused' ? 'active' : 'paused' }) }
   catch (failure) { error.value = failure instanceof Error ? failure.message : t('workspace.state_update_failed') }
 }
+function refreshRoster(){ void loadList();void reloadSession() }
+const peerOpen=ref(false),peerTopic=ref(''),pair=ref<string[]>([]),chair=ref('')
+const eligiblePeers=computed(()=>session.value?.agent_bindings.filter(b=>b.role&&b.provider==='codex'&&b.state==='active'&&b.read_only_question&&b.availability==='online')??[])
+const peerRun=computed(()=>latestRun.value?.strategy==='peer_review_v1'&&!['completed','failed','cancelled'].includes(latestRun.value.state)?latestRun.value:null)
+const readyReview=computed(()=>{
+  const q=[...events.value].reverse().find(e=>e.kind==='member_message')
+  if(!q||q.target_mode!=='readonly_offer'||q.reference||q.target_offer_ids.length!==2)return
+  if(q.target_offer_ids.every(id=>eligiblePeers.value.some(b=>b.offer_id===id&&b.role)&&calls.value?.some(c=>c.event_id===q.id&&c.offer_id===id&&c.state==='completed')))return q
+})
+watch(sessionID,()=>{peerOpen.value=false;peerTopic.value=''})
+function openPeer(){
+  pair.value=eligiblePeers.value.slice(0,2).map(b=>b.offer_id)
+  chair.value=pair.value[0]??'';peerTopic.value=draft.value.slice(0,1200);peerOpen.value=true
+}
+let peerRequest='',peerFields=''
+async function startPeer(){
+  const fields=JSON.stringify([sessionID.value,pair.value,chair.value,peerTopic.value])
+  if(fields!==peerFields){peerRequest=crypto.randomUUID();peerFields=fields}
+  if(await createRun(chair.value,{mode:'discussion',strategy:'peer_review_v1',topic:peerTopic.value.trim(),participantOfferIDs:pair.value,maxRounds:3,budget:{max_calls:5,max_duration_seconds:900,max_concurrent_calls:1},requestID:peerRequest})){
+    peerOpen.value=false;peerFields=''
+    if(draft.value===peerTopic.value){draft.value='';mentions.value=[];referenceID.value=null}
+  }
+}
+function stopPeer(){if(window.confirm(t('roles.confirm')))void controlRun('cancel')}
+function resumePeer(){
+  const extra=window.prompt(t('roles.extra'))
+  if(extra!==null)void(extra.trim()?supplementRunInput(extra):controlRun('resume'))
+}
+function followRole(event:TeamEvent){
+  if(!event.author_offer_id)return
+  const id=event.author_offer_id,token='@'+agentLabel(id)
+  draft.value=token+' ';mentions.value=[{id,kind:'question',token,start:0}];referenceID.value=event.id
+  void nextTick(()=>document.querySelector<HTMLTextAreaElement>('[data-testid=team-session-composer]')?.focus())
+}
 function draftPeerReview(event: TeamEvent) {
   if (draft.value || !session.value) return
   const selected: TeamMention[] = []
   let text = ''
   for (const id of event.target_offer_ids) {
-    const token = '@' + t('workspace.mention_readonly') + ' · ' + agentLabel(id)
+    const token = '@' + (offers.value.find(o=>o.id===id)?.role?'':t('workspace.mention_readonly') + ' · ') + agentLabel(id)
     selected.push({id, kind: 'question', token, start: text.length})
     text += token + ' '
   }
@@ -729,4 +801,9 @@ onBeforeUnmount(()=>{window.removeEventListener('online', retryDirectory);histor
   .active-activity::before { animation: team-activity-pulse 1.3s ease-in-out infinite alternate; }
   @keyframes team-activity-pulse { to { opacity: .35; } }
 }
+.role-action{cursor:pointer;border-radius:9px;border:1px solid var(--border);background:transparent;padding:9px 15px;color:inherit;font:inherit;font-size:14px}
+.role-action.primary{background:var(--accent);color:#fff;border-color:transparent;font-weight:600}
+.role-action:disabled{cursor:default;opacity:.48}
+.peer-strip{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--border);font-size:13px}.peer-strip strong{margin-right:auto}.peer-strip button{font:inherit;color:var(--accent);border:0;background:transparent;cursor:pointer}
+.peer-editor{display:grid;gap:14px;font-size:14px}.peer-editor textarea,.peer-editor button{color:inherit;text-align:left;border:1px solid var(--border);border-radius:10px;background:none;padding:12px;width:100%;font:inherit;box-sizing:border-box;overflow-wrap:anywhere}.peer-editor textarea{display:block;margin-top:8px}.peer-editor button{cursor:pointer}.peer-editor button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 8%,transparent);border-color:var(--accent)}.peer-editor small{color:var(--fg-secondary)}.peer-editor button span:last-child{float:right;color:var(--accent)}
 </style>

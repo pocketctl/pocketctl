@@ -48,6 +48,7 @@ export function teamEventView(row: any): TeamEvent {
     kind: row.kind,
     author_user_id: row.author_user_id === null ? null : Number(row.author_user_id),
     author_offer_id: row.author_offer_id,
+    ...(row.author_role ? {author_role:row.author_role} : {}),
     target_mode: row.target_mode,
     target_offer_ids: Array.isArray(row.target_offer_ids) ? row.target_offer_ids : [],
     reference: row.reference_event_id === null ? null : {

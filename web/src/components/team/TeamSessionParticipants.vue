@@ -34,7 +34,7 @@
         <div v-if="session.agent_bindings.length" class="roster-list">
           <div v-for="binding in session.agent_bindings" :key="binding.id" class="agent-row">
             <div class="agent-identity">
-              <strong>{{ teamProviderLabel(binding.provider) }}</strong>
+              <strong><template v-if="binding.role"><TeamRoleAvatar :avatar="binding.role.avatar"/> {{binding.role.name}} · </template>{{ teamProviderLabel(binding.provider) }}</strong>
               <span class="agent-status"><i :class="['availability-dot', binding.availability]" aria-hidden="true"></i>{{ teamAvailabilityLabel(binding.availability) }}</span>
               <small>{{ offersByID.get(binding.offer_id)?.host_display_name || binding.daemon_id }}</small>
             </div>
@@ -51,7 +51,7 @@
         <header class="roster-heading"><h3>{{ t('workspace.my_agents') }}</h3></header>
         <div class="roster-list">
           <div v-for="offer in availableOffers" :key="offer.id" class="agent-row">
-            <div class="agent-identity"><strong>{{ teamProviderLabel(offer.provider) }}</strong><small>{{ offer.host_display_name || offer.daemon_id }}</small></div>
+            <div class="agent-identity"><strong><template v-if="offer.role"><TeamRoleAvatar :avatar="offer.role.avatar"/> {{offer.role.name}} · </template>{{ teamProviderLabel(offer.provider) }}</strong><small>{{ offer.host_display_name || offer.daemon_id }}</small></div>
             <button class="roster-button" type="button" :disabled="!canChangeBindings || !offer.managed_callable" @click="toggleBinding(offer.id)">{{ t('workspace.join_session') }}</button>
           </div>
         </div>
@@ -75,6 +75,7 @@
 </template>
 
 <script setup lang="ts">
+import TeamRoleAvatar from './TeamRoleAvatar.vue'
 import '../../assets/team-participants.css'
 import TeamReplySettings from './TeamReplySettings.vue'
 import TeamAgentConfigPanel from './TeamAgentConfigPanel.vue'

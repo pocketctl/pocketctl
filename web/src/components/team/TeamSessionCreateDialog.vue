@@ -58,7 +58,7 @@
           :disabled="!offer.managed_callable || !!created"
         />
         <span
-          ><span class="offer-agent"><AgentBadge :agent="offer.provider" size="md" />
+          ><span class="offer-agent"><template v-if="offer.role"><TeamRoleAvatar :avatar="offer.role.avatar"/> {{offer.role.name}} · </template><AgentBadge :agent="offer.provider" size="md" />
             <small v-if="selected.includes(offer.id) && agentConfigEnabled">{{ runtimeSummary(offer.id) }}</small>
           </span>
           <small
@@ -99,6 +99,7 @@
   <TeamAgentConfigPanel v-if="configuring" :team-i-d="teamId" :offer="configuring" :current-user-i-d="user?.id??0" :initial="agentConfigs[configuring.id]" @saved="saveDraft" @close="configuring=null" />
 </template>
 <script setup lang="ts">
+import TeamRoleAvatar from './TeamRoleAvatar.vue'
 import { onMounted, ref,computed,watch } from "vue";
 import { teamEffortLabel } from '../../utils/teamLabels';
 import { useAuth } from '../../composables/useAuth';

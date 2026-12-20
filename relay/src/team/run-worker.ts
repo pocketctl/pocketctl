@@ -148,6 +148,25 @@ export class TeamRunWorker {
       await this.transition({ ...transitionBase, state: 'blocked', terminalReason: 'coordinator_unavailable', content: 'Run is blocked because its coordinator Agent is unavailable.' })
       return true
     }
+    if(run.strategy==='peer_review_v1'){
+      const ids=run.participant_offer_ids??[]
+      const step=latestCall?.runStep??0
+      if(latestCall && ['pending','dispatched','accepted'].includes(latestCall.state)){
+        await this.options.repository.defer(run.id,lease.leaseToken,this.pollIntervalMs)
+      }else if(latestCall && (latestCall.state!=='completed'||!latestCall.response?.trim())){
+        await this.transition({...transitionBase,state:'blocked',terminalReason:latestCall.state==='uncertain'?'dispatch_uncertain':'missing_response',content:'本轮回答不完整，讨论已暂停。'})
+      }else if(step===5){
+        await this.transition({...transitionBase,state:'completed',processedCallStep:step,terminalReason:'coordinator_completed',content:'讨论已完成。',
+          structuredResult:{conclusion:latestCall!.response!.slice(0,4000),todo:[],disagreements:[],reason:'coordinator_completed'}})
+      }else if(ids.length!==2 || ids.some(id=>!snapshot.bindings.some(b=>b.offerId===id&&b.callable))){
+        await this.transition({...transitionBase,state:'blocked',terminalReason:'agent_unavailable',content:'参与角色不可用。'})
+      }else{
+        const phase=step<2?'独立回答':step<4?'交叉互评':'讨论汇总'
+        await this.schedule({...transitionBase,offerId:step===4?run.coordinator_offer_id:ids[step%2],
+          processedCallStep:step,role:step===4?'coordinator':'worker',content:`${phase} · ${step+1}/5 · ${run.topic}`})
+      }
+      return true
+    }
     const workerOfferIds = snapshot.bindings.filter(binding => binding.callable && binding.offerId !== run.coordinator_offer_id).map(binding => binding.offerId)
 
     if (!latestCall || latestCall.runStep <= run.processed_call_step) {

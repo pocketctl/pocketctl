@@ -44,7 +44,7 @@ export interface TeamSessionView {
   unread_count?: number
   preview?: string | null
   participants: Array<{ id: string; user_id: number; state: string; revision: number }>
-  agent_bindings: Array<{ queued_call?:{id:string;reason:string;can_cancel:boolean}; active_call?: { id: string; accepted_at: string | null; waiting_owner: boolean }; id: string; offer_id: string; owner_user_id: number; daemon_id: string; provider: TeamProvider; state: string; revision: number; native_session_id: string | null; availability: string; read_only_question?: boolean; code_workspaces?:CodeGrant[]; config?: SessionAgentConfig }>
+  agent_bindings: Array<{ role?:import("./types.js").AgentRole; queued_call?:{id:string;reason:string;can_cancel:boolean}; active_call?: { id: string; accepted_at: string | null; waiting_owner: boolean }; id: string; offer_id: string; owner_user_id: number; daemon_id: string; provider: TeamProvider; state: string; revision: number; native_session_id: string | null; availability: string; read_only_question?: boolean; code_workspaces?:CodeGrant[]; config?: SessionAgentConfig }>
   created_at: string
   updated_at: string
 }
@@ -826,7 +826,7 @@ export class TeamSessionService {
 
   private async bindings(db: Pick<pg.Pool, 'query'>, ids: string[], includeActiveCalls: boolean) {
     return (await db.query<SessionBindingRow>(
-      `SELECT binding.*, offer.daemon_id, offer.provider, owner.team_enabled AS owner_team_enabled, daemon.hostname, daemon.status, daemon.agents,
+      `SELECT binding.*, offer.daemon_id, offer.provider, offer.role_name,offer.avatar_key,offer.prompt_revision, owner.team_enabled AS owner_team_enabled, daemon.hostname, daemon.status, daemon.agents,
                 daemon.collaboration_capabilities, team_binding.team_id AS occupied_team_id
                 ${includeActiveCalls ? ", active.call_id, active.accepted_at, active.outcome = 'waiting_owner' AS waiting_owner,queued.queue_id,queued.queue_reason,queued.author_user_id" : ''}
          FROM collaboration_session_agent_bindings binding
@@ -890,6 +890,7 @@ export class TeamSessionService {
         owner_user_id: Number(binding.owner_user_id),
         daemon_id: binding.daemon_id,
         provider: binding.provider,
+        ...(binding.role_name?{role:{name:binding.role_name,avatar:binding.avatar_key,revision:Number(binding.prompt_revision)}}:{}),
         state: binding.state,
         revision: Number(binding.revision),
         native_session_id: Number(binding.owner_user_id) === actorUserId ? binding.native_session_id : null,

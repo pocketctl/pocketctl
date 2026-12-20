@@ -150,7 +150,9 @@ export interface TeamEventReference {
   event_seq: number
 }
 
+export type AgentRole = {name:string; avatar:string; revision:number}
 export interface TeamEvent {
+  author_role?: AgentRole
   history_token?: string
   prompt_event_id?: string
   id: TeamEventID
@@ -198,6 +200,8 @@ export interface TeamRunBudget {
 }
 
 export interface TeamRun {
+  strategy?: 'peer_review_v1'
+  topic?: string
   mode?: TeamRunMode | null
   participant_offer_ids?: string[] | null
   max_rounds?: number | null
@@ -295,6 +299,7 @@ export type TeamErrorCode =
   | 'revision_conflict'
   | 'context_revision_conflict'
   | 'idempotency_conflict'
+  | 'role_name_taken' | 'role_busy'
   | 'team_agent_quota_exceeded'
   | 'daemon_team_conflict'
   | 'agent_unavailable'
