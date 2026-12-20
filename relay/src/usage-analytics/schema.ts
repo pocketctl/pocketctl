@@ -1,8 +1,142 @@
+import {usingRecordStore} from './daily-query.js'
+import {layouts} from './record-layout.js'
 import { hourlyUsageChangeSQL } from './hourly-changes.js'
 import type pg from 'pg'
 import {codexFactShapeSQL} from './codex-components.js'
 const graphColumns = 'owner_user_id,daemon_id,runtime,source_session,invocation_id'
 const graphFields = (row: string) => graphColumns.split(',').map(column => row+'.'+column).join(',')
+export const prepareCallWitness = `
+   NEW.verified_descendant:=NULL;
+   IF TG_OP='UPDATE' THEN
+     -- An older REPEATABLE READ writer may still derive a label from its
+     -- earlier graph. Rotating a per-call nonce fences that label even when
+     -- this statement's snapshot cannot see the concurrent insertion.
+     INSERT INTO usage_call_graph_epochs(${graphColumns}) VALUES(${graphFields('OLD')})
+       ON CONFLICT(${graphColumns}) DO UPDATE SET epoch=EXCLUDED.epoch;
+     IF (${graphFields('OLD')}) IS DISTINCT FROM (${graphFields('NEW')}) AND NOT EXISTS (
+       SELECT 1 FROM usage_call_event_metadata WHERE (${graphColumns})=(${graphFields('OLD')}) AND event_identity<>OLD.event_identity
+     ) THEN DELETE FROM usage_call_graph_epochs WHERE (${graphColumns})=(${graphFields('OLD')}); END IF;
+     NEW.ancestry_epoch:=NULL; NEW.ancestry_depth:=NULL; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
+     RETURN NEW;
+   END IF;
+   -- Machine consolidation copies the complete source record, including its
+   -- capture provenance. Import only its authoritative edge. This works for
+   -- old consolidators that hold the target fact before copying metadata.
+   IF NEW.original_daemon_id IS NOT NULL THEN
+     NEW.ancestry_epoch:=NULL; NEW.ancestry_depth:=NULL; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
+     RETURN NEW;
+   END IF;
+   -- Consolidation also retires source facts before its source edges. Follow
+   -- the same order when a fact exists; the epoch row covers first creation.
+   PERFORM 1 FROM usage_call_facts WHERE (${graphColumns})=(${graphFields('NEW')}) FOR UPDATE;
+   -- Tuple locks are per invocation, including before the first fact exists.
+   -- Bulk daemon moves do not accumulate one shared-memory advisory lock per call.
+   SELECT epoch INTO NEW.ancestry_epoch FROM usage_call_graph_epochs WHERE (${graphColumns})=(${graphFields('NEW')}) FOR UPDATE;
+   IF NOT FOUND THEN
+     INSERT INTO usage_call_graph_epochs(${graphColumns}) VALUES(${graphFields('NEW')})
+       ON CONFLICT(${graphColumns}) DO UPDATE SET epoch=usage_call_graph_epochs.epoch RETURNING epoch INTO NEW.ancestry_epoch;
+   END IF;
+   IF NULLIF(NEW.previous_identity,'') IS NULL THEN
+     NEW.ancestry_depth:=1; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
+     RETURN NEW;
+   END IF;
+   SELECT COALESCE(p.ancestry_depth+1,1), CASE WHEN p.ancestry_depth IS NULL THEN NULLIF(NEW.previous_identity,'') ELSE p.ancestry_boundary END,
+     CASE WHEN p.ancestry_depth IS NULL THEN NULL WHEN merge.hops THEN j.ancestry_jump ELSE p.event_identity END,
+     CASE WHEN p.ancestry_depth IS NULL THEN NULL WHEN merge.hops THEN j.ancestry_jump_depth ELSE p.ancestry_depth END
+   INTO NEW.ancestry_depth,NEW.ancestry_boundary,NEW.ancestry_jump,NEW.ancestry_jump_depth
+   FROM (VALUES (1)) seed(n)
+   LEFT JOIN LATERAL (SELECT event_identity,ancestry_depth,ancestry_boundary,ancestry_jump,ancestry_jump_depth
+     FROM usage_call_event_metadata WHERE (owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity)=
+     (NEW.owner_user_id,NEW.daemon_id,NEW.runtime,NEW.source_session,NEW.invocation_id,NULLIF(NEW.previous_identity,'')) AND ancestry_epoch=NEW.ancestry_epoch LIMIT 1) p ON TRUE
+   LEFT JOIN LATERAL (SELECT ancestry_jump,ancestry_jump_depth FROM usage_call_event_metadata
+     WHERE (owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity)=
+     (NEW.owner_user_id,NEW.daemon_id,NEW.runtime,NEW.source_session,NEW.invocation_id,p.ancestry_jump) AND ancestry_epoch=NEW.ancestry_epoch LIMIT 1) j ON TRUE
+   -- Two equal consecutive jumps plus the new edge make a jump of 2*k+1.
+   CROSS JOIN LATERAL (SELECT p.ancestry_depth-p.ancestry_jump_depth=p.ancestry_jump_depth-j.ancestry_jump_depth AS hops) merge;
+   RETURN NEW;`
+
+export const tokenConflict = `DO UPDATE SET source_fact_key=EXCLUDED.source_fact_key,source_revision_identity=EXCLUDED.source_revision_identity,revision=EXCLUDED.revision,agent_type=EXCLUDED.agent_type,model=EXCLUDED.model,occurred_at=EXCLUDED.occurred_at,received_at=EXCLUDED.received_at,time_basis=EXCLUDED.time_basis,input=EXCLUDED.input,output=EXCLUDED.output,cache_read=EXCLUDED.cache_read,cache_create=EXCLUDED.cache_create,total=EXCLUDED.total,requests=EXCLUDED.requests,request_id=EXCLUDED.request_id,quality=EXCLUDED.quality,parent_session_id=EXCLUDED.parent_session_id,child_agent_id=EXCLUDED.child_agent_id,attribution_revoked=usage_token_projection.attribution_revoked OR EXCLUDED.attribution_revoked`
+
+export function projectTokenSQL(records:boolean) {
+ return `
+ ${codexFactShapeSQL}
+ CREATE OR REPLACE FUNCTION usage_project_token_fact(f token_usage_facts) RETURNS VOID LANGUAGE plpgsql AS $usage$
+ DECLARE source_identity TEXT; m JSONB; saved_shape TEXT; codex_shape TEXT; matching_event BOOLEAN; envelope JSONB; event_identity TEXT; previous_identity TEXT; identity TEXT; occurred TIMESTAMPTZ; basis TEXT:='receipt_fallback'; qual TEXT:='legacy_unverified'; inp BIGINT; outp BIGINT; cr BIGINT; cc BIGINT; req BIGINT; total_value BIGINT; prior usage_token_projection; rev BIGINT:=0;
+ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM usage_analytics_state WHERE write_enabled) THEN RETURN;END IF;
+ source_identity:=COALESCE((SELECT a->>'originSessionId' FROM (SELECT native_session_authority(f.session_id,f.user_id,f.daemon_id) AS a) q WHERE a->>'state'='current'),f.session_id);
+ SELECT metadata,CASE WHEN owner_user_id=f.user_id AND daemon_id=f.daemon_id AND source_session=source_identity
+     AND logical_usage_id=f.fact_key THEN metadata->>'codex_fact_shape_v1' END
+   INTO m,saved_shape FROM usage_source_metadata WHERE fact_key=f.fact_key;
+ SELECT COALESCE(payload,body_header),user_id=f.user_id AND session_id=f.session_id AND event_type='agent_text' AND NOT owner_retired
+   INTO envelope,matching_event FROM events WHERE id=f.source_event_id;
+ IF m IS NULL THEN m:=envelope->'usage_meta';END IF;
+ event_identity:=COALESCE(NULLIF(m->>'event_identity',''),left(envelope->>'event_id',300));previous_identity:=COALESCE(NULLIF(m->>'previous_event_identity',''),left(envelope->>'previous_event_id',300));
+ inp:=f.input;outp:=f.output;cr:=f.cache_read;cc:=f.cache_create;total_value:=inp+outp+cr+cc;occurred:=f.recorded_at;
+ identity:=f.fact_key;
+ IF jsonb_typeof(m)='object' AND m->>'version'='1' AND COALESCE(m->>'revision','0') ~ '^[0-9]{1,16}$' AND length(m->>'source_usage_id') BETWEEN 1 AND 200 AND m->>'mode' IN('delta','cumulative') THEN
+  identity:=m->>'source_usage_id';rev:=GREATEST(COALESCE((m->>'revision')::bigint,0),0);qual:=CASE WHEN m->>'input_semantics' IN('includes_cache','excludes_cache') THEN 'normalized' ELSE 'unknown_cache_semantics' END;
+  IF m->>'input_semantics'='includes_cache' THEN
+   IF inp<cr+cc THEN qual:='invalid_inclusive_cache';ELSE inp:=inp-cr-cc;END IF;
+  END IF;
+  total_value:=inp+outp+cr+cc;
+  BEGIN occurred:=(m->>'occurred_at')::timestamptz;EXCEPTION WHEN OTHERS THEN occurred:=NULL;END;
+  IF occurred IS NOT NULL AND occurred>='2000-01-01'::timestamptz AND occurred<=f.recorded_at+INTERVAL '5 minutes' THEN basis:='source';ELSE occurred:=f.recorded_at;END IF;
+  IF length(m->>'request_id') BETWEEN 1 AND 200 THEN req:=1;END IF;
+ ELSE inp:=NULL;outp:=NULL;cr:=NULL;cc:=NULL;END IF;
+ IF qual<>'normalized' THEN inp:=NULL;outp:=NULL;cr:=NULL;cc:=NULL;req:=NULL;total_value:=f.input+f.output+f.cache_read+f.cache_create;END IF;
+ -- The logical identity stays the original fact. Source counters can be
+ -- proved independently of the identity needed to count requests.
+ IF qual='legacy_unverified' AND identity=f.fact_key THEN
+   codex_shape:=COALESCE(saved_shape,CASE WHEN matching_event THEN usage_codex_fact_shape_v1(f,envelope) END);
+   IF codex_shape IN ('components','total_only') THEN
+     qual:='codex_fact_'||codex_shape;total_value:=f.reported_total;
+     IF codex_shape='components' THEN inp:=f.input-f.cache_read;outp:=f.output;cr:=f.cache_read;cc:=f.cache_create;END IF;
+   END IF;
+ END IF;
+ INSERT INTO usage_source_metadata(fact_key,owner_user_id,daemon_id,logical_usage_id,metadata,received_at,source_session)
+ VALUES(f.fact_key,f.user_id,f.daemon_id,identity,jsonb_strip_nulls(jsonb_build_object(
+   'codex_fact_shape_v1',codex_shape,
+   'event_identity',event_identity,'previous_event_identity',previous_identity,
+   'version',CASE WHEN qual IN('normalized','unknown_cache_semantics','invalid_inclusive_cache') THEN 1 ELSE 0 END,
+   'provider',left(m->>'provider',100),
+   'source_usage_id',CASE WHEN qual IN('normalized','unknown_cache_semantics','invalid_inclusive_cache') THEN identity END,
+   'request_id',CASE WHEN req IS NOT NULL THEN left(m->>'request_id',200) END,'revision',rev,
+   'mode',left(m->>'mode',20),'occurred_at',left(m->>'occurred_at',80),
+   'model',left(m->>'model',200),'agent_type',left(m->>'agent_type',100),'input_semantics',left(m->>'input_semantics',30),
+   'parent_session_id',CASE WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=m->>'parent_session_id' AND s.user_id=f.user_id AND s.daemon_id=f.daemon_id) THEN left(m->>'parent_session_id',100) END,
+   'child_agent_id',COALESCE(left(m->>'child_agent_id',100),CASE WHEN envelope->>'is_subagent'='true' THEN left(envelope->>'agent_id',100) END)
+ )),f.recorded_at,source_identity) ON CONFLICT DO NOTHING;
+ ${records ? `PERFORM pg_advisory_xact_lock(hashtextextended(
+   jsonb_build_array('usage-token',f.user_id,f.daemon_id,source_identity,identity)::text,0));` : ''}
+ SELECT * INTO prior FROM usage_token_projection WHERE owner_user_id=f.user_id AND daemon_id=f.daemon_id AND source_session=source_identity AND logical_usage_id=identity AND accounting_version='normalized-v1' FOR UPDATE;
+ IF FOUND THEN
+  -- Replaying the same immutable fact can precede the explicit migration.
+  -- A newly recognized component shape is not an ambiguous provider revision.
+  IF prior.source_fact_key=f.fact_key AND prior.logical_usage_id=f.fact_key AND
+     (prior.quality IN ('codex_fact_components','codex_fact_total_only') OR
+      (prior.quality='legacy_unverified' AND codex_shape IS NOT NULL)) THEN RETURN;END IF;
+  IF usage_revision_precedes(f.user_id,f.daemon_id,source_identity,identity,event_identity,prior.source_revision_identity) THEN RETURN;END IF;
+  IF event_identity IS NOT NULL AND event_identity=prior.source_revision_identity THEN RETURN;END IF;
+  IF rev<=prior.revision THEN
+   IF usage_revision_precedes(f.user_id,f.daemon_id,source_identity,identity,prior.source_revision_identity,event_identity) THEN rev:=prior.revision+1;
+   ELSE
+    IF rev>0 AND rev<prior.revision THEN RETURN;END IF;
+    IF (prior.total,prior.model,prior.occurred_at,prior.input,prior.output,prior.cache_read,prior.cache_create) IS DISTINCT FROM (total_value,COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),occurred,inp,outp,cr,cc) THEN
+     UPDATE usage_token_projection SET quality='revision_order_unverified',input=NULL,output=NULL,cache_read=NULL,cache_create=NULL WHERE owner_user_id=f.user_id AND daemon_id=f.daemon_id AND source_session=source_identity AND logical_usage_id=identity AND accounting_version='normalized-v1';
+     INSERT INTO usage_collection_coverage(owner_user_id,daemon_id,agent_type,capability,from_at,to_exclusive,state,reason) VALUES(f.user_id,f.daemon_id,f.agent_type,'tokens',LEAST(occurred,f.recorded_at),GREATEST(occurred,f.recorded_at)+INTERVAL '1 microsecond','partial','revision_order_unverified') ON CONFLICT DO NOTHING;
+    END IF;RETURN;
+   END IF;
+  END IF;
+ END IF;
+ INSERT INTO usage_token_projection(owner_user_id,daemon_id,source_session,logical_usage_id,source_fact_key,source_revision_identity,revision,agent_type,model,parent_session_id,child_agent_id,occurred_at,received_at,time_basis,input,output,cache_read,cache_create,total,requests,request_id,quality,attribution_revoked,original_daemon_id,original_daemon_basis)
+ VALUES(f.user_id,f.daemon_id,source_identity,identity,f.fact_key,event_identity,rev,COALESCE(NULLIF(left(m->>'agent_type',100),''),f.agent_type,'unknown'),COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),CASE WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=m->>'parent_session_id' AND s.user_id=f.user_id AND s.daemon_id=f.daemon_id) THEN left(m->>'parent_session_id',100) END,COALESCE(left(m->>'child_agent_id',100),CASE WHEN envelope->>'is_subagent'='true' THEN left(envelope->>'agent_id',100) END),occurred,f.recorded_at,basis,inp,outp,cr,cc,total_value,req,CASE WHEN req IS NOT NULL THEN m->>'request_id' END,qual,(f.session_attribution_revoked OR session_usage_revoked(f.user_id,source_identity)),${records ? 'NULL,NULL' : `(SELECT original_daemon_id FROM usage_source_metadata WHERE fact_key=f.fact_key),(SELECT original_daemon_basis FROM usage_source_metadata WHERE fact_key=f.fact_key)`})
+ ${records ? '' : `ON CONFLICT(owner_user_id,daemon_id,source_session,logical_usage_id,accounting_version) ${tokenConflict}`};
+ ${records ? '' : `INSERT INTO usage_dirty_days VALUES(f.user_id,f.daemon_id,(occurred AT TIME ZONE 'UTC')::date,1) ON CONFLICT(owner_user_id,daemon_id,usage_date) DO UPDATE SET revision=usage_dirty_days.revision+1;
+ IF prior.occurred_at IS NOT NULL THEN INSERT INTO usage_dirty_days VALUES(f.user_id,f.daemon_id,(prior.occurred_at AT TIME ZONE 'UTC')::date,1) ON CONFLICT(owner_user_id,daemon_id,usage_date) DO UPDATE SET revision=usage_dirty_days.revision+1;END IF;`}
+ END $usage$;`
+}
+
 const callChildIndexReady = `EXISTS (
  SELECT 1 FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid JOIN pg_am am ON am.oid=idx.relam
  WHERE i.indexrelid=to_regclass('public.usage_call_event_children_lookup')
@@ -13,6 +147,19 @@ const callChildIndexReady = `EXISTS (
 )`
 
 export async function assertUsageCallWriterSchema(db: Pick<pg.Pool, 'query'>) {
+ const switched=await db.query(`SELECT relkind='v' AS records FROM pg_class
+    WHERE oid=to_regclass('public.usage_call_facts')`)
+ if (switched.rows[0]?.records) {
+   const active=await db.query(`SELECT count(*)::int AS n FROM unnest($1::text[],$2::text[]) m(name,store)
+     JOIN pg_trigger t ON t.tgrelid=to_regclass('public.'||name)
+     JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_namespace ns ON ns.oid=p.pronamespace
+     WHERE t.tgname='usage_record_write' AND t.tgenabled IN ('O','A') AND t.tgtype=93
+       AND ns.nspname='usage_records' AND p.proname='write_'||store
+       AND has_table_privilege(t.tgrelid,'SELECT') AND has_table_privilege(t.tgrelid,'INSERT')`,
+     [layouts.map(t=>t.legacy),layouts.map(t=>t.store)])
+   if (active.rows[0]?.n!==layouts.length) throw Error('usage_record_writer_not_ready')
+   return
+ }
  const {rows}=await db.query(`SELECT ${callChildIndexReady}
    AND EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
      WHERE a.attrelid=to_regclass('public.usage_call_graph_epochs') AND a.attname='epoch'
@@ -99,54 +246,7 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
  -- proof inside the segment. Across the boundary we resume the exact walk.
  CREATE OR REPLACE FUNCTION usage_guard_call_witness() RETURNS TRIGGER LANGUAGE plpgsql AS $witness$
  BEGIN
-   NEW.verified_descendant:=NULL;
-   IF TG_OP='UPDATE' THEN
-     -- An older REPEATABLE READ writer may still derive a label from its
-     -- earlier graph. Rotating a per-call nonce fences that label even when
-     -- this statement's snapshot cannot see the concurrent insertion.
-     INSERT INTO usage_call_graph_epochs(${graphColumns}) VALUES(${graphFields('OLD')})
-       ON CONFLICT(${graphColumns}) DO UPDATE SET epoch=EXCLUDED.epoch;
-     IF (${graphFields('OLD')}) IS DISTINCT FROM (${graphFields('NEW')}) AND NOT EXISTS (
-       SELECT 1 FROM usage_call_event_metadata WHERE (${graphColumns})=(${graphFields('OLD')}) AND event_identity<>OLD.event_identity
-     ) THEN DELETE FROM usage_call_graph_epochs WHERE (${graphColumns})=(${graphFields('OLD')}); END IF;
-     NEW.ancestry_epoch:=NULL; NEW.ancestry_depth:=NULL; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
-     RETURN NEW;
-   END IF;
-   -- Machine consolidation copies the complete source record, including its
-   -- capture provenance. Import only its authoritative edge. This works for
-   -- old consolidators that hold the target fact before copying metadata.
-   IF NEW.original_daemon_id IS NOT NULL THEN
-     NEW.ancestry_epoch:=NULL; NEW.ancestry_depth:=NULL; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
-     RETURN NEW;
-   END IF;
-   -- Consolidation also retires source facts before its source edges. Follow
-   -- the same order when a fact exists; the epoch row covers first creation.
-   PERFORM 1 FROM usage_call_facts WHERE (${graphColumns})=(${graphFields('NEW')}) FOR UPDATE;
-   -- Tuple locks are per invocation, including before the first fact exists.
-   -- Bulk daemon moves do not accumulate one shared-memory advisory lock per call.
-   SELECT epoch INTO NEW.ancestry_epoch FROM usage_call_graph_epochs WHERE (${graphColumns})=(${graphFields('NEW')}) FOR UPDATE;
-   IF NOT FOUND THEN
-     INSERT INTO usage_call_graph_epochs(${graphColumns}) VALUES(${graphFields('NEW')})
-       ON CONFLICT(${graphColumns}) DO UPDATE SET epoch=usage_call_graph_epochs.epoch RETURNING epoch INTO NEW.ancestry_epoch;
-   END IF;
-   IF NULLIF(NEW.previous_identity,'') IS NULL THEN
-     NEW.ancestry_depth:=1; NEW.ancestry_boundary:=NULL; NEW.ancestry_jump:=NULL; NEW.ancestry_jump_depth:=NULL;
-     RETURN NEW;
-   END IF;
-   SELECT COALESCE(p.ancestry_depth+1,1), CASE WHEN p.ancestry_depth IS NULL THEN NULLIF(NEW.previous_identity,'') ELSE p.ancestry_boundary END,
-     CASE WHEN p.ancestry_depth IS NULL THEN NULL WHEN merge.hops THEN j.ancestry_jump ELSE p.event_identity END,
-     CASE WHEN p.ancestry_depth IS NULL THEN NULL WHEN merge.hops THEN j.ancestry_jump_depth ELSE p.ancestry_depth END
-   INTO NEW.ancestry_depth,NEW.ancestry_boundary,NEW.ancestry_jump,NEW.ancestry_jump_depth
-   FROM (VALUES (1)) seed(n)
-   LEFT JOIN LATERAL (SELECT event_identity,ancestry_depth,ancestry_boundary,ancestry_jump,ancestry_jump_depth
-     FROM usage_call_event_metadata WHERE (owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity)=
-     (NEW.owner_user_id,NEW.daemon_id,NEW.runtime,NEW.source_session,NEW.invocation_id,NULLIF(NEW.previous_identity,'')) AND ancestry_epoch=NEW.ancestry_epoch LIMIT 1) p ON TRUE
-   LEFT JOIN LATERAL (SELECT ancestry_jump,ancestry_jump_depth FROM usage_call_event_metadata
-     WHERE (owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity)=
-     (NEW.owner_user_id,NEW.daemon_id,NEW.runtime,NEW.source_session,NEW.invocation_id,p.ancestry_jump) AND ancestry_epoch=NEW.ancestry_epoch LIMIT 1) j ON TRUE
-   -- Two equal consecutive jumps plus the new edge make a jump of 2*k+1.
-   CROSS JOIN LATERAL (SELECT p.ancestry_depth-p.ancestry_jump_depth=p.ancestry_jump_depth-j.ancestry_jump_depth AS hops) merge;
-   RETURN NEW;
+${prepareCallWitness}
  END $witness$;
  DROP TRIGGER IF EXISTS usage_guard_call_witness ON usage_call_event_metadata;
  CREATE TRIGGER usage_guard_call_witness BEFORE INSERT OR UPDATE OF owner_user_id,daemon_id,runtime,source_session,invocation_id,event_identity,previous_identity
@@ -205,81 +305,7 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
  ALTER TABLE usage_call_facts ADD COLUMN IF NOT EXISTS original_daemon_id TEXT;ALTER TABLE usage_call_facts ADD COLUMN IF NOT EXISTS original_daemon_basis TEXT;UPDATE usage_call_facts SET original_daemon_id=daemon_id,original_daemon_basis='observed_baseline' WHERE original_daemon_id IS NULL;DROP TRIGGER IF EXISTS usage_source_daemon_provenance ON usage_call_facts;CREATE TRIGGER usage_source_daemon_provenance BEFORE INSERT OR UPDATE ON usage_call_facts FOR EACH ROW EXECUTE FUNCTION usage_source_daemon_provenance();
  ALTER TABLE usage_skill_facts ADD COLUMN IF NOT EXISTS original_daemon_id TEXT;ALTER TABLE usage_skill_facts ADD COLUMN IF NOT EXISTS original_daemon_basis TEXT;UPDATE usage_skill_facts SET original_daemon_id=daemon_id,original_daemon_basis='observed_baseline' WHERE original_daemon_id IS NULL;DROP TRIGGER IF EXISTS usage_source_daemon_provenance ON usage_skill_facts;CREATE TRIGGER usage_source_daemon_provenance BEFORE INSERT OR UPDATE ON usage_skill_facts FOR EACH ROW EXECUTE FUNCTION usage_source_daemon_provenance();
  ALTER TABLE usage_call_event_metadata ADD COLUMN IF NOT EXISTS original_daemon_id TEXT;ALTER TABLE usage_call_event_metadata ADD COLUMN IF NOT EXISTS original_daemon_basis TEXT;UPDATE usage_call_event_metadata SET original_daemon_id=daemon_id,original_daemon_basis='observed_baseline' WHERE original_daemon_id IS NULL;DROP TRIGGER IF EXISTS usage_source_daemon_provenance ON usage_call_event_metadata;CREATE TRIGGER usage_source_daemon_provenance BEFORE INSERT OR UPDATE ON usage_call_event_metadata FOR EACH ROW EXECUTE FUNCTION usage_source_daemon_provenance();
- ${codexFactShapeSQL}
- CREATE OR REPLACE FUNCTION usage_project_token_fact(f token_usage_facts) RETURNS VOID LANGUAGE plpgsql AS $usage$
- DECLARE source_identity TEXT; m JSONB; saved_shape TEXT; codex_shape TEXT; matching_event BOOLEAN; envelope JSONB; event_identity TEXT; previous_identity TEXT; identity TEXT; occurred TIMESTAMPTZ; basis TEXT:='receipt_fallback'; qual TEXT:='legacy_unverified'; inp BIGINT; outp BIGINT; cr BIGINT; cc BIGINT; req BIGINT; total_value BIGINT; prior usage_token_projection; rev BIGINT:=0;
- BEGIN
- IF NOT EXISTS(SELECT 1 FROM usage_analytics_state WHERE write_enabled) THEN RETURN;END IF;
- source_identity:=COALESCE((SELECT a->>'originSessionId' FROM (SELECT native_session_authority(f.session_id,f.user_id,f.daemon_id) AS a) q WHERE a->>'state'='current'),f.session_id);
- SELECT metadata,CASE WHEN owner_user_id=f.user_id AND daemon_id=f.daemon_id AND source_session=source_identity
-     AND logical_usage_id=f.fact_key THEN metadata->>'codex_fact_shape_v1' END
-   INTO m,saved_shape FROM usage_source_metadata WHERE fact_key=f.fact_key;
- SELECT COALESCE(payload,body_header),user_id=f.user_id AND session_id=f.session_id AND event_type='agent_text' AND NOT owner_retired
-   INTO envelope,matching_event FROM events WHERE id=f.source_event_id;
- IF m IS NULL THEN m:=envelope->'usage_meta';END IF;
- event_identity:=COALESCE(NULLIF(m->>'event_identity',''),left(envelope->>'event_id',300));previous_identity:=COALESCE(NULLIF(m->>'previous_event_identity',''),left(envelope->>'previous_event_id',300));
- inp:=f.input;outp:=f.output;cr:=f.cache_read;cc:=f.cache_create;total_value:=inp+outp+cr+cc;occurred:=f.recorded_at;
- identity:=f.fact_key;
- IF jsonb_typeof(m)='object' AND m->>'version'='1' AND COALESCE(m->>'revision','0') ~ '^[0-9]{1,16}$' AND length(m->>'source_usage_id') BETWEEN 1 AND 200 AND m->>'mode' IN('delta','cumulative') THEN
-  identity:=m->>'source_usage_id';rev:=GREATEST(COALESCE((m->>'revision')::bigint,0),0);qual:=CASE WHEN m->>'input_semantics' IN('includes_cache','excludes_cache') THEN 'normalized' ELSE 'unknown_cache_semantics' END;
-  IF m->>'input_semantics'='includes_cache' THEN
-   IF inp<cr+cc THEN qual:='invalid_inclusive_cache';ELSE inp:=inp-cr-cc;END IF;
-  END IF;
-  total_value:=inp+outp+cr+cc;
-  BEGIN occurred:=(m->>'occurred_at')::timestamptz;EXCEPTION WHEN OTHERS THEN occurred:=NULL;END;
-  IF occurred IS NOT NULL AND occurred>='2000-01-01'::timestamptz AND occurred<=f.recorded_at+INTERVAL '5 minutes' THEN basis:='source';ELSE occurred:=f.recorded_at;END IF;
-  IF length(m->>'request_id') BETWEEN 1 AND 200 THEN req:=1;END IF;
- ELSE inp:=NULL;outp:=NULL;cr:=NULL;cc:=NULL;END IF;
- IF qual<>'normalized' THEN inp:=NULL;outp:=NULL;cr:=NULL;cc:=NULL;req:=NULL;total_value:=f.input+f.output+f.cache_read+f.cache_create;END IF;
- -- The logical identity stays the original fact. Source counters can be
- -- proved independently of the identity needed to count requests.
- IF qual='legacy_unverified' AND identity=f.fact_key THEN
-   codex_shape:=COALESCE(saved_shape,CASE WHEN matching_event THEN usage_codex_fact_shape_v1(f,envelope) END);
-   IF codex_shape IN ('components','total_only') THEN
-     qual:='codex_fact_'||codex_shape;total_value:=f.reported_total;
-     IF codex_shape='components' THEN inp:=f.input-f.cache_read;outp:=f.output;cr:=f.cache_read;cc:=f.cache_create;END IF;
-   END IF;
- END IF;
- INSERT INTO usage_source_metadata(fact_key,owner_user_id,daemon_id,logical_usage_id,metadata,received_at,source_session)
- VALUES(f.fact_key,f.user_id,f.daemon_id,identity,jsonb_strip_nulls(jsonb_build_object(
-   'codex_fact_shape_v1',codex_shape,
-   'event_identity',event_identity,'previous_event_identity',previous_identity,
-   'version',CASE WHEN qual IN('normalized','unknown_cache_semantics','invalid_inclusive_cache') THEN 1 ELSE 0 END,
-   'provider',left(m->>'provider',100),
-   'source_usage_id',CASE WHEN qual IN('normalized','unknown_cache_semantics','invalid_inclusive_cache') THEN identity END,
-   'request_id',CASE WHEN req IS NOT NULL THEN left(m->>'request_id',200) END,'revision',rev,
-   'mode',left(m->>'mode',20),'occurred_at',left(m->>'occurred_at',80),
-   'model',left(m->>'model',200),'agent_type',left(m->>'agent_type',100),'input_semantics',left(m->>'input_semantics',30),
-   'parent_session_id',CASE WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=m->>'parent_session_id' AND s.user_id=f.user_id AND s.daemon_id=f.daemon_id) THEN left(m->>'parent_session_id',100) END,
-   'child_agent_id',COALESCE(left(m->>'child_agent_id',100),CASE WHEN envelope->>'is_subagent'='true' THEN left(envelope->>'agent_id',100) END)
- )),f.recorded_at,source_identity) ON CONFLICT DO NOTHING;
- SELECT * INTO prior FROM usage_token_projection WHERE owner_user_id=f.user_id AND daemon_id=f.daemon_id AND source_session=source_identity AND logical_usage_id=identity AND accounting_version='normalized-v1' FOR UPDATE;
- IF FOUND THEN
-  -- Replaying the same immutable fact can precede the explicit migration.
-  -- A newly recognized component shape is not an ambiguous provider revision.
-  IF prior.source_fact_key=f.fact_key AND prior.logical_usage_id=f.fact_key AND
-     (prior.quality IN ('codex_fact_components','codex_fact_total_only') OR
-      (prior.quality='legacy_unverified' AND codex_shape IS NOT NULL)) THEN RETURN;END IF;
-  IF usage_revision_precedes(f.user_id,f.daemon_id,source_identity,identity,event_identity,prior.source_revision_identity) THEN RETURN;END IF;
-  IF event_identity IS NOT NULL AND event_identity=prior.source_revision_identity THEN RETURN;END IF;
-  IF rev<=prior.revision THEN
-   IF usage_revision_precedes(f.user_id,f.daemon_id,source_identity,identity,prior.source_revision_identity,event_identity) THEN rev:=prior.revision+1;
-   ELSE
-    IF rev>0 AND rev<prior.revision THEN RETURN;END IF;
-    IF (prior.total,prior.model,prior.occurred_at,prior.input,prior.output,prior.cache_read,prior.cache_create) IS DISTINCT FROM (total_value,COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),occurred,inp,outp,cr,cc) THEN
-     UPDATE usage_token_projection SET quality='revision_order_unverified',input=NULL,output=NULL,cache_read=NULL,cache_create=NULL WHERE owner_user_id=f.user_id AND daemon_id=f.daemon_id AND source_session=source_identity AND logical_usage_id=identity AND accounting_version='normalized-v1';
-     INSERT INTO usage_collection_coverage(owner_user_id,daemon_id,agent_type,capability,from_at,to_exclusive,state,reason) VALUES(f.user_id,f.daemon_id,f.agent_type,'tokens',LEAST(occurred,f.recorded_at),GREATEST(occurred,f.recorded_at)+INTERVAL '1 microsecond','partial','revision_order_unverified') ON CONFLICT DO NOTHING;
-    END IF;RETURN;
-   END IF;
-  END IF;
- END IF;
- INSERT INTO usage_token_projection(owner_user_id,daemon_id,source_session,logical_usage_id,source_fact_key,source_revision_identity,revision,agent_type,model,parent_session_id,child_agent_id,occurred_at,received_at,time_basis,input,output,cache_read,cache_create,total,requests,request_id,quality,attribution_revoked,original_daemon_id,original_daemon_basis)
- VALUES(f.user_id,f.daemon_id,source_identity,identity,f.fact_key,event_identity,rev,COALESCE(NULLIF(left(m->>'agent_type',100),''),f.agent_type,'unknown'),COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),CASE WHEN EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=m->>'parent_session_id' AND s.user_id=f.user_id AND s.daemon_id=f.daemon_id) THEN left(m->>'parent_session_id',100) END,COALESCE(left(m->>'child_agent_id',100),CASE WHEN envelope->>'is_subagent'='true' THEN left(envelope->>'agent_id',100) END),occurred,f.recorded_at,basis,inp,outp,cr,cc,total_value,req,CASE WHEN req IS NOT NULL THEN m->>'request_id' END,qual,(f.session_attribution_revoked OR session_usage_revoked(f.user_id,source_identity)),(SELECT original_daemon_id FROM usage_source_metadata WHERE fact_key=f.fact_key),(SELECT original_daemon_basis FROM usage_source_metadata WHERE fact_key=f.fact_key))
- ON CONFLICT(owner_user_id,daemon_id,source_session,logical_usage_id,accounting_version) DO UPDATE SET source_fact_key=EXCLUDED.source_fact_key,source_revision_identity=EXCLUDED.source_revision_identity,revision=EXCLUDED.revision,agent_type=EXCLUDED.agent_type,model=EXCLUDED.model,occurred_at=EXCLUDED.occurred_at,received_at=EXCLUDED.received_at,time_basis=EXCLUDED.time_basis,input=EXCLUDED.input,output=EXCLUDED.output,cache_read=EXCLUDED.cache_read,cache_create=EXCLUDED.cache_create,total=EXCLUDED.total,requests=EXCLUDED.requests,request_id=EXCLUDED.request_id,quality=EXCLUDED.quality,parent_session_id=EXCLUDED.parent_session_id,child_agent_id=EXCLUDED.child_agent_id,attribution_revoked=usage_token_projection.attribution_revoked OR EXCLUDED.attribution_revoked;
- INSERT INTO usage_dirty_days VALUES(f.user_id,f.daemon_id,(occurred AT TIME ZONE 'UTC')::date,1) ON CONFLICT(owner_user_id,daemon_id,usage_date) DO UPDATE SET revision=usage_dirty_days.revision+1;
- IF prior.occurred_at IS NOT NULL THEN INSERT INTO usage_dirty_days VALUES(f.user_id,f.daemon_id,(prior.occurred_at AT TIME ZONE 'UTC')::date,1) ON CONFLICT(owner_user_id,daemon_id,usage_date) DO UPDATE SET revision=usage_dirty_days.revision+1;END IF;
-
- END $usage$;
+ ${projectTokenSQL(false)}
  CREATE SEQUENCE IF NOT EXISTS usage_change_revision;
  CREATE TABLE IF NOT EXISTS usage_scope_changes(owner_user_id INT REFERENCES users(id) ON DELETE CASCADE,daemon_id TEXT NOT NULL,from_at TIMESTAMPTZ NOT NULL,to_exclusive TIMESTAMPTZ NOT NULL,revision BIGINT NOT NULL DEFAULT nextval('usage_change_revision'));
  CREATE INDEX IF NOT EXISTS usage_scope_changes_scope ON usage_scope_changes(owner_user_id,daemon_id,revision DESC);
@@ -334,6 +360,7 @@ export async function initUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>){await d
 export async function readUsageAnalyticsSchemaCapabilities(db:Pick<pg.Pool,'query'>){
  const r=await db.query(`
   SELECT to_regclass('public.usage_analytics_state') IS NOT NULL AS ready,
+   ${usingRecordStore} AS record_store,
    EXISTS (SELECT 1 FROM pg_attribute
     WHERE attrelid=to_regclass('public.usage_scope_changes') AND attname='legacy_day'
       AND attnum>0 AND NOT attisdropped) AS history_watermark,
@@ -357,7 +384,7 @@ export async function readUsageAnalyticsSchemaCapabilities(db:Pick<pg.Pool,'quer
   const capability=await db.query("SELECT COALESCE(has_sequence_privilege(current_user,to_regclass('public.usage_change_revision'),'USAGE'),FALSE) AS ready")
   if(!capability.rows[0]?.ready)throw Error('usage_change_sequence_usage_required')
  }
- return {compactRevision:r.rows[0].compact_revision===true,reports:r.rows[0].reports===true,historyWatermark:r.rows[0].history_watermark===true,historyComponents:r.rows[0].history_components===true,hourlyHistory:r.rows[0].hourly_history===true}
+ return {recordStore:r.rows[0].record_store===true,compactRevision:r.rows[0].compact_revision===true,reports:r.rows[0].reports===true,historyWatermark:r.rows[0].history_watermark===true,historyComponents:r.rows[0].history_components===true,hourlyHistory:r.rows[0].hourly_history===true}
 }
 
 export async function assertUsageAnalyticsSchema(db:Pick<pg.Pool,'query'>):Promise<void>{

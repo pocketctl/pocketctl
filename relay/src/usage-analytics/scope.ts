@@ -1,4 +1,4 @@
-import {dailyEnabled,dailyDigest} from './daily-query.js'
+import {dailyEnabled,dailyDigest,usingRecordStore} from './daily-query.js'
 import {createHash} from 'node:crypto'
 import type pg from 'pg'
 import {UsageError,type AuthorizedWindow,type AuthorizedUsageScope,type Window} from './contracts.js'
@@ -46,11 +46,14 @@ export async function resolvePersonalUsageScope(db:Pick<pg.Pool,'query'>,owner:n
  const authority=(await db.query(`
   SELECT COALESCE(jsonb_agg(jsonb_build_array(old_session_id,next_session_id,original_daemon_id,
     request_daemon_id,blocked,owner_boundary,revision::text) ORDER BY old_session_id),'[]')::text AS aliases
-    , (SELECT count(*)::text FROM session_usage_revocations WHERE requested_by=$1) AS deletions
+    , (SELECT count(*)::text FROM session_usage_revocations WHERE requested_by=$1) AS deletions,
+      ${usingRecordStore} AS records
   FROM session_aliases WHERE owner_user_id=$1
  `,[owner])).rows[0]
  const identity=[authority?.aliases??'[]',authority?.deletions??'0']
- if(dailyEnabled(owner))identity.push('daily-v1',dailyDigest('key-version'))
+ const useDaily=dailyEnabled(owner) || (authority?.records===true &&
+   (await db.query('SELECT 1 FROM public.usage_history_owners WHERE owner_user_id=$1',[owner])).rowCount===1)
+ if(useDaily)identity.push('daily-v1',dailyDigest('key-version'))
  let reportAuthority:string|undefined
  if(report){
   // Recheck actual attribution, including global revocations, tombstones and
@@ -67,6 +70,6 @@ export async function resolvePersonalUsageScope(db:Pick<pg.Pool,'query'>,owner:n
   reportAuthority=createHash('sha256').update(JSON.stringify([daemons.map(d=>d.daemon_id),identity,rows[0]])).digest('hex')
   identity.push(reportAuthority)
  }
- return {kind:'personal',actorUserId:owner,windows,daemons,reportAuthority,
+ return {kind:'personal',actorUserId:owner,windows,daemons,reportAuthority,useDaily,
   authorizationRevision:createHash('sha256').update(JSON.stringify([windows,...identity])).digest('hex')}
 }

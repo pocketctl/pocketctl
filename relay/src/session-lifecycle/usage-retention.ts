@@ -3,13 +3,15 @@ import {acquirePurgePage,purgeTransaction} from './purge-transaction.js'
 
 /** Minimal legacy counters, independent of content and attribution. They
  * disappear with the account. V2 retains its existing immutable fact truth. */
-export async function initSessionUsageRetentionSchema(db: Pick<pg.Pool,'query'>): Promise<void> {
-  await db.query(`
+export async function initSessionUsageRetentionSchema(db: Pick<pg.Pool,'query'>, records=false): Promise<void> {
+  if (!records) await db.query(`
     CREATE INDEX IF NOT EXISTS token_usage_pending_revocation ON token_usage_facts(session_id,user_id) WHERE NOT session_attribution_revoked;
     CREATE TABLE IF NOT EXISTS session_usage_pending_facts (
       LIKE token_usage_facts INCLUDING DEFAULTS INCLUDING CONSTRAINTS,
       PRIMARY KEY(fact_key), FOREIGN KEY(user_id) REFERENCES users ON DELETE CASCADE
     );
+  `)
+  await db.query(`
     CREATE INDEX IF NOT EXISTS session_usage_pending_source ON session_usage_pending_facts(session_id,fact_key);
     CREATE INDEX IF NOT EXISTS session_usage_pending_date ON session_usage_pending_facts(usage_date);
     CREATE TABLE IF NOT EXISTS session_usage_revocations (
@@ -276,12 +278,14 @@ export async function runSessionUsageRevocationRepair(pool:pg.Pool):Promise<bool
       let updated=0
       if((row.stage!==0||row.include_facts) && (await db.query('SELECT to_regclass($1) IS NOT NULL AS ready',[target.table])).rows[0].ready){
         const {table,source,owner,flag,key}=target
-        // ctid is used only inside this statement, while its selected rows are locked.
+        // Use the complete key for both tables and the normalized record views.
         const predicate=`${source}=$1 AND ($2::int=0 OR ${owner}=$2) AND NOT ${flag}`
         if(await singleKey(table,key,predicate,bind)===false)return true
-        updated=(await db.query(`WITH page AS MATERIALIZED (SELECT ctid AS tid FROM ${table}
+        const columns=[source,...key.replace('::text','').split(',')]
+        const match=columns.map(col=>`t.${col}=page.${col}`).join(' AND ')
+        updated=(await db.query(`WITH page AS MATERIALIZED (SELECT ${columns} FROM ${table}
           WHERE ${predicate} ${failedKey?`AND ARRAY['${table}',${key}]::text[]=$4`:''} LIMIT $3 FOR UPDATE)
-          UPDATE ${table} t SET ${flag}=true FROM page WHERE t.ctid=page.tid`,failedKey?[...bind,row.page_size,failedKey]:[...bind,row.page_size])).rowCount??0
+          UPDATE ${table} t SET ${flag}=true FROM page WHERE ${match}`,failedKey?[...bind,row.page_size,failedKey]:[...bind,row.page_size])).rowCount??0
       }
       // A concurrent writer can remove the probed single row before UPDATE.
       // Probe the scope again before declaring the stage exhausted.

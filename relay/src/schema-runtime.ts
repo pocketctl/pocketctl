@@ -116,10 +116,12 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
     AND COALESCE(has_table_privilege(to_regclass('public.session_usage_pending_facts'),'INSERT'),false)
     AND COALESCE(has_table_privilege(to_regclass('public.session_usage_pending_facts'),'DELETE'),false)
     AND COALESCE(has_function_privilege(to_regprocedure('public.session_usage_revoked(integer,text)'),'EXECUTE'),false)
-    AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.token_usage_facts')
+    AND (EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.token_usage_facts')
+      AND tgname='usage_record_write' AND tgtype=93 AND tgenabled IN ('O','A'))
+     OR (EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.token_usage_facts')
       AND tgname='usage_token_fact_capture' AND tgtype=5 AND tgenabled IN ('O','A'))
     AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.token_usage_facts')
-      AND tgname='usage_token_attribution_capture' AND tgtype=16 AND tgenabled IN ('O','A'))
+      AND tgname='usage_token_attribution_capture' AND tgtype=16 AND tgenabled IN ('O','A'))))
     AS ready`)).rows[0]?.ready
   if(!revocation)throw Error('session_usage_revocation_migrator_required')
   // Verify checkpoint compatibility before accepting requests on a mixed-version deployment.
