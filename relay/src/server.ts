@@ -1210,6 +1210,7 @@ async function main() {
     repository: new RealtimeOutboxRepository(pools.query, {
       events: () => teamFanout.wake(),
       commands: () => teamCommands.wake(),
+      quotaChanged: userId => { void router.broadcastQuotaStatus(userId).catch(console.error) },
     }),
     prepareBatch: rows => router.prepareDurableDeliveries(rows),
     deliver: delivery => router.deliverMaterializedEvent(delivery),

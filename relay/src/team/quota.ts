@@ -1,7 +1,12 @@
 import type pg from 'pg'
 import { accountQuota, currentPolicy } from '../quota-policy.js'
-import { reserveConcurrentSessionInTransaction, type QuotaDecision } from '../quota.js'
-import { admitSessionMessageInTransaction } from '../session-message-admissions.js'
+import {
+  reserveConcurrentSessionInTransaction, settleQuotaReservation,
+  type QuotaDecision, type QuotaReservationBinding,
+} from '../quota.js'
+import {
+  admitSessionMessageInTransaction, claimContinueAdmissionOutcome, completeContinueAdmission, recoverContinueAdmission,
+} from '../session-message-admissions.js'
 import type { ClaimedDispatch } from './dispatch-repository.js'
 
 const active = "('dispatched','accepted','uncertain')"
@@ -25,6 +30,28 @@ export function dispatchCommand(call: ClaimedDispatch) {
     msg_id: call.callId,
     collaboration: call.authorization,
   }
+}
+
+// Only an unsent command or a definite rejection can undo a dispatch.
+// A live continuation has a message admission instead of a resume reservation.
+export async function settleRejectedTeamDispatch(
+  db: Pick<pg.Pool, 'query'>,
+  callId: string,
+  binding: QuotaReservationBinding,
+): Promise<boolean> {
+  if (binding.operation === 'create') {
+    return binding.sessionId === null && (await settleQuotaReservation(db, binding, 'session_create_failed')).changed
+  }
+  if (!binding.sessionId) return false
+  const { userId, daemonId, sessionId, requestId } = binding
+  const admission = await recoverContinueAdmission(db, { userId, daemonId, sessionId, requestId }, callId, 'rejected')
+  if (admission) {
+    if (admission.id !== binding.reservationId) return false
+    await claimContinueAdmissionOutcome(db, admission, 'rejected')
+    await completeContinueAdmission(db, admission, 'rejected')
+    return admission.state !== 'completed'
+  }
+  return (await settleQuotaReservation(db, binding, 'session_active')).changed
 }
 
 export async function reserveTeamCall(client: pg.PoolClient, call: ClaimedDispatch, creator: number) {

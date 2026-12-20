@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { IDBFactory } from 'fake-indexeddb'
 import { webcrypto } from 'node:crypto'
+import { effectScope, ref } from 'vue'
 import { useAuth } from '../useAuth'
+import { useTeamDraft } from '../useTeamDraft'
 import { personalReadCache } from '../../services/personalReadCache'
 const auth = useAuth()
 const user = {id:7,email:null,phone:null,display_name:'fixture'}
@@ -21,9 +23,21 @@ beforeEach(() => {
   })
 })
 afterEach(async () => { await auth.logout(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+function storedDraft(text?: string) {
+  const scope = effectScope()
+  const value = scope.run(() => {
+    const { draft } = useTeamDraft(ref('account-7-room'), ref(true))
+    if (text) draft.value = text
+    return draft.value
+  })
+  scope.stop()
+  return value
+}
 test('cache-key 401 refreshes authentication without logging out a valid session', async () => {
   await auth.loginViaEmail('fixture@example.test','123456')
+  storedDraft('keep this during refresh')
   await personalReadCache.read('sessions')
+  expect(storedDraft()).toBe('keep this during refresh')
   expect(auth.user.value?.id).toBe(7)
   expect(auth.accessToken.value).toBe('refreshed')
   await personalReadCache.write('sessions',['secret'])
@@ -31,11 +45,13 @@ test('cache-key 401 refreshes authentication without logging out a valid session
 })
 test('another tab changes account without this tab deleting the new profile or broadcasting again', async () => {
   await auth.loginViaEmail('fixture@example.test','123456')
+  storedDraft('only for this account')
   const profile=JSON.stringify({...user,id:8})
   localStorage.setItem('pocketctl_user',profile)
   const barrier=localStorage.getItem('pocketctl-personal-cache-invalidation')
   window.dispatchEvent(new StorageEvent('storage',{key:'pocketctl_user',newValue:profile}))
   expect(auth.user.value).toBeNull()
+  expect(storedDraft()).toBe('')
   expect(personalReadCache.ticket().scope).toBe('')
   expect(localStorage.getItem('pocketctl_user')).toBe(profile)
   expect(localStorage.getItem('pocketctl-personal-cache-invalidation')).toBe(barrier)
@@ -44,7 +60,9 @@ test('logout locks the cache synchronously before its HTTP response', async () =
   await auth.loginViaEmail('fixture@example.test','123456')
   let finish!:()=>void
   vi.mocked(fetch).mockImplementationOnce(()=>new Promise(resolve=>{finish=()=>resolve(Response.json({ok:true}))}))
+  storedDraft('erase on logout')
   const pending=auth.logout()
+  expect(storedDraft()).toBe('')
   expect(personalReadCache.ticket().scope).toBe('')
   finish(); await pending
   expect(auth.isLoggedIn.value).toBe(false)

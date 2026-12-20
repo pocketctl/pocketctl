@@ -134,6 +134,57 @@ const run = process.env.RUN_POSTGRES_INTEGRATION==='1' && process.env.TEST_DATAB
     expect(await confirmSessionSyncStop(pool,user+1,'alpha','remote')).toBeNull()
     expect((await readSessionSync(pool,user))[0]).toMatchObject({kind:'remote',can_stop:false})
   })
+  test('a client on another Relay sees the registered host and can stop only through its confirmed receipt',async()=>{
+    const socket=()=>({readyState:1,sent:[] as any[],send(raw:string){this.sent.push(JSON.parse(raw))},close:vi.fn()})
+    const remote=new Router(pool), owner=new Router(pool), client=socket(), host=socket(), other=socket()
+    const register=(daemon_id:string,ws:ReturnType<typeof socket>)=>owner.registerDaemon(ws as any,{
+      type:'register',daemon_id,hostname:daemon_id,started_at:123,agents:[],capabilities:[syncCapability],supports_quota_grant:true,
+    },user)
+    try {
+      await register('alpha',host)
+      await register('beta',other)
+      remote.registerClient(client as any,user)
+      const registration=(await pool.query("SELECT registration_id FROM daemons WHERE daemon_id='alpha'")).rows[0].registration_id
+      expect(await admitLocalSync(pool,user,'alpha','cross',registration,true)).toBe('allowed')
+      await discover('cross','alpha','observer')
+      const list=async(request_id:string)=>{
+        await remote.handleClientMessage(client as any,{type:'session_sync_list',request_id})
+        return client.sent.find(m=>m.request_id===request_id).items
+      }
+      expect(await list('live')).toMatchObject([{session_id:'cross',kind:'desktop',online:true,can_stop:true}])
+      await pool.query("UPDATE daemons SET last_heartbeat=now()-interval '10 minutes' WHERE daemon_id='alpha'")
+      expect(await list('stale')).toMatchObject([{online:false,can_stop:false}])
+      await pool.query("UPDATE daemons SET last_heartbeat=now(),collaboration_capabilities='[]' WHERE daemon_id='alpha'")
+      expect(await list('legacy')).toMatchObject([{online:true,can_stop:false}])
+      await pool.query("UPDATE daemons SET collaboration_capabilities='[\"session_sync_v1\"]' WHERE daemon_id='alpha'")
+
+      for (const ok of [false,true]) {
+        const request_id=ok?'retry':'refusal'
+        const dispatch=remote.handleClientMessage(client as any,{type:'session_sync_stop',request_id,session_id:'cross'})
+        await vi.waitFor(async()=>expect(await owner.drainTeamPrivateCommands()).toBe(1))
+        expect(await owner.drainTeamPrivateCommands()).toBe(0)
+        const [command]=host.sent.filter(m=>m.type==='session_sync_detach')
+        expect(command).toEqual({type:'session_sync_detach',session_id:'cross',request_id:expect.any(String)})
+        host.sent.length=0
+        expect(other.sent.some(m=>m.type==='session_sync_detach')).toBe(false)
+        const ack={type:'session_sync_detached',request_id:command.request_id,session_id:'cross',ok:true}
+        owner.handleDaemonMessage('beta',ack,other as any,123)
+        owner.handleDaemonMessage('alpha',{...ack,request_id:'wrong'},host as any,123)
+        expect((await usage()).used).toBe(1)
+        owner.handleDaemonMessage('alpha',{...ack,ok},host as any,123)
+        await dispatch
+        expect(client.sent).toContainEqual(expect.objectContaining({type:'session_sync_stop_result',request_id,ok}))
+        expect((await usage()).used).toBe(ok?0:1)
+      }
+      expect(client.sent).toContainEqual(expect.objectContaining({type:'session_sync_stopped',session_id:'cross'}))
+      expect(await list('done')).toEqual([])
+      await remote.handleClientMessage(client as any,{type:'session_sync_stop',request_id:'repeat',session_id:'cross'})
+      expect(client.sent.find(m=>m.request_id==='repeat')).toMatchObject({ok:true,session_id:'cross'})
+      expect(await owner.drainTeamPrivateCommands()).toBe(0)
+    } finally {
+      for(const router of [remote,owner]){router.beginShutdown();await router.stopDurableIngress({flushDeadlineMs:2000});router.stop()}
+    }
+  })
   test('websocket detach requires matching daemon receipt, keeps history and rejects later input',async()=>{
     const socket=()=>({readyState:1,sent:[] as any[],send(raw:string){this.sent.push(JSON.parse(raw))},close:vi.fn()})
     const router=new Router(pool), daemon=socket(),client=socket()

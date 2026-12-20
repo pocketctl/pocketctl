@@ -13,6 +13,9 @@ import {
 import { TeamRepository } from '../team/repository.js'
 import { TeamSessionService } from '../team/session-service.js'
 import { TeamDispatchRepository } from '../team/dispatch-repository.js'
+import { TeamDispatchService } from '../team/dispatch-service.js'
+import { RealtimeOutboxRepository } from '../materialization/realtime-outbox.js'
+import { materializeFixtureSession } from './fixtures/team-v2.js'
 import { getQuotaSnapshot, reserveConcurrentSession } from '../quota.js'
 import { requestIdlePauses, confirmTeamPause } from '../team/sync-pause.js'
 import { readSessionSync } from '../session-sync.js'
@@ -153,6 +156,84 @@ const audit = { operator: 'test', reason: 'integration' }
         await rooms.cancelQueuedCall(room, calls[0], user)
         expect(await dispatcher.claim(calls[0])).toBeNull()
       }
+    })
+    test('a rejected Team create settles only its own slot even on another worker or a repeated receipt', async () => {
+      const first = await chat('first')
+      const next = await chat('next')
+      const personal = await reserveConcurrentSession(pool, {
+        userId: user, daemonId: 'host', requestId: 'personal', operation: 'create', limit: 2,
+      })
+      expect(personal.allowed).toBe(true)
+      const grant = (await dispatcher.claim(first.calls[0]))!
+      expect(await dispatcher.claim(next.calls[0])).toBeNull()
+      const quotaChanged = vi.fn()
+      const worker = new TeamDispatchService(second, { send: () => false })
+      const receipt = {
+        type: 'collaboration_dispatch_receipt', status: 'rejected', reason: 'unsupported_effort',
+        request_id: grant.providerRequestId, collaboration: grant.authorization,
+      }
+      const reject = (fields = {}) => worker.handleDaemonEvent('host', user, { ...receipt, ...fields })
+      await reject({ request_id: 'personal' })
+      await reject({ status: 'unexpected' })
+      await reject({ collaboration: { ...grant.authorization, operation: 'message' } })
+      expect((await dispatcher.callAccounting(grant.callId)).state).toBe('dispatched')
+      const stop = await new RealtimeOutboxRepository(pool, {
+        events: vi.fn(), commands: vi.fn(), quotaChanged,
+      }).subscribe(vi.fn())
+      try {
+        await Promise.all([reject(), reject()])
+        await vi.waitFor(() => expect(quotaChanged).toHaveBeenCalledExactlyOnceWith(user))
+      } finally {
+        await stop()
+      }
+      expect((await dispatcher.callAccounting(grant.callId)).state).toBe('failed')
+      expect(await dispatcher.markReceiptTimedOut(grant.callId)).toBe(false)
+      expect((await pool.query('SELECT state,settlement_reason,session_id FROM quota_reservations WHERE id=$1',
+        [grant.grant.reservationId])).rows[0]).toEqual({ state: 'settled', settlement_reason: 'session_create_failed', session_id: null })
+      expect(await readSessionSync(second, user)).toMatchObject([{kind: 'reserved'}])
+      expect(await dispatcher.claim(next.calls[0])).toBeTruthy()
+    })
+
+    test.each(['uncertain', 'duplicate_request', 'bound'])('retains the slot for create outcome %s', async scenario => {
+      const { calls } = await chat(scenario)
+      const claimed = (await dispatcher.claim(calls[0]))!
+      const worker = new TeamDispatchService(second, { send: () => false })
+      const receipt = {
+        type: 'collaboration_dispatch_receipt', request_id: claimed.providerRequestId,
+        collaboration: claimed.authorization, status: scenario === 'uncertain' ? 'uncertain' : 'rejected',
+        reason: scenario === 'bound' ? 'start_fail' : scenario,
+        ...(scenario === 'bound' ? { session_id: 'already-created' } : {}),
+      }
+      await worker.handleDaemonEvent('host', user, receipt)
+      const call = await dispatcher.callAccounting(claimed.callId)
+      expect(call.state).toBe(scenario === 'bound' ? 'failed' : 'uncertain')
+      expect(await readSessionSync(second, user)).toMatchObject([{kind: 'reserved'}])
+      if (scenario !== 'bound') {
+        await worker.handleDaemonEvent('host', user, { ...receipt, status: 'rejected', reason: 'start_fail' })
+        expect(await readSessionSync(second, user)).toEqual([])
+      }
+    })
+    test.each(['idle', 'completed'])('a rejected message to an %s session releases only its grant', async status => {
+      const { calls, room } = await chat('message')
+      const create = (await dispatcher.claim(calls[0]))!
+      expect(await dispatcher.bindNativeSession(create.callId, 'host', user, 'existing')).toBe(true)
+      await materializeFixtureSession(pool, create.callId, status === 'completed')
+      await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=now() WHERE call_id=$1", calls)
+      const next = await rooms.appendMessage({
+        sessionId: room, actorUserId: user, requestId: 'follow-up', content: 'continue',
+        targetMode: 'all', targetOfferIds: [], referenceEventId: null,
+      })
+      const message = (await dispatcher.claim(next.call_ids[0]))!
+      expect(message.authorization.operation).toBe('message')
+      await new TeamDispatchService(second, { send: () => false }).handleDaemonEvent('host', user, {
+        type: 'collaboration_dispatch_receipt', request_id: message.providerRequestId, session_id: 'existing',
+        status: 'rejected', reason: 'quota_grant_invalid', collaboration: message.authorization,
+      })
+      expect((await dispatcher.callAccounting(message.callId)).state).toBe('failed')
+      const table = status === 'idle' ? 'session_message_admissions' : 'quota_reservations'
+      expect((await pool.query(`SELECT state FROM ${table} WHERE id=$1`, [message.grant.reservationId])).rows[0].state)
+        .toBe(status === 'idle' ? 'completed' : 'settled')
+      expect((await readSessionSync(second, user)).map(item => item.session_id)).toEqual(status === 'idle' ? ['existing'] : [])
     })
     test('two chats compete across relays, cancellation cannot dispatch later', async () => {
       const a = await chat('a'),

@@ -188,7 +188,7 @@ function transitionResult(row: Record<string, unknown> | undefined): QuotaTransi
  * carry the reserved session id.
  */
 export async function settleQuotaReservation(
-  pool: pg.Pool,
+  pool: Pick<pg.Pool, 'query'>,
   binding: QuotaReservationBinding,
   reason: QuotaSettlementReason,
 ): Promise<QuotaTransitionResult> {

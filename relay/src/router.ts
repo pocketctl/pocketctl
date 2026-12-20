@@ -22,7 +22,10 @@ import type pg from 'pg';
 import { controlPoolTimeouts, queueHoldDuration, queueHoldFailures, sessionAccessCheckFailures, sessionInterruptFailures, ephemeralSessionRejections, replayPageBytes, replayPageReads } from './metrics.js';
 import type { RelayPools } from './db-pools.js';
 import { randomUUID, randomBytes } from 'crypto';
-import { admitLocalSync, confirmSessionSyncStop, readSessionSync, syncCapability } from './session-sync.js';
+import {
+  admitLocalSync, canDeliverSyncStop, confirmSessionSyncStop, prepareSyncStop, readSessionSync,
+  stopTimeoutMs, syncCapability, waitForRemoteSyncStop,
+} from './session-sync.js';
 import { withSessionHistoryScope } from './session-history/postgres-reader.js';
 import { MessageRequestLog, logMessageReceipt } from './message-request-log.js';
 import { readSessionCreateResult, readOwnedSessionRename } from './session-create-result.js';
@@ -2425,7 +2428,15 @@ export class Router {
       if (msg.type === 'session_sync_detached') {
         const call = this.syncStops.get(msg.request_id)
         if (call && call.daemon===host && call.user===user && call.session===msg.session_id) call.finish(msg.ok===true)
-        else if (msg.ok===true) void this.settleSyncStop(user,daemonId,msg.session_id,msg.request_id).catch(console.error)
+        else if (msg.ok===true) void this.settleSyncStop(user,host,msg.session_id,msg.request_id).catch(console.error)
+        else if (msg.ok===false) {
+          // Fail the remote wait promptly. Keep the ticket for a reconnect
+          // probe, since the daemon may have detached before its drain failed.
+          void this.controlPool.query(`UPDATE team_private_command_outbox SET state='expired'
+            WHERE owner_user_id=$1 AND daemon_id=$2 AND session_id=$3 AND request_id=$4
+              AND command->>'type'='session_sync_detach' AND command->>'registration_id'=$5`,
+            [user,daemonId,msg.session_id,msg.request_id,host.registrationId]).catch(console.error)
+        }
         return
       }
       const respond = (decision:string) => {
@@ -2932,9 +2943,12 @@ export class Router {
     finish: (ok: boolean) => void
   }>();
 
-  private async settleSyncStop(user:number,daemon:string,session:string,receipt:string) {
-    const at=await confirmSessionSyncStop(this.controlPool,user,daemon,session,receipt)
-    if (!at) return null
+  private async settleSyncStop(user:number,daemon:DaemonConnection,session:string,receipt:string) {
+    const at=await confirmSessionSyncStop(this.controlPool,user,daemon.daemonId,session,receipt,daemon.registrationId)
+    return at ? this.notifySyncStopped(user,session,at) : null
+  }
+
+  private async notifySyncStopped(user:number,session:string,at:Date) {
     const result={session_id:session,sync_stopped_at:at}
     this.sessionToDaemon.delete(session)
     for (const c of this.clients.values()) {
@@ -2956,13 +2970,8 @@ export class Router {
     }
     if (!user || !request) return reply({ok:false})
     try {
-      const items = await readSessionSync(this.controlPool,user)
+      const items = await readSessionSync(this.controlPool,user,this.heartbeatTimeoutMs)
       if (this.clients.get(client.ws)!==client) return
-      for (const item of items) {
-        const host = this.daemons.get(item.daemon_id)
-        if (item.kind!=='reserved' && (!host || host.userId!==user || host.ws.readyState!==1)) item.online=false
-        item.can_stop = item.can_stop && item.online && !!host?.supportsSessionSync
-      }
       if (msg.type==='session_sync_list') return reply({ok:true,items})
       if (isAppReviewDemoSession(msg.session_id)) return reply({ok:false})
       const item = items.find(s => s.session_id===msg.session_id && s.can_stop)
@@ -2970,28 +2979,31 @@ export class Router {
         const policy = typeof msg.session_id==='string' ? await db.getSessionRuntimePolicy(this.controlPool,msg.session_id,user) : null
         return reply(policy?.syncStoppedAt ? {ok:true,session_id:msg.session_id,sync_stopped_at:policy.syncStoppedAt} : {ok:false})
       }
-      const daemon = this.daemons.get(item.daemon_id)!
+      const daemon = this.daemons.get(item.daemon_id)
       const receipt = randomUUID()
-      const prepared = await this.controlPool.query(`UPDATE session_sync_admissions a SET stop_receipt=$4
-        WHERE user_id=$1 AND session_id=$2 AND daemon_id=$3 AND state='admitted'
-          AND EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=$1 AND s.session_id=$2 AND s.daemon_id=$3
-            AND s.source IN ('terminal','observer') AND NOT COALESCE(s.is_subagent,false))
-          AND NOT EXISTS(SELECT 1 FROM collaboration_session_agent_bindings b WHERE b.native_session_id=$2)`,
-        [user,item.session_id,item.daemon_id,receipt])
-      if (!prepared.rowCount || this.daemons.get(item.daemon_id)!==daemon || this.clients.get(client.ws)!==client) return reply({ok:false})
+      const prepared = await prepareSyncStop(this.controlPool,user,item.daemon_id,item.session_id,
+        receipt,daemon?.registrationId,this.heartbeatTimeoutMs)
+      if (!prepared) return reply({ok:false})
+      if (!prepared.local) {
+        const at = await waitForRemoteSyncStop(this.controlPool,user,item.daemon_id,item.session_id,receipt)
+        if (!at) return reply({ok:false})
+        return reply({ok:true,...await this.notifySyncStopped(user,item.session_id,at)})
+      }
+      if (!daemon?.supportsSessionSync || daemon.userId!==user || daemon.ws.readyState!==1 ||
+          this.daemons.get(item.daemon_id)!==daemon || this.clients.get(client.ws)!==client) return reply({ok:false})
       const ok = await new Promise<boolean>(resolve=>{
         const finish = (value:boolean) => {
           clearTimeout(timer)
           this.syncStops.delete(receipt)
           resolve(value)
         }
-        const timer = setTimeout(()=>finish(false),8000)
+        const timer = setTimeout(()=>finish(false),stopTimeoutMs)
         timer.unref()
         this.syncStops.set(receipt,{daemon,session:item.session_id,user,finish})
         this.send(daemon.ws,{type:'session_sync_detach',session_id:item.session_id,request_id:receipt})
       })
       if (!ok) return reply({ok:false})
-      const result = await this.settleSyncStop(user,item.daemon_id,item.session_id,receipt)
+      const result = await this.settleSyncStop(user,daemon,item.session_id,receipt)
       reply(result ? {ok:true,...result} : {ok:false})
     } catch { reply({ok:false}) }
   }
@@ -4732,6 +4744,18 @@ export class Router {
         if(!daemon||daemon.userId!==Number(row.owner_user_id)||daemon.ws.readyState!==1)continue;
         if(new Date(row.expires_at).getTime()<=Date.now()){await client.query(`UPDATE team_private_command_outbox SET state='expired' WHERE command_id=$1`,[row.command_id]);continue;}
         const command=row.command;
+        if(command?.type==='session_sync_detach'){
+          if(command.registration_id!==daemon.registrationId)continue;
+          const allowed=daemon.supportsSessionSync && await canDeliverSyncStop(client,Number(row.owner_user_id),
+            row.daemon_id,row.session_id,row.request_id,daemon.registrationId,this.heartbeatTimeoutMs);
+          if(!allowed || this.daemons.get(row.daemon_id)!==daemon || daemon.ws.readyState!==1){
+            await client.query("UPDATE team_private_command_outbox SET state='expired' WHERE command_id=$1",[row.command_id]);
+            continue;
+          }
+          this.send(daemon.ws,{type:'session_sync_detach',session_id:row.session_id,request_id:row.request_id});
+          await client.query("UPDATE team_private_command_outbox SET state='delivered' WHERE command_id=$1",[row.command_id]);
+          continue;
+        }
         if(!['approval_response','question_response','question_reject'].includes(command?.type)||command.session_id!==row.session_id||command.request_id!==row.request_id)continue;
         const policy=await db.getSessionRuntimePolicy(client as unknown as pg.Pool,row.session_id,Number(row.owner_user_id));
         if(!policy||policy.daemonId!==row.daemon_id||isObserverAgentType(policy.agentType)

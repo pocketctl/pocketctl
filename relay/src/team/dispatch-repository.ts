@@ -1,4 +1,4 @@
-import {deferCall,reserveTeamCall} from './quota.js'
+import {deferCall,reserveTeamCall,settleRejectedTeamDispatch} from './quota.js'
 import type {QuotaDecision} from '../quota.js'
 import { sessionAgentConfigFlag } from './config.js'
 import {CODEX_FRESH_TEAM_CONTEXT, supportsProviderContext} from './agent-offers.js'
@@ -427,10 +427,24 @@ export class TeamDispatchRepository {
            finished_at = CASE WHEN $4::varchar = 'failed' THEN NOW() ELSE finished_at END
          FROM team_agent_offers offer
          WHERE call.call_id = $1 AND offer.offer_id = call.offer_id AND offer.daemon_id = $2 AND offer.owner_user_id = $3
-           AND call.state IN ('dispatched', 'accepted', 'uncertain') RETURNING call.call_id`,
+           AND call.state IN ('dispatched', 'accepted', 'uncertain')
+           AND ($4::varchar <> 'failed' OR call.accepted_at IS NULL)
+         RETURNING call.operation, call.native_session_id, call.provider_request_id, call.quota_reservation_id`,
         [callId, daemonId, ownerUserId, state, reason],
       )
-      return Boolean(result.rows[0])
+      const call = result.rows[0]
+      // Use the locked call, not an earlier read or a daemon-supplied grant.
+      // A retry after a crash must see both the terminal call and its settlement.
+      if (call?.quota_reservation_id && state === 'failed' && status === 'rejected') {
+        const released = await settleRejectedTeamDispatch(client, callId, {
+          userId: ownerUserId, daemonId, reservationId: call.quota_reservation_id,
+          requestId: call.provider_request_id, operation: call.operation === 'create' ? 'create' : 'resume',
+          sessionId: call.native_session_id,
+        })
+        // A standalone worker has no client sockets. Wake all Relays after commit.
+        if (released) await client.query("SELECT pg_notify('team_quota_changed',$1)", [String(ownerUserId)])
+      }
+      return Boolean(call)
     })
   }
 

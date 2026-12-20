@@ -5,6 +5,7 @@ import { teamDeliveryCache } from '../services/teamDeliveryCache'
 import { getRelayOrigin, getRelayWs } from './useEnv'
 import { useLocale } from './useLocale'
 import { applyQuotaPayload } from './useQuota'
+import { clearTeamDrafts } from './useTeamDraft'
 
 export interface UserInfo {
   id: number
@@ -292,7 +293,10 @@ function saveTokens(data: any) {
     if (result.status === 403) { clearAuthState(); return null }
     return result.ok ? result.data : null
   })
-  if(user.value && user.value.id!==data.user?.id)void teamDeliveryCache.purge().catch(()=>{})
+  if (user.value && user.value.id !== data.user?.id) {
+    clearTeamDrafts()
+    void teamDeliveryCache.purge().catch(() => {})
+  }
   accessToken.value = data.access_token
   refreshToken.value = ''
   user.value = data.user
@@ -338,6 +342,7 @@ async function refreshAuthToken(): Promise<boolean> {
 
 function clearAuthState() {
   personalReadCache.invalidate()
+  clearTeamDrafts()
   clearReceiptJournals()
   authGeneration++
   offlineIdentity.value = false
@@ -372,6 +377,7 @@ if (typeof window !== 'undefined') window.addEventListener('storage', event => {
   if (!invalidate) return
   // Another tab owns the new identity. Never remove its profile or rebroadcast a logout.
   personalReadCache.invalidate(false)
+  clearTeamDrafts()
   clearReceiptJournals()
   authGeneration++
   accessToken.value = ''; user.value = null; offlineIdentity.value = false

@@ -1,7 +1,7 @@
 import {requestIdlePauses} from './sync-pause.js'
 import type pg from 'pg'
 
-import { dispatchCommand } from './quota.js'
+import { dispatchCommand, settleRejectedTeamDispatch } from './quota.js'
 import {
   claimContinueAdmissionOutcome,
   completeContinueAdmission,
@@ -224,19 +224,7 @@ export class TeamDispatchService {
       operation,
       sessionId: claimed.nativeSessionId,
     }
-    const admission = claimed.nativeSessionId
-      ? await recoverContinueAdmission(this.pool, {
-        userId: binding.userId, daemonId: binding.daemonId, sessionId: claimed.nativeSessionId, requestId: binding.requestId,
-      }, claimed.callId, 'rejected')
-      : null
-    if (admission) {
-      await claimContinueAdmissionOutcome(this.pool, admission, 'rejected')
-      await completeContinueAdmission(this.pool, admission, 'rejected')
-    } else if (operation === 'create') {
-      await settleQuotaReservation(this.pool, { ...binding, sessionId: null }, 'session_create_failed')
-    } else {
-      await settleQuotaReservation(this.pool, binding, 'session_active')
-    }
+    await settleRejectedTeamDispatch(this.pool, claimed.callId, binding)
     this.transport.quotaChanged?.(binding.userId)
   }
 
@@ -304,7 +292,12 @@ export class TeamDispatchService {
       return
     }
     if (message.type !== 'collaboration_dispatch_receipt') return
-    const status = message.status === 'accepted' ? 'accepted' : message.status === 'uncertain' ? 'uncertain' : 'rejected'
+    const status = message.status
+    if (status !== 'accepted' && status !== 'rejected' && status !== 'uncertain') return
+    if (authorization.operation !== accounting.operation || authorization.team_session_id !== accounting.team_session_id
+      || (message.request_id !== undefined && message.request_id !== accounting.provider_request_id)
+      || (message.session_id != null && typeof message.session_id !== 'string')
+      || (authorization.operation === 'message' && nativeSessionId !== accounting.native_session_id)) return
     const reason = typeof message.reason === 'string' ? message.reason : null
     if (message.code_workspace_receipt !== undefined) {
       const workspace = message.code_workspace_receipt as Record<string, unknown> | null

@@ -85,7 +85,7 @@ export async function admitSessionMessageInTransaction(client:pg.PoolClient,inpu
   return { kind: 'continue', admission, reused: false }
 }
 
-export async function recoverContinueAdmission(pool: pg.Pool, input: { userId: number; daemonId: string; sessionId: string; requestId: string }, msgId?: string | null, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<ContinueAdmission | null> {
+export async function recoverContinueAdmission(pool: Pick<pg.Pool, 'query'>, input: { userId: number; daemonId: string; sessionId: string; requestId: string }, msgId?: string | null, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<ContinueAdmission | null> {
   const result = await pool.query(`SELECT a.*, a.state='completed' AND EXISTS (
       SELECT 1 FROM deleted_sessions d WHERE d.session_id=COALESCE(a.canonical_session_id,a.session_id)
     ) AS session_deleted FROM session_message_admissions a
@@ -97,7 +97,7 @@ export async function recoverContinueAdmission(pool: pg.Pool, input: { userId: n
   return { id: row.id, ...input, sessionId: row.session_id, canonicalSessionId: row.canonical_session_id ?? row.session_id, state: row.state, expiresAt: new Date(row.expires_at) }
 }
 
-export async function completeContinueAdmission(pool: pg.Pool, admission: ContinueAdmission, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<void> {
+export async function completeContinueAdmission(pool: Pick<pg.Pool, 'query'>, admission: ContinueAdmission, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<void> {
   const result = await pool.query(`UPDATE session_message_admissions a
     SET state = CASE WHEN $6 = 'accepted' AND NOT EXISTS (
       SELECT 1 FROM sessions WHERE session_id = COALESCE(a.canonical_session_id,a.session_id) AND status IN ('running','busy','retry','idle','waiting','waiting_approval','waiting_question')
@@ -131,7 +131,7 @@ export async function resolveMessageSessionId(pool: pg.Pool, userId: number, com
 export class AdmissionSessionMovedError extends Error {}
 
 /** Claim compatibility inside the canonical fence; accounting stays unresolved. */
-export async function claimContinueAdmissionOutcome(pool: pg.Pool, admission: ContinueAdmission, outcome: 'accepted' | 'rejected' | 'session_active'): Promise<void> {
+export async function claimContinueAdmissionOutcome(pool: Pick<pg.Pool, 'query'>, admission: ContinueAdmission, outcome: 'accepted' | 'rejected' | 'session_active'): Promise<void> {
   await pool.query('SELECT session_id FROM sessions WHERE session_id=$1 FOR UPDATE',[admission.canonicalSessionId ?? admission.sessionId])
   const row = (await pool.query('SELECT canonical_session_id,session_id FROM session_message_admissions WHERE id=$1 FOR UPDATE',[admission.id])).rows[0]
   if (row && (row.canonical_session_id ?? row.session_id) !== (admission.canonicalSessionId ?? admission.sessionId)) throw new AdmissionSessionMovedError('session renamed during admission recovery')
