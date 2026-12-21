@@ -6,7 +6,7 @@ RELEASE_OUTPUT ?= $(BINARY)
 GOOS ?= $(shell uname -s | tr '[:upper:]' '[:lower:]')
 GOARCH ?= $(shell uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 
-.PHONY: build build-release build-all clean relay web memory dev dev-relay test test-relay-durable-ingress test-relay-extensions test-pocketctl-memory test-pocketctl-memory-integration test-opencode-managed test-opencode-managed-release test-codex-managed test-codex-managed-release test-claude-channel-approval release-preflight release release-dry-run
+.PHONY: build build-release build-all clean relay web memory dev dev-relay test test-relay-durable-ingress test-relay-extensions test-pocketctl-memory test-pocketctl-memory-integration test-opencode-managed test-opencode-managed-release test-codex-managed test-codex-managed-release test-claude-channel-approval
 
 -include .env
 export JWT_SECRET
@@ -127,43 +127,7 @@ test-codex-managed-release:
 test-claude-channel-approval:
 	bash scripts/test-claude-channel-approval.sh
 
-# ---------- iOS ----------
-
-## iOS Debug 构建
-ios:
-	bash scripts/ios-build.sh debug
-
-## iOS Archive + IPA
-ios-archive:
-	bash scripts/ios-build.sh release
-
-## iOS 上传到 TestFlight
-ios-beta:
-	bash scripts/ios-build.sh upload
-
-## iOS 版本管理
-ios-version:
-	bash scripts/ios-version.sh
-
-## iOS 版本递增（patch/minor/major）
-ios-bump:
-	bash scripts/ios-version.sh $(filter-out $@,$(MAKECMDGOALS))
-
-# ---------- 发布 ----------
-
-## 在固定 Node 22 / Go 1.25 环境中运行本地发布预验收
-release-preflight:
-	bash scripts/release-preflight.sh
-
-## 运行完整发布链（Gitee canonical + GitHub filtered mirror）
-release:
-	@if [ "$(VERSION)" = "dev" ]; then echo "❌ 请指定版本: make release VERSION=v0.1.0"; exit 1; fi
-	bash scripts/release.sh $(VERSION)
-
-## 只验证发布计划，不 fetch/checkout/merge/tag/push
-release-dry-run:
-	@if [ "$(VERSION)" = "dev" ]; then echo "❌ 请指定版本: make release-dry-run VERSION=v0.1.0"; exit 1; fi
-	bash scripts/release.sh --dry-run $(VERSION)
+-include scripts/lib/local-release.mk
 
 # ---------- 清理 ----------
 
@@ -193,9 +157,7 @@ help:
 	@echo "  make relay       构建 Relay"
 	@echo "  make web         构建 Web UI"
 	@echo "  make build-all   构建全平台二进制"
-	@echo "  make ios         iOS Debug 构建"
-	@echo "  make ios-archive iOS Release Archive + IPA"
-	@echo "  make ios-beta    iOS 上传到 TestFlight"
+	$(LOCAL_IOS_HELP)
 	@echo ""
 	@echo "开发:"
 	@echo "  make dev         启动本地开发环境"
@@ -210,9 +172,6 @@ help:
 	@echo "  make test-codex-managed-release     运行 Codex 受管终端完整发布门禁"
 	@echo "  make test-claude-channel-approval   运行 Claude Channel 多端审批回归"
 	@echo ""
-	@echo "发布:"
-	@echo "  make release-preflight        固定 Node 22 / Go 1.25 本地发布预验收"
-	@echo "  make release VERSION=v0.1.0  创建发布"
-	@echo ""
+	$(LOCAL_RELEASE_HELP)
 	@echo "部署:"
 	@echo "  make dist        打包所有部署文件"
