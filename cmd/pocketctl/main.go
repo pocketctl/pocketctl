@@ -1835,6 +1835,7 @@ func cmdDaemonStart(args []string) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	daemon.RunLoop(ctx, "log-retention", logger, func() { logWriter.RunLogRetention(ctx, logger) })
 	var snapshotMu sync.Mutex
 	persistSessions := func() error {
 		snapshotMu.Lock()

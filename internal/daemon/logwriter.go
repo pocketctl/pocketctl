@@ -21,9 +21,10 @@ type RotatingLogWriter struct {
 	dir    string
 	prefix string
 
-	mu      sync.Mutex
-	curDate string
-	file    *os.File
+	mu        sync.Mutex
+	startDate string // fd 1/2 may still point here after a daily rotation
+	curDate   string
+	file      *os.File
 }
 
 // NewRotatingLogWriter creates the directory if needed, opens today's file, and
@@ -60,6 +61,9 @@ func (w *RotatingLogWriter) rotateLocked(now time.Time) error {
 		_ = w.file.Close()
 	}
 	w.file = f
+	if w.startDate == "" {
+		w.startDate = date
+	}
 	w.curDate = date
 	return nil
 }
