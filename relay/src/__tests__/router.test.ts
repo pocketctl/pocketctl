@@ -1402,6 +1402,7 @@ describe('Router - session→daemon routing resilience', () => {
       hold.mockRejectedValueOnce(new Error('timeout exceeded when trying to connect'))
       await router.handleClientMessage(client, request)
       expect(await counters()).toEqual([holds + 2, stops + 2, timeouts + 1])
+      expect(warning).toHaveBeenLastCalledWith('[router] session operation failed', expect.objectContaining({ pool_timeout: 'wait' }))
     } finally {
       ;(router as any).messageQueue = original
       warning.mockRestore()

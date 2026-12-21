@@ -31,7 +31,8 @@
   </div>
   <div v-if="error && !panel" class="task" role="alert">{{ error }}</div>
   <Teleport to="body">
-    <TeamOverlay v-if="panel" :title="t('quota.' + panel)" @close="close">
+    <TeamRoleEditor v-if="editor && room" :source="editor.source" :room="room" :create="editor.create" :can-join="!!canJoin" @saved="emit('refresh')" @close="editor=undefined"/>
+    <TeamOverlay v-else-if="panel" :title="t('quota.' + panel)" @close="close">
       <p v-if="error" class="notice" role="alert">{{ error }}</p>
       <template v-if="panel === 'agents'">
         <div class="summary">
@@ -41,8 +42,12 @@
         <p v-if="!remaining" class="notice">{{ t('quota.full') }}</p>
         <div v-for="offer in active" :key="offer.id" class="entry">
           <div>
-            <strong>{{ agentLabel(offer.id) }}</strong
-            ><small>{{ t('team.availability.' + offer.availability) }}</small>
+            <TeamRoleAvatar v-if="offer.role" :avatar="offer.role.avatar" /> <strong>{{ agentLabel(offer.id) }}</strong
+            ><small>{{ offer.role ? 'Codex · '+(offer.host_display_name||offer.daemon_id)+' · ':'' }}{{ t('team.availability.' + offer.availability) }}</small>
+            <div v-if="rolesEnabled && writable && user===offer.owner_user_id && offer.provider==='codex'" class="role-links">
+              <button :disabled="busy" @click="editor={source:offer,create:false}">{{offer.role?t('roles.edit'):t('roles.set')}}</button>
+              <button :disabled="busy||!remaining||!offer.managed_callable" @click="editor={source:offer,create:true}">＋ {{t('roles.add')}}</button>
+            </div>
           </div>
           <button
             v-if="writable && offer.owner_user_id === user"
@@ -107,9 +112,14 @@ import type { TeamSummary, TeamAgentCandidate, TeamAgentOffer, TeamCallSummary }
 import { teamProviderLabel } from '../../utils/teamProvider'
 import TeamOverlay from './TeamOverlay.vue'
 import TeamAgentPicker from './TeamAgentPicker.vue'
+import TeamRoleAvatar from './TeamRoleAvatar.vue'
+import TeamRoleEditor from './TeamRoleEditor.vue'
 import SessionSyncControl from '../session/SessionSyncControl.vue'
 
 const props = defineProps<{
+  room?:import("../../types/team").TeamSession
+  rolesEnabled?:boolean
+  canJoin?:boolean
   session: string
   user: number
   team?: TeamSummary
@@ -126,6 +136,7 @@ const waiting = computed(() => props.calls.filter((c) => c.state === 'pending' &
 const active = computed(() => props.offers.filter((o) => o.state === 'active'))
 const total = computed(() => active.value.length)
 const remaining = computed(() => Math.max(0, (props.team?.agent_limit ?? Infinity) - total.value))
+const editor=ref<{source:TeamAgentOffer;create:boolean}>()
 const panel = ref<'agents' | 'add' | 'parallel' | 'groups'>()
 const usage = ref<Awaited<ReturnType<typeof teamQueueUsage>>>()
 const candidates = ref<TeamAgentCandidate[]>([]),
@@ -181,7 +192,9 @@ function cancel(c: TeamCallSummary) {
     })
 }
 function remove(offer: TeamAgentOffer) {
-  if (confirm(t('quota.removeConfirm')))
+  const impact = offer.role && offer.active_group_count != null
+    ? t('roles.impact', { name:offer.role.name, count:offer.active_group_count }) + '\n' : ''
+  if (confirm(impact + t('quota.removeConfirm')))
     void request(async () => {
       try {
         await revokeTeamAgentOffer(offer)
@@ -305,4 +318,5 @@ progress {
     min-height: 40px;
   }
 }
+.role-links{display:flex;gap:12px;flex-wrap:wrap;margin:6px 0}.role-links button{font:inherit;color:var(--accent);padding:4px 0;border:none;background:none;cursor:pointer}.role-links button:disabled{opacity:.45}
 </style>

@@ -82,3 +82,19 @@ test('gathers two read-only choices without offering write execution in the seco
   }
   expect(teamMentionTarget(w.props('modelValue'))).toEqual({mode:'readonly_offer',offerIDs:['o1','o2']})
 })
+
+test('two roles on the same host target different read-only offers by default', async () => {
+  const w = setup()
+  const bindings = ['架构师', '评审员'].map((name, i) => ({
+    ...agents[0], id: 'b' + i, offer_id: 'offer' + i, role: {name, avatar: 'layers', revision: 1},
+  }))
+  await w.setProps({ bindings, agentLabel: id => bindings.find(b => b.offer_id === id)!.role.name })
+  const input = w.get('textarea')
+  await input.setValue('@')
+  const items = w.findAll('[role=option]')
+  expect(items.slice(0,2).map(item => item.attributes('data-kind'))).toEqual(['question','question'])
+  expect(items[1].text()).toContain('评审员')
+  expect(items[1].text()).toContain('mac-1')
+  await items[1].trigger('click')
+  expect(w.emitted('update:modelValue')?.at(-1)).toEqual([[{kind:'question', id:'offer1', token:'@评审员', start:0}]])
+})

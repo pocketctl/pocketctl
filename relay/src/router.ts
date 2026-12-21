@@ -3215,6 +3215,9 @@ export class Router {
       && msg.type !== 'local_command_log'
       && msg.type !== 'computer_use_check'
       && msg.type !== 'read_codex_rate_limits'
+      // Catalog reads use the query pool's ownership check. Keep observer
+      // restrictions below and keep invoke_command inside the control fence.
+      && msg.type !== 'list_invocations'
       && msg.type !== 'user_message'
       && !isObserverSessionMessageAllowed(msg.type);
     if (!needsControlFence || client.userId === null) {
@@ -3242,8 +3245,11 @@ export class Router {
   }
 
   private reportSessionFailure(msg: any, code: string, started: number, error: unknown): void {
-    if ((code === 'queue_hold_failed' || code === 'session_control_unavailable') && error instanceof Error &&
-        ['timeout exceeded when trying to connect', 'Connection terminated due to connection timeout'].includes(error.message)) {
+    // pg-pool uses distinct errors for waiting for a slot and opening a connection.
+    const poolTimeout = !(error instanceof Error) ? undefined
+      : error.message === 'timeout exceeded when trying to connect' ? 'wait'
+      : error.message === 'Connection terminated due to connection timeout' ? 'connect' : undefined
+    if ((code === 'queue_hold_failed' || code === 'session_control_unavailable') && poolTimeout) {
       controlPoolTimeouts.inc()
     }
     const dbCode = (error as { code?: unknown } | null)?.code
@@ -3252,6 +3258,7 @@ export class Router {
       session_id: typeof msg.session_id === 'string' ? msg.session_id.slice(0, 64) : undefined,
       request_id: String(msg.request_id ?? msg.req_id ?? '').slice(0, 128),
       operation: String(msg.type).slice(0, 64), code, error_code: code, duration_ms: Date.now() - started,
+      ...(poolTimeout ? { pool_timeout: poolTimeout } : {}),
       db_error_code: typeof dbCode === 'string' && /^[A-Z0-9_]{5,24}$/.test(dbCode) ? dbCode : undefined,
     })
   }

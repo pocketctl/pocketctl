@@ -516,7 +516,8 @@ export async function reserveConcurrentSessionInTransaction(
   await client.query(
     `DELETE FROM quota_reservations
      WHERE user_id = $1 AND state = 'settled'
-       AND (operation <> 'create' OR command_hash IS NULL) AND settled_at <= $2::timestamptz - interval '24 hours'`,
+       AND (operation <> 'create' OR (command_hash IS NULL AND settlement_reason IS DISTINCT FROM 'reconciled'))
+       AND settled_at <= $2::timestamptz - interval '24 hours'`,
     [input.userId, now],
   )
 

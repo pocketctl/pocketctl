@@ -32,6 +32,8 @@ export interface TeamRouteService {
   dissolveTeam(input: { teamId: string; actorUserId: number; expectedRevision: number; requestId: string }): Promise<CollaborationTeamView>
   listAgentCandidates(teamId: string, actorUserId: number): Promise<TeamAgentCandidate[]>
   listMyAgentCandidates?(actorUserId: number): Promise<TeamAgentCandidate[]>
+  rolePrompt?:TeamRepository['rolePrompt']
+  saveRole?:TeamRepository['saveRole']
   listAgentOffers(teamId: string, actorUserId: number): Promise<CollaborationAgentOfferView[]>
   addAgentOffer(input: { teamId: string; actorUserId: number; daemonId: string; provider: TeamProvider; runtimeProfileId: string | null; expectedRevision: number; requestId: string }): Promise<CollaborationAgentOfferView>
   revokeAgentOffer(input: { offerId: string; actorUserId: number; expectedRevision: number; requestId: string }): Promise<CollaborationAgentOfferView>
@@ -88,6 +90,7 @@ function mapError(error: unknown, reply: Reply): unknown {
     revision_conflict: 409,
     context_revision_conflict: 409,
     idempotency_conflict: 409,
+    role_name_taken:409, role_busy:409,
     team_agent_quota_exceeded: 409,
     daemon_team_conflict: 409,
     agent_unavailable: 423,
@@ -363,6 +366,30 @@ export function registerTeamRoutes(app: FastifyInstance, dependencies: TeamRoute
       return { offer: await live(offer, offer.owner_user_id) }
     } catch (error) { return mapError(error, reply) }
   })
+
+  app.get('/api/team/agent-offers/:offerId/role',async(request,reply)=>{
+    const actor=await authenticate(request.headers.authorization,reply,dependencies)
+    if('error' in actor)return actor.error
+    if(!dependencies.service.rolePrompt)return failure(reply,404,'team_not_found','Unavailable')
+    try{return await dependencies.service.rolePrompt(pathId(request.params,'offerId'),actor.userId)}
+    catch(error){return mapError(error,reply)}
+  })
+  for(const create of [false,true]){
+    const method=create?'post':'patch'
+    app[method]('/api/team/agent-offers/:offerId/'+(create?'roles':'role'),async(request,reply)=>{
+      const actor=await authenticate(request.headers.authorization,reply,dependencies)
+      if('error' in actor)return actor.error
+      const disabled=requireWrites(reply,dependencies)
+      if(disabled)return disabled
+      const parsed=parseMutation(request.body,reply)
+      if('error' in parsed)return parsed.error
+      const {name,avatar,prompt}=parsed.body
+      if(!dependencies.service.saveRole||typeof name!=='string'||typeof avatar!=='string'||typeof prompt!=='string')
+        return failure(reply,400,'invalid_request','Role fields required')
+      try{return {offer:await dependencies.service.saveRole({actorUserId:actor.userId,offerId:pathId(request.params,'offerId'),create,name,avatar,prompt,expectedRevision:parsed.expectedRevision,requestId:parsed.requestId})}}
+      catch(error){return mapError(error,reply)}
+    })
+  }
 
   app.delete('/api/team/agent-offers/:offerId', async (request, reply) => {
     const actor = await authenticate(request.headers.authorization, reply, dependencies)

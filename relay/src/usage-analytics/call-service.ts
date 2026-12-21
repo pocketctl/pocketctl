@@ -10,7 +10,7 @@ export function callWindowsSQL(history: boolean): string {
  return history?historyWindowsSQL:scopeWindowsSQL+',live_windows AS (SELECT * FROM scope_windows)'
 }
 
-async function readCallRows(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,w:Window,kind:'calls'|'skills',history:boolean) {
+export async function readCallRows(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,w:Window,kind:'calls'|'skills',history:boolean) {
  const columns=kind==='calls'?callSourceColumns:skillSourceColumns
  const dimensions=kind==='calls'?'tool_kind,tool_name,mcp_server':'skill_key,skill_name'
  const outcomes=kind==='calls'?`,

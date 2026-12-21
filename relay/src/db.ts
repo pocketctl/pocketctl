@@ -1,4 +1,5 @@
 import { initQuotaPolicy } from './quota-policy.js';
+import { LEGACY_LOCAL_SESSION } from './legacy-session.js';
 import { initSessionWatchSchema } from './session-watch/schema.js';
 import { eventIngressDigests, subagentUsageDigests } from '@pocketctl/session-source';
 import { prepareChatIndexes } from './team/chat-schema.js'
@@ -6,7 +7,7 @@ import {prepareApprovalIndexes} from './team/approval-history-indexes.js'
 import { visibleDesktopSession, visibleSubagent } from './session-lifecycle/visibility.js'
 import {consolidatePersonalUsage} from './usage-analytics/machine-consolidation.js';
 import {initUsageTeamHistory} from './usage-analytics/team-history.js';
-import { initUsageAnalyticsSchema } from './usage-analytics/schema.js';
+import { assertUsageCallWriterSchema, initUsageAnalyticsSchema } from './usage-analytics/schema.js';
 import { initHistorySchema } from './usage-analytics/history-schema.js';
 import {assertNativeInputStartCompatible,installNativeInputStart} from './shared-source/input-start.js'
 import {initNativeSessionAliasSchema,assertNativeRetirementUpgradeInput} from './session-alias/schema.js';
@@ -602,80 +603,9 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   `);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_daily_stats_user_date ON token_daily_stats(user_id, date)`);
 
-  // Immutable per-usage facts. Writes remain behind a disabled-by-default
-  // feature flag; V2 reads admit a past date only after explicit reconciliation
-  // and sealing.
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS token_usage_facts (
-      fact_key TEXT PRIMARY KEY,
-      source_event_id BIGINT,
-      user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      daemon_id VARCHAR(64) NOT NULL,
-      session_id VARCHAR(64) NOT NULL,
-      session_attribution_revoked BOOLEAN NOT NULL DEFAULT false,
-      agent_type VARCHAR(64) NOT NULL DEFAULT 'unknown',
-      model VARCHAR(128) NOT NULL DEFAULT 'unknown',
-      usage_date DATE NOT NULL,
-      recorded_at TIMESTAMPTZ NOT NULL,
-      input BIGINT NOT NULL DEFAULT 0 CHECK (input >= 0),
-      output BIGINT NOT NULL DEFAULT 0 CHECK (output >= 0),
-      cache_read BIGINT NOT NULL DEFAULT 0 CHECK (cache_read >= 0),
-      cache_create BIGINT NOT NULL DEFAULT 0 CHECK (cache_create >= 0),
-      reasoning BIGINT NOT NULL DEFAULT 0 CHECK (reasoning >= 0),
-      reported_total BIGINT NOT NULL DEFAULT 0 CHECK (reported_total >= 0),
-      requests BIGINT NOT NULL DEFAULT 1 CHECK (requests >= 0),
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
-  // Compatibility with the pre-cutover Task 1 shape, where source_event_id
-  // was the primary key and synthetic migration facts were not yet possible.
-  await pool.query(`ALTER TABLE token_usage_facts ADD COLUMN IF NOT EXISTS fact_key TEXT`);
-  await pool.query(`ALTER TABLE token_usage_facts ADD COLUMN IF NOT EXISTS requests BIGINT NOT NULL DEFAULT 1`);
-  await pool.query(`ALTER TABLE token_usage_facts ADD COLUMN IF NOT EXISTS session_attribution_revoked BOOLEAN NOT NULL DEFAULT false`);
-  await pool.query(`
-    UPDATE token_usage_facts
-    SET fact_key = 'event:' || source_event_id
-    WHERE fact_key IS NULL AND source_event_id IS NOT NULL
-  `);
-  await pool.query(`ALTER TABLE token_usage_facts ALTER COLUMN fact_key SET NOT NULL`);
-  await pool.query(`
-    DO $$
-    DECLARE
-      primary_name TEXT;
-      primary_has_fact_key BOOLEAN;
-    BEGIN
-      LOCK TABLE token_usage_facts IN ACCESS EXCLUSIVE MODE;
-      SELECT constraint_row.conname,
-             EXISTS (
-               SELECT 1
-               FROM unnest(constraint_row.conkey) AS key(attnum)
-               JOIN pg_attribute attribute
-                 ON attribute.attrelid = constraint_row.conrelid
-                AND attribute.attnum = key.attnum
-               WHERE attribute.attname = 'fact_key'
-             )
-      INTO primary_name, primary_has_fact_key
-      FROM pg_constraint constraint_row
-      WHERE constraint_row.conrelid = 'token_usage_facts'::regclass
-        AND constraint_row.contype = 'p';
-
-      IF primary_name IS NOT NULL AND NOT primary_has_fact_key THEN
-        EXECUTE format('ALTER TABLE token_usage_facts DROP CONSTRAINT %I', primary_name);
-      END IF;
-      IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conrelid = 'token_usage_facts'::regclass AND contype = 'p'
-      ) THEN
-        ALTER TABLE token_usage_facts ADD PRIMARY KEY (fact_key);
-      END IF;
-    END $$
-  `);
-  await pool.query(`ALTER TABLE token_usage_facts ALTER COLUMN source_event_id DROP NOT NULL`);
-  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_token_usage_facts_source_event ON token_usage_facts(source_event_id)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_usage_facts_user_date ON token_usage_facts(user_id, usage_date)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_usage_facts_user_daemon_date ON token_usage_facts(user_id, daemon_id, usage_date)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_usage_facts_date ON token_usage_facts(usage_date)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_usage_facts_session_date ON token_usage_facts(session_id, usage_date)`);
+  const records = (await pool.query(`SELECT relkind='v' AS active FROM pg_class
+    WHERE oid=to_regclass('public.token_usage_facts')`)).rows[0]?.active === true;
+  if (!records) await initLegacyTokenFacts(pool);
 
   // Session-level history follows the same sealed-date contract as the main
   // daily rollup. It exists separately because token_daily_stats aggregates
@@ -924,7 +854,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await initMessageQueueSchema(pool);
   await initArchiveObjectJobSchema(pool);
   await initSessionDocumentBodySchema(pool);
-  await initSessionUsageRetentionSchema(pool);
+  await initSessionUsageRetentionSchema(pool, records);
   await initAttentionNotificationSchema(pool);
   await initLifecycleResumeSchema(pool);
   await initLifecycleDeletionSchema(pool);
@@ -937,8 +867,12 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await initTeamSchema(pool);
   await initQuotaPolicy(pool);
   await initSessionWatchSchema(pool);
-  await initUsageAnalyticsSchema(pool);
-  await initHistorySchema(pool);
+  if (records) {
+    await assertUsageCallWriterSchema(pool);
+  } else {
+    await initUsageAnalyticsSchema(pool);
+    await initHistorySchema(pool);
+  }
   await initUsageTeamHistory(pool);
   // The lifecycle fence trigger targets collaboration_session_agent_bindings,
   // so it must run after the team schema has created that table.
@@ -3637,6 +3571,8 @@ export async function cleanStaleSessions(pool: pg.Pool, connected: readonly stri
 
 /**
  * Reconcile a daemon's sessions against the live set it reports on (re)connect.
+ * A sync-capable census can also close missing pre-policy local idle rows
+ * which have no previous registration in session_sync_admissions.
  * Any session this daemon owns that is still 'running'/'busy'/'retry' in the DB but NOT
  * in `activeSessionIds` is a zombie: its agent process ended without a terminal
  * session_status (daemon restart / machine sleep / crash mid-turn), so the row
@@ -3676,6 +3612,8 @@ export async function reconcileDaemonSessions(
        WHERE daemon_id = $1
          AND (status IN ('running', 'busy', 'retry')
              OR ($4::boolean AND source='daemon' AND status IN ('idle','waiting','waiting_approval','waiting_question'))
+             OR ($4::boolean AND status='idle' AND user_id=(SELECT user_id FROM daemons WHERE daemon_id=$1)
+               AND ${LEGACY_LOCAL_SESSION})
              OR (status IN ('idle','waiting','waiting_approval','waiting_question')
               AND EXISTS (SELECT 1 FROM session_sync_admissions a WHERE a.session_id=sessions.session_id
                 AND a.user_id=sessions.user_id AND a.state='admitted' AND a.registration_id IS DISTINCT FROM $3)))
@@ -5590,4 +5528,81 @@ export function parseDBUrl(url: string): DBConfig {
   } catch {
     return { host: 'localhost', port: 5432, database: 'pocketctl', user: 'postgres', password: '' };
   }
+}
+
+async function initLegacyTokenFacts(pool: pg.Pool) {
+  // Immutable per-usage facts. Writes remain behind a disabled-by-default
+  // feature flag; V2 reads admit a past date only after explicit reconciliation
+  // and sealing.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS token_usage_facts (
+      fact_key TEXT PRIMARY KEY,
+      source_event_id BIGINT,
+      user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      daemon_id VARCHAR(64) NOT NULL,
+      session_id VARCHAR(64) NOT NULL,
+      session_attribution_revoked BOOLEAN NOT NULL DEFAULT false,
+      agent_type VARCHAR(64) NOT NULL DEFAULT 'unknown',
+      model VARCHAR(128) NOT NULL DEFAULT 'unknown',
+      usage_date DATE NOT NULL,
+      recorded_at TIMESTAMPTZ NOT NULL,
+      input BIGINT NOT NULL DEFAULT 0 CHECK (input >= 0),
+      output BIGINT NOT NULL DEFAULT 0 CHECK (output >= 0),
+      cache_read BIGINT NOT NULL DEFAULT 0 CHECK (cache_read >= 0),
+      cache_create BIGINT NOT NULL DEFAULT 0 CHECK (cache_create >= 0),
+      reasoning BIGINT NOT NULL DEFAULT 0 CHECK (reasoning >= 0),
+      reported_total BIGINT NOT NULL DEFAULT 0 CHECK (reported_total >= 0),
+      requests BIGINT NOT NULL DEFAULT 1 CHECK (requests >= 0),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  // Compatibility with the pre-cutover Task 1 shape, where source_event_id
+  // was the primary key and synthetic migration facts were not yet possible.
+  await pool.query(`ALTER TABLE token_usage_facts ADD COLUMN IF NOT EXISTS fact_key TEXT`);
+  await pool.query(`ALTER TABLE token_usage_facts ADD COLUMN IF NOT EXISTS requests BIGINT NOT NULL DEFAULT 1`);
+  await pool.query(`ALTER TABLE token_usage_facts ADD COLUMN IF NOT EXISTS session_attribution_revoked BOOLEAN NOT NULL DEFAULT false`);
+  await pool.query(`
+    UPDATE token_usage_facts
+    SET fact_key = 'event:' || source_event_id
+    WHERE fact_key IS NULL AND source_event_id IS NOT NULL
+  `);
+  await pool.query(`ALTER TABLE token_usage_facts ALTER COLUMN fact_key SET NOT NULL`);
+  await pool.query(`
+    DO $$
+    DECLARE
+      primary_name TEXT;
+      primary_has_fact_key BOOLEAN;
+    BEGIN
+      LOCK TABLE token_usage_facts IN ACCESS EXCLUSIVE MODE;
+      SELECT constraint_row.conname,
+             EXISTS (
+               SELECT 1
+               FROM unnest(constraint_row.conkey) AS key(attnum)
+               JOIN pg_attribute attribute
+                 ON attribute.attrelid = constraint_row.conrelid
+                AND attribute.attnum = key.attnum
+               WHERE attribute.attname = 'fact_key'
+             )
+      INTO primary_name, primary_has_fact_key
+      FROM pg_constraint constraint_row
+      WHERE constraint_row.conrelid = 'token_usage_facts'::regclass
+        AND constraint_row.contype = 'p';
+
+      IF primary_name IS NOT NULL AND NOT primary_has_fact_key THEN
+        EXECUTE format('ALTER TABLE token_usage_facts DROP CONSTRAINT %I', primary_name);
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'token_usage_facts'::regclass AND contype = 'p'
+      ) THEN
+        ALTER TABLE token_usage_facts ADD PRIMARY KEY (fact_key);
+      END IF;
+    END $$
+  `);
+  await pool.query(`ALTER TABLE token_usage_facts ALTER COLUMN source_event_id DROP NOT NULL`);
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_token_usage_facts_source_event ON token_usage_facts(source_event_id)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_usage_facts_user_date ON token_usage_facts(user_id, usage_date)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_usage_facts_user_daemon_date ON token_usage_facts(user_id, daemon_id, usage_date)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_usage_facts_date ON token_usage_facts(usage_date)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_token_usage_facts_session_date ON token_usage_facts(session_id, usage_date)`);
 }

@@ -20,7 +20,7 @@
     <div v-if="bindings.length" class="task-agent-list">
      <label v-for="binding in bindings" :key="binding.id" class="task-agent-option" :class="{ selected:targets.includes(binding.offer_id), unavailable:binding.availability!=='online' }">
       <input v-model="targets" type="checkbox" :value="binding.offer_id" :disabled="locked || binding.availability!=='online'" />
-      <span class="task-agent-copy"><AgentBadge :agent="binding.provider" size="md" /><small>{{ ownerLabel(binding.owner_user_id) }} · {{ binding.daemon_id }}</small></span>
+      <span class="task-agent-copy"><template v-if="binding.role"><TeamRoleAvatar :avatar="binding.role.avatar"/> {{binding.role.name}}</template><AgentBadge :agent="binding.provider" size="md" /><small>{{ ownerLabel(binding.owner_user_id) }} · {{ binding.daemon_id }}</small></span>
       <span class="task-agent-status" :class="{ online:binding.availability==='online' }"><i aria-hidden="true"></i>{{ teamAvailabilityLabel(binding.availability) }}</span>
      </label>
     </div>
@@ -30,7 +30,7 @@
     <label><input v-model="reviewRequired" type="checkbox" :disabled="locked" />需要人工验收</label>
     <template v-if="reviewRequired">
      <label>验收人<ActionSelect><select v-model="reviewer" aria-label="验收人" :disabled="locked"><option :value="0" disabled>请选择</option><option v-for="member in reviewers" :key="member.user_id" :value="member.user_id">{{ memberLabel(member) }}</option></select></ActionSelect></label>
-     <label>主交付 Agent<ActionSelect><select v-model="primary" aria-label="主交付 Agent" :disabled="locked"><option v-for="binding in bindings.filter(b=>targets.includes(b.offer_id))" :key="binding.offer_id" :value="binding.offer_id">{{ binding.provider }} · {{ ownerLabel(binding.owner_user_id) }} · {{ binding.daemon_id }}</option></select></ActionSelect></label>
+     <label>主交付 Agent<ActionSelect><select v-model="primary" aria-label="主交付 Agent" :disabled="locked"><option v-for="binding in bindings.filter(b=>targets.includes(b.offer_id))" :key="binding.offer_id" :value="binding.offer_id">{{ binding.role?.name || binding.provider }} · {{ ownerLabel(binding.owner_user_id) }} · {{ binding.daemon_id }}</option></select></ActionSelect></label>
      <label>必需检查项（每行一项）<textarea v-model="checks" rows="3" maxlength="3800" aria-label="必需检查项" :disabled="locked" placeholder="例如：单元测试、重连验证" /></label>
      <p>只有主交付进入人工验收。其他 Agent 的贡献不会覆盖主交付；执行权限审批仍由 Agent 所有者处理。</p>
     </template>
@@ -44,6 +44,7 @@
  </ActionList>
 </template>
 <script setup lang="ts">
+import TeamRoleAvatar from './TeamRoleAvatar.vue'
 import { useLocale } from '../../composables/useLocale'
 import {ref} from 'vue'
 import TeamTemplateTaskPanel from './TeamTemplateTaskPanel.vue'

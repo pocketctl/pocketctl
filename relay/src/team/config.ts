@@ -37,6 +37,8 @@ export interface TeamCapabilitySnapshot {
   memory_bridge: boolean
   writes_enabled: boolean
   task_delivery_v1?: boolean
+  agent_roles_v1?:boolean
+  peer_review_v1?:boolean
   agent_config_v2?:boolean
   discussions_v2?:boolean
   private_interactions_v2?:boolean
@@ -131,6 +133,8 @@ export function teamCapabilitySnapshot(
       && config.memoryBridge === 'on'
       && dependencies.memoryExtensionAvailable,
     writes_enabled: collaboration,
+    ...(config.agentConfig==='on'&&config.discussionsV2==='on'&&collaboration&&process.env.TEAM_AGENT_ROLES!=='off'
+      ? {agent_roles_v1:true,peer_review_v1:config.autorun==='on'&&process.env.TEAM_PEER_REVIEW!=='off'}:{}),
     ...(config.agentConfig ? {agent_config_v2:collaboration&&config.agentConfig==='on'} : {}),
     ...(config.discussionsV2 ? {discussions_v2:collaboration&&config.autorun==='on'&&config.discussionsV2==='on'} : {}),
     ...(config.privateInteractions ? {private_interactions_v2:collaboration&&config.privateInteractions==='on'} : {}),

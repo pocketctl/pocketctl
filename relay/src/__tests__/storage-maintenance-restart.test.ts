@@ -96,7 +96,7 @@ it.each([2,3,4])('rechecks the guard between the candidate scan, both prunes and
    expect(log.slice(0,4)).toEqual([expect.stringContaining('BEGIN'),expect.stringContaining('SET LOCAL'),
     expect.stringContaining('pctl.storage.maintenance'),expect.stringContaining('storage_maintenance_health')])
    if(i+1===pauseAt)expect(log.slice(4)).toEqual(['ROLLBACK','released'])
-   else expect(log.slice(4)).toEqual([expect.stringContaining(['ORDER BY day DESC','DELETE FROM usage_hourly_reports','DELETE FROM public.usage_history_days'][i]),'COMMIT','released'])
+   else expect(log.slice(4)).toEqual([expect.stringContaining(['ORDER BY day DESC','DELETE FROM public.usage_hourly_reports','DELETE FROM public.usage_history_days'][i]),'COMMIT','released'])
   }
  }finally{await worker.stop();vi.useRealTimers();vi.unstubAllEnvs()}
 })

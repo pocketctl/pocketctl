@@ -646,7 +646,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
         if (!current() || mutation !== runMutation) return
         if (!sameTeamSnapshot(runs.value, nextRuns)) runs.value = nextRuns
         const run = nextRuns[0]
-        if (!run) runContext.value = null
+        if (!run || run.context_version === 0) runContext.value = null
         else if (context.value?.version === run.context_version) runContext.value = context.value
         else if (runContext.value?.version !== run.context_version) {
           const frozen = await getTeamContext(room, run.context_version)
@@ -797,12 +797,12 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
     } finally { if (current()) runBusy.value = false }
   }
 
-  async function createRun(coordinatorOfferID: string,options?:{mode:import('../types/team').TeamRunMode;participantOfferIDs:string[];maxRounds:number;budget:TeamRun['budget'];requestID:string}): Promise<boolean> {
-    if (!context.value || !autorunEnabled.value || runBusy.value) return false
+  async function createRun(coordinatorOfferID: string,options?:{strategy?:'peer_review_v1';topic?:string;mode:import('../types/team').TeamRunMode;participantOfferIDs:string[];maxRounds:number;budget:TeamRun['budget'];requestID:string}): Promise<boolean> {
+    if ((!context.value && !options?.strategy) || !autorunEnabled.value || runBusy.value) return false
     const snapshot = context.value
     return mutateRun(() => createTeamRun(sessionID.value, {
-      coordinatorOfferID, contextVersion: snapshot.version, ...options,
-    }), snapshot)
+      coordinatorOfferID, contextVersion: snapshot?.version ?? session.value?.current_context_version ?? 0, ...options,
+    }), snapshot??undefined)
   }
 
   async function controlRun(action: 'pause' | 'resume' | 'cancel'): Promise<boolean> {
@@ -813,7 +813,7 @@ export function useTeamSession(teamID: Readonly<Ref<string>>, sessionID: Readonl
 
   async function supplementRunInput(content: string): Promise<boolean> {
     const current = latestRun.value
-    if (!current || current.state !== 'waiting_input' || !content.trim() || runBusy.value) return false
+    if (!current || (current.state !== 'waiting_input' && !(current.strategy && current.state==='paused')) || !content.trim() || runBusy.value) return false
     return mutateRun(() => supplementTeamRun(current, content.trim()))
   }
 

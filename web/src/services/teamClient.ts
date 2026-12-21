@@ -187,6 +187,15 @@ export async function addTeamAgentOffer(teamID: string, candidate: Pick<TeamAgen
   })).offer
 }
 
+export function loadRolePrompt(id:string){
+  return teamRequest<{prompt:string;revision:number}>(`/api/team/agent-offers/${encodeURIComponent(id)}/role`)
+}
+export async function saveTeamRole(source:TeamAgentOffer,create:boolean,fields:{name:string;avatar:string;prompt:string},key:string){
+  return (await teamRequest<{offer:TeamAgentOffer}>(`/api/team/agent-offers/${encodeURIComponent(source.id)}/${create?'roles':'role'}`,{
+    method:create?'POST':'PATCH',body:{...fields,expected_revision:source.revision,request_id:key}
+  })).offer
+}
+
 export async function revokeTeamAgentOffer(offer: TeamAgentOffer): Promise<TeamAgentOffer> {
   return (await teamRequest<{ offer: TeamAgentOffer }>(`/api/team/agent-offers/${encodeURIComponent(offer.id)}`, {
     method: 'DELETE', body: { request_id: requestID(), expected_revision: offer.revision },
@@ -398,6 +407,7 @@ export async function listTeamRuns(sessionID: string): Promise<TeamRun[]> {
 }
 
 export async function createTeamRun(sessionID: string, input: {
+  strategy?:'peer_review_v1'; topic?:string
   mode?:import('../types/team').TeamRunMode
   participantOfferIDs?:string[]
   maxRounds?:number
@@ -410,6 +420,7 @@ export async function createTeamRun(sessionID: string, input: {
     method: 'POST',
     body: {
       request_id: input.requestID??requestID(), coordinator_offer_id: input.coordinatorOfferID,
+      ...(input.strategy?{strategy:input.strategy,topic:input.topic}:{}),
       ...(input.mode ? {mode:input.mode,participant_offer_ids:input.participantOfferIDs,max_rounds:input.maxRounds??3}:{}),
       context_version: input.contextVersion, ...(input.budget ? { budget: input.budget } : {}),
     },

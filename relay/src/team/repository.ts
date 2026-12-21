@@ -1,3 +1,4 @@
+import {readOnlyQuestionsEnabled,supportsReadOnlyQuestion} from './agent-config-service.js'
 import {accountQuota, effectiveLimits} from '../quota-policy.js'
 import {quotaEnforcementMode} from '../entitlements.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -71,6 +72,8 @@ export interface CollaborationInvitationView {
 }
 
 export interface CollaborationAgentOfferView {
+  active_group_count?: number
+  role?: import('./types.js').AgentRole
   id: string
   team_id: string
   owner_user_id: number
@@ -778,7 +781,12 @@ export class TeamRepository {
   async listAgentOffers(teamId: string, actorUserId: number): Promise<CollaborationAgentOfferView[]> {
     await this.requireTeam(this.pool, teamId, actorUserId)
     const result = await this.pool.query(
-      `SELECT o.*, d.hostname, d.alias, d.status, d.agents, d.collaboration_capabilities, b.team_id AS occupied_team_id, owner.team_enabled AS owner_team_enabled
+      `SELECT o.*, d.hostname, d.alias, d.status, d.agents, d.collaboration_capabilities, b.team_id AS occupied_team_id, owner.team_enabled AS owner_team_enabled,
+         CASE WHEN o.role_name IS NOT NULL THEN (
+           SELECT COUNT(*)::int FROM collaboration_session_agent_bindings ab
+           JOIN collaboration_sessions s ON s.team_session_id=ab.team_session_id
+           WHERE ab.offer_id=o.offer_id AND ab.state='active' AND s.state='active'
+         ) END AS active_group_count
        FROM team_agent_offers o
        JOIN users owner ON owner.id = o.owner_user_id
        JOIN daemons d ON d.daemon_id = o.daemon_id
@@ -838,7 +846,7 @@ export class TeamRepository {
          LEFT JOIN collaboration_team_daemon_bindings b ON b.daemon_id = o.daemon_id
          WHERE o.team_id = $1 AND o.owner_user_id = $2 AND o.daemon_id = $3
            AND o.provider = $4 AND COALESCE(o.runtime_profile_id, '') = COALESCE($5, '')
-           AND o.state = 'active' FOR UPDATE OF o`,
+           AND o.slot_kind='default' AND o.state = 'active' FOR UPDATE OF o`,
         [input.teamId, input.actorUserId, input.daemonId, input.provider, input.runtimeProfileId],
       )
       if (existing.rows[0]) return this.offerView(existing.rows[0])
@@ -875,6 +883,67 @@ export class TeamRepository {
         throw new TeamRepositoryError('team_not_found', 'offer not found')
       }
     })
+  }
+
+  async rolePrompt(offerId:string,actor:number) {
+    const {rows} = await this.pool.query(`SELECT o.team_id,o.revision,p.prompt FROM team_agent_offers o
+      LEFT JOIN team_agent_role_prompts p ON p.offer_id=o.offer_id AND p.revision=o.prompt_revision
+      WHERE o.offer_id=$1 AND o.owner_user_id=$2 AND o.state='active'`,[offerId,actor])
+    if(!rows[0]) throw new TeamRepositoryError('team_not_found','Offer not found')
+    await this.requireTeam(this.pool,rows[0].team_id,actor)
+    return {prompt:rows[0].prompt??'',revision:Number(rows[0].revision)}
+  }
+
+  async saveRole(input:{offerId:string;actorUserId:number;expectedRevision:number;requestId:string;create:boolean;name:string;avatar:string;prompt:string}) {
+    const {actorUserId:actor,offerId,create,avatar}=input
+    const name=input.name.trim(), prompt=input.prompt.trim()
+    const key=name.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ')
+    if(!name || [...new Intl.Segmenter('zh',{granularity:'grapheme'}).segment(name)].length>24 ||
+      /[@\p{Cc}\p{Cf}]/u.test(name.normalize('NFKC')) || ['所有人','全体成员','all','everyone'].includes(key) ||
+      !['layers','shield','flask','pen'].includes(avatar) || !prompt || prompt.length>2000 || prompt.includes('\0'))
+      throw new TeamRepositoryError('invalid_request','Invalid role name, avatar or instructions')
+    return this.idempotent(actor,`team.role.${create?'add':'edit'}:${offerId}`,input.requestId,input,async client=>{
+      const teamId=(await client.query('SELECT team_id FROM team_agent_offers WHERE offer_id=$1 AND owner_user_id=$2',[offerId,actor])).rows[0]?.team_id
+      if(!teamId) throw new TeamRepositoryError('team_not_found','Offer not found')
+      const team=await this.requireTeam(client,teamId,actor,{write:true,lock:true})
+      const src=(await client.query(`SELECT o.*,d.hostname,d.alias,d.status,d.agents,d.collaboration_capabilities,
+        b.team_id AS occupied_team_id,p.prompt FROM team_agent_offers o
+        JOIN daemons d ON d.daemon_id=o.daemon_id AND d.user_id=o.owner_user_id
+        JOIN collaboration_team_daemon_bindings b ON b.daemon_id=d.daemon_id AND b.team_id=o.team_id
+        LEFT JOIN team_agent_role_prompts p ON p.offer_id=o.offer_id AND p.revision=o.prompt_revision
+        WHERE o.offer_id=$1 AND o.state='active' AND o.owner_user_id=$2 FOR UPDATE OF o`,[offerId,actor])).rows[0]
+      if(!src) throw new TeamRepositoryError('team_not_found','Offer not found')
+      this.expectRevision(Number(src.revision),input.expectedRevision)
+      if(process.env.TEAM_AGENT_ROLES==='off'||!readOnlyQuestionsEnabled(teamId)||src.provider!=='codex'||
+        !supportsReadOnlyQuestion(src) || (create && !this.offerView(src).managed_callable))
+        throw new TeamRepositoryError('capability_not_supported','Read-only Codex required')
+      if((await client.query(`SELECT 1 FROM team_agent_offers WHERE team_id=$1 AND state='active'
+        AND role_name_key=$2 AND ($3 OR offer_id<>$4)`,[teamId,key,create,offerId])).rowCount)
+        throw new TeamRepositoryError('role_name_taken','Role name already in use')
+      let target=offerId
+      if(create){
+        const cap=(await accountQuota(client,Number(team.creator_user_id))).enforced.maxAgentsPerTeam
+        if(cap!==null && (await client.query("SELECT count(*)::int n FROM team_agent_offers WHERE team_id=$1 AND state='active'",[teamId])).rows[0].n>=cap)
+          throw new TeamRepositoryError('team_agent_quota_exceeded','Team agent limit reached')
+        target=id('cao_')
+        await client.query(`INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider,runtime_profile_id,slot_kind)
+          VALUES($1,$2,$3,$4,'codex',$5,'role')`,[target,teamId,actor,src.daemon_id,src.runtime_profile_id])
+      }else{
+        const busy=await client.query(`SELECT 1 FROM collaboration_calls WHERE offer_id=$1 AND state IN ('pending','dispatched','accepted','uncertain')
+          UNION ALL SELECT 1 FROM collaboration_runs WHERE (participant_offer_ids ? $1 OR coordinator_offer_id=$1)
+          AND state IN ('ready','running','paused','blocked','waiting_input') LIMIT 1`,[target])
+        if(busy.rowCount)throw new TeamRepositoryError('role_busy','Role is in use')
+        if(prompt!==src.prompt && !src.collaboration_capabilities?.includes('team_codex_context_fresh_v1') &&
+          (await client.query("SELECT 1 FROM collaboration_session_agent_bindings WHERE offer_id=$1 AND state='active' AND native_session_id IS NOT NULL",[target])).rowCount)
+          throw new TeamRepositoryError('capability_not_supported','Update host for fresh Codex context')
+      }
+      const revision=create?1:Number(src.prompt_revision)+Number(src.prompt!==prompt)
+      if(create||prompt!==src.prompt)await client.query('INSERT INTO team_agent_role_prompts(offer_id,revision,prompt) VALUES($1,$2,$3)',[target,revision,prompt])
+      const result=await client.query(`UPDATE team_agent_offers SET role_name=$2,role_name_key=$3,avatar_key=$4,
+        prompt_revision=$5,revision=revision+$6,updated_at=now() WHERE offer_id=$1 RETURNING *`,[target,name,key,avatar,revision,create?0:1])
+      await client.query('UPDATE collaboration_teams SET revision=revision+1,updated_at=now() WHERE team_id=$1',[teamId])
+      return this.offerView({...src,...result.rows[0]})
+    },async (client,response:CollaborationAgentOfferView)=>{await this.requireTeam(client,response.team_id,actor,{write:true})})
   }
 
   async revokeAgentOffer(input: {
@@ -1053,6 +1122,8 @@ export class TeamRepository {
       daemon_id: row.daemon_id,
       host_display_name: row.state === 'active' ? row.alias?.trim() || row.hostname?.trim() || null : null,
       provider: row.provider,
+      ...(row.active_group_count != null ? {active_group_count:Number(row.active_group_count)} : {}),
+      ...(row.role_name ? {role:{name:row.role_name,avatar:row.avatar_key,revision:Number(row.prompt_revision)}} : {}),
       runtime_profile_id: row.runtime_profile_id,
       capability_revision: Number(row.capability_revision),
       state: row.state,

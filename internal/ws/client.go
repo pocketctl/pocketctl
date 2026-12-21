@@ -158,6 +158,10 @@ func (w *socketWriter) lockContext(ctx context.Context) bool {
 func (w *socketWriter) Unlock() { <-w.slot }
 
 type Client struct {
+	// New Team sessions can produce output before the create goroutine has
+	// submitted the binding and receipts to the durable event stream.
+	teamAnnouncements sync.Map // native session ID -> *teamAnnouncement
+
 	CodexFiles *sessionfile.Manager // set once before Run
 	// Startup snapshot for reconciliation of legacy Desktop observers. Set before Run.
 	EmptyCodexDesktopSessionIDs []string
@@ -1267,6 +1271,11 @@ func (c *Client) sendEventUntil(evt protocol.DaemonEvent, stop <-chan struct{}) 
 
 func (c *Client) sendPendingEvents(stop <-chan struct{}) bool {
 	for len(c.pendingEvents) > 0 {
+		if c.holdTeamOutput(c.pendingEvents[0]) {
+			c.pendingEvents[0] = protocol.DaemonEvent{}
+			c.pendingEvents = c.pendingEvents[1:]
+			continue
+		}
 		retry, ok := c.deliverEventUntil(c.pendingEvents[0], stop)
 		if !retry {
 			c.pendingEvents[0] = protocol.DaemonEvent{}

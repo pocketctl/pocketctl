@@ -1,4 +1,4 @@
-import {dailyEnabled,activateDailyRead} from './daily-query.js'
+import {dailyEnabled,activateDailyRead,usingRecordStore} from './daily-query.js'
 import type pg from 'pg'
 import {completedHour} from '../reporting-hour.js'
 import {UsageError, type UsageRange} from './contracts.js'
@@ -21,10 +21,22 @@ export const reportSchemaSQL = `
 type DB = Pick<pg.Pool,'query'>
 const ranges: UsageRange[] = ['today','7d','14d','30d','all']
 const hour = 3_600_000
+export function pruneExpiredReports(db: DB, batchSize: number) {
+ // The caller serializes guarded maintenance. Locking the selection with
+ // FOR UPDATE would also require UPDATE on immutable reports.
+ return db.query(`
+   DELETE FROM public.usage_hourly_reports
+   WHERE ctid IN (
+     SELECT ctid FROM public.usage_hourly_reports
+     WHERE as_of<now()-interval '4 hours'
+     ORDER BY as_of LIMIT $1
+   )
+ `, [batchSize])
+}
 
 // Store the range-independent parts just once. Never persist host labels,
 // signatures, request keys, session names or user-supplied search terms.
-function dashboardPayload(rows:TokenRow[],asOf:Date) {
+export function dashboardPayload(rows:TokenRow[],asOf:Date) {
  const {common,variant}=dashboardParts(rows,asOf)
  return {common,variants:Object.fromEntries(ranges.map(range=>[range,variant(range)]))}
 }
@@ -38,7 +50,7 @@ export async function publishReports(pool:pg.Pool, owner:number, now=new Date())
   await client.query("SET LOCAL statement_timeout='12s'; SET LOCAL lock_timeout='500ms'")
   const eligible=await client.query(`
    SELECT pg_try_advisory_xact_lock(hashtextextended('usage-report:'||o.owner_user_id::text,0)) AS locked
-   FROM usage_history_owners o WHERE owner_user_id=$1 AND ($4::boolean OR NOT EXISTS (
+   FROM usage_history_owners o WHERE owner_user_id=$1 AND ($4::boolean OR ${usingRecordStore} OR NOT EXISTS (
      SELECT 1 FROM usage_history_days h WHERE h.owner_user_id=o.owner_user_id
        AND h.day >= ($2::timestamptz AT TIME ZONE 'UTC')::date
        AND h.day < ($3::timestamptz AT TIME ZONE 'UTC')::date
@@ -48,7 +60,7 @@ export async function publishReports(pool:pg.Pool, owner:number, now=new Date())
   `,[owner,window.from,asOf,dailyEnabled(owner)])
   if(!eligible.rows[0]?.locked){await client.query('ROLLBACK');return false}
   const scope=await resolvePersonalUsageScope(client,owner,'all',window,true)
-  if(dailyEnabled(owner))await activateDailyRead(client,scope,window)
+  if(scope.useDaily)await activateDailyRead(client,scope,window)
   const {revision,byHost}=await usageRevisions(client,scope,window,true,true)
   const cached=await client.query(`SELECT 1 FROM usage_hourly_reports
     WHERE owner_user_id=$1 AND daemon_id='all' AND as_of=$2 AND revision=$3 AND authority=$4`,

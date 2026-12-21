@@ -25,7 +25,10 @@ export function isTeamProvider(value: unknown): value is TeamProvider {
 }
 export type TeamMemoryAccessState = 'available' | 'forbidden' | 'installation_paused' | 'feature_disabled'
 
+export interface AgentRole {name:string;avatar:string;revision:number}
 export interface TeamCapabilities {
+  agent_roles_v1?:boolean
+  peer_review_v1?:boolean
  task_readiness_v1?:boolean
  reads_enabled?:boolean
  agent_config_v2?:boolean
@@ -80,6 +83,8 @@ export interface TeamInvitation {
 }
 
 export interface TeamAgentOffer {
+  active_group_count?: number
+  role?:AgentRole
   id: TeamAgentOfferID
   team_id: TeamID
   owner_user_id: number
@@ -140,6 +145,7 @@ export interface TeamSessionParticipant {
 export interface TeamCodeScope { deploy_environments?: ('staging'|'production')[]; repository:string; base_sha:string; grant_revision:string; paths:string[]; tools:string[] }
 export interface TeamCodeStep extends TeamCodeScope {kind:'develop'|'merge'|'verify'|'staging'|'production'}
 export interface TeamSessionAgentBinding {
+  role?:AgentRole
   active_call?: { id: string; accepted_at: string | null; waiting_owner: boolean }
   code_workspaces?:TeamCodeScope[]
   id: string
@@ -188,6 +194,7 @@ export interface TeamEventReference {
 }
 
 export interface TeamEvent {
+  author_role?:AgentRole
   history_token?: string
   prompt_event_id?: string
  request_id?:string|null
@@ -229,6 +236,7 @@ export interface TeamContextSnapshot {
 }
 
 export interface TeamRun {
+  strategy?:'peer_review_v1'; topic?:string
  mode?:TeamRunMode|null
  participant_offer_ids?:string[]|null
  max_rounds?:number|null

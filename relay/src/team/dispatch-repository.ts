@@ -588,12 +588,33 @@ export class TeamDispatchRepository {
       const source = linkSource && Number.isSafeInteger(materializedEventId) && materializedEventId! > 0
         ? (await client.query(`SELECT id FROM events WHERE id=$1 AND session_id=$2 AND event_type=$3`, [materializedEventId, sessionId, message.type])).rows[0]?.id ?? null
         : null
+      // Derive the public reply link exclusively from the frozen run or explicitly
+      // referenced two-person question. The daemon cannot select another room's event.
+      const peer = agentText && call.role_snapshot && call.execution_mode === 'discussion'
+        ? (await client.query(
+          `SELECT answer.event_id, answer.event_seq
+           FROM collaboration_events prompt
+           LEFT JOIN collaboration_runs run ON run.run_id=$3
+           JOIN collaboration_calls other ON other.team_session_id=prompt.team_session_id
+             AND other.offer_id<>$4 AND other.state='completed' AND (
+               (run.strategy='peer_review_v1' AND $5::int IN (3,4) AND other.run_id=run.run_id
+                 AND other.run_step=5-$5::int)
+               OR ($3 IS NULL AND prompt.target_mode='readonly_offer'
+                 AND jsonb_array_length(prompt.target_offer_ids)=2
+                 AND prompt.target_offer_ids ? other.offer_id AND other.event_id=prompt.reference_event_id))
+           JOIN collaboration_events answer ON answer.call_id=other.call_id AND answer.kind='agent_message'
+             AND answer.team_session_id=prompt.team_session_id AND answer.author_offer_id=other.offer_id
+           WHERE prompt.event_id=$1 AND prompt.team_session_id=$2
+           ORDER BY answer.event_seq LIMIT 1`,
+          [call.event_id, call.team_session_id, call.run_id, call.offer_id, call.run_step],
+        )).rows[0] : undefined
       const inserted = await client.query(
         `INSERT INTO collaboration_events
-          (event_id, team_session_id, event_seq, kind, author_offer_id, call_id, content, request_id, native_source_event_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+          (event_id, team_session_id, event_seq, kind, author_offer_id, call_id, content, request_id, native_source_event_id,
+           reference_event_id, reference_event_seq)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
         [`cev_${digest}`, call.team_session_id, Number(sequence.rows[0].latest_event_seq), agentText ? 'agent_message' : 'status',
-          call.offer_id, call.call_id, content, projectionKey, source],
+          call.offer_id, call.call_id, content, projectionKey, source, peer?.event_id ?? null, peer?.event_seq ?? null],
       )
       if (!terminal && !activity) {
         await client.query(`UPDATE collaboration_calls SET outcome = $2, updated_at = NOW() WHERE call_id = $1`,

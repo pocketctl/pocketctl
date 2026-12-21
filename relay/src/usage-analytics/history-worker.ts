@@ -1,6 +1,7 @@
+import {usingRecordStore} from './daily-query.js'
 import {initialDelay,claimHealthyMaintenance} from '../ops/storage-maintenance.js'
 import {buildRevisionBase} from './revision.js'
-import {reportSweep} from './reports.js'
+import {pruneExpiredReports,reportSweep} from './reports.js'
 import type pg from 'pg'
 import { partialDayMark } from './history-query.js'
 import { buildHistoryDay } from './history-build.js'
@@ -13,13 +14,14 @@ export function historyRetrySeconds(failures: number, random = Math.random()) {
 const batchSize = 1
 const retentionBatchSize = 64
 const utcToday = "(statement_timestamp() AT TIME ZONE 'UTC')::date"
-const dirty = "(built_revision IS DISTINCT FROM revision OR (tokens<>'[]'::jsonb AND token_composition_revision IS DISTINCT FROM revision))"
+const dirty = `NOT ${usingRecordStore} AND (built_revision IS DISTINCT FROM revision OR
+  (tokens<>'[]'::jsonb AND token_composition_revision IS DISTINCT FROM revision))`
 const key = 'owner_user_id=$1 AND daemon_id=$2 AND day=$3::date'
 
 const hourEnd = "(date_trunc('hour',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
 const dayStart = "(day::timestamp AT TIME ZONE 'UTC')"
 const mark = partialDayMark('h.owner_user_id','h.daemon_id',dayStart,hourEnd)
-const hourlyDue = `h.day=${utcToday} AND ${hourEnd}>${dayStart} AND
+const hourlyDue = `NOT ${usingRecordStore} AND h.day=${utcToday} AND ${hourEnd}>${dayStart} AND
   (h.hourly_through IS DISTINCT FROM ${hourEnd} OR h.hourly_mark IS DISTINCT FROM ${mark})`
 export interface HistoryDayKey {
   owner_user_id: number
@@ -199,9 +201,9 @@ export function createHistoryWorker(pool: pg.Pool, delay={online:initialDelay(),
     if(live() && process.env.PERSONAL_USAGE_REPORT_WRITE==='true')await sweep()
     if (!daily || !live()) return
     if(process.env.PERSONAL_USAGE_REPORT_WRITE==='true' && Date.now()>=nextReportPrune){
-      const deleted=await historyBatch(pool, guarded, db => db.query("DELETE FROM usage_hourly_reports WHERE ctid IN (SELECT ctid FROM usage_hourly_reports WHERE as_of<now()-interval '4 hours' ORDER BY as_of LIMIT 64 FOR UPDATE SKIP LOCKED)"))
+      const deleted=await historyBatch(pool, guarded, db => pruneExpiredReports(db, retentionBatchSize))
       if (!deleted) return
-      nextReportPrune=deleted.rowCount===64?0:Date.now()+60_000
+      nextReportPrune=deleted.rowCount===retentionBatchSize?0:Date.now()+60_000
     }
     if (live() && Date.now() >= nextPrune) {
       const pruned = await historyBatch(pool, guarded, pruneHistoryDays)

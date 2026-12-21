@@ -124,9 +124,22 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
     ALTER TABLE team_agent_offers
       DROP CONSTRAINT IF EXISTS team_agent_offers_provider_check,
       ADD CONSTRAINT team_agent_offers_provider_check CHECK (provider IN ('codex', 'claude-code', 'dsh', 'agentteams'));
-    CREATE UNIQUE INDEX IF NOT EXISTS uq_team_agent_offer_active_runtime
+    ALTER TABLE team_agent_offers
+      ADD COLUMN IF NOT EXISTS slot_kind TEXT NOT NULL DEFAULT 'default' CHECK (slot_kind IN ('default','role')),
+      ADD COLUMN IF NOT EXISTS role_name TEXT,
+      ADD COLUMN IF NOT EXISTS role_name_key TEXT,
+      ADD COLUMN IF NOT EXISTS avatar_key TEXT,
+      ADD COLUMN IF NOT EXISTS prompt_revision INT NOT NULL DEFAULT 0;
+    CREATE TABLE IF NOT EXISTS team_agent_role_prompts (
+      offer_id TEXT NOT NULL REFERENCES team_agent_offers(offer_id) ON DELETE CASCADE,
+      revision INT NOT NULL, prompt TEXT NOT NULL, PRIMARY KEY (offer_id,revision)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_team_role_name ON team_agent_offers(team_id,role_name_key)
+      WHERE state='active' AND role_name_key IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_team_agent_default_runtime
       ON team_agent_offers(team_id, owner_user_id, daemon_id, provider, COALESCE(runtime_profile_id, ''))
-      WHERE state = 'active';
+      WHERE state = 'active' AND slot_kind='default';
+    DROP INDEX IF EXISTS uq_team_agent_offer_active_runtime;
     CREATE INDEX IF NOT EXISTS idx_team_agent_offers_team
       ON team_agent_offers(team_id, state, created_at);
     -- Live materialization must also see historical offers on this daemon.
@@ -326,6 +339,29 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
     CREATE INDEX IF NOT EXISTS idx_team_idle_by_host ON sessions(daemon_id,session_id)
       WHERE (status='idle' OR team_pause_request IS NOT NULL) AND sync_stopped_at IS NULL AND team_sync_paused_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_team_native_finish ON collaboration_calls(native_session_id,finished_at DESC) WHERE native_session_id IS NOT NULL;
+    ALTER TABLE collaboration_runs ADD COLUMN IF NOT EXISTS strategy TEXT, ADD COLUMN IF NOT EXISTS topic TEXT;
+    ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS role_snapshot JSONB;
+    ALTER TABLE collaboration_events ADD COLUMN IF NOT EXISTS author_role JSONB;
+    -- Every call producer (including tasks and scheduled runs) freezes the same identity.
+    CREATE OR REPLACE FUNCTION freeze_team_role() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      SELECT CASE WHEN role_name IS NOT NULL THEN jsonb_build_object(
+        'name',role_name,'avatar',avatar_key,'revision',prompt_revision) END
+      INTO NEW.role_snapshot FROM team_agent_offers WHERE offer_id=NEW.offer_id FOR SHARE;
+      RETURN NEW;
+    END $$;
+    DROP TRIGGER IF EXISTS freeze_team_role ON collaboration_calls;
+    CREATE TRIGGER freeze_team_role BEFORE INSERT ON collaboration_calls
+      FOR EACH ROW EXECUTE FUNCTION freeze_team_role();
+    CREATE OR REPLACE FUNCTION project_team_role() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      SELECT role_snapshot INTO NEW.author_role FROM collaboration_calls
+        WHERE call_id=NEW.call_id AND offer_id=NEW.author_offer_id;
+      RETURN NEW;
+    END $$;
+    DROP TRIGGER IF EXISTS project_team_role ON collaboration_events;
+    CREATE TRIGGER project_team_role BEFORE INSERT ON collaboration_events
+      FOR EACH ROW WHEN (NEW.author_offer_id IS NOT NULL) EXECUTE FUNCTION project_team_role();
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS quota_retry_at TIMESTAMPTZ;
     ALTER TABLE collaboration_calls ADD COLUMN IF NOT EXISTS quota_waited_at TIMESTAMPTZ;
     CREATE INDEX IF NOT EXISTS idx_collaboration_calls_running ON collaboration_calls(team_session_id,binding_id)

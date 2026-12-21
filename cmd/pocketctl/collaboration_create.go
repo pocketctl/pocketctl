@@ -50,9 +50,23 @@ func registerCollaborationSession(ctx context.Context, grants *memorycontext.Gra
 // is required before any Team turn or accepted delivery receipt.
 func runCollaborationSessionCreate(ctx context.Context, client *ws.Client, sm *session.SessionManager,
 	cmd protocol.ClientMessage, stateDirty *atomic.Bool, grants *memorycontext.GrantClient) {
+	// With very fast Codex turns, output can race the Team binding. Register
+	// the gate before the first prompt and release after all durable receipts.
+	var releaseOutput func()
+	defer func() {
+		if releaseOutput != nil {
+			releaseOutput()
+		}
+	}()
 	nativeSessionID, err := sm.CreateCollaborationSessionRegistered(ctx, cmd.Collaboration, cmd.TeamContext, cmd.Agent, cmd.Content,
 		func(ctx context.Context, id string) error {
-			return registerCollaborationSession(ctx, grants, cmd.RequestID, id)
+			if err := registerCollaborationSession(ctx, grants, cmd.RequestID, id); err != nil {
+				return err
+			}
+			if cmd.Collaboration != nil && cmd.Collaboration.CodexFreshThread {
+				releaseOutput = client.HoldTeamOutput(id)
+			}
+			return nil
 		})
 	if err != nil {
 		status, reason := "rejected", classifyCreateError(err)

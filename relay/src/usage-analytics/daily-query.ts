@@ -8,6 +8,11 @@ export function dailyDigest(...identity:(string|number)[]){
  if(!key||Buffer.byteLength(key,'utf8')<32)throw Error('usage_daily_key_required')
  return createHmac('sha256',key).update(JSON.stringify(identity)).digest('hex')
 }
+// The catalog switch and the views change in the same transaction. Readers
+// that hold an earlier snapshot keep their original authorization digest.
+export const usingRecordStore = `EXISTS(SELECT 1 FROM pg_class
+ WHERE oid=to_regclass('public.token_usage_facts') AND relkind='v')`
+
 export function dailyEnabled(owner:number){
  return (process.env.PERSONAL_USAGE_DAILY_READ_OWNERS??'').split(',').map(x=>x.trim()).includes(String(owner))
 }

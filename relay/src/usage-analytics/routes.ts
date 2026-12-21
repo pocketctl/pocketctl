@@ -1,4 +1,4 @@
-import {dailyEnabled,activateDailyRead} from './daily-query.js'
+import {activateDailyRead} from './daily-query.js'
 import {usageRevision} from './revision.js'
 import {readReport} from './reports.js'
 import { completedHour } from '../reporting-hour.js'
@@ -51,11 +51,11 @@ export async function personalUsageQuery(
  try{
   await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
   await client.query("SET LOCAL statement_timeout='5s'")
-  const {historyWatermark,historyComponents,hourlyHistory,compactRevision,reports}=await measure('readiness',()=>readUsageAnalyticsSchemaCapabilities(client)).catch(error=>{
+  const {historyWatermark,historyComponents,hourlyHistory,compactRevision,reports,recordStore}=await measure('readiness',()=>readUsageAnalyticsSchemaCapabilities(client)).catch(error=>{
    if((error as {code?:string}).code==='57014')throw error
    throw new UsageError('usage_schema_not_ready',503)
   })
-  const history=hourlyHistory&&historyWatermark&&(historyComponents||endpoint==='calls'||endpoint==='object')&&historyEnabled(actor)&&await measure('readiness',async()=>(
+  const history=hourlyHistory&&historyWatermark&&(historyComponents||endpoint==='calls'||endpoint==='object')&&(recordStore||historyEnabled(actor))&&await measure('readiness',async()=>(
    await client.query('SELECT 1 FROM usage_history_owners WHERE owner_user_id=$1',[actor])
   ).rowCount===1)
   if(timing)timing.history=history
@@ -72,7 +72,7 @@ export async function personalUsageQuery(
   if(report && (report.authority!==scope.reportAuthority || report.revision!==revision)){
    throw new UsageError(snapshot?'snapshot_changed':'usage_report_preparing',snapshot?409:503)
   }
-  if(dailyEnabled(actor)){
+  if(scope.useDaily){
    if(!history||!historyComponents)throw new UsageError('usage_schema_not_ready',503)
    await activateDailyRead(client,scope,scopeWindow)
   }

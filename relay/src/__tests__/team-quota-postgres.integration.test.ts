@@ -1,3 +1,7 @@
+import { TeamRunRepository } from '../team/run-repository.js'
+import { TeamRunService } from '../team/run-service.js'
+import { TeamRunWorker } from '../team/run-worker.js'
+import { TeamContextDeliveryService } from '../team/context-delivery.js'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import pg from 'pg'
 import { initDB, upsertSession } from '../db.js'
@@ -19,6 +23,7 @@ import { materializeFixtureSession } from './fixtures/team-v2.js'
 import { getQuotaSnapshot, reserveConcurrentSession } from '../quota.js'
 import { requestIdlePauses, confirmTeamPause } from '../team/sync-pause.js'
 import { readSessionSync } from '../session-sync.js'
+import { reconcileLegacyQuota } from '../quota-reconciliation.js'
 
 test('rejects incomplete policies, implicit unlimited and unknown fields', () => {
   for (const value of [0, -1, '2', undefined, 3.5]) {
@@ -104,6 +109,103 @@ const audit = { operator: 'test', reason: 'integration' }
       await pool.end()
       await second.end()
     })
+
+    async function enableCodexRoles() {
+      vi.stubEnv('TEAM_AGENT_CONFIG_V2','on')
+      vi.stubEnv('TEAM_DISCUSSIONS_V2','on')
+      vi.stubEnv('TEAM_AUTORUN','on')
+      const config = {
+        schema_version:2,revision:'roles-v1',models:[{id:'same-model',reasoning_efforts:['low']}],
+        permission_profiles:['request_approval','read_only'],default_config:{model:'same-model',reasoning_effort:'low',permission_profile:'request_approval'},
+        default_source:'local-settings',runtime_switch:'recreate',read_only:true,
+      }
+      await pool.query(`UPDATE daemons SET agents=$1,collaboration_capabilities=collaboration_capabilities||'["team_collaboration_config_v2"]'::jsonb WHERE daemon_id='host'`,
+        [JSON.stringify([{type:'codex',manageable:true,team_config:config}])])
+    }
+
+    test('two Relays compete for the last slot and revoking the default keeps its sibling', async () => {
+      await enableCodexRoles()
+      const add = (repo: TeamRepository, name: string) => repo.saveRole({
+        offerId: offer, actorUserId: user, create: true, name, prompt: name, avatar: 'layers',
+        expectedRevision: 1, requestId: 'compete-' + name,
+      })
+      const writes = await Promise.allSettled([add(teams,'One'), add(new TeamRepository(second),'Two')])
+      expect(writes.filter(w => w.status === 'fulfilled')).toHaveLength(1)
+      expect(writes.find(w => w.status === 'rejected')).toMatchObject({
+        reason: { code: 'team_agent_quota_exceeded' },
+      })
+      const sibling = (await teams.listAgentOffers(teamId,user)).find(o => o.id !== offer)!
+      const shared = await teams.addAgentOffer({
+        actorUserId:user, teamId, provider:'codex', runtimeProfileId:null, expectedRevision:3,
+        daemonId:'host', requestId:'share-default-again',
+      })
+      expect(shared.id).toBe(offer)
+      await teams.revokeAgentOffer({offerId:offer, actorUserId:user, expectedRevision:1, requestId:'revoke-default'})
+      const active = (await teams.listAgentOffers(teamId,user)).filter(o => o.state === 'active')
+      expect(active).toMatchObject([{ id:sibling.id, managed_callable:true }])
+      expect((await chat('sibling',[sibling.id])).calls).toHaveLength(1)
+    })
+
+    test('same Codex keeps per-role bindings, immutable authors and bounded read-only peer review', async () => {
+      await enableCodexRoles()
+      const write = (name:string,create:boolean,expectedRevision=2) => teams.saveRole({
+        offerId:offer,actorUserId:user,create,name,prompt:'private-'+name,avatar:'layers',expectedRevision,requestId:'role-'+name,
+      })
+      await write('A',false,1)
+      const secondRole=await write('B',true)
+      expect((await write('B',true)).id).toBe(secondRole.id)
+      await expect(write('ｂ',true)).rejects.toMatchObject({code:'role_name_taken'})
+      await expect(write('C',true)).rejects.toMatchObject({code:'team_agent_quota_exceeded'})
+      await expect(teams.rolePrompt(offer,user+1)).rejects.toMatchObject({code:'team_not_found'})
+      expect(JSON.stringify(await teams.listAgentOffers(teamId,user))).not.toContain('private-')
+      const ids=[offer,secondRole.id]
+      const room=await rooms.createSession({teamId,actorUserId:user,title:'Discuss',offerIds:ids,taskId:null,roundBudget:8,requestId:'pair'})
+      expect(new Set(room.agent_bindings.map(b=>b.id)).size).toBe(2)
+      const service=new TeamRunService(pool)
+      const run=await service.create({sessionId:room.id,actorUserId:user,coordinatorOfferId:ids[1],
+        strategy:'peer_review_v1',mode:'discussion',topic:'Check',participantOfferIds:ids,contextVersion:0,requestId:'review'})
+      expect(run.budget.max_calls).toBe(5)
+      await expect(write('Busy',false)).rejects.toMatchObject({code:'role_busy'})
+      const worker=new TeamRunWorker({repository:new TeamRunRepository(pool),workerId:'role-test'})
+      for(let step=0;step<5;step++){
+        await pool.query('UPDATE collaboration_runs SET next_wake_at=now() WHERE run_id=$1',[run.id])
+        await worker.runOnce()
+        const [pending]=await dispatcher.listPendingCallIds()
+        const call=await dispatcher.claim(pending)
+        expect(call?.authorization.requested_config?.permission_profile).toBe('read_only')
+        const index=step===4?1:step%2
+        expect(call?.authorization.offer_id).toBe(ids[index])
+        const text=(await new TeamContextDeliveryService(pool).prepare(pending)).stable_text
+        expect(text).toContain(index?'private-B':'private-A')
+        expect(text).not.toContain(index?'private-A':'private-B')
+        if(step===1)expect(text).not.toContain('answer-0')
+        if(step>=2)expect(text).toContain('answer-0')
+        if(step===4)expect(text).toContain('answer-3')
+        const native='native-'+index
+        if(call!.authorization.operation==='create'){
+          await dispatcher.bindNativeSession(pending,'host',user,native)
+          await materializeFixtureSession(pool,pending)
+        }else expect(call!.nativeSessionId).toBe(native)
+        const auth=call!.authorization
+        await dispatcher.recordConfigReceipt(pending,'host',user,auth.requested_config!,auth.config_revision!,auth.config_hash!)
+        await dispatcher.recordReceipt(pending,'host',user,'accepted',null)
+        await dispatcher.projectDaemonEvent('host',user,{type:'agent_text',session_id:native,seq:2*step+1,text:'answer-'+step})
+        await dispatcher.projectDaemonEvent('host',user,{type:'turn_status',session_id:native,seq:2*step+2,turn_status:'completed'})
+      }
+      await pool.query('UPDATE collaboration_runs SET next_wake_at=now() WHERE run_id=$1',[run.id])
+      await worker.runOnce()
+      expect(await service.get(run.id,user)).toMatchObject({
+        state:'completed',calls_used:5,rounds_used:3,structured_result:{conclusion:'answer-4'},
+      })
+      const quotes = await pool.query(`SELECT reply.content, parent.content AS source
+        FROM collaboration_events reply JOIN collaboration_events parent ON parent.event_id=reply.reference_event_id
+        WHERE reply.team_session_id=$1 ORDER BY reply.event_seq`,[room.id])
+      expect(quotes.rows).toEqual([{content:'answer-2',source:'answer-1'},{content:'answer-3',source:'answer-0'}])
+      await teams.saveRole({offerId:offer,actorUserId:user,create:false,name:'Updated',avatar:'shield',prompt:'private-A',expectedRevision:2,requestId:'rename'})
+      const history=await pool.query("SELECT author_role FROM collaboration_events WHERE content='answer-0'")
+      expect(history.rows[0].author_role.name).toBe('A')
+    },30000)
+
 
     test('updates both readers, rejects stale publishes, keeps existing offers and restores cap after exemption', async () => {
       const old = await currentPolicy(pool)
@@ -192,6 +294,32 @@ const audit = { operator: 'test', reason: 'integration' }
         [grant.grant.reservationId])).rows[0]).toEqual({ state: 'settled', settlement_reason: 'session_create_failed', session_id: null })
       expect(await readSessionSync(second, user)).toMatchObject([{kind: 'reserved'}])
       expect(await dispatcher.claim(next.calls[0])).toBeTruthy()
+    })
+
+    test('backfills only unbound, identity-matched pre-policy start failures, including exempt owners', async () => {
+      const { calls } = await chat('historical')
+      const claim = (await dispatcher.claim(calls[0]))!
+      const id = claim.grant.reservationId
+      await pool.query(`UPDATE collaboration_calls SET state='failed',outcome='start_fail',
+        dispatched_at=now()-interval '4 days',finished_at=now()-interval '3 days' WHERE call_id=$1`,[claim.callId])
+      const preview = () => reconcileLegacyQuota(pool, {action:'preview'})
+      expect((await preview()).team).toBe(0)
+      await pool.query(`UPDATE quota_reservations SET created_at=now()-interval '4 days',command_hash=NULL WHERE id=$1`,[id])
+      await pool.query('UPDATE users SET whitelist=true WHERE id=$1',[user])
+      const {expected,team} = await preview()
+      expect(team).toBe(1)
+      await pool.query("UPDATE collaboration_calls SET outcome='duplicate_request' WHERE call_id=$1",[claim.callId])
+      expect((await preview()).team).toBe(0)
+      await pool.query("UPDATE collaboration_calls SET outcome='start_fail',accepted_at=now() WHERE call_id=$1",[claim.callId])
+      expect((await preview()).team).toBe(0)
+      await pool.query('UPDATE collaboration_calls SET accepted_at=NULL WHERE call_id=$1',[claim.callId])
+      await pool.query("UPDATE quota_reservations SET request_id='wrong' WHERE id=$1",[id])
+      await expect(reconcileLegacyQuota(pool,{action:'apply',expected,...audit})).rejects.toThrow(/preview changed/)
+      await pool.query('UPDATE quota_reservations SET request_id=$2 WHERE id=$1',[id,claim.providerRequestId])
+      await reconcileLegacyQuota(pool,{action:'apply',expected,...audit})
+      expect((await pool.query('SELECT state,settlement_reason,create_failure_reason FROM quota_reservations WHERE id=$1',[id])).rows)
+        .toEqual([{state:'settled',settlement_reason:'session_create_failed',create_failure_reason:'start_fail'}])
+      expect((await preview()).team).toBe(0)
     })
 
     test.each(['uncertain', 'duplicate_request', 'bound'])('retains the slot for create outcome %s', async scenario => {

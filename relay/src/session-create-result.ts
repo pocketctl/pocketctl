@@ -67,7 +67,7 @@ export async function readSessionCreateResult(pool: Pick<pg.Pool, 'query'>, inpu
         return { ...reply, type: 'session_create_failed', reason, retryable: false }
       }
     }
-    if (['session_created','session_expired','user_deleted','daemon_deleted'].includes(row.settlement_reason)) {
+    if (['session_created','session_expired','user_deleted','daemon_deleted','reconciled'].includes(row.settlement_reason)) {
       return { ...reply, type: 'session_create_failed', reason: 'session_unavailable', retryable: false }
     }
   }
