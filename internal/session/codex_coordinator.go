@@ -1142,7 +1142,10 @@ func (c *codexCoordinator) projectLiveAt(projector *codexProjection, message cod
 		c.reconcileActiveTurnStatus(threadID, status)
 	}
 	if !isUsage {
-		events = projector.Project(message)
+		// A live delta usually emits one event. The synchronous publisher
+		// forwards values, so this call can supply its own backing array.
+		var delta [1]protocol.DaemonEvent
+		events = projector.project(message, false, delta[:0])
 	} else if len(events) == 1 && c.queueUsage(projector, events[0], received) {
 		return
 	}

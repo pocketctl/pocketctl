@@ -252,7 +252,8 @@ type ApprovalSecurityContext struct {
 
 // Daemon → Client events
 type DaemonEvent struct {
-	ComputerUseStartMissing bool `json:"-"`
+	ComputerUseStartMissing bool   `json:"-"`
+	SupersededStreamID      string `json:"-"` // local only, retire a corrected prefix after admission
 
 	ComputerUseReport *ComputerUseReport `json:"computer_use_report,omitempty"`
 

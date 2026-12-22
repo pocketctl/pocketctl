@@ -1383,11 +1383,20 @@ func (c *Client) appendPreparedOutboundUntil(
 			c.spool.append(frame.data)
 			c.seqCtr = frame.seq
 		}
-		if prepared.streamID != "" {
-			if prepared.streamFinal {
-				delete(c.outboundStreams, prepared.streamID)
-			} else {
-				c.outboundStreams[prepared.streamID] = prepared.streamState
+		// Retire an old prefix only after its replacement was admitted.
+		// A correction may change IDs in the projector or during framing.
+		// The serialized frames in outBuf and the spool remain replayable.
+		if prepared.streamFinal {
+			delete(c.outboundStreams, prepared.streamID)
+		} else if prepared.streamID != "" {
+			c.outboundStreams[prepared.streamID] = prepared.streamState
+		}
+		if prepared.streamFinal || (!c.streamTransportSupported && evt.Final) {
+			if evt.StreamID != "" && evt.StreamID != prepared.streamID {
+				delete(c.outboundStreams, evt.StreamID)
+			}
+			if evt.SupersededStreamID != "" {
+				delete(c.outboundStreams, evt.SupersededStreamID)
 			}
 		}
 		c.outMu.Unlock()
@@ -1583,7 +1592,7 @@ func (c *Client) trimOutbound(uptoSeq int64) {
 	c.outMu.Unlock()
 }
 
-func (c *Client) trimOutboundLocked(uptoSeq int64) []string {
+func (c *Client) trimOutboundLocked(uptoSeq int64) {
 	ackAdvanced := false
 	if uptoSeq > c.ackedSeq {
 		c.ackedSeq = uptoSeq
@@ -1595,7 +1604,6 @@ func (c *Client) trimOutboundLocked(uptoSeq int64) []string {
 		c.outBytes -= len(c.outBuf[i].data)
 		i++
 	}
-	eventIDs := stableEventIDs(c.outBuf[:i])
 	if i > 0 {
 		clear(c.outBuf[:i])
 		if i == len(c.outBuf) {
@@ -1609,20 +1617,6 @@ func (c *Client) trimOutboundLocked(uptoSeq int64) []string {
 	if i > 0 || ackAdvanced {
 		c.outCond.Broadcast()
 	}
-	return eventIDs
-}
-
-func stableEventIDs(events []bufferedEvent) []string {
-	var eventIDs []string
-	for _, event := range events {
-		var envelope struct {
-			EventID string `json:"event_id"`
-		}
-		if json.Unmarshal(event.data, &envelope) == nil && envelope.EventID != "" {
-			eventIDs = append(eventIDs, envelope.EventID)
-		}
-	}
-	return eventIDs
 }
 
 // onRegisterAck records whether this relay supports event_ack. A legacy relay
@@ -1744,8 +1738,8 @@ func (c *Client) handleEventAck(msg protocol.EventAckMessage) {
 			c.stopUsageLocked(msg.UpToSeq, err)
 		}
 	}
-	ackFacts := c.replayACKs.acknowledged(c.outBuf, msg.UpToSeq)
-	eventIDs := c.trimOutboundLocked(msg.UpToSeq)
+	ackFacts, eventIDs := c.replayACKs.acknowledged(c.outBuf, msg.UpToSeq, c.OnEventsAcknowledged != nil)
+	c.trimOutboundLocked(msg.UpToSeq)
 	if err := c.replayACKs.record(ackFacts); err != nil {
 		c.logger.Warn("persist replay ACK cache failed; history may replay", "error", err)
 	}

@@ -26,6 +26,7 @@
 package ptyscan
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -385,11 +386,30 @@ func (s *Scanner) Feed(data []byte) []protocol.DaemonEvent {
 	})
 }
 
+// Both numbered options and Claude trust menus require a selected row.
+// Check the whole rolling window: a read can split a UTF-8 cursor, and
+// stripping control bytes can join its bytes. False positives only cost
+// a normal scan. Cursorless menu formats would need a different guard.
+func mayContainCursor(buf []byte, cursor string) bool {
+	for i := 0; i < len(cursor); i++ {
+		j := bytes.IndexByte(buf, cursor[i])
+		if j < 0 {
+			return false
+		}
+		buf = buf[j+1:]
+	}
+	return true
+}
+
 // detectLocked scans the current buffer for a menu, returning a PendingPrompt
 // (with a fresh request id) or nil. Caller must hold s.mu.
 func (s *Scanner) detectLocked() *PendingPrompt {
-	clean := stripANSI(string(s.buf))
-	if clean == "" {
+	if !mayContainCursor(s.buf, "❯") && !mayContainCursor(s.buf, "›") {
+		return nil
+	}
+	raw := string(s.buf)
+	clean := stripANSI(raw)
+	if !strings.Contains(clean, "❯") && !strings.Contains(clean, "›") {
 		return nil
 	}
 
@@ -410,7 +430,7 @@ func (s *Scanner) detectLocked() *PendingPrompt {
 	tail := clean[phraseLoc[1]:]
 	// Plain streaming output may end midway through an option label. ANSI frames
 	// are rendered as a complete terminal screen and often omit a final newline.
-	if !strings.Contains(string(s.buf), "\x1b[") && !strings.HasSuffix(tail, "\n") {
+	if !strings.Contains(raw, "\x1b[") && !strings.HasSuffix(tail, "\n") {
 		if end := strings.LastIndex(tail, "\n"); end >= 0 {
 			tail = tail[:end]
 		} else {
@@ -472,9 +492,11 @@ var claudeTrustQuestion = regexp.MustCompile(`(?i)Is\s*this\s*a\s*project\s*you\
 var claudeTrustOption = regexp.MustCompile(`(?m)^[ \t]*([❯›]?)[ \t]*(?:[12]\.[ \t]*)?(No,\s*exit|Yes,\s*I\s*trust\s*this\s*folder)[ \t]*$`)
 
 func (s *Scanner) detectClaudeTrustLocked(clean string) *PendingPrompt {
-	question := claudeTrustQuestion.FindString(clean)
+	if !claudeTrustQuestion.MatchString(clean) {
+		return nil
+	}
 	compact := strings.Join(strings.Fields(clean), "")
-	if question == "" || !strings.Contains(compact, "Accessingworkspace:") || !strings.Contains(compact, "Entertoconfirm") {
+	if !strings.Contains(compact, "Accessingworkspace:") || !strings.Contains(compact, "Entertoconfirm") {
 		return nil
 	}
 	matches := claudeTrustOption.FindAllStringSubmatch(clean, -1)
@@ -507,7 +529,7 @@ func (s *Scanner) detectClaudeTrustLocked(clean string) *PendingPrompt {
 			keys[opt.Index] = ""
 		}
 	}
-	question = "Is this a project you created or one you trust?"
+	const question = "Is this a project you created or one you trust?"
 	fp := fingerprintOf(question, opts)
 	if _, seen := s.seen[fp]; seen {
 		if s.active != nil && s.fingerprint(s.active) == fp {

@@ -184,23 +184,45 @@ func (r *replayACKCache) record(ids []string) error {
 	return nil
 }
 
-// Observe actual ACKed bytes, including prefixes that carry no source ID.
-// A repaired/missing chunk or a process crash that lost prefix observations
-// makes completeness unprovable: conservatively allow the source to replay.
-func (r *replayACKCache) acknowledged(events []bufferedEvent, upto int64) []string {
-	if r == nil {
-		return nil
+// Cursor callbacks historically accept a readable ID even when another
+// field prevents decoding the full frame. Such a frame cannot prove delivery.
+func appendEnvelopeID(ids []string, data []byte) []string {
+	var envelope struct {
+		EventID string `json:"event_id"`
 	}
-	if r.streams == nil {
-		r.streams = make(map[string]replayACKStream)
+	if json.Unmarshal(data, &envelope) == nil && envelope.EventID != "" {
+		return append(ids, envelope.EventID)
 	}
-	var ids []string
+	return ids
+}
+
+// Observe the acknowledged wire bytes before trim clears them. Callbacks
+// follow transport order (including duplicates and diagnostics), whereas
+// replay suppression requires complete logical facts, including ID-less
+// prefixes. Decode once on the normal path, even when both are enabled.
+func (r *replayACKCache) acknowledged(events []bufferedEvent, upto int64, reportIDs bool) (facts, eventIDs []string) {
+	if r == nil && !reportIDs {
+		return nil, nil
+	}
 	for _, event := range events {
 		if event.seq > upto {
 			break
 		}
+		if r == nil {
+			eventIDs = appendEnvelopeID(eventIDs, event.data)
+			continue
+		}
 		var wire protocol.DaemonEvent
-		if json.Unmarshal(event.data, &wire) != nil || wire.Type == "event_delivery_error" {
+		if json.Unmarshal(event.data, &wire) != nil {
+			if reportIDs {
+				eventIDs = appendEnvelopeID(eventIDs, event.data)
+			}
+			continue
+		}
+		if reportIDs && wire.EventID != "" {
+			eventIDs = append(eventIDs, wire.EventID)
+		}
+		if wire.Type == "event_delivery_error" {
 			continue
 		}
 		if wire.Streaming {
@@ -225,14 +247,17 @@ func (r *replayACKCache) acknowledged(events []bufferedEvent, upto int64) []stri
 			} else {
 				// Bounded diagnostics state; eviction is only a cache miss, never loss.
 				if exists || len(r.streams) < 1024 {
+					if r.streams == nil {
+						r.streams = make(map[string]replayACKStream)
+					}
 					r.streams[wire.StreamID] = state
 				}
 				continue
 			}
 		}
 		if wire.EventID != "" {
-			ids = append(ids, wire.EventID)
+			facts = append(facts, wire.EventID)
 		}
 	}
-	return ids
+	return facts, eventIDs
 }
