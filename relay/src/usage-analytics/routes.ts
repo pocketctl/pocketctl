@@ -116,7 +116,14 @@ export async function replyPersonalUsage(
  try{return await personalUsageQuery(pool,actor,req.query as Record<string,unknown>,endpoint,id,timing)}
  catch(error){
   timing.outcome=error instanceof UsageError?error.code:'unexpected_error'
-  if(error instanceof UsageError)return reply.code(error.status).send({error:error.code})
+  if(error instanceof UsageError){
+   // Preserve the public contract. Only this exact upstream signal is
+   // excluded from the maintenance sampler, never general 5xx telemetry.
+   if(error.status===503 && error.code==='usage_report_preparing'){
+    reply.header('x-pocketctl-usage-state','preparing')
+   }
+   return reply.code(error.status).send({error:error.code})
+  }
   throw error
  }
 }

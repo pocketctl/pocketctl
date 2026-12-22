@@ -1,12 +1,60 @@
 import type pg from 'pg'
+import {retainReportHours} from './report-policy.js'
 import {dailyDigest} from './daily-query.js'
 import {partialDayMark} from './history-query.js'
 import {publishDaily} from './daily-writer.js'
-import type {Batch} from '../ops/storage-maintenance.js'
+import type {Batch,Job,PickOnlineJob} from '../ops/storage-maintenance.js'
 
 const start="h.day::timestamp AT TIME ZONE 'UTC'"
 const end="(h.day+1)::timestamp AT TIME ZONE 'UTC'"
 const mark=partialDayMark('h.owner_user_id','h.daemon_id',start,'$2::timestamptz')
+
+// Shared by the bounded priority scan and the exact in-transaction recheck.
+function missingDays(owner:string){
+ return `FROM public.usage_history_days h
+  WHERE h.owner_user_id=${owner} AND h.day BETWEEN ($2::timestamptz AT TIME ZONE 'UTC')::date-($3::int-1)
+    AND ($2::timestamptz AT TIME ZONE 'UTC')::date AND ${start}<$2::timestamptz
+  AND NOT EXISTS (
+    SELECT 1 FROM public.usage_daily_versions v
+    WHERE (v.owner_user_id,v.daemon_id,v.day)=(h.owner_user_id,h.daemon_id,h.day)
+      AND v.through=least(${end},$2::timestamptz) AND v.key_version=$4
+      AND v.mark=CASE WHEN ${end}<=$2::timestamptz THEN h.revision ELSE ${mark} END
+  )`
+}
+
+const cutoffSQL="date_trunc('hour',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+
+// Only the continuous runner uses this ordering. An old due time wins after
+// two minutes so an active account cannot indefinitely displace redaction on
+// a quiet one. Report payloads are never needed by the maintenance role.
+export const pickContinuousDaily:PickOnlineJob=async(db,generation)=>{
+ const {rows:[state]}=await db.query(`SELECT ${cutoffSQL} AS cutoff,
+   (SELECT bool_and(has_column_privilege(current_user,to_regclass('public.usage_hourly_reports'),col,'SELECT'))
+    FROM unnest(ARRAY['as_of','owner_user_id','daemon_id']) col) AS can_read_heads
+   WHERE EXISTS(SELECT FROM public.maintenance_job_progress
+     WHERE job_kind='usage' AND status='ready' AND ($1::text IS NULL OR generation=$1)
+       AND cursor @> '{"continuous":true}' AND next_run_at<=now())`,[generation])
+ if(!state)return
+ const lastReport=state.can_read_heads?`(SELECT max(as_of) FROM public.usage_hourly_reports
+   WHERE owner_user_id=q.scope_key::int AND daemon_id='all' AND as_of<=$2)`:
+   `(q.cursor->>'readyThrough')::timestamptz`
+ const {rows}=await db.query<Job>(`WITH queue AS MATERIALIZED (
+   SELECT scope_key,generation,next_run_at,cursor FROM public.maintenance_job_progress
+   WHERE job_kind='usage' AND status='ready' AND ($1::text IS NULL OR generation=$1)
+     AND cursor @> '{"continuous":true}' AND next_run_at<=now()
+   ORDER BY next_run_at,scope_key LIMIT 32
+ ), ranked AS MATERIALIZED (
+   SELECT q.*, ${lastReport} AS last_report,
+     (SELECT count(*) FROM (SELECT 1 ${missingDays('q.scope_key::int')} LIMIT 128) d) AS pending
+   FROM queue q
+ )
+ SELECT j.* FROM ranked r JOIN public.maintenance_job_progress j USING(scope_key,generation)
+ WHERE j.job_kind='usage'
+ ORDER BY CASE WHEN r.next_run_at<now()-interval '2 minutes' THEN r.next_run_at END NULLS LAST,
+   (r.pending>0) DESC,r.last_report ASC NULLS FIRST,r.pending DESC,r.next_run_at,r.scope_key
+ LIMIT 1 FOR UPDATE OF j SKIP LOCKED`,[generation,state.cutoff,365,dailyDigest('key-version')])
+ return rows[0]
+}
 
 // All comparisons and the replacement must use a single MVCC snapshot.
 // A changed day is itself the durable work item. A late change behind the
@@ -16,15 +64,7 @@ export async function dueDays(db:pg.PoolClient,owner:number,through:Date,days:nu
   throw Error('invalid_daily_window')
  return (await db.query<{owner_user_id:number;daemon_id:string;day:string;through:Date}>(`
   SELECT h.owner_user_id,h.daemon_id,to_char(h.day,'YYYY-MM-DD') AS day,least(${end},$2::timestamptz) AS through
-  FROM public.usage_history_days h
-  WHERE h.owner_user_id=$1 AND h.day BETWEEN ($2::timestamptz AT TIME ZONE 'UTC')::date-($3::int-1)
-    AND ($2::timestamptz AT TIME ZONE 'UTC')::date AND ${start}<$2::timestamptz
-  AND NOT EXISTS (
-    SELECT 1 FROM public.usage_daily_versions v
-    WHERE (v.owner_user_id,v.daemon_id,v.day)=(h.owner_user_id,h.daemon_id,h.day)
-      AND v.through=least(${end},$2::timestamptz) AND v.key_version=$4
-      AND v.mark=CASE WHEN ${end}<=$2::timestamptz THEN h.revision ELSE ${mark} END
-  )
+  ${missingDays('$1')}
   ORDER BY h.day DESC,h.daemon_id LIMIT $5`,[owner,through,days,dailyDigest('key-version'),limit])).rows
 }
 
@@ -48,20 +88,32 @@ export const reconcileDaily:Batch=async(db,job)=>{
  const days=Number(job.cursor.days)
  const continuous=job.cursor.continuous===true
  if(!Number.isSafeInteger(owner)||owner<=0||job.job_kind!=='usage')throw Error('invalid_usage_scope')
- const through=continuous?(await db.query("SELECT date_trunc('hour',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS cutoff")).rows[0].cutoff:job.cutoff
+ const through=continuous?(await db.query(`SELECT ${cutoffSQL} AS cutoff`)).rows[0].cutoff:job.cutoff
+ const cursor={days,continuous,through,readyThrough:job.cursor.readyThrough}
  if(await discardRevokedVersion(db,owner)){
-  return {count:0,cursor:{days,continuous,through},phase:'redacting',done:false}
+  return {count:0,cursor,phase:'redacting',done:false}
  }
- const [key]=await dueDays(db,owner,through,days,1)
- if(key){
-  const changed=await publishDaily(db,key,key.through,job.page_size)
-  return {count:Number(changed),cursor:{days,continuous,through,lastDay:key.day},phase:'publishing',done:false}
+ // Limit opportunistic batching to cheap continuous repairs. Re-enter the
+ // scheduler before another heavy day. Any failure rolls back the whole batch.
+ const started=performance.now()
+ const limit=continuous && !job.attempts?4:1
+ const keys=await dueDays(db,owner,through,days,limit+1)
+ if(keys.length){
+  let count=0
+  let lastDay=keys[0].day
+  for(const key of keys.slice(0,limit)){
+   if(await publishDaily(db,key,key.through,job.page_size))count++
+   lastDay=key.day
+   if(performance.now()-started>=200)break
+  }
+  return {count,cursor:{...cursor,lastDay,
+    readyThrough:count===keys.length?through:cursor.readyThrough},phase:'publishing',done:false}
  }
  // Keep the report fallback and pinned snapshots intact. Remove only one
  // obsolete partial version per transaction, never a closed day.
  const expired=await db.query(`DELETE FROM public.usage_daily_versions WHERE version_id=(
    SELECT version_id FROM public.usage_daily_versions WHERE owner_user_id=$1
-    AND through<(day+1)::timestamp AT TIME ZONE 'UTC' AND through<now()-interval '4 hours'
-   ORDER BY through LIMIT 1)`,[owner])
- return {count:0,cursor:{days,continuous,through},phase:expired.rowCount?'pruning':'current',done:!continuous&&!expired.rowCount}
+    AND through<(day+1)::timestamp AT TIME ZONE 'UTC' AND through<now()-make_interval(hours=>$2)
+   ORDER BY through LIMIT 1)`,[owner,retainReportHours])
+ return {count:0,cursor:{...cursor,readyThrough:through},phase:expired.rowCount?'pruning':'current',done:!continuous&&!expired.rowCount}
 }

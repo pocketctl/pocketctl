@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { deleteUserAccount, initDB } from '../db.js'
+import { installDailySchema } from '../usage-analytics/daily-schema.js'
+import { pickContinuousDaily } from '../usage-analytics/daily-reconcile.js'
 import { installMaintenance } from '../ops/storage-maintenance-schema.js'
 import { buildRevisionBase } from '../usage-analytics/revision.js'
 import { queueHistoryDays } from '../usage-analytics/history-backfill-main.js'
@@ -225,6 +227,44 @@ test('write source triggers work for a runtime role before cache privileges are 
   }
 })
 
+test('prioritizes a late owner without reading any report payload or requiring a report grant', async () => {
+  const first=await fixture(), second=await fixture()
+  const client=await pool.connect()
+  const generation=randomUUID()
+  vi.stubEnv('USAGE_DAILY_KEY','isolated-priority-test-only-at-least-32')
+  try{
+    await client.query('BEGIN')
+    await installDailySchema(client)
+    await installMaintenance(client)
+    await client.query(`
+      CREATE ROLE usage_rank_fixture NOLOGIN;
+      GRANT USAGE ON SCHEMA public TO usage_rank_fixture;
+      GRANT SELECT,UPDATE ON maintenance_job_progress TO usage_rank_fixture;
+      GRANT SELECT ON usage_history_days,usage_scope_changes,usage_daily_versions TO usage_rank_fixture;
+    `)
+    const ids=[first.owner,second.owner]
+    await client.query(`INSERT INTO maintenance_job_progress(job_kind,scope_key,generation,status,cursor)
+      SELECT 'usage',id::text,$1,'ready',jsonb_build_object('continuous',true,'days',365,
+        'readyThrough',now()-CASE WHEN id=$2 THEN interval '1 hour' ELSE interval '4 hours' END)
+      FROM unnest($3::int[]) id`,[generation,first.owner,ids])
+    await client.query(`INSERT INTO usage_history_days(owner_user_id,daemon_id,day)
+      SELECT id,'priority', (now() AT TIME ZONE 'UTC')::date-1 FROM unnest($1::int[]) id`,[ids])
+    await client.query(`INSERT INTO usage_hourly_reports VALUES($1,'all',now()-interval '1 hour',0,'test','{}')`,[second.owner])
+    await client.query('SET LOCAL ROLE usage_rank_fixture')
+    expect((await pickContinuousDaily(client,generation))?.scope_key).toBe(String(second.owner))
+    await client.query('RESET ROLE')
+    await client.query('GRANT SELECT(owner_user_id,daemon_id,as_of) ON usage_hourly_reports TO usage_rank_fixture')
+    await client.query('SET LOCAL ROLE usage_rank_fixture')
+    expect((await pickContinuousDaily(client,generation))?.scope_key).toBe(String(first.owner))
+    const permission=await client.query("SELECT has_column_privilege(current_user,'usage_hourly_reports','payload','SELECT') AS payload")
+    expect(permission.rows[0].payload).toBe(false)
+  }finally{
+    await client.query('ROLLBACK')
+    client.release()
+    vi.unstubAllEnvs()
+  }
+})
+
 test('prunes expired reports in bounded batches without UPDATE privileges', async () => {
   const { owner } = await fixture()
   const client = await pool.connect()
@@ -237,14 +277,14 @@ test('prunes expired reports in bounded batches without UPDATE privileges', asyn
     `)
     await client.query(`
       INSERT INTO public.usage_hourly_reports(owner_user_id,daemon_id,as_of,revision,authority,payload)
-      SELECT $1,i::text,now()-interval '4 hours'-i*interval '1 second',1,'fixture','{}'
+      SELECT $1,i::text,now()-interval '8 hours'-i*interval '1 second',1,'fixture','{}'
       FROM generate_series(-1,65) i
     `, [owner])
     await client.query('SET LOCAL ROLE usage_report_prune_fixture')
     const access = await client.query("SELECT has_any_column_privilege(current_user,'public.usage_hourly_reports','UPDATE') AS can_update")
     expect(access.rows[0].can_update).toBe(false)
     expect((await pruneExpiredReports(client, 64)).rowCount).toBe(64)
-    const retained = () => client.query('SELECT daemon_id FROM public.usage_hourly_reports WHERE owner_user_id=$1 ORDER BY daemon_id', [owner])
+    const retained = () => client.query('SELECT daemon_id FROM public.usage_hourly_reports WHERE owner_user_id=$1 ORDER BY daemon_id COLLATE "C"', [owner])
     expect((await retained()).rows.map(r => r.daemon_id)).toEqual(['-1', '0', '1'])
     expect((await pruneExpiredReports(client, 64)).rowCount).toBe(1)
     expect((await retained()).rows.map(r => r.daemon_id)).toEqual(['-1', '0'])

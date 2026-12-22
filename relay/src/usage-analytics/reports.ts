@@ -1,5 +1,7 @@
-import {dailyEnabled,activateDailyRead,usingRecordStore} from './daily-query.js'
+import {dailyEnabled,pendingDailyVersions,requireDailyEnrollment,usingRecordStore} from './daily-query.js'
 import type pg from 'pg'
+import {reportHealth} from './report-health.js'
+import {staleReportHours, retainReportHours} from './report-policy.js'
 import {completedHour} from '../reporting-hour.js'
 import {UsageError, type UsageRange} from './contracts.js'
 import {rangeWindow} from './range.js'
@@ -28,10 +30,10 @@ export function pruneExpiredReports(db: DB, batchSize: number) {
    DELETE FROM public.usage_hourly_reports
    WHERE ctid IN (
      SELECT ctid FROM public.usage_hourly_reports
-     WHERE as_of<now()-interval '4 hours'
+     WHERE as_of<now()-make_interval(hours=>$2)
      ORDER BY as_of LIMIT $1
    )
- `, [batchSize])
+ `, [batchSize, retainReportHours])
 }
 
 // Store the range-independent parts just once. Never persist host labels,
@@ -42,6 +44,11 @@ export function dashboardPayload(rows:TokenRow[],asOf:Date) {
 }
 
 export async function publishReports(pool:pg.Pool, owner:number, now=new Date()) {
+ const result=await publishReportBatch(pool,owner,now)
+ return result.ready && result.published
+}
+
+async function publishReportBatch(pool:pg.Pool,owner:number,now:Date) {
  const asOf=completedHour(now)
  const window=rangeWindow('all',asOf)
  const client=await pool.connect()
@@ -58,17 +65,44 @@ export async function publishReports(pool:pg.Pool, owner:number, now=new Date())
          (tokens<>'[]'::jsonb AND token_composition_revision IS DISTINCT FROM revision))
    ))
   `,[owner,window.from,asOf,dailyEnabled(owner)])
-  if(!eligible.rows[0]?.locked){await client.query('ROLLBACK');return false}
+  if(!eligible.rows[0]?.locked){
+   await client.query('ROLLBACK')
+   return {ready:false,published:false,pending:0}
+  }
   const scope=await resolvePersonalUsageScope(client,owner,'all',window,true)
-  if(scope.useDaily)await activateDailyRead(client,scope,window)
+  let pending=0
+  if(scope.useDaily){
+   await requireDailyEnrollment(client,scope)
+   const gaps=await pendingDailyVersions(client,scope,window)
+   for(const count of gaps.values())pending+=count
+   // Keep the full authority digest, exactly as for a single-host request.
+   // No partial window may contribute to a host or account total.
+   scope.windows=scope.windows.filter(w=>!gaps.has(w.daemonId))
+   scope.daily=true
+  }
+  const ready=pending===0
+  const hosts=scope.windows.map(w=>w.daemonId).filter(d=>d!=='all')
+  const targets=ready?['all',...hosts]:hosts
+  if(!targets.length){
+   await client.query('ROLLBACK')
+   return {ready,published:false,pending}
+  }
   const {revision,byHost}=await usageRevisions(client,scope,window,true,true)
-  const cached=await client.query(`SELECT 1 FROM usage_hourly_reports
-    WHERE owner_user_id=$1 AND daemon_id='all' AND as_of=$2 AND revision=$3 AND authority=$4`,
-    [owner,asOf,revision,scope.reportAuthority])
-  if(cached.rowCount){await client.query('ROLLBACK');return false}
-
-  // One authorized read, including exact request identities, for all five
-  // ranges and all hosts. Publish every scope in the same transaction.
+  const markFor=(host:string)=>host==='all'?revision:byHost.get(host)??'0'
+  const cached=await client.query<{daemon_id:string;revision:string}>(`SELECT daemon_id,revision::text FROM usage_hourly_reports
+    WHERE owner_user_id=$1 AND as_of=$2 AND authority=$3`,[owner,asOf,scope.reportAuthority])
+  const marks=new Map(cached.rows.map(r=>[r.daemon_id,r.revision]))
+  const changed=targets.filter(d=>marks.get(d)!==markFor(d))
+  if(!changed.length){
+   await client.query('ROLLBACK')
+   return {ready,published:false,pending}
+  }
+  // Keep request deduplication across all five ranges. Skip unaffected hosts
+  // if we are only replacing individual host reports.
+  if(!changed.includes('all')){
+   const included=new Set(changed)
+   scope.windows=scope.windows.filter(w=>included.has(w.daemonId))
+  }
   const rows=await readTokenRows(client,scope,window,{aggregate:true,history:true})
   const groups=new Map<string,TokenRow[]>()
   for(const row of rows){
@@ -76,15 +110,15 @@ export async function publishReports(pool:pg.Pool, owner:number, now=new Date())
    group.push(row)
    groups.set(row.daemon_id,group)
   }
-  await client.query('DELETE FROM usage_hourly_reports WHERE owner_user_id=$1 AND as_of=$2',[owner,asOf])
-  for(const daemon of ['all',...scope.windows.map(w=>w.daemonId).filter(d=>d!=='all')]){
-   const mark=daemon==='all'?revision:byHost.get(daemon)??'0'
+  await client.query('DELETE FROM usage_hourly_reports WHERE owner_user_id=$1 AND as_of=$2 AND daemon_id=ANY($3::text[])',[owner,asOf,changed])
+  for(const daemon of changed){
+   const mark=markFor(daemon)
    const payload=dashboardPayload(daemon==='all'?rows:groups.get(daemon)??[],asOf)
    await client.query(`INSERT INTO usage_hourly_reports(owner_user_id,daemon_id,as_of,revision,authority,payload)
      VALUES($1,$2,$3,$4,$5,$6)`,[owner,daemon,asOf,mark,scope.reportAuthority,payload])
   }
   await client.query('COMMIT')
-  return true
+  return {ready,published:true,pending}
  } catch(error) {
   await client.query('ROLLBACK')
   throw error
@@ -94,7 +128,7 @@ export async function publishReports(pool:pg.Pool, owner:number, now=new Date())
 // Keep signed pagination pinned. A fresh request may reuse an earlier
 // completed hour only on the same UTC date and only with unchanged inputs.
 export async function readReport(db:DB,owner:number,daemon:string,range:UsageRange,through:Date,pinned:boolean,includeDashboard:boolean) {
- const earliest=pinned?through:new Date(Math.max(+through-2*hour,Date.parse(rangeWindow('today',through).from)))
+ const earliest=pinned?through:new Date(Math.max(+through-staleReportHours*hour,Date.parse(rangeWindow('today',through).from)))
  const {rows}=await db.query<{as_of:Date;revision:string;authority:string;dashboard:any}>(`
    SELECT as_of,revision::text,authority,
      CASE WHEN $6::boolean THEN (payload->'common') || (payload->'variants'->$5::text)
@@ -115,20 +149,30 @@ export async function readReport(db:DB,owner:number,daemon:string,range:UsageRan
 export function reportSweep(pool:pg.Pool){
  let cursor=0
  let due=0
+ const monitor=reportHealth()
  return async()=>{
   if(Date.now()<due)return
-  const batch=await pool.query(`SELECT owner_user_id FROM usage_history_owners
-    WHERE owner_user_id>$1 ORDER BY owner_user_id LIMIT 1`,[cursor])
-  for(const {owner_user_id} of batch.rows){
+  const now=new Date()
+  const target=completedHour(now)
+  const batch=await pool.query(`SELECT o.owner_user_id,
+    (SELECT max(as_of) FROM usage_hourly_reports r WHERE r.owner_user_id=o.owner_user_id
+      AND daemon_id='all' AND as_of<=$2) AS latest
+    FROM usage_history_owners o WHERE owner_user_id>$1 ORDER BY owner_user_id LIMIT 1`,[cursor,target])
+  for(const {owner_user_id,latest} of batch.rows){
    cursor=owner_user_id
-   try{await publishReports(pool,owner_user_id)}
-   catch(error){console.error('[usage-history] report failed',{code:(error as {code?:string}).code})}
+   try{
+    const result=await publishReportBatch(pool,owner_user_id,now)
+    monitor.observe(owner_user_id,target,latest,result.ready,result.pending)
+   }catch(error){
+    monitor.observe(owner_user_id,target,latest,false,0)
+    console.error('[usage-history] report failed',{code:(error as {code?:string}).code})
+   }
   }
   if(!batch.rows.length){
+   monitor.finish()
    cursor=0
    const now=Date.now()
    due=Math.min(now+60_000,Math.floor(now/hour)*hour+hour)
-
   }
  }
 }

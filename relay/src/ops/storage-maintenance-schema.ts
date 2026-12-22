@@ -9,6 +9,8 @@ export async function installMaintenance(db: Pick<pg.Pool,'query'>) {
       generation text, healthy_since timestamptz,
       last_sample timestamptz, next_run_at timestamptz NOT NULL DEFAULT '-infinity'
     );
+    ALTER TABLE public.storage_maintenance_control
+      ADD COLUMN IF NOT EXISTS usage_next_run_at timestamptz NOT NULL DEFAULT '-infinity';
     INSERT INTO public.storage_maintenance_control(singleton) VALUES(true) ON CONFLICT DO NOTHING;
     CREATE TABLE IF NOT EXISTS public.maintenance_job_progress (
       job_kind text NOT NULL CHECK(job_kind IN ('usage','retirement')),

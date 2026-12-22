@@ -33,16 +33,26 @@ export const dailyWindows=`${scopeWindowsSQL},
 
 // Run in the same repeatable-read transaction as the data query. Never
 // rebuild missing days on a foreground request, or mix two HMAC key versions.
-export async function requireDailyReady(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,w:Window){
- const {rows}=await db.query(`WITH ${dailyWindows}
-   SELECT (SELECT count(*) FROM expected)=(SELECT count(*) FROM daily_versions WHERE key_version=$4) AS ready`,
+export async function pendingDailyVersions(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,w:Window){
+ const {rows}=await db.query<{daemon_id:string;pending:number}>(`WITH ${dailyWindows}
+   SELECT h.daemon_id,count(*)::int AS pending FROM expected h
+   LEFT JOIN public.usage_daily_versions v USING(owner_user_id,daemon_id,day,through,mark)
+   WHERE v.key_version IS DISTINCT FROM $4 GROUP BY h.daemon_id`,
    [JSON.stringify(scope.windows),w.from,w.toExclusive,dailyDigest('key-version')])
- if(!rows[0]?.ready)throw new UsageError('usage_report_preparing',503)
+ return new Map(rows.map(row=>[row.daemon_id,row.pending]))
+}
+
+export async function requireDailyReady(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,w:Window){
+ if((await pendingDailyVersions(db,scope,w)).size)throw new UsageError('usage_report_preparing',503)
+}
+
+export async function requireDailyEnrollment(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope){
+ const seeded=await db.query('SELECT 1 FROM public.usage_daily_enrollments WHERE owner_user_id=$1',[scope.actorUserId])
+ if(!seeded.rowCount)throw new UsageError('usage_report_preparing',503)
 }
 
 export async function activateDailyRead(db:Pick<pg.Pool,'query'>,scope:AuthorizedUsageScope,w:Window){
- const seeded=await db.query('SELECT 1 FROM public.usage_daily_enrollments WHERE owner_user_id=$1',[scope.actorUserId])
- if(!seeded.rowCount)throw new UsageError('usage_report_preparing',503)
+ await requireDailyEnrollment(db,scope)
  await requireDailyReady(db,scope,w)
  scope.daily=true
 }

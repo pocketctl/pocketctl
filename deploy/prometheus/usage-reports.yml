@@ -1,0 +1,30 @@
+groups:
+  - name: pocketctl-usage-reports
+    rules:
+      - alert: PocketCtlUsageReportLag
+        expr: pocketctl_usage_report_lag_seconds >= 7200 or pocketctl_usage_report_missing_accounts > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "个人用量汇总报表缺失或落后至少两个整点"
+      - alert: PocketCtlUsageDailyBacklog
+        expr: pocketctl_usage_report_pending_versions > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "个人用量主机日版本持续未完成"
+      - alert: PocketCtlUsageReportFailures
+        expr: pocketctl_usage_report_consecutive_failures >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "有账户连续三轮未能发布完整用量报表"
+      - alert: PocketCtlUsageReportSweepStalled
+        expr: time() - pocketctl_usage_report_sweep_timestamp_seconds > 900 or absent(pocketctl_usage_report_sweep_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "未收到个人用量报表轮转时间，请检查发布任务及采集器"
