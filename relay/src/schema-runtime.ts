@@ -147,7 +147,8 @@ export async function assertRelaySchemaContract(pool:pg.Pool):Promise<void>{
   }
   if(process.env.PERSONAL_USAGE_HISTORY_READ==='true')await assertHistorySchema(c)
   await assertNativeSessionAliasSchema(c as unknown as pg.Pool)
-  const updateAccess = await c.query(`SELECT has_table_privilege('public.daemon_update_jobs','SELECT')
+  const updateAccess = await c.query(`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='daemon_update_jobs' AND column_name='recovery' AND data_type='jsonb')
+    AND has_table_privilege('public.daemon_update_jobs','SELECT')
     AND has_table_privilege('public.daemon_update_jobs','UPDATE') AND has_table_privilege('public.daemon_update_jobs','INSERT')
     AND has_table_privilege('public.daemon_update_requests','SELECT') AND has_table_privilege('public.daemon_update_requests','INSERT') AS ready`)
   if (!updateAccess.rows[0]?.ready) throw Error('daemon_update_migrator_required')

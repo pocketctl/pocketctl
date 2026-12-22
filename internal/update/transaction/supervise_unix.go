@@ -13,6 +13,7 @@ import (
 
 	"github.com/pocketctl/pocketctl/internal/daemon"
 	"github.com/pocketctl/pocketctl/internal/service"
+	"github.com/pocketctl/pocketctl/internal/session"
 	"github.com/pocketctl/pocketctl/internal/update"
 )
 
@@ -405,6 +406,10 @@ func (r *record) completeConfirmed(base string) error {
 	return r.finish(base, "succeeded", "")
 }
 func Confirm(id, target string) (string, string) {
+	return ConfirmSessions(id, target, nil)
+}
+
+func ConfirmSessions(id, target string, sm *session.SessionManager) (string, string) {
 	if !validID(id) || !validTag(target) {
 		return "failed", "invalid_update_intent"
 	}
@@ -412,10 +417,14 @@ func Confirm(id, target string) (string, string) {
 	if err != nil {
 		return "retry_later", "journal_unavailable"
 	}
-	return confirmAt(base, id, target)
+	return confirmWithSessions(base, id, target, sm)
 }
 
 func confirmAt(base, id, target string) (string, string) {
+	return confirmWithSessions(base, id, target, nil)
+}
+
+func confirmWithSessions(base, id, target string, sm *session.SessionManager) (string, string) {
 	l, err := lock(base, "lock")
 	if err != nil {
 		return "retry_later", "journal_unavailable"
@@ -428,19 +437,36 @@ func confirmAt(base, id, target string) (string, string) {
 	if r.Target != target {
 		return "failed", "task_intent_changed"
 	}
+	return r.confirmRuntime(base, sm, r.healthy)
+}
+
+func (r *record) confirmRuntime(base string, sm *session.SessionManager, healthy func(string, string, bool) (*daemon.DaemonState, error)) (string, string) {
 	ver, sha, result := r.Target, r.NewSHA, "succeeded"
 	switch r.Phase {
 	case "verifying":
 		if time.Now().After(r.Deadline) {
 			return r.Phase, "confirmation_expired"
 		}
+	case "needs_attention":
+		// Only a late, complete recovery of the original image may close
+		// this particular timeout. Never retry a swap or restart here.
+		if r.Detail != "restored_service_unhealthy" || sm == nil || r.RollbackStarts == 0 {
+			return r.Phase, r.Detail
+		}
+		if err := r.proveLateRecovery(base, sm); err != nil {
+			return r.Phase, r.Detail
+		}
+		fallthrough
 	case "restored":
 		ver, sha, result = r.Source, r.OldSHA, "rolled_back"
 	default:
 		return r.Phase, r.Detail
 	}
-	st, err := r.healthy(ver, sha, false)
+	st, err := healthy(ver, sha, false)
 	if err != nil || st.PID != os.Getpid() {
+		if r.Phase == "needs_attention" {
+			return r.Phase, r.Detail
+		}
 		return r.Phase, "runtime_confirmation_rejected"
 	}
 	if result == "succeeded" {

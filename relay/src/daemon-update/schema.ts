@@ -12,6 +12,7 @@ export const daemonUpdateSchema = `
     updated_at timestamptz NOT NULL DEFAULT now(),
     finished boolean NOT NULL DEFAULT false
   );
+  ALTER TABLE daemon_update_jobs ADD COLUMN IF NOT EXISTS recovery jsonb;
   CREATE UNIQUE INDEX IF NOT EXISTS daemon_update_one_active ON daemon_update_jobs (daemon_id) WHERE NOT finished;
   CREATE INDEX IF NOT EXISTS daemon_update_history ON daemon_update_jobs (daemon_id,user_id,created_at DESC);
   CREATE TABLE IF NOT EXISTS daemon_update_requests (

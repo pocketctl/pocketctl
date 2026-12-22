@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/daemon"
+	"github.com/pocketctl/pocketctl/internal/platform"
 	"github.com/pocketctl/pocketctl/internal/session"
 )
 
@@ -559,5 +560,98 @@ func TestRemoteUpdateWaitExpiresWithoutTouchingImage(t *testing.T) {
 	}
 	if got, _ := digest(r.Executable); got != r.OldSHA {
 		t.Fatal("changed image while waiting")
+	}
+}
+
+func TestUpdateRecoveryUsesJournalAndFailsClosed(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	base := filepath.Join(home, ".pocketctl", "daemon-updates")
+	r := record{ID: "7362417c-eaab-46b8-8997-a4612836e389", UID: os.Getuid(), Home: home, Challenge: "current",
+		InitialToken: "first", Source: "v1.0.0", Target: "v1.1.0", Phase: "rolling_back", RollbackStarts: 2,
+		Account: "owner", DaemonID: "machine", Relay: "relay", Deadline: time.Now().Add(time.Minute),
+		Plan: session.UpdatePlan{Required: map[string]session.UpdateOwner{"12345678-original": {Agent: "codex", Kind: "codex-idle"}}}}
+	if err := os.MkdirAll(r.dir(base), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.gate(base); err != nil {
+		t.Fatal(err)
+	}
+	st := daemon.DaemonState{PID: os.Getpid(), DaemonID: r.DaemonID, AccountID: r.Account, RelayURL: r.Relay, Version: r.Source, RuntimeInstanceToken: "new"}
+	if !strings.HasPrefix(daemon.StatePath(), home+string(filepath.Separator)) {
+		t.Fatal("unexpected state path")
+	}
+	if err := daemon.WriteState(&st); err != nil {
+		t.Fatal(err)
+	}
+	plan, deadline := StartupRecovery(st)
+	if len(plan.Required) != 1 || !deadline.Equal(r.Deadline) {
+		t.Fatalf("original plan not used: %+v", plan)
+	}
+	foreign := st
+	foreign.AccountID = "other"
+	if plan, _ := StartupRecovery(foreign); plan.Live() {
+		t.Fatal("foreign plan")
+	}
+	sm := session.NewSessionManager(nil)
+	if err := r.finish(base, "needs_attention", "restored_service_unhealthy"); err != nil {
+		t.Fatal(err)
+	}
+	report := RecoveryStatus(r.ID, r.Target, sm)
+	if report == nil || report.Total != 1 || report.Restored != 0 || report.Pending[0].ID != "12345678" {
+		t.Fatal(report)
+	}
+	phase, detail := confirmWithSessions(base, r.ID, r.Target, sm)
+	if phase != "needs_attention" || detail != "restored_service_unhealthy" {
+		t.Fatal(phase, detail)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir(base), "recovered.json")); !os.IsNotExist(err) {
+		t.Fatal("false proof")
+	}
+	if err := r.transition(base, "needs_attention", "configuration_changed"); err != nil {
+		t.Fatal(err)
+	}
+	if phase, d := confirmWithSessions(base, r.ID, r.Target, sm); phase != "needs_attention" || d != "configuration_changed" {
+		t.Fatal(phase, d)
+	}
+
+	// Even with all original servers present, installation verification
+	// must still agree. A late proof must not authorize any image change.
+	identity, err := platform.ProcessStartIdentity(st.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Plan = session.UpdatePlan{Servers: map[int]string{st.PID: identity}}
+	r.OldSHA = "known-original"
+	if err := r.transition(base, "needs_attention", "restored_service_unhealthy"); err != nil {
+		t.Fatal(err)
+	}
+	ok := false
+	check := func(ver, sha string, original bool) (*daemon.DaemonState, error) {
+		if ver != r.Source || sha != r.OldSHA || original {
+			t.Fatal("wrong instance requested")
+		}
+		if !ok {
+			return nil, errors.New("mismatched image")
+		}
+		return &st, nil
+	}
+	if phase, _ := r.confirmRuntime(base, sm, check); phase != "needs_attention" {
+		t.Fatal(phase)
+	}
+	ok = true
+	if phase, _ := r.confirmRuntime(base, sm, check); phase != "rolled_back" {
+		t.Fatal(phase)
+	}
+	disk, err := journal(base, r.ID)
+	if err != nil || disk.Phase != "rolled_back" || disk.RollbackStarts != 2 {
+		t.Fatal(disk.Phase, err)
+	}
+	var proof recovery
+	if err := load(filepath.Join(r.dir(base), "recovered.json"), &proof); err != nil || proof.Token != st.RuntimeInstanceToken || proof.Challenge != r.Challenge {
+		t.Fatal("missing current proof")
 	}
 }

@@ -1,8 +1,10 @@
 package session
 
 import (
+	"encoding/hex"
 	"errors"
 	"os"
+	"sort"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
 	"github.com/pocketctl/pocketctl/internal/platform"
@@ -254,90 +256,130 @@ func (c *codexCoordinator) prepareUpdate(plan *UpdatePlan, checkpoint bool) stri
 // the original threads. Require matching owners, including native PIDs for
 // the persistent runtimes. Private idle Codex projects may change PID.
 func (sm *SessionManager) RecoveredUpdate(expected UpdatePlan) bool {
-	// A coordinator can publish into sm.sessions while holding its lock.
-	// Collect the bindings before checking their live connections.
-	codex := make(map[*CodexAppServerBackend]UpdateOwner)
-	open := make(map[*opencodeCoordinator]int)
-	zcode := make(map[*zcodeCoordinator]int)
-	bound := func() bool {
-		sm.mu.RLock()
-		defer sm.mu.RUnlock()
-		for id, owner := range expected.Required {
-			ps := sm.sessions[id]
-			if ps == nil || ps.Agent != owner.Agent {
-				return false
-			}
-			switch owner.Kind {
-			case "pty":
-				if ps.Pid != owner.PID || ps.PTY == nil || ps.ptyStarting {
-					return false
-				}
-			case "print":
-				if !ps.ClaudePrintSession {
-					return false
-				}
-			case "resume":
-				if ps.CodexExecDone == nil {
-					return false
-				}
-			case "codex", "codex-idle":
-				b, ok := ps.Backend.(*CodexAppServerBackend)
-				if !ok || b.coord == nil || b.client == nil || ps.Status == protocol.StatusDisconnected {
-					return false
-				}
-				codex[b] = owner
-			case "open":
-				b, ok := ps.Backend.(*serverBackend)
-				if !ok || b.coord == nil || ps.Status == protocol.StatusDisconnected {
-					return false
-				}
-				open[b.coord] = owner.PID
-			case "zcode":
-				b, ok := ps.Backend.(*zcodeBackend)
-				if !ok || b.coord == nil || ps.Status == protocol.StatusDisconnected {
-					return false
-				}
-				zcode[b.coord] = owner.PID
-			case "dsh":
-				if _, ok := ps.Backend.(*dshBackend); !ok || ps.Status == protocol.StatusDisconnected {
-					return false
-				}
-			default:
-				return false
+	return sm.UpdateRecovery(expected).Complete()
+}
+
+type RecoveryBlocker struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+}
+type RecoveryReport struct {
+	Total         int               `json:"total"`
+	Restored      int               `json:"restored"`
+	Pending       []RecoveryBlocker `json:"pending"`
+	ServerChanged bool              `json:"server_changed"`
+}
+
+func (r RecoveryReport) Complete() bool { return r.Total == r.Restored && !r.ServerChanged }
+
+// Use the very same checks for the proof and the progress display. Never
+// publish a path, process identity, raw RPC error or full session identifier.
+func (sm *SessionManager) UpdateRecovery(expected UpdatePlan) RecoveryReport {
+	report := RecoveryReport{Total: len(expected.Required), Pending: []RecoveryBlocker{}}
+	ids := make([]string, 0, report.Total)
+	for id := range expected.Required {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	// Freeze all bindings under one read lock, but never hold it while
+	// entering a coordinator (its event pump can write to the session map).
+	bindings := make([]recoveryBinding, len(ids))
+	sm.mu.RLock()
+	provider := sm.codexProvider
+	for i, id := range ids {
+		bindings[i] = snapshotRecovery(sm.sessions[id], expected.Required[id])
+	}
+	sm.mu.RUnlock()
+	for i, id := range ids {
+		reason := bindings[i].blocker(expected.Required[id])
+		if (reason == "missing" || reason == "backend") && provider != nil {
+			if _, ok := provider.projectTimeouts.Load(id); ok {
+				reason = "timeout"
 			}
 		}
-		return true
-	}()
-	if !bound {
-		return false
-	}
-	for b, owner := range codex {
-		c := b.coord
-		c.mu.Lock()
-		ready := c.runtime != nil && c.runtime.Client == b.client && c.generation == b.generation &&
-			(owner.Kind == "codex-idle" || c.runtime.PID == owner.PID)
-		c.mu.Unlock()
-		if !ready {
-			return false
+		if reason == "" {
+			report.Restored++
+			continue
 		}
-	}
-	for c, pid := range open {
-		if srv := c.srv(); srv == nil || srv.PID() != pid {
-			return false
-		}
-	}
-	for c, pid := range zcode {
-		c.mu.Lock()
-		client, ok := c.client.(*zcodeProcessClient)
-		c.mu.Unlock()
-		if !ok || client.cmd.Process.Pid != pid || client.Err() != nil {
-			return false
+		if len(report.Pending) < 3 {
+			short := ""
+			if len(id) >= 8 {
+				if _, err := hex.DecodeString(id[:8]); err == nil {
+					short = id[:8]
+				}
+			}
+			report.Pending = append(report.Pending, RecoveryBlocker{short, reason})
 		}
 	}
 	for pid, identity := range expected.Servers {
 		if actual, err := platform.ProcessStartIdentity(pid); err != nil || actual != identity {
-			return false
+			report.ServerChanged = true
+			break
 		}
 	}
-	return true
+	return report
+}
+
+type recoveryBinding struct {
+	backend                      SessionBackend
+	missing, disconnected, ready bool
+}
+
+func snapshotRecovery(ps *ProcessState, owner UpdateOwner) recoveryBinding {
+	if ps == nil || ps.Agent != owner.Agent {
+		return recoveryBinding{missing: true}
+	}
+	b := recoveryBinding{backend: ps.Backend, disconnected: ps.Status == protocol.StatusDisconnected}
+	switch owner.Kind {
+	case "pty":
+		b.ready = ps.Pid == owner.PID && ps.PTY != nil && !ps.ptyStarting
+	case "print":
+		b.ready = ps.ClaudePrintSession
+	case "resume":
+		b.ready = ps.CodexExecDone != nil
+	case "dsh":
+		_, ok := ps.Backend.(*dshBackend)
+		b.ready = ok && !b.disconnected
+	}
+	return b
+}
+
+func (binding recoveryBinding) blocker(owner UpdateOwner) string {
+	if binding.missing {
+		return "missing"
+	}
+	ready, backend, disconnected := binding.ready, binding.backend, binding.disconnected
+	switch owner.Kind {
+	case "codex", "codex-idle":
+		b, ok := backend.(*CodexAppServerBackend)
+		if !ok || b == nil || b.coord == nil || b.client == nil || disconnected {
+			return "backend"
+		}
+		c := b.coord
+		c.mu.Lock()
+		ready = c.runtime != nil && c.runtime.Client == b.client && c.generation == b.generation &&
+			(owner.Kind == "codex-idle" || c.runtime.PID == owner.PID)
+		c.mu.Unlock()
+	case "open":
+		b, ok := backend.(*serverBackend)
+		if !ok || b == nil || b.coord == nil || disconnected {
+			return "backend"
+		}
+		srv := b.coord.srv()
+		ready = srv != nil && srv.PID() == owner.PID
+	case "zcode":
+		b, ok := backend.(*zcodeBackend)
+		if !ok || b == nil || b.coord == nil || disconnected {
+			return "backend"
+		}
+		c := b.coord
+		c.mu.Lock()
+		client, ok := c.client.(*zcodeProcessClient)
+		ready = ok && client.cmd.Process.Pid == owner.PID && client.Err() == nil
+		c.mu.Unlock()
+	}
+	if !ready {
+		return "runtime"
+	}
+	return ""
 }

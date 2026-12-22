@@ -36,6 +36,7 @@ type CodexRuntimeProvider struct {
 	quotaCache map[string]codexHostQuotaCache
 
 	recovering         atomic.Int32
+	projectTimeouts    sync.Map // required thread IDs whose project startup timed out
 	sharedTeamWriters  sync.Map // binary/version/schema tuples proven to allow a second native writer
 	projectsMu         sync.Mutex
 	projects           map[string]*codexCoordinator
@@ -59,6 +60,10 @@ func codexHomeRuntimeStateDir() string {
 // It is deliberately lazy when no handoff file exists, so normal daemon start
 // does not spawn Codex until a terminal or managed Web session needs it.
 func (p *CodexRuntimeProvider) Recover(ctx context.Context) error {
+	return p.RecoverForUpdate(ctx, UpdatePlan{})
+}
+
+func (p *CodexRuntimeProvider) RecoverForUpdate(ctx context.Context, plan UpdatePlan) error {
 	p.lifecycleMu.RLock()
 	defer p.lifecycleMu.RUnlock()
 	if p.stopped {
@@ -66,9 +71,13 @@ func (p *CodexRuntimeProvider) Recover(ctx context.Context) error {
 	}
 	p.recovering.Add(1)
 	defer p.recovering.Add(-1)
-	drainingErr := p.recoverDraining(ctx)
-	homeErr := p.recoverTerminals(ctx)
-	projectErr := p.recoverProjects(ctx)
+	// Do not let installation discovery or an old terminal generation consume
+	// the entire handoff budget before the required projects have started.
+	terminals, cancel := context.WithTimeout(ctx, 20*time.Second)
+	drainingErr := p.recoverDraining(terminals)
+	homeErr := p.recoverTerminals(terminals)
+	cancel()
+	projectErr := p.recoverProjects(ctx, plan)
 	p.recoverThreadTransfers(ctx)
 	return errors.Join(drainingErr, homeErr, projectErr, p.sm.adoptionService().recover())
 }

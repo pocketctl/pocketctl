@@ -40,6 +40,20 @@ describe('host daemon update',()=>{
       expect(post).not.toHaveBeenCalled()
       view.unmount()
     })
+  it('shows incomplete recovery with a short identifier and a localized reason',async()=>{
+    get.mockResolvedValue({ok:true,data:{...available,job:{id:'pending-id',phase:'needs_attention',detail:'restored_service_unhealthy',
+      finished:false,target_version:'v1.0.1',recovery:{total:13,restored:12,pending:[{id:'abcd1234',reason:'timeout'}],server_changed:false}}}})
+    const view=mount(DaemonUpdate,{props})
+    await flushPromises()
+    expect(view.text()).toContain('12/13')
+    expect(view.text()).toContain('abcd1234')
+    expect(view.text()).toMatch(/项目启动超时|project startup timed out/)
+    expect(view.text()).not.toContain('restored_service_unhealthy')
+    await view.get('.version-row button').trigger('click')
+    expect(view.text()).toContain('pending-id')
+    expect(post).not.toHaveBeenCalled()
+    view.unmount()
+  })
   it('preserves authorization instructions from the persisted host job when disconnected',async()=>{
     get.mockResolvedValue({ok:true,data:{...available,online:false,job:{id:'a',target_version:'v1.0.1',phase:'awaiting_authorization',finished:false}}})
     const view=mount(DaemonUpdate,{props:{...props,online:false}})

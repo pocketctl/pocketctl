@@ -2346,24 +2346,28 @@ export class Router {
     if (d.updateQuery) { d.updateDirty = true; return }
     if (d.updatePoll) clearTimeout(d.updatePoll);
     d.updateQuery = true;
-    const again = () => {
+    const again = (delay = 3000) => {
       if (this.daemons.get(host) !== d || d.ws.readyState !== 1) return;
-      d.updatePoll = setTimeout(() => this.dispatchDaemonUpdate(host,owner), 3000);
+      d.updatePoll = setTimeout(() => this.dispatchDaemonUpdate(host,owner), delay);
       d.updatePoll.unref?.();
     };
     void latestJob(this.controlPool,host,owner,true,d.registrationId).then(job => {
       if (!job || this.daemons.get(host) !== d || d.ws.readyState !== 1) return;
       if (!this.liveDaemonUpdater(host,owner)) { again(); return; }
-      if (job.phase === 'needs_attention') return;
       const current = (d.version ?? '').replace(/^v/,'');
-      const confirm = job.source_instance !== d.updateInstance && (job.phase === 'verifying' && job.target_version.replace(/^v/,'') === current ||
+      const late = job.phase === 'needs_attention'
+      // Confirmation can only inspect an existing journal. Never send a new
+      // installation request to a host that needs operator attention.
+      if (late && (job.detail !== 'restored_service_unhealthy' || job.source_instance === d.updateInstance ||
+          job.source_version.replace(/^v/,'') !== current)) { d.updateProof = undefined; return }
+      const confirm = late || job.source_instance !== d.updateInstance && (job.phase === 'verifying' && job.target_version.replace(/^v/,'') === current ||
         job.phase === 'restored' && job.source_version.replace(/^v/,'') === current);
       if (!confirm) d.updateProof = undefined;
       else if (d.updateProof?.id !== job.id || d.updateProof.phase !== job.phase)
         d.updateProof = {id:job.id, phase:job.phase, nonce:randomUUID()};
       this.send(d.ws,{update_challenge:d.updateProof?.nonce,type:confirm ? 'daemon_update_confirm' : 'daemon_update', request_id:job.id,
         target_version:job.target_version,source_version:job.source_version});
-      again();
+      again(late ? 30000 : 3000);
     }).catch(e => { console.error('[daemon-update] dispatch:', e); again() })
       .finally(() => { d.updateQuery = false; if (d.updateDirty) { d.updateDirty=false; this.dispatchDaemonUpdate(host,owner) } });
   }
@@ -2465,9 +2469,10 @@ export class Router {
       const terminal = msg.phase === 'succeeded' || msg.phase === 'rolled_back';
       const proof = originDaemon?.updateProof;
       const verified = !!proof && proof.id === msg.request_id && proof.nonce === msg.update_challenge &&
-        proof.phase === (msg.phase === 'succeeded' ? 'verifying' : 'restored');
+        (msg.phase === 'succeeded' ? proof.phase === 'verifying' : ['restored','needs_attention'].includes(proof.phase));
       if (originDaemon?.supportsDaemonUpdate && originDaemon.userId && (!terminal || verified))
-        void applyReceipt(this.controlPool,daemonId,originDaemon.userId,{version:originDaemon.version ?? '',instance:originDaemon.updateInstance!, registration:originDaemon.registrationId},msg)
+        void applyReceipt(this.controlPool,daemonId,originDaemon.userId,{version:originDaemon.version ?? '',instance:originDaemon.updateInstance!, registration:originDaemon.registrationId},msg,
+            verified && proof?.phase === 'needs_attention' && msg.phase === 'rolled_back')
           .catch(e => console.error('[daemon-update] receipt:',e));
       return;
     }

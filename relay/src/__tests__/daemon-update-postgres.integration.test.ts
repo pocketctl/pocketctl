@@ -3,8 +3,17 @@ import Fastify from 'fastify'
 import {randomUUID} from 'node:crypto'
 import pg from 'pg'
 import {daemonUpdateSchema} from '../daemon-update/schema.js'
-import {applyReceipt, latestJob} from '../daemon-update/jobs.js'
+import {applyReceipt, latestJob, recoveryReport} from '../daemon-update/jobs.js'
 import {registerDaemonUpdateRoutes} from '../daemon-update/routes.js'
+
+it('limits the recovery summary to safe IDs, reasons and consistent counts',()=>{
+  const data={total:13,restored:12,server_changed:false,pending:[{id:'abcd1234',reason:'timeout',secret:'drop'}]}
+  expect(recoveryReport(data)?.pending).toEqual([{id:'abcd1234',reason:'timeout'}])
+  expect(recoveryReport({...data,restored:13})).toBeNull()
+  expect(recoveryReport({...data,pending:[{id:'/tmp/path',reason:'missing'}]})).toBeNull()
+  expect(recoveryReport({...data,pending:[{id:'',reason:'arbitrary error text'}]})).toBeNull()
+  expect(recoveryReport({...data,total:-1})).toBeNull()
+})
 
 const url=process.env.DAEMON_UPDATE_TEST_DATABASE_URL
 describe.skipIf(!url)('remote daemon update API on PostgreSQL',()=>{
@@ -25,6 +34,8 @@ describe.skipIf(!url)('remote daemon update API on PostgreSQL',()=>{
     await pool.query('GRANT USAGE ON SCHEMA '+schema+' TO '+role)
     await pool.query('GRANT SELECT,INSERT,UPDATE ON daemons TO '+role)
     await pool.query(daemonUpdateSchema)
+    await pool.query('ALTER TABLE daemon_update_jobs DROP COLUMN recovery')
+    await pool.query(daemonUpdateSchema) // upgrade an existing installation
     registerDaemonUpdateRoutes(app,{pool,auth: async t=> t==='owner'?{userId:1}:t==='other'?{userId:2}:null,
       live:()=>online?{version:'v1.0.0',supported:true,instance}:undefined,
       latest:async()=>'v1.0.1',dispatch:()=>{}})
@@ -32,6 +43,24 @@ describe.skipIf(!url)('remote daemon update API on PostgreSQL',()=>{
   afterAll(async()=>{await app.close();await pool.query('DROP SCHEMA '+schema+' CASCADE');await pool.query('DROP ROLE '+role);await pool.end()})
   const post=(key:string,target='v1.0.1',token='owner')=>app.inject({method:'POST',url:host,headers:{authorization:'Bearer '+token},
     payload:{request_id:key,target_version:target}})
+  it('keeps an unhealthy rollback open until the original version proves recovery',async()=>{
+    const id=randomUUID()
+    await pool.query(`INSERT INTO daemon_update_jobs(id,daemon_id,user_id,source_instance,source_version,target_version,phase)
+      VALUES ($1,'linux',1,$2,'v1.0.0','v1.0.1','rolling_back')`,[id,instance])
+    const frame={request_id:id,target_version:'v1.0.1'}
+    const recovery={restored:12,total:13,pending:[{id:'abcd1234',reason:'timeout'}],server_changed:false}
+    const read=()=>latestJob(pool,'linux',1)
+    await applyReceipt(pool,'linux',1,restored,{...frame,phase:'needs_attention',detail:'restored_service_unhealthy',recovery:{...recovery,path:'private'}})
+    expect((await read()).recovery).toEqual(recovery)
+    const terminal={...frame,phase:'rolled_back'}
+    await applyReceipt(pool,'linux',1,restored,terminal)
+    await applyReceipt(pool,'linux',1,candidate,terminal,true)
+    await applyReceipt(pool,'linux',1,{...restored,instance},terminal,true)
+    await applyReceipt(pool,'linux',1,{...restored,registration:'stale'},terminal,true)
+    expect(await read()).toMatchObject({phase:'needs_attention',finished:false})
+    await applyReceipt(pool,'linux',1,restored,terminal,true)
+    expect(await read()).toMatchObject({phase:'rolled_back',finished:true,recovery:null})
+  })
   it('grants the existing Relay role only the required job and receipt operations',async()=>{
     const access=await pool.query(`SELECT has_table_privilege($1,'daemon_update_jobs','INSERT') AS create_job,
       has_table_privilege($1,'daemon_update_jobs','UPDATE') AS update_job,
