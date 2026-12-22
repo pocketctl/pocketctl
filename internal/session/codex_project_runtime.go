@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -132,7 +133,7 @@ func (p *CodexRuntimeProvider) projectForScope(cwd, homeID string, recovery, exc
 	p.projects[key] = c
 	return c, nil
 }
-func (p *CodexRuntimeProvider) recoverProjects(ctx context.Context) error {
+func (p *CodexRuntimeProvider) recoverProjects(ctx context.Context, plan UpdatePlan) error {
 	cfg, err := agentcontrol.LoadConfig()
 	if err != nil {
 		return err
@@ -159,6 +160,7 @@ func (p *CodexRuntimeProvider) recoverProjects(ctx context.Context) error {
 		return errors.New("Codex managed capabilities are incomplete")
 	}
 	var recoveryErrors []error
+	var projects []projectRecovery
 	for _, file := range files {
 		state, err := daemon.ReadCodexAppServerStateAt(file)
 		if err != nil {
@@ -172,16 +174,110 @@ func (p *CodexRuntimeProvider) recoverProjects(ctx context.Context) error {
 			recoveryErrors = append(recoveryErrors, errors.New("invalid Codex project runtime identity"))
 			continue
 		}
-		coord, err := p.projectForScope(state.Cwd, profile.ID, recovery, false)
-		if err == nil {
-			_, err = coord.ensureStarted(ctx, binary, version, caps)
+		var required []string
+		for _, id := range state.Threads {
+			if owner, ok := plan.Required[id]; ok && (owner.Kind == "codex" || owner.Kind == "codex-idle") {
+				required = append(required, id)
+			}
 		}
-		if err != nil && !errors.Is(err, errCodexRuntimeUpgradeDeferred) {
-			recoveryErrors = append(recoveryErrors, fmt.Errorf("project %s: %w", filepath.Base(file), err))
-		}
+		projects = append(projects, projectRecovery{name: filepath.Base(file), required: len(required) > 0, start: func(attempt context.Context) error {
+			coord, err := p.projectForScope(state.Cwd, profile.ID, recovery, false)
+			if err == nil {
+				_, err = coord.ensureStarted(attempt, binary, version, caps)
+			}
+			for _, id := range required {
+				if errors.Is(err, context.DeadlineExceeded) {
+					p.projectTimeouts.Store(id, true)
+				} else {
+					p.projectTimeouts.Delete(id)
+				}
+			}
+			return err
+		}})
 	}
+	recoveryErrors = append(recoveryErrors, recoverProjectBatch(ctx, projects, plan.Live()))
 	return errors.Join(recoveryErrors...)
 }
+
+type projectRecovery struct {
+	name     string
+	required bool
+	start    func(context.Context) error
+}
+
+// Timeouts are retried only for required projects, after every other
+// required owner has had its turn. Never restart a successful project.
+func recoverProjectBatch(ctx context.Context, projects []projectRecovery, updating bool) error {
+	var required, other []projectRecovery
+	for _, p := range projects {
+		if p.required {
+			required = append(required, p)
+		} else {
+			other = append(other, p)
+		}
+	}
+	var failures []error
+	for _, batch := range [][]projectRecovery{required, other} {
+		for round := 0; len(batch) > 0; round++ {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(failures, err)...)
+			}
+			errs := startProjects(ctx, batch, updating)
+			var retry []projectRecovery
+			for i, err := range errs {
+				if err == nil || errors.Is(err, errCodexRuntimeUpgradeDeferred) {
+					continue
+				}
+				project := batch[i]
+				if updating && project.required && round < 2 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					retry = append(retry, project)
+				} else {
+					failures = append(failures, fmt.Errorf("project %s: %w", project.name, err))
+				}
+			}
+			batch = retry
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func startProjects(ctx context.Context, projects []projectRecovery, updating bool) []error {
+	errs := make([]error, len(projects))
+	if !updating {
+		for i, p := range projects {
+			if ctx.Err() != nil {
+				errs[i] = ctx.Err()
+				break
+			}
+			errs[i] = p.start(ctx)
+		}
+		return errs
+	}
+	// Two workers share a queue so that one slow app-server cannot stall
+	// every subsequent project in its lane. Bound both attempts and total time.
+	work := make(chan int, len(projects))
+	for i := range projects {
+		work <- i
+	}
+	close(work)
+	var group sync.WaitGroup
+	for range min(2, len(projects)) {
+		group.Go(func() {
+			for i := range work {
+				if ctx.Err() != nil {
+					errs[i] = ctx.Err()
+					return
+				}
+				attempt, cancel := context.WithTimeout(ctx, 15*time.Second)
+				errs[i] = projects[i].start(attempt)
+				cancel()
+			}
+		})
+	}
+	group.Wait()
+	return errs
+}
+
 func (p *CodexRuntimeProvider) shutdownAll() error {
 	p.lifecycleMu.Lock()
 	p.stopped = true

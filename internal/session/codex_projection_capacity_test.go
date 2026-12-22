@@ -14,7 +14,7 @@ func TestCodexTextDeltasRetainStableSnapshotsAndIdentities(t *testing.T) {
 	previous := ""
 	fragment := json.RawMessage(`{"threadId":"s","turnId":"t","itemId":"i","delta":"猫"}`)
 	for i := 1; i <= 256; i++ {
-		events := p.projectTextDelta("item/agentMessage/delta", "agent_text", fragment)
+		events := p.projectDelta(nil, "agent_text", fragment)
 		event := events[len(events)-1]
 		text := strings.Repeat("猫", i)
 		expected := p.key("part", digest([]byte(key)), fmt.Sprint(i), digest([]byte(text)))
@@ -28,7 +28,7 @@ func TestCodexTextDeltasRetainStableSnapshotsAndIdentities(t *testing.T) {
 	if final.PreviousEventID != previous {
 		t.Fatal("correction lost predecessor")
 	}
-	after := p.projectTextDelta("item/agentMessage/delta", "agent_text", fragment)
+	after := p.projectDelta(nil, "agent_text", fragment)
 	got := after[len(after)-1]
 	if got.EventID != p.key("part", digest([]byte(key)), "258", digest([]byte("纠正猫"))) || got.PreviousEventID != final.EventID {
 		t.Fatal("delta following authoritative correction used stale content")
@@ -46,7 +46,7 @@ func BenchmarkCodexLongTextDeltas(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		p := newCodexProjection(1)
 		for range 4096 {
-			p.projectTextDelta("item/agentMessage/delta", "agent_text", fragment)
+			p.projectDelta(nil, "agent_text", fragment)
 		}
 	}
 }

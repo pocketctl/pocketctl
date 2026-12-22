@@ -59,7 +59,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.6.3"
+var version = "0.6.4"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -1589,12 +1589,12 @@ func cmdDaemonStart(args []string) {
 	// persisted managed threads. With no handoff this is a no-op and Codex stays
 	// lazy until the next acquire/session start.
 	sm.CodexRuntimeProvider().SetLaunchMetricVersion(version)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	codexRecoveryDone := make(chan struct{})
 	daemon.Go("codex-runtime-recover", logger, func() {
 		defer close(codexRecoveryDone)
-		recoverCtx, recoverCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer recoverCancel()
-		if err := sm.CodexRuntimeProvider().Recover(recoverCtx); err != nil {
+		if err := recoverCodexAtStartup(ctx, sm, initialState); err != nil {
 			logger.Warn("Codex app-server recovery unavailable", "error", err)
 		}
 	})
@@ -1833,8 +1833,6 @@ func cmdDaemonStart(args []string) {
 		stateDirty.Store(true)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	daemon.RunLoop(ctx, "log-retention", logger, func() { logWriter.RunLogRetention(ctx, logger) })
 	var snapshotMu sync.Mutex
 	persistSessions := func() error {
@@ -4396,11 +4394,15 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 						defer func() { <-updateSlot }()
 						var phase, detail string
 						if cmd.Type == "daemon_update_confirm" {
-							phase, detail = confirmRemoteDaemonUpdate(cmd.RequestID, cmd.UpdateTarget)
+							phase, detail = confirmRemoteDaemonUpdate(cmd.RequestID, cmd.UpdateTarget, sm)
 						} else {
 							phase, detail = handleRemoteDaemonUpdate(cmd.RequestID, cmd.UpdateSource, cmd.UpdateTarget, updateBusy())
 						}
-						cmd.ReplyUpdate(map[string]string{"type": "daemon_update_status", "update_challenge": cmd.UpdateChallenge, "request_id": cmd.RequestID, "target_version": cmd.UpdateTarget, "phase": phase, "detail": detail})
+						cmd.ReplyUpdate(map[string]any{
+							"type": "daemon_update_status", "request_id": cmd.RequestID, "target_version": cmd.UpdateTarget,
+							"update_challenge": cmd.UpdateChallenge, "phase": phase, "detail": detail,
+							"recovery": remoteUpdateRecovery(cmd.RequestID, cmd.UpdateTarget, sm),
+						})
 					})
 				default:
 					// Relay will retry the same durable task.

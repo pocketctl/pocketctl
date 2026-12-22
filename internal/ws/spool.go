@@ -75,6 +75,26 @@ func (s *spool) append(data []byte) {
 		s.needsRewrite = true
 		return
 	}
+	// A failed append can leave a partial line, including when the disk
+	// had no space for a newline. Separate later records until the next
+	// successful rewrite. Recovery skips the extra blank lines.
+	if s.needsRewrite {
+		if _, err := s.f.Write([]byte{'\n'}); err != nil {
+			return
+		}
+	}
+	// Keep the newline in the same write for small frames. Copy into local
+	// storage because the caller still owns the frame and its spare capacity.
+	const smallLineBytes = 1024
+	if len(data) < smallLineBytes {
+		var line [smallLineBytes]byte
+		copy(line[:], data)
+		line[len(data)] = '\n'
+		if _, err := s.f.Write(line[:len(data)+1]); err != nil {
+			s.needsRewrite = true
+		}
+		return
+	}
 	_, dataErr := s.f.Write(data)
 	_, newlineErr := s.f.Write([]byte{'\n'})
 	if dataErr != nil || newlineErr != nil {

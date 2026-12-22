@@ -9,7 +9,14 @@
     <p v-if="status" role="status">{{ status }}</p>
     <code v-if="job?.phase === 'awaiting_authorization'">pocketctl daemon update-transaction authorize {{ job.id }}</code>
     <p v-if="expanded && job"><span>{{ t('update.task') }} </span><code>{{ job.id }}</code></p>
-    <p v-if="job?.detail && !sessionProgress && (expanded || job.finished || job.phase === 'needs_attention')">{{ detail }}</p>
+    <p v-if="job?.detail && !sessionProgress && (expanded || job.finished || job.phase === 'needs_attention' || job.phase === 'rolling_back')">{{ detail }}</p>
+    <div v-if="job?.recovery && !job.finished" class="session-recovery" role="status">
+      <p v-if="job.recovery.total">{{ t('update.recovery.progress', {restored: job.recovery.restored, total: job.recovery.total}) }}</p>
+      <p v-for="(entry, index) in job.recovery.pending" :key="index">
+        <template v-if="entry.id"><code>{{ entry.id }}</code> · </template>{{ t('update.recovery.' + entry.reason) }}
+      </p>
+      <p v-if="job.recovery.server_changed">{{ t('update.recovery.server') }}</p>
+    </div>
     <p v-if="error" role="alert">{{ t('update.request_error') }} <button type="button" @click="refresh">{{ t('update.refresh') }}</button></p>
     <div v-if="confirming" class="confirm-update" role="group">
       <p>{{ t('update.confirm', { host: name, current: current || '—', target: proposed || '—' }) }}</p>
@@ -25,6 +32,12 @@ import { useLocale } from '../../composables/useLocale'
 import { getRelayOrigin } from '../../composables/useEnv'
 
 interface Job {
+  recovery?: {
+    total: number
+    restored: number
+    pending: {id: string; reason: string}[]
+    server_changed: boolean
+  } | null
   id: string
   phase: string
   detail: string
@@ -141,6 +154,7 @@ onBeforeUnmount(() => {
 </script>
 <style scoped>
 .daemon-update{padding:12px 14px;border-top:1px solid var(--border);font-size:13px}
+.session-recovery{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .version-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .version-row strong,.daemon-update code{overflow-wrap:anywhere}
 .version-row .btn{margin-inline-start:auto}

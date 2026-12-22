@@ -1,6 +1,8 @@
 package session
 
 import (
+	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -63,24 +65,91 @@ type codexProjection struct {
 	turnError      map[string]adapter.CodexProjectedError
 	plans          map[string]managedPlanState
 
+	recentText      list.List // completed part keys, oldest first; guarded by mu
+	recentTextBytes int
+
 	memoryUnknownTurns    map[string]bool
 	memoryUnknownOverflow bool
 }
 
-// The builder is never copied. Strings already published as snapshots keep their
-// original length and the incremental digest matches hashing the full snapshot.
-type codexTextPrefix struct {
-	text   strings.Builder
-	digest hash.Hash
-}
+// Completed item bodies are only needed to attach an optional local snapshot
+// to a late text delta. Keep recent ones within a per-projector budget. All
+// parts retain the incremental digest, byte count and identity chain.
+const (
+	codexRecentTextBytes = 4 << 20
+	codexRecentTextCount = 256
+)
 
 type codexProjectedPart struct {
-	prefix    *codexTextPrefix
-	text      string
-	revision  int
-	eventID   string
-	streamID  string
-	finalized bool
+	digest   hash.Hash
+	size     int
+	text     string
+	builder  *strings.Builder // only for live text; published strings stay immutable
+	recent   *list.Element
+	revision int
+	eventID  string
+	streamID string
+}
+
+// Compare compacted prefixes with the full digest. The wire content hash
+// only carries the first eight bytes.
+func (s *codexProjectedPart) matchesPrefix(value string, complete hash.Hash) bool {
+	if s.size == len(s.text) {
+		return strings.HasPrefix(value, s.text)
+	}
+	if len(value) < s.size {
+		return false
+	}
+	if s.size == len(value) {
+		return bytes.Equal(s.digest.Sum(nil), complete.Sum(nil))
+	}
+	sum := sha256.Sum256([]byte(value[:s.size]))
+	return bytes.Equal(s.digest.Sum(nil), sum[:])
+}
+
+func codexPartDigest(data []byte) hash.Hash {
+	h := sha256.New()
+	h.Write(data)
+	return h
+}
+
+func codexPartHash(h hash.Hash) string {
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func (s *codexProjectedPart) appendDelta(delta string) {
+	if s.digest == nil {
+		s.digest = sha256.New()
+	}
+	s.digest.Write([]byte(delta))
+	s.size += len(delta)
+}
+
+func (p *codexProjection) uncacheText(s *codexProjectedPart) {
+	if s.recent != nil {
+		p.recentText.Remove(s.recent)
+		p.recentTextBytes -= len(s.text)
+		s.recent = nil
+	}
+}
+
+func (p *codexProjection) storeFinalText(key string, s codexProjectedPart, body string) {
+	p.uncacheText(&s)
+	s.builder = nil
+	s.text = ""
+	if len(body) > 0 && len(body) <= codexRecentTextBytes {
+		for p.recentTextBytes+len(body) > codexRecentTextBytes || p.recentText.Len() >= codexRecentTextCount {
+			oldest := p.recentText.Front().Value.(string)
+			old := p.parts[oldest]
+			p.uncacheText(&old)
+			old.text = ""
+			p.parts[oldest] = old
+		}
+		s.text = body
+		s.recent = p.recentText.PushBack(key)
+		p.recentTextBytes += len(body)
+	}
+	p.parts[key] = s
 }
 
 type codexThreadStatus struct {
@@ -142,20 +211,20 @@ func newCodexProjection(generation uint64) *codexProjection {
 }
 
 func (p *codexProjection) Project(in codexapp.Inbound) []protocol.DaemonEvent {
-	return p.project(in, false)
+	return p.project(in, false, nil)
 }
 
 // ProjectHistorical hydrates persisted turn content into a fresh projector
 // without presenting historical lifecycle transitions as live events.
 func (p *codexProjection) ProjectHistorical(in codexapp.Inbound) []protocol.DaemonEvent {
-	events := p.project(in, true)
+	events := p.project(in, true, nil)
 	for i := range events {
 		events[i].Resync = true
 	}
 	return events
 }
 
-func (p *codexProjection) project(in codexapp.Inbound, historical bool) (events []protocol.DaemonEvent) {
+func (p *codexProjection) project(in codexapp.Inbound, historical bool, deltaBuf []protocol.DaemonEvent) (events []protocol.DaemonEvent) {
 	if in.ID != nil { // server requests are handled by the interaction broker.
 		return nil
 	}
@@ -172,9 +241,7 @@ func (p *codexProjection) project(in codexapp.Inbound, historical bool) (events 
 		for i := range events {
 			e := &events[i]
 			if (e.Type == "tool_call" || e.Type == "tool_result") && e.CallID != "" && e.CallMeta == nil {
-				mapped := []protocol.DaemonEvent{*e}
-				usageanalytics.Enrich(mapped, "codex-managed", "", "", "", "unknown", int64(e.Revision), false)
-				*e = mapped[0]
+				usageanalytics.Enrich(events[i:i+1], "codex-managed", "", "", "", "unknown", int64(e.Revision), false)
 			}
 		}
 	}()
@@ -217,11 +284,11 @@ func (p *codexProjection) project(in codexapp.Inbound, historical bool) (events 
 	case "item/started", "item/completed":
 		return p.projectItem(in.Method, in.Params, historical)
 	case "item/agentMessage/delta":
-		return p.projectTextDelta(in.Method, "agent_text", in.Params)
+		return p.projectDelta(deltaBuf, "agent_text", in.Params)
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/plan/delta":
-		return p.projectTextDelta(in.Method, "agent_reasoning", in.Params)
+		return p.projectDelta(deltaBuf, "agent_reasoning", in.Params)
 	case "item/commandExecution/outputDelta":
-		return p.projectOutputDelta(in.Params)
+		return p.projectDelta(deltaBuf, "tool_result", in.Params)
 	default:
 		return nil
 	}
@@ -462,7 +529,7 @@ func (p *codexProjection) turnStatusEvent(threadID, nativeTurnID, state, reason 
 	return ev
 }
 
-func (p *codexProjection) projectTextDelta(method, eventType string, raw json.RawMessage) []protocol.DaemonEvent {
+func (p *codexProjection) projectDelta(dst []protocol.DaemonEvent, eventType string, raw json.RawMessage) []protocol.DaemonEvent {
 	var params struct {
 		ThreadID string `json:"threadId"`
 		TurnID   string `json:"turnId"`
@@ -473,64 +540,51 @@ func (p *codexProjection) projectTextDelta(method, eventType string, raw json.Ra
 		return nil
 	}
 	events := p.synthesizeActiveTurn(params.ThreadID, params.TurnID, false)
+	if len(events) == 0 {
+		events = dst
+	}
 	partKey := p.partKey(params.ThreadID, params.TurnID, params.ItemID, eventType)
 	state := p.parts[partKey]
-	state.revision++
-	if state.prefix == nil {
-		state.prefix = &codexTextPrefix{digest: sha256.New()}
-		state.prefix.text.WriteString(state.text)
-		state.prefix.digest.Write([]byte(state.text))
-	}
-	state.prefix.text.WriteString(params.Delta)
-	state.prefix.digest.Write([]byte(params.Delta))
-	state.text = state.prefix.text.String()
 	if state.streamID == "" {
 		state.streamID = p.contentStreamID(eventType, params.ThreadID, params.TurnID, params.ItemID)
 	}
-	var sum [sha256.Size]byte
-	state.prefix.digest.Sum(sum[:0])
-	eventID := p.key("part", digest([]byte(partKey)), fmt.Sprint(state.revision), hex.EncodeToString(sum[:8]))
-	deltaEvent := protocol.DaemonEvent{
-		Type: eventType, SessionID: params.ThreadID, PartID: params.ItemID,
-		Text: params.Delta, Snapshot: state.text,
-		StreamID: state.streamID, Streaming: true, Revision: state.revision,
-		EventID: eventID, PreviousEventID: state.eventID,
+	var event protocol.DaemonEvent
+	if eventType == "tool_result" {
+		// The native final supplies the full output. Until then only its
+		// prefix length and digest are needed to recognize corrections.
+		state.appendDelta(params.Delta)
+		event = protocol.DaemonEvent{
+			Type: eventType, SessionID: params.ThreadID, CallID: params.ItemID,
+			Tool: "commandExecution", Output: params.Delta, StreamID: state.streamID, Streaming: true,
+			EventID:         p.key("command-output", params.ThreadID, params.TurnID, params.ItemID, digest(raw)),
+			PreviousEventID: state.eventID,
+		}
+	} else {
+		state.revision++
+		p.uncacheText(&state)
+		// Never present a suffix as a full snapshot. After eviction, continue
+		// emitting deltas with the original identity chain until the next final.
+		if state.size == len(state.text) {
+			if state.builder == nil {
+				state.builder = &strings.Builder{}
+				state.builder.WriteString(state.text)
+			}
+			state.builder.WriteString(params.Delta)
+			state.text = state.builder.String()
+		}
+		state.appendDelta(params.Delta)
+		eventID := p.key("part", digest([]byte(partKey)), fmt.Sprint(state.revision), codexPartHash(state.digest))
+		event = protocol.DaemonEvent{
+			Type: eventType, SessionID: params.ThreadID, PartID: params.ItemID,
+			Text: params.Delta, Snapshot: state.text,
+			StreamID: state.streamID, Streaming: true, Revision: state.revision,
+			EventID: eventID, PreviousEventID: state.eventID,
+		}
 	}
-	stampTurnIdentity(&deltaEvent, params.ThreadID, params.TurnID, "")
-	events = append(events, deltaEvent)
-	state.eventID = eventID
+	stampTurnIdentity(&event, params.ThreadID, params.TurnID, "")
+	state.eventID = event.EventID
 	p.parts[partKey] = state
-	return events
-}
-
-func (p *codexProjection) projectOutputDelta(raw json.RawMessage) []protocol.DaemonEvent {
-	var params struct {
-		ThreadID string `json:"threadId"`
-		TurnID   string `json:"turnId"`
-		ItemID   string `json:"itemId"`
-		Delta    string `json:"delta"`
-	}
-	if json.Unmarshal(raw, &params) != nil || params.ThreadID == "" || params.TurnID == "" || params.ItemID == "" || params.Delta == "" {
-		return nil
-	}
-	events := p.synthesizeActiveTurn(params.ThreadID, params.TurnID, false)
-	partKey := p.partKey(params.ThreadID, params.TurnID, params.ItemID, "tool_result")
-	state := p.parts[partKey]
-	state.text += params.Delta
-	if state.streamID == "" {
-		state.streamID = p.contentStreamID("tool_result", params.ThreadID, params.TurnID, params.ItemID)
-	}
-	eventID := p.key("command-output", params.ThreadID, params.TurnID, params.ItemID, digest(raw))
-	outputEvent := protocol.DaemonEvent{
-		Type: "tool_result", SessionID: params.ThreadID, CallID: params.ItemID,
-		Tool: "commandExecution", Output: params.Delta, StreamID: state.streamID, Streaming: true,
-		EventID: eventID, PreviousEventID: state.eventID,
-	}
-	stampTurnIdentity(&outputEvent, params.ThreadID, params.TurnID, "")
-	events = append(events, outputEvent)
-	state.eventID = eventID
-	p.parts[partKey] = state
-	return events
+	return append(events, event)
 }
 
 func (p *codexProjection) projectItem(method string, raw json.RawMessage, historical bool) []protocol.DaemonEvent {
@@ -564,7 +618,7 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 	// An in-flight MCP snapshot is evidence of a running call only. A
 	// completed snapshot can legitimately be the first record we see.
 	computerUse := params.Item.Type == "mcpToolCall" && params.Item.Server == "cua_repl" && params.Item.Tool == "js"
-	var outputHash string
+	var outputDigest hash.Hash
 	if computerUse {
 		if historical && params.Item.Status == "inProgress" {
 			method = "item/started"
@@ -577,26 +631,27 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 		} else if params.Item.Status != "inProgress" {
 			// Ignore a replay of the same result with different envelope
 			// timestamps. Preserve corrections to the result itself.
-			resultHash, errorHash := digest(params.Item.Result), digest(params.Item.Error)
+			result, failure := codexPartDigest(params.Item.Result), codexPartDigest(params.Item.Error)
+			resultHash, errorHash := codexPartHash(result), codexPartHash(failure)
 			if !p.mark(key + ":" + params.Item.Status + ":" + resultHash + ":" + errorHash) {
 				return nil
 			}
 			p.mark(key)
 			// RawMessage contains exactly the JSON value without surrounding
 			// whitespace. Reuse its digest for the output, event and stream IDs.
-			outputHash = resultHash
+			outputDigest = result
 			if params.Item.hasError() {
-				outputHash = errorHash
+				outputDigest = failure
 			}
 		}
 	}
 	// Completed CUA calls already have the stronger timestamp-independent
 	// deduplication key above. Keep raw deduplication for all other items.
-	if outputHash == "" && !p.mark(p.key(method, params.ThreadID, params.TurnID, params.Item.ID, digest(raw))) {
+	if outputDigest == nil && !p.mark(p.key(method, params.ThreadID, params.TurnID, params.Item.ID, digest(raw))) {
 		return nil
 	}
 	events := p.synthesizeActiveTurn(params.ThreadID, params.TurnID, historical)
-	event, ok := p.convertItem(method, params.ThreadID, params.TurnID, params.Item, outputHash)
+	event, ok := p.convertItem(method, params.ThreadID, params.TurnID, params.Item, outputDigest)
 	if ok {
 		if event.Type == "tool_result" && computerUse {
 			var failed bool
@@ -650,7 +705,7 @@ func (item *codexThreadItem) hasError() bool {
 	return len(item.Error) > 0 && string(item.Error) != "null"
 }
 
-func (p *codexProjection) convertItem(method, threadID, turnID string, item codexThreadItem, outputHash string) (protocol.DaemonEvent, bool) {
+func (p *codexProjection) convertItem(method, threadID, turnID string, item codexThreadItem, outputDigest hash.Hash) (protocol.DaemonEvent, bool) {
 	switch item.Type {
 	case "contextCompaction":
 		if method != "item/completed" {
@@ -722,7 +777,7 @@ func (p *codexProjection) convertItem(method, threadID, turnID string, item code
 		if item.AggregatedOutput != nil {
 			output = *item.AggregatedOutput
 		}
-		event := p.finalToolResult(threadID, turnID, item, "command", "commandExecution", output, "")
+		event := p.finalToolResult(threadID, turnID, item, "command", "commandExecution", output, nil)
 		event.PartID = item.ID
 		return event, true
 
@@ -741,7 +796,7 @@ func (p *codexProjection) convertItem(method, threadID, turnID string, item code
 				output.WriteString(change.Diff)
 			}
 		}
-		event := p.finalToolResult(threadID, turnID, item, "file", "fileChange", output.String(), "")
+		event := p.finalToolResult(threadID, turnID, item, "file", "fileChange", output.String(), nil)
 		event.PartID = item.ID
 		event.Files = files
 		return event, true
@@ -762,7 +817,7 @@ func (p *codexProjection) convertItem(method, threadID, turnID string, item code
 		if item.hasError() {
 			output = item.Error
 		}
-		event := p.finalToolResult(threadID, turnID, item, "tool", tool, string(output), outputHash)
+		event := p.finalToolResult(threadID, turnID, item, "tool", tool, string(output), outputDigest)
 		event.PartID = item.ID
 		return event, true
 	}
@@ -776,49 +831,55 @@ func (p *codexProjection) finalText(threadID, turnID, itemID, eventType, text st
 	if state.streamID == "" {
 		state.streamID = p.contentStreamID(eventType, threadID, turnID, itemID)
 	}
-	if !strings.HasPrefix(text, state.text) && state.text != "" {
-		state.streamID = p.contentStreamID(eventType+"-correction", threadID, turnID, itemID, digest([]byte(text)))
+	textDigest := codexPartDigest([]byte(text))
+	contentHash := codexPartHash(textDigest)
+	var superseded string
+	if !state.matchesPrefix(text, textDigest) {
+		superseded = state.streamID
+		state.streamID = p.contentStreamID(eventType+"-correction", threadID, turnID, itemID, contentHash)
 	}
-	eventID := p.key("part", digest([]byte(partKey)), "final", digest([]byte(text)))
+	eventID := p.key("part", digest([]byte(partKey)), "final", contentHash)
 	event := protocol.DaemonEvent{
 		Type: eventType, SessionID: threadID, PartID: itemID, Text: text, Snapshot: text,
 		StreamID: state.streamID, Streaming: true, Final: true,
-		TotalBytes: len([]byte(text)), ContentHash: digest([]byte(text)),
+		TotalBytes: len(text), ContentHash: contentHash, SupersededStreamID: superseded,
 		Revision: state.revision, Replace: state.revision > 1,
 		EventID: eventID, PreviousEventID: state.eventID,
 	}
-	state.prefix = nil
-	state.text, state.eventID, state.finalized = text, eventID, true
-	p.parts[partKey] = state
+	state.digest, state.size, state.eventID = textDigest, len(text), eventID
+	p.storeFinalText(partKey, state, text)
 	return event
 }
 
 func (p *codexProjection) finalToolResult(
-	threadID, turnID string, item codexThreadItem, kind, tool, output, outputHash string,
+	threadID, turnID string, item codexThreadItem, kind, tool, output string, outputDigest hash.Hash,
 ) protocol.DaemonEvent {
 	itemID, status := item.ID, item.Status
-	if outputHash == "" {
-		outputHash = digest([]byte(output))
+	if outputDigest == nil {
+		outputDigest = codexPartDigest([]byte(output))
 	}
+	outputHash := codexPartHash(outputDigest)
 	eventID := p.key(kind, threadID, turnID, itemID, status, outputHash)
 	partKey := p.partKey(threadID, turnID, itemID, "tool_result")
 	state := p.parts[partKey]
 	if state.streamID == "" {
 		state.streamID = p.contentStreamID("tool_result", threadID, turnID, itemID)
 	}
-	if !strings.HasPrefix(output, state.text) && state.text != "" {
+	var superseded string
+	if !state.matchesPrefix(output, outputDigest) {
+		superseded = state.streamID
 		state.streamID = p.contentStreamID(
 			"tool_result-correction", threadID, turnID, itemID, outputHash,
 		)
 	}
 	previousEventID := state.eventID
-	state.text, state.eventID, state.finalized = output, eventID, true
+	state.digest, state.size, state.eventID = outputDigest, len(output), eventID
 	p.parts[partKey] = state
 	return protocol.DaemonEvent{
 		Type: "tool_result", SessionID: threadID, CallID: itemID,
 		Tool: tool, Output: output, Status: status,
 		StreamID: state.streamID, Streaming: true, Final: true,
-		TotalBytes: len(output), ContentHash: outputHash,
+		TotalBytes: len(output), ContentHash: outputHash, SupersededStreamID: superseded,
 		EventID: eventID, PreviousEventID: previousEventID,
 	}
 }

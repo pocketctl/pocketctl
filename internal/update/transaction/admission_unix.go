@@ -46,6 +46,22 @@ func TakeHandoff() (*session.DaemonHandoff, error) {
 	return handoff, nil
 }
 
+// A rollback handoff contains only surviving sessions. Use the original
+// journal for priority, including projects the candidate never recovered.
+func StartupRecovery(st daemon.DaemonState) (session.UpdatePlan, time.Time) {
+	var gate barrier
+	if load(gatePath(), &gate) == nil && validID(gate.ID) {
+		r, err := journal(filepath.Dir(gatePath()), gate.ID)
+		if err == nil && r.challenge(false) == gate && r.InitialToken != st.RuntimeInstanceToken &&
+			r.DaemonID == st.DaemonID && r.Account == st.AccountID && r.Relay == st.RelayURL &&
+			((r.Phase == "switching" && sameVersion(st.Version, r.Target)) ||
+				(r.Phase == "rolling_back" && sameVersion(st.Version, r.Source))) && r.Plan.Live() {
+			return r.Plan, r.Deadline
+		}
+	}
+	return session.UpdatePlan{}, time.Time{}
+}
+
 func (r *record) challenge(probe bool) barrier {
 	return barrier{ID: r.ID, Token: r.InitialToken, Challenge: r.Challenge, Probe: probe}
 }
@@ -243,4 +259,45 @@ func (r *record) reexec(sm *session.SessionManager, restore bool) error {
 		return errors.New("installed image changed")
 	}
 	return sm.ExecDaemonUpdate(r.Executable, r.ID, r.Challenge, r.Plan, restore)
+}
+
+// A retired worker has released the barrier. Recreate only the proof, never
+// the gate, and require a new runtime of the same account on this host.
+// confirmWithSessions rechecks the service, executable digest and proof
+// under the same journal lock before acknowledging the rollback.
+func (r *record) proveLateRecovery(base string, sm *session.SessionManager) error {
+	if _, err := os.Lstat(filepath.Join(base, "cutover.json")); !os.IsNotExist(err) {
+		return errors.New("cutover still active")
+	}
+	st, err := daemon.ReadState()
+	if err != nil || st.PID != os.Getpid() || st.RuntimeInstanceToken == "" || st.RuntimeInstanceToken == r.InitialToken ||
+		!sameVersion(st.Version, r.Source) || st.DaemonID != r.DaemonID || st.AccountID != r.Account || st.RelayURL != r.Relay {
+		return errors.New("unexpected restored instance")
+	}
+	if !r.Plan.Live() {
+		return nil
+	}
+	if !sm.RecoveredUpdate(r.Plan) {
+		return errors.New("session recovery incomplete")
+	}
+	return save(filepath.Join(r.dir(base), "recovered.json"), recovery{Token: st.RuntimeInstanceToken, Challenge: r.Challenge}, 0600)
+}
+
+func RecoveryStatus(id, target string, sm *session.SessionManager) *session.RecoveryReport {
+	if !validID(id) || !validTag(target) {
+		return nil
+	}
+	r, err := journal(filepath.Dir(gatePath()), id)
+	if err != nil || r.Target != target || !r.Plan.Live() ||
+		!(r.Phase == "switching" && r.Detail == "candidate_start_requested" || r.Phase == "rolling_back" ||
+			r.Phase == "needs_attention" && r.Detail == "restored_service_unhealthy") {
+		return nil
+	}
+	st, err := daemon.ReadState()
+	if err != nil || st.PID != os.Getpid() || st.RuntimeInstanceToken == r.InitialToken ||
+		st.DaemonID != r.DaemonID || st.AccountID != r.Account || st.RelayURL != r.Relay {
+		return nil
+	}
+	report := sm.UpdateRecovery(r.Plan)
+	return &report
 }

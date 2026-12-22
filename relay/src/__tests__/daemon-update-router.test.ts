@@ -15,7 +15,7 @@ function openedSocket() {
   return { ws: { readyState: 1, bufferedAmount: 0, send } as unknown as WebSocket, send }
 }
 
-function fixture(phase: 'verifying' | 'restored') {
+function fixture(phase: 'verifying' | 'restored' | 'needs_attention') {
   const pool = new pg.Pool()
   const router = new Router(pool, { durableIngress: { mode: 'off' } })
   const job: jobs.UpdateJob = {
@@ -65,6 +65,24 @@ function fixture(phase: 'verifying' | 'restored') {
 afterEach(() => vi.restoreAllMocks())
 
 describe('daemon update terminal receipts', () => {
+  it('rechecks only a restored runtime with a fresh socket challenge', async () => {
+    const {pool,router,job,record,connect} = fixture('needs_attention')
+    try {
+      job.detail='restored_service_unhealthy'
+      const old=connect(source,randomUUID())
+      const command=await old.command()
+      expect(command.type).toBe('daemon_update_confirm')
+      const current=connect(source,randomUUID())
+      const fresh=await current.command()
+      expect(fresh.update_challenge).toMatch(jobs.uuid)
+      current.receipt('rolled_back',command.update_challenge)
+      current.receipt('succeeded',fresh.update_challenge)
+      expect(record).not.toHaveBeenCalled()
+      current.receipt('rolled_back',fresh.update_challenge)
+      expect(record.mock.calls[0]?.[5]).toBe(true)
+    } finally {router.stop(); await pool.end()}
+  })
+
   it.each([
     { phase: 'verifying', terminal: 'succeeded', version: target, otherVersion: source, otherTerminal: 'rolled_back' },
     { phase: 'restored', terminal: 'rolled_back', version: source, otherVersion: target, otherTerminal: 'succeeded' },
@@ -111,7 +129,7 @@ describe('daemon update terminal receipts', () => {
       const reply = current.receipt(outcome.terminal, issued.update_challenge)
       expect(record).toHaveBeenCalledExactlyOnceWith(pool, host, owner, {
         version: outcome.version, instance, registration: current.registration,
-      }, reply)
+      }, reply, false)
     } finally {
       router.stop()
       await pool.end()
