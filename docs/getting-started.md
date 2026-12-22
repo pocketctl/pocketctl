@@ -185,3 +185,17 @@ downloading. Only the verified installation runs as root; daemon restart retains
 the invoking user's identity. Automatic elevation requires a root-controlled
 executable and parent directories. Cancellation leaves the binary and daemon
 unchanged. `--no-restart` installs without restarting the daemon.
+
+## Local log retention
+
+The daemon checks `~/.pocketctl/logs/` in the background at startup and every 24 hours.
+It keeps daemon logs for 30 days and OpenCode Serve logs for 7 days, measured
+from the last modification. When `service-boot.log` exceeds 10 MiB, the daemon
+rotates it and keeps up to two backups, `.1` and `.2`.
+
+If these logs still total more than 200 MiB after expired files are removed,
+the daemon deletes the oldest eligible files first, even within the retention
+period. Open logs and the startup and current daemon logs are protected, so
+the total can temporarily exceed the limit. Other files, symlinks and
+subdirectories are left alone. Cleanup errors do not interrupt the service.
+Copy logs you need for longer investigations to another directory in advance.

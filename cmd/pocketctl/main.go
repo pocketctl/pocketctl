@@ -59,7 +59,7 @@ import (
 	"github.com/pocketctl/pocketctl/internal/zcode"
 )
 
-var version = "0.6.2"
+var version = "0.6.3"
 
 // PR2 platform defaults for the daemon entry: daemonize + service via platform
 // interface (was direct syscall.SysProcAttr{Setsid} + internal/service).
@@ -1835,6 +1835,7 @@ func cmdDaemonStart(args []string) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	daemon.RunLoop(ctx, "log-retention", logger, func() { logWriter.RunLogRetention(ctx, logger) })
 	var snapshotMu sync.Mutex
 	persistSessions := func() error {
 		snapshotMu.Lock()
