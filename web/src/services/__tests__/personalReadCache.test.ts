@@ -152,3 +152,36 @@ test('denial eviction remains effective across an overlapping auth refresh', asy
   await cache.evict('navigation',oldRequest)
   expect(await cache.read('sessions')).toBeNull()
 })
+
+test('a stale history window fences only its own pending operations and plaintext ticket', async () => {
+  activate()
+  const a = 'history:a', b = 'history:b'
+  await cache.write(a, ['old'])
+  await cache.write(b, ['untouched'])
+  const old = cache.ticket(a), other = cache.ticket(b)
+  const staleWrite = cache.write(a, ['stale'], old)
+  const staleRead = cache.read(a, old)
+  await cache.discardHistory(a)
+  await staleWrite
+  expect(await staleRead).toBeNull()
+  await cache.write(a, ['late'], old)
+  expect(cache.canShowMemoryPreview(old)).toBe(false)
+  expect(await cache.read(a)).toBeNull()
+  expect(cache.canShowMemoryPreview(other)).toBe(true)
+  expect(await cache.read(b, other)).toEqual(['untouched'])
+  await cache.write(a, ['fresh'])
+  expect(await cache.read(a)).toEqual(['fresh'])
+  cache.invalidate()
+  expect(cache.canShowMemoryPreview(other)).toBe(false)
+})
+
+test('an in-progress fragment may be retained for same-tab display only', () => {
+  const source = [{id:'q', type:'user_text', role:'user', content:'question'},
+    {id:'s', type:'agent_text', streaming:true, content:'live', token:'never'},
+    {id:'a', type:'approval_request', content:'approval'}, {id:'u', __msg_id:'pending', role:'user', content:'pending'}]
+  expect(historyPreview(source).map(m=>m.id)).toEqual(['q'])
+  const memory = historyPreview(source, { includeStreaming:true })
+  expect(memory.map(m=>m.id)).toEqual(['q','s'])
+  expect(memory[1]).toMatchObject({streaming:true, content:'live'})
+  expect(memory[1]).not.toHaveProperty('token')
+})

@@ -1,4 +1,5 @@
 import { confirmTeamPause } from './team/sync-pause.js';
+import { deferToolOutputs, readToolOutput } from './tool-output.js';
 import { compactCompletedText } from './replay-page.js';
 import { makeHistoryWindow, validateHistoryWindows } from './history-window.js';
 import { acceptOwnedSessionDeletion } from './session-lifecycle/manual-purge.js';
@@ -3271,6 +3272,11 @@ export class Router {
   private sessionPolicyFailure(ws: WebSocket, msg: any, reason: 'denied' | 'unavailable'): void {
     const unavailable = reason === 'unavailable'
     if (unavailable) sessionAccessCheckFailures.inc()
+    if (unavailable && msg.type === 'get_tool_output') {
+      this.send(ws, { type: 'tool_output_detail', session_id: msg.session_id,
+        request_id: msg.request_id, call_id: msg.call_id, error: 'tool_output_unavailable' })
+      return
+    }
     if (msg.type === 'session_interrupt') sessionInterruptFailures.inc()
     const invocation = ['list_invocations', 'invoke_command', 'read_codex_rate_limits'].includes(msg.type)
     const replay = unavailable && ['replay', 'replay_subagent'].includes(msg.type)
@@ -3302,7 +3308,7 @@ export class Router {
     // command and the generic fall-through route checked nothing at all.
     // Subscription is also deferred until after the check, so a non-owner can't
     // silently attach to another user's live event stream.
-    if (['replay', 'replay_task_snapshot', 'replay_subagent', 'get_session_meta'].includes(msg.type)
+    if (['replay', 'replay_task_snapshot', 'replay_subagent', 'get_session_meta', 'get_tool_output'].includes(msg.type)
       && (!normalizeSessionId(msg.session_id) || msg.session_id.includes('\0'))) {
       this.send(clientWs, { type: 'error', error: 'session not found or not owned' });
       return;
@@ -3338,7 +3344,7 @@ export class Router {
           return
         }
       }
-      if (sessionRuntimePolicy.syncStoppedAt && !['replay','replay_subagent','replay_task_snapshot','get_session_meta','session_pin','session_document_resolve'].includes(msg.type)) {
+      if (sessionRuntimePolicy.syncStoppedAt && !['replay','replay_subagent','replay_task_snapshot','get_session_meta','get_tool_output','session_pin','session_document_resolve'].includes(msg.type)) {
         // A client opening history may request command metadata before it
         // receives the read-only snapshot. Keep that out of the transcript.
         if (msg.type === 'list_commands') {
@@ -3384,9 +3390,32 @@ export class Router {
           code:'collaboration_session_requires_team_dispatch',error:'Team configuration must use its Binding authorization'});
         return;
       }
-      if (!['user_message', 'session_document_resolve', 'computer_use_check', 'computer_use_retry'].includes(msg.type)) client.subscribedSessions.add(msg.session_id);
+      if (!['user_message', 'session_document_resolve', 'computer_use_check', 'computer_use_retry', 'get_tool_output'].includes(msg.type)) client.subscribedSessions.add(msg.session_id);
     }
-    if (msg.type === 'replay') { withSessionHistoryScope({ userId: client.userId! }, () => this.handleReplay(clientWs, msg.session_id, msg.last_seq, msg.req_id, msg.direction, msg.limit, msg.task_snapshot === true, msg.web_history === true, msg.resume_from)); return; }
+    if (msg.type === 'get_tool_output') {
+      const owner = client.userId!
+      if (typeof msg.request_id !== 'string' || !msg.request_id || msg.request_id.length > 128 ||
+          typeof msg.call_id !== 'string' || msg.call_id.length > 512) return
+      let output: string | undefined
+      try {
+        if (!sessionRuntimePolicy?.isSubagent) output = await withSessionHistoryScope({ userId: owner },
+          () => readToolOutput(this.pool, owner, msg.session_id, msg.call_id, msg.output_ref))
+      } catch { /* Report locally without exposing database errors or output. */ }
+      if (this.clients.get(clientWs) !== client || client.userId !== owner) return
+      this.send(clientWs, { type: 'tool_output_detail', session_id: msg.session_id,
+        request_id: msg.request_id, call_id: msg.call_id,
+        ...(output === undefined ? { error: 'tool_output_unavailable' } : { version: msg.output_ref.version, output }) })
+      return
+    }
+    if (msg.type === 'replay') {
+      // Detached archives can still replay, but cannot validate hot history windows.
+      const lazy = msg.lazy_tool_results === true && !msg.agent_id &&
+        !sessionRuntimePolicy?.isSubagent && !!sessionRuntimePolicy?.daemonId
+      withSessionHistoryScope({ userId: client.userId! }, () => this.handleReplay(
+        clientWs, msg.session_id, msg.last_seq, msg.req_id, msg.direction, msg.limit,
+        msg.task_snapshot === true, msg.web_history === true, msg.resume_from, lazy))
+      return
+    }
     if (msg.type === 'replay_task_snapshot') { withSessionHistoryScope({ userId: client.userId! }, () => this.sendTaskSnapshot(clientWs, msg.session_id, msg.req_id)); return; }
     if (msg.type === 'replay_subagent') { withSessionHistoryScope({ userId: client.userId! }, () => this.handleReplaySubagent(clientWs, msg.session_id, msg.agent_id, msg.last_seq, msg.req_id, msg.limit, msg.direction)); return; }
     if (msg.type === 'list_sessions') { this.handleListSessions(clientWs, client.userId, msg); return; }
@@ -4174,17 +4203,17 @@ export class Router {
     }));
   }
 
-  private handleReplay(clientWs: WebSocket, sessionId: string, lastSeq: number, reqId?: number, direction?: string, limit?: number, independentTasks = false, webHistory = false, resumeFrom?: unknown): Promise<void> {
+  private handleReplay(clientWs: WebSocket, sessionId: string, lastSeq: number, reqId?: number, direction?: string, limit?: number, independentTasks = false, webHistory = false, resumeFrom?: unknown, lazyToolResults = false): Promise<void> {
     return this.shareReplayReply(clientWs, this.replayReplies,
-      JSON.stringify([this.clients.get(clientWs)?.userId, sessionId, lastSeq ?? 0, reqId, direction, limit, independentTasks, webHistory, resumeFrom]),
-      () => this.performReplay(clientWs, sessionId, lastSeq, reqId, direction, limit, independentTasks, webHistory, resumeFrom)).catch(() => {
+      JSON.stringify([this.clients.get(clientWs)?.userId, sessionId, lastSeq ?? 0, reqId, direction, limit, independentTasks, webHistory, resumeFrom, lazyToolResults]),
+      () => this.performReplay(clientWs, sessionId, lastSeq, reqId, direction, limit, independentTasks, webHistory, resumeFrom, lazyToolResults)).catch(() => {
         this.send(clientWs, { type: 'replay_end', session_id: sessionId,
           ...(reqId === undefined ? {} : { req_id: reqId }), count: 0, last_seq: lastSeq,
           has_more: false, error: 'history_unavailable', retryable: true });
       });
   }
 
-  private async performReplay(clientWs: WebSocket, sessionId: string, lastSeq: number, reqId?: number, direction?: string, limit?: number, independentTasks = false, webHistory = false, resumeFrom?: unknown): Promise<void> {
+  private async performReplay(clientWs: WebSocket, sessionId: string, lastSeq: number, reqId?: number, direction?: string, limit?: number, independentTasks = false, webHistory = false, resumeFrom?: unknown, lazyToolResults = false): Promise<void> {
     const startedAt = Date.now();
     const owner = this.clients.get(clientWs)?.userId;
     const withReq = (obj: any) => reqId !== undefined ? { ...obj, req_id: reqId } : obj;
@@ -4250,8 +4279,13 @@ export class Router {
       replayNewestSeq = events.reduce((newest: number, event: any) => Math.max(newest, event.id), replayNewestSeq);
       const batchHeader = Buffer.byteLength(JSON.stringify(withReq({ type: 'replay_batch', session_id: sessionId,
         events: [], last_seq: Number.MAX_SAFE_INTEGER, direction: 'backward' })));
-      const wireEvents = webHistory && isBackward ? compactCompletedText(events, this.replayBatchMaxBytes - batchHeader) : events;
-      const { frames: batches, bytes } = this.buildReplayBatches<any>(wireEvents, row => publicSessionPayload(row.event_type ?? row.payload?.type, row.payload), (payloads, first, last) => withReq({
+      const projected = events.map((row: any) => {
+        const payload = publicSessionPayload(row.event_type ?? row.payload?.type, row.payload)
+        return payload === row.payload ? row : { ...row, payload }
+      })
+      const summarized = webHistory && lazyToolResults ? deferToolOutputs(projected, owner, sessionId) : projected
+      const wireEvents = webHistory && isBackward ? compactCompletedText(summarized, this.replayBatchMaxBytes - batchHeader) : summarized;
+      const { frames: batches, bytes } = this.buildReplayBatches<any>(wireEvents, row => row.payload, (payloads, first, last) => withReq({
         type: 'replay_batch', session_id: sessionId, events: payloads,
         last_seq: isBackward ? (first.replay_first_id ?? first.id) : last.id,
         direction: direction || 'forward',

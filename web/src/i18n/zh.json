@@ -1064,6 +1064,8 @@
   "session.stop_daemon_unreachable": "暂时无法连接主机，请在恢复连接后重试。",
   "session.stop_session_not_found": "暂时无法定位会话，请刷新后重试。",
   "session.tool_timeout": "已超时（未收到结果）",
+  "session.tool_output_loading": "正在加载输出…",
+  "session.tool_output_unavailable": "暂时无法加载此输出",
   "session.tool_result_unknown": "结果未确认",
   "session.opencode_reasoning": "思考过程",
   "session.reasoning_group": "思考过程 · {{count}} 段",

@@ -2759,6 +2759,7 @@ export async function getSessionStatus(pool: pg.Pool, sessionId: string): Promis
 }
 
 export interface SessionRuntimePolicy {
+  isSubagent?: boolean;
   daemonId: string | null;
   agentType: string;
   source: string | null;
@@ -2783,7 +2784,7 @@ export async function getSessionRuntimePolicy(
        SELECT 1 FROM sessions
        WHERE session_id = $1 AND user_id = $2 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')
      )
-     SELECT s.daemon_id, s.agent_type, s.source, s.control_mode, s.capabilities, s.status, s.sync_stopped_at
+     SELECT s.daemon_id, s.agent_type, s.source, s.control_mode, s.capabilities, s.status, s.sync_stopped_at, s.is_subagent
      FROM sessions s
      WHERE EXISTS (SELECT 1 FROM owned_session)
        AND s.session_id = $1 AND s.user_id = $2 AND s.session_id NOT LIKE 'pending-%'`,
@@ -2799,6 +2800,7 @@ export async function getSessionRuntimePolicy(
     capabilities: Array.isArray(row.capabilities) ? row.capabilities : [],
     status: typeof row.status === 'string' ? row.status : null,
     ...(row.sync_stopped_at ? {syncStoppedAt: row.sync_stopped_at} : {}),
+    ...(row.is_subagent ? {isSubagent: true} : {}),
   };
 }
 

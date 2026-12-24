@@ -142,6 +142,43 @@ suite('canonical replay compatibility', () => {
       expect(reset).toEqual([expect.objectContaining({type:'replay_end',history_reset_required:true})])
     } finally { router.unregisterClient(client) }
   })
+  test('deferred tool output requires a current owner and the retained original event versions', async () => {
+    const session_id = 'replay-session', call_id = 'tool-1', output = '测试'.repeat(4000)
+    const messages: any[] = []
+    const client = { readyState: 1, send: (raw: string) => messages.push(JSON.parse(raw)) } as unknown as WebSocket
+    const router = new Router(pool)
+    const add = async (event: any) => {
+      const { rows } = await pool.query(`INSERT INTO events(session_id,user_id,logical_source_session_id,event_type,payload)
+        VALUES ($1,$2,$1,$3,$4) RETURNING id`, [session_id, owner, event.type, { session_id, call_id, ...event }])
+      return Number(rows[0].id)
+    }
+    await add({ type: 'tool_call', tool: 'Read', input: { file_path: 'example.txt' } })
+    const first = await add({ type: 'tool_result', output, output_ref: { version: 'daemon' } })
+    router.registerClient(client,owner)
+    try {
+      await router.handleClientMessage(client, { type: 'replay', session_id, direction: 'backward', limit: 12,
+        task_snapshot: true, web_history: true, lazy_tool_results: true })
+      await vi.waitFor(() => expect(messages.some(m => m.type === 'replay_end')).toBe(true))
+      const projected = messages.find(m => m.type === 'replay_batch').events[1]
+      expect(projected).not.toHaveProperty('output')
+      expect(projected.output_ref).toMatchObject({ first, last: first, count: 1, bytes: 24000 })
+      const detail = async (request_id: string) => {
+        await router.handleClientMessage(client, { type: 'get_tool_output', request_id, session_id,
+          call_id, output_ref: projected.output_ref })
+        return messages.find(m => m.request_id === request_id)
+      }
+      expect(await detail('ok')).toMatchObject({ type: 'tool_output_detail', output })
+      router.unregisterClient(client)
+      router.registerClient(client,owner+1)
+      expect(await detail('other')).toMatchObject({ code: 'session_access_denied' })
+      router.unregisterClient(client)
+      router.registerClient(client,owner)
+      await pool.query('UPDATE events SET payload=payload WHERE id=$1', [first])
+      expect(await detail('changed')).toMatchObject({ error: 'tool_output_unavailable' })
+      await pool.query('DELETE FROM events WHERE id=$1', [first])
+      expect(await detail('expired')).toMatchObject({ error: 'tool_output_unavailable' })
+    } finally { router.unregisterClient(client) }
+  })
   test.each(['seq','resync','legacy-proof','legacy-unknown-producer'])('accepts %s while retaining canonical headers and body',async kind=>{
     const original={...body(),...(kind==='legacy-unknown-producer'?{memory_source:{...proof(),producer:'unknown'}}:{})}, m=materializer()
     const first=await m.materialize(input(original))

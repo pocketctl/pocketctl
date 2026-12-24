@@ -239,6 +239,15 @@ export class ContentStreamAssembler {
     return update
   }
 
+  // A validated reference represents an entire stream, including its final
+  // chunk. Retire it just like an assembled result, even if replay raced live
+  // chunks. A correction may have already retired the original stream.
+  completeDeferredStream(streamId: string): boolean {
+    if (!streamId || this.completedStreams.has(streamId)) return false
+    this.closeStream(streamId)
+    return true
+  }
+
   private closeStream(streamId: string) {
     const state = this.streams.get(streamId)
     if (state) {

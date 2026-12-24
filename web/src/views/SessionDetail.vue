@@ -312,13 +312,14 @@
       <div class="chat-message-viewport">
       <div v-if="adoptionNotice" class="latest-refresh-feedback" role="status">{{ t('adoption.success') }}</div>
       <div v-else-if="latestNotice" class="latest-refresh-feedback" role="status">{{ t(latestNotice) }}</div>
-      <SessionPromptAnchor :message="latestPrompt" :container="messagesEl" :context="loadKey" @navigate="beginPromptReading" />
+      <SessionPromptAnchor :above-window="promptAboveWindow" :message="latestPrompt" :container="messagesEl" :context="loadKey" @navigate="beginPromptReading" />
       <div
         ref="messagesEl"
         class="chat-messages"
         :style="{ '--composer-float-clearance': `${messageBottomClearance}px` }"
         @scroll="onMessagesScroll"
         @wheel.passive="onHistoryWheel"
+        @pointerdown.self="cachedReadingAnchor = undefined"
         @touchstart.passive="onHistoryTouchStart"
         @touchend.passive="onHistoryTouchEnd"
       >
@@ -347,7 +348,7 @@
           <span v-for="(count, state) in recoveredReceiptCounts" v-show="count" :key="state">{{ t('session.recovered_' + state, { count }) }}</span>
           <button v-if="recoveredReceiptCounts.unknown && connected" type="button" @click="recoverSendReceipts">{{ t('session.check_receipt') }}</button>
         </div>
-<div v-if="cachedHistory.length" class="cache-preview-notice" role="status" data-testid="history-cache-preview">{{ t(historyReadFailed || isSlowLoading ? 'session.cache_failed' : 'session.cache_updating') }}</div>
+        <div v-if="cachedHistory.length" v-show="isSlowLoading || historyReadFailed" class="cache-preview-notice" role="status" data-testid="history-cache-preview">{{ t(historyReadFailed || isSlowLoading ? 'session.cache_failed' : 'session.cache_updating') }}</div>
         <!-- Timeline -->
         <div class="timeline" v-if="milestones.length > 0">
           <template v-for="(m, i) in milestones" :key="i">
@@ -399,7 +400,10 @@
         </div>
 
         <!-- Messages -->
-        <component v-for="reply in replyRows" :key="reply.id" :is="reply.kind === 'reply' ? 'article' : 'div'"
+        <div v-if="visibleReplies.before" class="reply-spacer" aria-hidden="true" :style="{height: visibleReplies.before + 'px'}"></div>
+        <component v-for="(reply, index) in visibleReplies.visible" :key="replyNodeKey(reply)"
+          :data-window-row="visibleReplies.active ? visibleReplies.start + index : undefined"
+          :data-window-id="visibleReplies.active ? reply.id : undefined" :is="reply.kind === 'reply' ? 'article' : 'div'"
           :class="reply.kind === 'reply' ? 'unified-reply' : 'reply-message-entry'" :data-reply-id="reply.kind === 'reply' ? reply.id : undefined"
           :aria-label="reply.kind === 'reply' ? replyAgentLabel : undefined">
           <header v-if="reply.kind === 'reply'" class="reply-identity"><span class="reply-mark" aria-hidden="true">{{ replyAgentLabel.slice(0, 1) }}</span>{{ replyAgentLabel }}</header>
@@ -407,7 +411,7 @@
             {{ t('session.reply_history_partial') }} ·
             <button type="button" :disabled="isLoading || isLoadingBackward" @click="loadMoreMobileHistory">{{ t('session.load_earlier') }}</button>
           </p>
-        <div v-for="msg in reply.messages" :key="msg.id" class="session-timeline-entry" :data-history-message-id="msg.id">
+        <div v-for="msg in visibleReplyParts(reply)" :key="messageNodeKey(msg)" class="session-timeline-entry" :data-history-message-id="msg.id">
           <div v-if="turnHeaderFor(msg)" class="turn-group-header" :data-turn-id="msg.turn_id" :data-turn-segment-id="turnHeaderFor(msg)?.id">
 
             <button v-if="turnHeaderFor(msg)?.auxiliary.length" type="button" class="turn-group-aux-toggle" :aria-expanded="isAuxiliaryExpanded(turnHeaderFor(msg)?.id)" :aria-label="t('workspace.turn_auxiliary_stream', {id:msg.turn_id})" @click="toggleAuxiliary(turnHeaderFor(msg)?.id)">{{ t('workspace.auxiliary_streams', {count:turnHeaderFor(msg)?.auxiliary.length || 0}) }}</button>
@@ -480,11 +484,13 @@
           <ToolCallGroup
             v-else-if="toolGroupFor(msg)"
             :messages="toolGroupFor(msg) || [msg]"
+            :session-id="cachedHistory.length ? '' : sessionId"
             :expanded="openToolGroups[msg.call_id]"
             @change-expanded="(value: boolean) => { if (msg.call_id) openToolGroups[msg.call_id] = value }"
           />
           <ToolCallCard
             v-else-if="msg.type === 'tool_call'"
+            :session-id="cachedHistory.length ? '' : sessionId"
             :message="msg"
             @toggleExpand="msg.expanded = !msg.expanded"
             @toggleOutput="msg.outputExpanded = !msg.outputExpanded"
@@ -577,6 +583,7 @@
             :usage="isLatestReply(reply) && lastAgentUsage?.output_tokens ? t('session.output_tokens', { n: fmtTokens(lastAgentUsage.output_tokens) }) : undefined"
             :can-retry="isLatestReply(reply) && !!reply.prompt?.turn_id && canInput && !isTurnWorking && !focusedSubAgentId" @retry="retryLastPrompt" />
         </component>
+        <div v-if="visibleReplies.after" class="reply-spacer" aria-hidden="true" :style="{height: visibleReplies.after + 'px'}"></div>
         <!-- Turn status bar: lives inside the message stream (visually part of
              it), below the last message. Live timer while working; on completion
              shows total duration + output tokens + a copy button. -->
@@ -907,6 +914,7 @@ import { personalReadCache } from '../services/personalReadCache'
 import { forgetReceipts, moveReceipts, pendingReceiptIds, rememberReceipt } from '../services/sessionReceiptJournal'
 import { isInProgressStatus, useStableSessionEntries } from '../composables/useStableSessionEntries'
 import { getSessionMessageReceipts, type SessionReceiptStatus } from '../services/sessionOrganization'
+import { useReplyWindow } from '../composables/useReplyWindow'
 import { HistoryPageCapture, extendWarmPages, type HistoryPage, type WarmHistory } from '../utils/warmHistory'
 import { navigationSessions, historyPreview, restoreCodexPreviewRows, cacheReadDenied } from '../services/sessionCacheProjection'
 import ShareLinkDialog from '../components/sharing/ShareLinkDialog.vue'
@@ -1316,6 +1324,9 @@ let historyCacheRequest = 0
 let historyPreviewRead: Promise<void> | undefined
 let cachedReadingAnchor: ReadingAnchor | undefined
 let historyLoadStart: number | undefined
+let sidebarNavigation: { id: string; start: number } | undefined
+// Anonymous counters for local DevTools. Never include conversation IDs or text.
+const switchStats = { hot: 0, warm: 0, evicted: 0, reset: 0, superseded: 0, revoked: 0 }
 let previewSource: 'memory' | 'disk' = 'disk'
 let navigationRequest = 0
 let historyCacheTimer: ReturnType<typeof setTimeout> | undefined
@@ -1325,15 +1336,80 @@ const listedSessions = computed(() => navigationFresh.value ? allSessions.value 
 type PreviewTicket = ReturnType<typeof personalReadCache.ticket>
 type ReadingAnchor = { id: string; top: number }
 type HistoryPreview = { version: 2; codexInputsPaired?: boolean; rows: any[]; anchor?: ReadingAnchor; groups: Record<string, boolean> }
-type RecentView = HistoryPreview & { ticket: PreviewTicket; bytes: number; history?: WarmHistory }
+// Reducer state never leaves this mounted, authenticated personal workspace.
+// The display projection is separate: no approval or write state is restored from it.
+interface RetainedTimeline {
+  rows: any[]
+  streams: ContentStreamAssembler
+  pendingTools: typeof pendingToolResults
+  files: ReturnType<typeof createAgentFileChangeReducer>
+}
+type LiveText = { event: Record<string, any>; bytes: number }
+type RecentView = HistoryPreview & { ticket: PreviewTicket; bytes: number; history?: WarmHistory; timeline?: RetainedTimeline; text?: LiveText[] }
+// Standalone chunks can precede durable replay. Keep only display data scoped
+// to the active personal ticket, never controls, grants, local sends or usage.
+const liveText = new Map<string, LiveText>()
+let liveTextBytes = 0
+const textEncoder = new TextEncoder()
+const liveTextFields = ['stream_id', 'chunk_seq', 'byte_offset', 'final', 'total_bytes', 'streaming',
+  'event_id', 'previous_event_id', 'message_id', 'part_id', 'revision', 'replace', 'snapshot',
+  'turn_id', 'source_turn_id', 'actor_scope', 'flow_scope', 'content_class', 'seq']
+function textIdentity(event: any) {
+  const stream = event.stream_id ?? event.payload?.stream_id
+  const seq = event.chunk_seq ?? event.payload?.chunk_seq
+  if (stream && Number.isInteger(seq)) return JSON.stringify([event.type, stream, seq])
+  const part = event.part_id ?? event.payload?.part_id
+  const revision = event.revision ?? event.payload?.revision
+  if (part && revision) return JSON.stringify([event.type, 'part', part, revision])
+  return overlapKey(event)
+}
+function clearLiveText() { liveText.clear(); liveTextBytes = 0 }
+function forgetLiveText(event: any) {
+  if (!liveText.size || event.agent_id || event.payload?.agent_id) return
+  const key = textIdentity(event)
+  const old = key && liveText.get(key)
+  if (key && old) { liveTextBytes -= old.bytes; liveText.delete(key) }
+}
+function rememberLiveText(evt: any, type: string) {
+  if (!previewOwner || !warmPages || previewOwner.session !== sessionId.value ||
+      evt.agent_id || evt.payload?.agent_id || (evt.session_id && evt.session_id !== sessionId.value)) return
+  const text = evt.text ?? evt.content ?? evt.payload?.text ?? evt.payload?.content ?? ''
+  if (typeof text !== 'string') return
+  const event: Record<string, any> = { type, session_id: sessionId.value, text }
+  for (const field of liveTextFields) {
+    const value = evt[field] ?? evt.payload?.[field]
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') event[field] = value
+  }
+  if (!event.stream_id && !event.part_id && !event.streaming && !event.event_id && !event.seq) return
+  const key = textIdentity(event) ?? 'legacy:' + ++legacyTextSequence
+  if (liveText.has(key)) return
+  const bytes = textEncoder.encode(JSON.stringify(event)).length
+  if (bytes > 768 * 1024) return
+  liveText.set(key, { event, bytes })
+  liveTextBytes += bytes
+  while (liveTextBytes > 768 * 1024 || liveText.size > 2048) {
+    const first = liveText.keys().next().value!
+    liveTextBytes -= liveText.get(first)!.bytes
+    liveText.delete(first)
+  }
+}
+let legacyTextSequence = 0
+let timelineDirty = false
+const retainedRowTypes = new Set(['user_text', 'agent_text', 'agent_reasoning', 'tool_call', 'turn_status', 'agent_retry', 'agent_file_change'])
+function retainTimeline(history: WarmHistory | undefined): RetainedTimeline | undefined {
+  if (!history || timelineDirty || history.pages[0].proof.first !== loadedMinId.value ||
+      messages.value.length > 1600 || Object.keys(subagentMessages.value).length ||
+      messages.value.some(row => !retainedRowTypes.has(row.type) || row.__msg_id || row.request_id || row.computerUse)) return
+  return { rows: messages.value, streams: contentStreams, pendingTools: pendingToolResults, files: fileChangeReducer }
+}
 let warmPages: HistoryPage[] | undefined
 let pageCapture: HistoryPageCapture | undefined
 let latestCapture: HistoryPageCapture | undefined
-let pendingResume: { history: WarmHistory; ticket: PreviewTicket; accepted: boolean; live: any[]; overlap: Set<string> } | undefined
+let pendingResume: { timeline?: RetainedTimeline; text?: LiveText[]; history: WarmHistory; ticket: PreviewTicket; accepted: boolean; live: any[]; overlap: Set<string> } | undefined
 const recentViews = new Map<string, RecentView>()
 const openToolGroups = ref<Record<string, boolean>>(Object.create(null))
 let previewOwner: { session: string; ticket: PreviewTicket } | undefined
-function captureHistoryPreview(session: string): HistoryPreview | undefined {
+function captureHistoryPreview(session: string, includeStreaming = false): HistoryPreview | undefined {
   if (accessDenied.value || cachedHistory.value.length || !historyCacheReady.value || cachePrivacyBlocked.value
     || !allSessions.value.some(row => row.session_id === session && !row.team_id && !row.share_id && !row.shared)) return
   const anchor = autoScroll.value ? undefined : historyReadingAnchor()
@@ -1341,7 +1417,7 @@ function captureHistoryPreview(session: string): HistoryPreview | undefined {
   const nearby = index >= 0
     ? messages.value.slice(Math.max(0, index - 18), index + 36)
     : messages.value
-  const rows = historyPreview(nearby)
+  const rows = historyPreview(nearby, { includeStreaming })
   if (!rows.length) return
   if (anchor && rows.some(row => row.id === 'cache-tools-' + anchor.id)) anchor.id = 'cache-tools-' + anchor.id
   const groups = Object.fromEntries(rows.filter(row => row.call_id && Object.prototype.hasOwnProperty.call(openToolGroups.value, row.call_id))
@@ -1353,24 +1429,35 @@ const historyCacheName = (session = sessionId.value) => 'history:' + JSON.string
 function rememberRecentView() {
   if (!previewOwner) return
   const { session } = previewOwner
-  const ticket = personalReadCache.ticket()
-  if (ticket.scope !== previewOwner.ticket.scope || !personalReadCache.canShowMemoryPreview(ticket)) return
-  const snapshot = captureHistoryPreview(session)
+  const ticket = previewOwner.ticket
+  if (!personalReadCache.canShowMemoryPreview(ticket)) return
+  const snapshot = captureHistoryPreview(session, true)
   if (!snapshot) return
   recentViews.delete(session)
   const history = warmPages?.length && warmPages.at(-1)!.proof.last === latestCursor.value
     && !isLoading.value && !isLoadingBackward.value && !pendingResume
-    ? { pages: warmPages, hasMore: hasMore.value } : undefined
+    ? { pages: warmPages, hasMore: hasMore.value || warmPages[0].proof.first !== loadedMinId.value } : undefined
   const bytes = new TextEncoder().encode(JSON.stringify(snapshot)).length + (history?.pages.reduce((n, p) => n + p.bytes, 0) ?? 0)
-  recentViews.set(session, { ...snapshot, ticket, bytes, history })
+  const text = history && liveText.size ? [...liveText.values()] : undefined
+  recentViews.set(session, { ...snapshot, ticket, bytes: bytes + (text ? liveTextBytes : 0), history, text, timeline: retainTimeline(history) })
+  // Keep four live projections. Cooler entries retain only bounded replay pages and preview.
+  let retained = 0
+  for (const entry of [...recentViews.values()].reverse()) {
+    if (entry.timeline && ++retained > 4) entry.timeline = undefined
+  }
   let used = [...recentViews.values()].reduce((n, entry) => n + entry.bytes, 0)
   for (const [id, entry] of recentViews) {
-    if (recentViews.size <= 12 && used <= 8 * 1024 * 1024) break
+    if (recentViews.size <= 20 && used <= 8 * 1024 * 1024) break
     if (id === sessionId.value && id !== session) continue
     recentViews.delete(id)
+    switchStats.evicted++
     used -= entry.bytes
   }
-  void personalReadCache.write(historyCacheName(session), snapshot, ticket)
+  const stableRows = snapshot.rows.filter(row => !row.streaming)
+  if (stableRows.length) {
+    const anchor = stableRows.some(row => row.id === snapshot.anchor?.id) ? snapshot.anchor : undefined
+    void personalReadCache.write(historyCacheName(session), { ...snapshot, rows: stableRows, anchor }, ticket)
+  }
 }
 
 function saveHistoryPreview() {
@@ -1384,7 +1471,7 @@ function scheduleHistoryPreview() {
   historyCacheTimer = setTimeout(saveHistoryPreview, 500)
 }
 function hydrateHistoryPreview(allowPreview: boolean) {
-  const request = ++historyCacheRequest, key = loadKey.value, ticket = personalReadCache.ticket()
+  const request = ++historyCacheRequest, key = loadKey.value, ticket = personalReadCache.ticket(historyCacheName())
   cachedHistory.value = []; historyCacheReady.value = false
   historyPreviewRead = undefined
   cachedReadingAnchor = undefined
@@ -1393,12 +1480,13 @@ function hydrateHistoryPreview(allowPreview: boolean) {
   // Focused agents and Team/shared surfaces need their own offline policy.
   if (focusedSubAgentId.value || returnTeamSessionID.value || returnTeamID.value || browseScope.value.type !== 'personal') return
   previewOwner = { session: sessionId.value, ticket }
-  const showPreview = (snapshot: HistoryPreview) => {
+  const showPreview = (snapshot: HistoryPreview, plain = false) => {
     const rows = snapshot.codexInputsPaired ? snapshot.rows : restoreCodexPreviewRows(snapshot.rows, snapshot.anchor?.id)
     // Older previews may have omitted a tool or approval between two reasoning rows.
-    cachedHistory.value = rows.map(row => row.type === 'agent_reasoning' && row.previewReasoningRun == null
+    cachedHistory.value = plain ? rows : rows.map(row => row.type === 'agent_reasoning' && row.previewReasoningRun == null
       ? { ...row, previewReasoningRun: String(row.id) } : row)
     cachedReadingAnchor = snapshot.anchor
+    replyWindow.reveal(snapshot.anchor?.id)
     openToolGroups.value = Object.assign(Object.create(null), snapshot.groups)
     autoScroll.value = !snapshot.anchor
     nextTick(() => {
@@ -1411,8 +1499,14 @@ function hydrateHistoryPreview(allowPreview: boolean) {
   const recent = recentViews.get(sessionId.value)
   if (recent && personalReadCache.canShowMemoryPreview(recent.ticket)) {
     previewSource = 'memory'
-    if (recent.history) pendingResume = { history: recent.history, ticket: recent.ticket, accepted: false, live: [], overlap: new Set() }
-    showPreview(recent)
+    if (recent.timeline) switchStats.hot++
+    else if (recent.history) switchStats.warm++
+    if (recent.history) pendingResume = { timeline: recent.timeline, text: recent.text, history: recent.history, ticket: recent.ticket, accepted: false, live: [], overlap: new Set() }
+    // Keep stable message keys across the preview hand-off. A plain text timeline
+    // can be displayed as-is. Other content uses the allowlisted display projection.
+    const plain = recent.timeline?.rows
+    const textOnly = plain?.every(row => (row.type === 'user_text' || row.type === 'agent_text') && !row.deliveryStatus)
+    showPreview(textOnly ? { ...recent, rows: plain! } : recent, !!textOnly)
     return recent.history
   }
   historyPreviewRead = personalReadCache.read<any[] | HistoryPreview>(historyCacheName(), ticket).then(snapshot => {
@@ -1427,6 +1521,7 @@ function hydrateHistoryPreview(allowPreview: boolean) {
           openToolGroups.value = Object.assign(Object.create(null), snapshot.groups)
           const anchor = { ...snapshot.anchor, id: String(row.id) }
           autoScroll.value = false
+          replyWindow.reveal(anchor.id)
           nextTick(() => { if (key === loadKey.value) restoreHistoryReadingAnchor(anchor) })
         }
       }
@@ -1460,13 +1555,15 @@ function publishHistoryPreview() {
   const cachedAnchorMessage = cachedHistory.value.find(row => String(row.id) === cacheAnchor?.id)
   const context = loadKey.value
   const cachedScrollTop = messagesEl.value?.scrollTop
+  const match = cacheAnchor && replayMatch(cachedAnchorMessage)
+  const anchorId = String(match?.id ?? cacheAnchor?.id ?? '')
+  if (cacheAnchor) replyWindow.reveal(anchorId)
   cachedHistory.value = []; historyCacheReady.value = true; historyCacheRequest++
   if (cacheAnchor) {
     autoScroll.value = false
     nextTick(() => {
       if (context !== loadKey.value) return
-      const match = replayMatch(cachedAnchorMessage)
-      if (!restoreHistoryReadingAnchor({ ...cacheAnchor, id: String(match?.id || cacheAnchor.id) })
+      if (!restoreHistoryReadingAnchor({ ...cacheAnchor, id: anchorId })
         && messagesEl.value && cachedScrollTop !== undefined) messagesEl.value.scrollTop = cachedScrollTop
       cachedReadingAnchor = undefined
     })
@@ -1753,7 +1850,7 @@ function requestLatestPage() {
   const agent = focusedSubAgentId.value
   if (!send({
     type: agent ? 'replay_subagent' : 'replay', session_id: sessionId.value,
-    ...(agent ? { agent_id: agent } : { web_history: true }), direction: 'forward',
+    ...(agent ? { agent_id: agent } : { web_history: true, lazy_tool_results: true }), direction: 'forward',
     last_seq: latestCursor.value, limit: pageSize.value, req_id: latestRequest.value,
   })) finishLatest('session.history_read_failed')
 }
@@ -1823,6 +1920,10 @@ let historyPageTimer: ReturnType<typeof setTimeout> | undefined
 let mobileHistoryNeedsGesture = false
 const loadedHistoryIDs = new Set<string>()
 
+function readingElement(row: HTMLElement) {
+  return Array.from(row.children).find(child =>
+    !(child.classList.contains('turn-group-header') && !child.childElementCount) && child.getBoundingClientRect().height > 0)
+}
 function historyReadingAnchor(allowed?: Set<string>): { id: string; top: number } | undefined {
   const parent = messagesEl.value
   if (!parent) return
@@ -1830,7 +1931,7 @@ function historyReadingAnchor(allowed?: Set<string>): { id: string; top: number 
   for (const row of parent.querySelectorAll<HTMLElement>('[data-history-message-id]')) {
     const id = row.dataset.historyMessageId!
     if (allowed && !allowed.has(id)) continue
-    const element = Array.from(row.children).find(child => child.getBoundingClientRect().height > 0)
+    const element = readingElement(row)
     if (!element) continue
     const rect = element.getBoundingClientRect()
     if (rect.bottom > top) return { id, top: rect.top - top }
@@ -1841,7 +1942,7 @@ function restoreHistoryReadingAnchor(anchor: typeof olderReadingAnchor, keepVisi
   if (!parent || !anchor) return false
   const id = String(reasoningGroups.value.continuationHeads.get(anchor.id)?.id ?? anchor.id)
   const row = Array.from(parent.querySelectorAll<HTMLElement>('[data-history-message-id]')).find(row => row.dataset.historyMessageId === id)
-  const element = row && Array.from(row.children).find(child => child.getBoundingClientRect().height > 0)
+  const element = row && readingElement(row)
   if (!element) return false
   const rect = element.getBoundingClientRect()
   const top = keepVisible ? Math.max(anchor.top, Math.min(0, 24 - rect.height)) : anchor.top
@@ -1899,7 +2000,7 @@ function armHistoryPageTimeout() {
   const request = replayReqId.value
   historyPageTimer = setTimeout(() => {
     if (request !== replayReqId.value) return
-    if (pendingResume) { loadHistory(false); return }
+    if (pendingResume) { pendingResume = undefined; warmPages = undefined; pageCapture = undefined }
     replayReqId.value++
     resetReplayTrustBuffers()
     historyReadFailed.value = historyViewportFill.mode === 'initial'
@@ -2057,7 +2158,15 @@ const unreadApproval = computed(() => unreadApprovalId.value && renderMessages.v
 function visitNewContent() {
   const request = unreadApproval.value
   unreadApprovalId.value = ''
-  if (request && messagesEl.value && scrollToRequest(messagesEl.value, request.request_id)) return
+  if (request && messagesEl.value) {
+    if (scrollToRequest(messagesEl.value, request.request_id)) return
+    const key = loadKey.value
+    replyWindow.reveal(String(request.id))
+    void nextTick(() => {
+      if (messagesEl.value && key === loadKey.value) scrollToRequest(messagesEl.value, request.request_id)
+    })
+    return
+  }
   scrollToBottom()
 }
 const { copiedId, copyId } = useSessionIdCopy(sessionId)
@@ -2206,9 +2315,22 @@ const ungroupedCount = ref(0)
 const archivedView = ref(route.query.view === 'archived')
 const archivedSessions = ref<any[]>([])
 const isFileSession=computed(()=>['codex','codex-desktop'].includes(currentSessionAgent.value))
+// Paint on every navigation. Only coalesce work for intermediate sidebar
+// clicks, keeping the first click, retries and direct links immediate.
+let lastSidebarClick = -Infinity
+let deferredSession = ''
+let deferredUntil = 0
+let switchTimer: ReturnType<typeof setTimeout> | undefined
+function switchDelay() {
+  return deferredSession === sessionId.value ? Math.max(0, deferredUntil - performance.now()) : 0
+}
+function cancelSwitchRequest() {
+  if (switchTimer !== undefined) { clearTimeout(switchTimer); switchStats.superseded++ }
+  switchTimer = undefined
+}
 const sessionFiles=useCodexFiles(sessionId,computed(()=>isFileSession.value||!currentSessionAgent.value),
   computed(()=>isFileSession.value&&!returnTeamID.value&&!personalTeamBinding.value&&!cachePrivacyBlocked.value&&
-    !accessDenied.value&&!archivedView.value&&!currentSession.value?.archived_at&&connected.value))
+    !accessDenied.value&&!archivedView.value&&!currentSession.value?.archived_at&&connected.value), switchDelay)
 const selectedFile=sessionFiles.selected
 const archivedCursor = ref<string | null>(null)
 const sidebarBuckets = ref<Record<string, any[]>>({})
@@ -2379,6 +2501,18 @@ function canUseSidebarActions(id: string) {
 function openSidebarSession(row: any, agentId?: string) {
   const current = currentSidebarRow(row.session_id)
   if (!current || (agentId && !current.children?.some((child: any) => child.agentId === agentId))) return
+  if (current.session_id !== sessionId.value) {
+    const now = performance.now()
+    // On a busy device, rendering the previous cold sidebar click can itself
+    // take longer than the ordinary burst interval. Keep that burst together
+    // while its empty history view is still awaiting the first response.
+    const elapsed = now - lastSidebarClick
+    const burst = elapsed < 230 || (elapsed < 500 && isLoading.value && !cachedHistory.value.length)
+    deferredSession = !agentId && burst ? current.session_id : ''
+    deferredUntil = now + 145
+    lastSidebarClick = now
+    sidebarNavigation = { id: current.session_id, start: now }
+  }
   const path = `/session/${encodeURIComponent(current.session_id)}`
   if (agentId) void router.push({ path, query: { subagent: agentId } })
   else if (archivedView.value) void router.push({ path, query: { ...route.query, view: 'archived' } })
@@ -2639,11 +2773,45 @@ const focusedSubAgentTokenTotal = computed(() => {
 const sourceMessages = computed<any[]>(() =>
   associateReplyRetries(focusedSubAgentId.value ? (subagentMessages.value[focusedSubAgentId.value] || []) : messages.value),
 )
-const timelineBeforeToolFilter = computed(() => cachedHistory.value.length ? [...cachedHistory.value, ...messages.value.filter(row => row.__msg_id && !row.__echo_reconciled)] : sourceMessages.value)
+const timelineBeforeToolFilter = computed(() => {
+  if (!cachedHistory.value.length) return sourceMessages.value
+  const local = messages.value.filter(row => row.__msg_id && !row.__echo_reconciled)
+  return local.length ? [...cachedHistory.value, ...local] : cachedHistory.value
+})
 const reasoningGroups = computed(() => groupReasoning(timelineBeforeToolFilter.value))
 const reasoningState = reasoningDisclosure()
 const renderMessages = computed(() => timelineBeforeToolFilter.value.filter(message => showsMobileMessage(message, showToolCalls.value)))
 const replyRows = computed(() => projectReplies(renderMessages.value))
+const replyWindow = useReplyWindow(replyRows, messagesEl, sessionId)
+const visibleReplies = replyWindow.layout
+// Cooler windows rebuild reducers. Preserve only the Vue keys for verified
+// text identities, leaving the new reducer IDs and control state untouched.
+const restoredNodeKeys = new WeakMap<object, string>()
+function messageNodeKey(row: any) {
+  return restoredNodeKeys.get(row) ?? row.id
+}
+function replyNodeKey(reply: ReplyGroup<any>) {
+  const restored = restoredNodeKeys.get(reply.messages[0])
+  return restored ? reply.kind + ':' + restored : reply.id
+}
+function restoreTextNodeKeys() {
+  const keys = new Map<string, string | null>()
+  for (const row of cachedHistory.value) {
+    if (!row.reading_event_id || (row.type !== 'agent_text' && row.type !== 'user_text')) continue
+    const key = row.type + ':' + row.reading_event_id
+    keys.set(key, keys.has(key) ? null : messageNodeKey(row))
+  }
+  if (!keys.size) return
+  for (const row of messages.value) {
+    if (row.__msg_id || !row.reading_event_id) continue
+    const key = row.type + ':' + row.reading_event_id
+    const saved = keys.get(key)
+    if (saved) {
+      restoredNodeKeys.set(row, saved)
+      keys.delete(key)
+    }
+  }
+}
 const lastQuestionForReply = computed(() => [...sourceMessages.value].reverse().find(m => m.role === 'user' && !m.retry_of_turn_id && (!m.deliveryStatus || m.deliveryStatus === 'accepted')))
 const replyAgentLabel = computed(() => agentReplyLabel(focusedSubAgentId.value ? focusedSubAgentInfo.value?.agentType : currentSessionAgent.value || listedSessions.value.find(s => s.session_id === sessionId.value)?.agent_type))
 // Resolve once per relevant message change, not once per footer field. Scanning
@@ -2702,11 +2870,26 @@ watch(autoScroll, value => {
 })
 const latestPrompt = computed(() => focusedSubAgentId.value ? null : latestSentPrompt(sourceMessages.value, cleanContent))
 const promptReading = ref(false)
-function beginPromptReading() { promptReading.value = true; autoScroll.value = false }
+function beginPromptReading() {
+  promptReading.value = true
+  autoScroll.value = false
+  replyWindow.reveal(latestPrompt.value?.id)
+}
+const promptAboveWindow = computed(() => {
+  const id = latestPrompt.value?.id
+  return !!id && visibleReplies.value.start > 0 && replyRows.value.slice(0, visibleReplies.value.start)
+    .some(reply => reply.messages.some(row => String(row.id) === id))
+})
 
 const toolGrouping = computed(() => buildToolCallGrouping(renderMessages.value))
 function toolGroupFor(message: any): any[] | undefined {
   return toolGrouping.value.groups.get(message)
+}
+// A single long reply can contain hundreds of collapsed tool steps. The
+// group head owns those steps. Do not mount empty wrappers for each one.
+function visibleReplyParts(reply: ReplyGroup<any>) {
+  if (reply.messages.length < 32) return reply.messages
+  return reply.messages.filter(row => !isToolGroupContinuation(row) || turnHeaderFor(row))
 }
 function isToolGroupContinuation(message: any): boolean {
   return toolGrouping.value.continuations.has(message)
@@ -2770,6 +2953,8 @@ watch(
   ],
   async ([requestId]) => {
     if (!requestId) return
+    const target = renderMessages.value.find(row => row.request_id === requestId)
+    if (target) replyWindow.reveal(String(target.id))
     await nextTick()
     if (messagesEl.value) scrollToRequest(messagesEl.value, requestId)
   },
@@ -3231,6 +3416,7 @@ function exitReasonLabel(reason: string): string {
 function emitNewSession() { showNewSession.value = true }
 
 function scrollToBottom() {
+  replyWindow.reveal()
   cachedReadingAnchor = undefined
   promptReading.value = false
   if (messagesEl.value) { messagesEl.value.scrollTop = messagesEl.value.scrollHeight; autoScroll.value = true }
@@ -3356,10 +3542,13 @@ function settleReplayLocalMessage(message: any, target: any[], canonicalEcho = t
   if (index >= 0) target.push(...target.splice(index, 1))
 }
 
-function loadHistory(allowPreview = true) {
+function loadHistory(allowPreview = true, switching = false) {
+  cancelSwitchRequest()
   pendingResume = undefined
   warmPages = []
-  historyLoadStart = performance.now()
+  clearLiveText()
+  historyLoadStart = switching && sidebarNavigation?.id === sessionId.value ? sidebarNavigation.start : performance.now()
+  sidebarNavigation = undefined
   resetLatest()
   const savedHistory = hydrateHistoryPreview(allowPreview)
   pageCapture = previewOwner ? new HistoryPageCapture() : undefined
@@ -3379,8 +3568,10 @@ function loadHistory(allowPreview = true) {
     return
   }
   clearAllToolTimeouts()
-  pendingToolResults.clear()
-  contentStreams.reset()
+  pendingToolResults = new Map()
+  contentStreams = new ContentStreamAssembler()
+  fileChangeReducer = createAgentFileChangeReducer()
+  timelineDirty = false
   liveContentBatcher.reset(loadKey.value)
   replayLocalMessages.clear()
   for (const row of messages.value) {
@@ -3403,25 +3594,38 @@ function loadHistory(allowPreview = true) {
   hasMore.value = false
   resetReplayTrustBuffers()
   beginHistoryFill({ mode: 'initial', baselineContentHeight: 0 })
-  armHistoryPageTimeout()
-  if (focusedSubAgentId.value) {
-    send({ type: 'replay_subagent', session_id: sessionId.value, agent_id: focusedSubAgentId.value, limit: pageSize.value, req_id: replayReqId.value })
-  } else {
-    taskSnapshotReqId = replayReqId.value
-    send({ type: 'replay', session_id: sessionId.value, req_id: replayReqId.value, task_snapshot: true, web_history: true,
-      ...(savedHistory ? { direction: 'forward', last_seq: savedHistory.pages.at(-1)!.proof.last,
-        resume_from: savedHistory.pages.map(page => page.proof), limit: pageSize.value }
-        : { direction: 'backward', limit: initialPageSize.value }) })
-    try {
-      if (!stoppedAt.value) {
-        send({ type: 'list_commands', session_id: sessionId.value })
-        requestInvocations()
-      }
-    } catch (error) {
-      console.warn('[session-history] auxiliary request failed', { operation: 'list_commands', error })
+  const request = replayReqId.value
+  const key = loadKey.value
+  const issue = () => {
+    switchTimer = undefined
+    if (request !== replayReqId.value || key !== loadKey.value || accessDenied.value) return
+    if (switching) {
+      if (!focusedSubAgentId.value) send({ type: 'list_sessions' })
+      if (!isFileSession.value) void refreshSessionDocuments()
     }
-    requestSessionMeta()
+    armHistoryPageTimeout()
+    if (focusedSubAgentId.value) {
+      send({ type: 'replay_subagent', session_id: sessionId.value, agent_id: focusedSubAgentId.value, limit: pageSize.value, req_id: replayReqId.value })
+    } else {
+      taskSnapshotReqId = replayReqId.value
+      send({ type: 'replay', session_id: sessionId.value, req_id: replayReqId.value, task_snapshot: true, web_history: true, lazy_tool_results: true,
+        ...(savedHistory ? { direction: 'forward', last_seq: savedHistory.pages.at(-1)!.proof.last,
+          resume_from: savedHistory.pages.map(page => page.proof), limit: pageSize.value }
+          : { direction: 'backward', limit: initialPageSize.value }) })
+      try {
+        if (!stoppedAt.value) {
+          send({ type: 'list_commands', session_id: sessionId.value })
+          requestInvocations()
+        }
+      } catch (error) {
+        console.warn('[session-history] auxiliary request failed', { operation: 'list_commands', error })
+      }
+      requestSessionMeta()
+    }
   }
+  const delay = switching ? switchDelay() : 0
+  if (delay) switchTimer = setTimeout(issue, delay)
+  else issue()
 }
 
 function clearHistorySlowTimer() {
@@ -3430,7 +3634,7 @@ function clearHistorySlowTimer() {
 }
 
 function retryHistory() {
-  loadHistory(false)
+  loadHistory(!!cachedHistory.value.length && historyReadFailed.value)
 }
 
 function finishHistoryViewportFill(mode = historyViewportFill.mode, publishAcceptedPage = isLoadingBackward.value): void {
@@ -3452,6 +3656,7 @@ function finishHistoryViewportFill(mode = historyViewportFill.mode, publishAccep
 function requestOlderHistoryPage(cursor: number, limit = pageSize.value): boolean {
   const element = messagesEl.value
   olderReadingAnchor = historyReadingAnchor()
+  if (!autoScroll.value && olderReadingAnchor) replyWindow.reveal(olderReadingAnchor.id)
   if (element) {
     olderReplayScrollHeight = element.scrollHeight
     olderReplayScrollTop = element.scrollTop
@@ -3465,7 +3670,7 @@ function requestOlderHistoryPage(cursor: number, limit = pageSize.value): boolea
         last_seq: cursor, limit, req_id: replayReqId.value,
       })
     : send({
-        type: 'replay', session_id: sessionId.value, direction: 'backward', web_history: true,
+        type: 'replay', session_id: sessionId.value, direction: 'backward', web_history: true, lazy_tool_results: true,
         last_seq: cursor, limit, req_id: replayReqId.value,
       })
   if (!sent) {
@@ -3549,6 +3754,7 @@ watch(messagesEl, (element) => {
   if (!element || typeof ResizeObserver === 'undefined') return
 
   historyViewportResizeObserver = new ResizeObserver((entries) => {
+    replyWindow.resize()
     const width = element.clientWidth
     const widthChanged = historyViewportWidth !== width
     historyViewportWidth = width
@@ -3630,6 +3836,12 @@ function onMessagesScroll() {
   if (!messagesEl.value || cachedReadingAnchor) return
   // A resize can clamp scrollTop before its observer restores the reading position.
   if (historyViewportResizeObserver && sessionFullscreen.value && messagesEl.value.clientWidth !== historyViewportWidth) return
+  if (replyWindow.onScroll()) {
+    // A scrollbar jump can land in the top spacer. Mount that range before
+    // taking the reading anchor for any backward request.
+    void nextTick(onMessagesScroll)
+    return
+  }
   const { scrollTop, scrollHeight, clientHeight } = messagesEl.value
   autoScroll.value = !promptReading.value && scrollHeight - scrollTop - clientHeight < 60
   rememberFullscreenReadingPosition()
@@ -3745,9 +3957,9 @@ const toolTimeouts = new Map<string, ReturnType<typeof setTimeout>>()
 // land before its tool_call. On replay (ordered by id) the result then arrives
 // first and finds no tool_call to attach to. Buffer orphan results here and
 // apply them when the matching tool_call is created.
-const pendingToolResults = new Map<string, { output: string | null; status: string; metadata: Record<string, unknown> }>()
-const contentStreams = new ContentStreamAssembler()
-const fileChangeReducer = createAgentFileChangeReducer()
+let pendingToolResults = new Map<string, { output: string | null; output_ref?: unknown; status: string; metadata: Record<string, unknown> }>()
+let contentStreams = new ContentStreamAssembler()
+let fileChangeReducer = createAgentFileChangeReducer()
 function armToolTimeout(callId: string) {
   if (toolTimeouts.has(callId)) clearTimeout(toolTimeouts.get(callId)!)
   const timer = setTimeout(() => {
@@ -4868,6 +5080,13 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     return
   }
   if (isKnownNonTimelineControlEvent(type)) return
+  // Standalone live events have not yet been covered by a server window proof.
+  // Preserve their display, but rebuild the next authoritative state from the verified pages.
+  if (!historical && target === messages.value && type !== 'session_status') timelineDirty = true
+  if (type === 'agent_text' || type === 'agent_reasoning') {
+    if (historical) forgetLiveText(evt)
+    else if (target === messages.value) rememberLiveText(evt, type)
+  }
   if (type === 'agent_todo' && !evt.agent_id && !evt.payload?.agent_id) acceptAgentPlan(evt)
   if (type === 'agent_plan') {
     if (!evt.agent_id && !evt.payload?.agent_id) acceptAgentPlan(evt)
@@ -5190,6 +5409,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       preserveTurnMetadata(existing, evt)
       if (pending) {
         existing.output = pending.output
+        existing.output_ref = pending.output_ref
         existing.status = pending.status
         preserveTurnMetadataRecord(existing, pending.metadata)
       }
@@ -5197,7 +5417,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       target.push({
         id: nextId('t'), type: 'tool_call', call_id: callId,
         tool, input, inputDesc,
-        output: pending?.output ?? null, status: pending?.status ?? 'running',
+        output: pending?.output ?? null, output_ref: pending?.output_ref, status: pending?.status ?? 'running',
         expanded: false, outputExpanded: false,
         ...eventWithTurnMetadata(evt),
         ...(pending?.metadata ?? {}),
@@ -5209,8 +5429,12 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     let output = evt.output ?? evt.payload?.output ?? evt.result ?? evt.payload?.result
     if (!callId) return
     const streamId = evt.stream_id || evt.payload?.stream_id
+    const outputRef = historical ? evt.output_ref : undefined
+    if (outputRef && streamId) {
+      if (!(evt.final ?? evt.payload?.final) || !contentStreams.completeDeferredStream(streamId)) return
+    }
     let resultStatus = 'completed'
-    if (streamId) {
+    if (streamId && !outputRef) {
       const update = contentStreams.accept({
         streamId,
         replacesStreamId: replacedCodexToolStreamId(streamId, callId),
@@ -5237,7 +5461,10 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       }
     }
     if (idx >= 0) {
-      if (output !== undefined && output !== null) target[idx].output = output
+      if (outputRef || output != null) {
+        target[idx].output_ref = outputRef
+        target[idx].output = outputRef ? null : output
+      }
       if (computerUse) target[idx].computerUse = computerUse
       target[idx].status = resultStatus
       preserveTurnMetadata(target[idx], evt)
@@ -5248,7 +5475,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     } else {
       // tool_call hasn't been created yet (out-of-order replay) — buffer the
       // result so it's applied when the matching tool_call arrives.
-      pendingToolResults.set(callId, { output: output ?? null, status: resultStatus, metadata: eventWithTurnMetadata(evt) })
+      pendingToolResults.set(callId, { output: outputRef ? null : output ?? null, output_ref: outputRef, status: resultStatus, metadata: eventWithTurnMetadata(evt) })
     }
   } else if (type === 'error') {
     // Durable OpenCode errors can arrive both as live events and replay_batch.
@@ -5513,7 +5740,7 @@ defineExpose({ processEvent, messages, status, currentOpenCodeAgent })
 const loadKey = computed(() => sessionId.value + '::' + (route.query.subagent as string || ''))
 watch(loadKey, () => {
   freshSessionIds.value.delete(sessionId.value)
-  if (sessionId.value !== 'default' && !focusedSubAgentId.value) send({ type: 'list_sessions' })
+  cancelSwitchRequest()
 }, { flush: 'sync' })
 
 // Local DevTools timing from navigation to Vue committing the first visible rows.
@@ -5522,7 +5749,7 @@ watch([loadKey, () => renderMessages.value.length > 0, () => isLoading.value], (
   const source = cachedHistory.value.length ? previewSource : 'replay'
   const name = 'pocketctl.session.first-content.' + source
   performance.clearMeasures?.(name)
-  performance.measure?.(name, { start: historyLoadStart, detail: { evictions: { ...personalReadCache.evictions } } })
+  performance.measure?.(name, { start: historyLoadStart, detail: { evictions: { ...personalReadCache.evictions }, switches: { ...switchStats } } })
   historyLoadStart = undefined
 }, { flush: 'post' })
 
@@ -5545,10 +5772,7 @@ watch(loadKey, (newKey, oldKey) => {
     interactionSubmitTimers.clear()
     interactionResolutions.clear()
     interruptPendingDraft.value = ''
-    pendingToolResults.clear() // discard buffered out-of-order results
-    contentStreams.reset()
     liveContentBatcher.reset(newKey) // drop live chunks still bound to the old context
-    fileChangeReducer.resetTransientStreams()
     fileChangePanelOpen.value = false
     mobileFileChange.value = null
     fileChangeOpener.value = null
@@ -5588,8 +5812,7 @@ watch(loadKey, (newKey, oldKey) => {
     sessionAgentSubmitting.value = false
     if (sessionAgentListTimer) { clearTimeout(sessionAgentListTimer); sessionAgentListTimer = null }
     if (sessionAgentSwitchTimer) { clearTimeout(sessionAgentSwitchTimer); sessionAgentSwitchTimer = null }
-    loadHistory()
-    if(!isFileSession.value)void refreshSessionDocuments()
+    loadHistory(true, true)
   }
 })
 
@@ -5605,11 +5828,12 @@ onMounted(() => {
   cleanups.push(() => document.removeEventListener('visibilitychange', saveReadingPositionOnHide))
   cleanups.push(personalReadCache.onInvalidate(() => {
     const wasResuming = !!pendingResume
-    pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined
+    pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined; clearLiveText()
     recentViews.clear(); openToolGroups.value = Object.create(null); previewOwner = undefined; cachedReadingAnchor = undefined
     cachedSessions.value = []; cachedHosts.value = {}; cachedOrganization.value = null; cachedHistory.value = []
     historyCacheRequest++
     if (!personalReadCache.ticket().scope) {
+      cancelSwitchRequest()
       invalidateConnectionFacts()
       cancelReceiptLookup()
       recoveredReceipts.value = {}
@@ -5857,11 +6081,28 @@ onMounted(() => {
         accessDenied.value || cachePrivacyBlocked.value || !personalReadCache.canShowMemoryPreview(resume.ticket)) return
     resume.accepted = true
     warmPages = resume.history.pages.slice()
-    const context = replaySessionTrustContext()
-    for (const page of warmPages) progressiveReplayEvents.append(context, page.events)
-    for (const event of progressiveReplayEvents.takeFinal(context)) processEvent(event, messages.value, undefined, true)
+    const timeline = resume.timeline
+    const transfer = timeline && !messages.value.length && !timelineDirty
+    if (transfer) {
+      // Ownership moves back to the active session only after server verification.
+      // Clear the saved pointer before applying any deltas to these mutable reducers.
+      const saved = recentViews.get(msg.session_id)
+      if (saved) saved.timeline = undefined
+      contentStreams = timeline.streams
+      pendingToolResults = timeline.pendingTools
+      fileChangeReducer = timeline.files
+      messages.value = timeline.rows
+    } else {
+      const context = replaySessionTrustContext()
+      for (const page of warmPages) progressiveReplayEvents.append(context, page.events)
+      for (const event of progressiveReplayEvents.takeFinal(context)) processEvent(event, messages.value, undefined, true)
+    }
     for (const row of sourceMessages.value) loadedHistoryIDs.add(String(row.id))
     loadedMinId.value = warmPages[0].proof.first
+    // Stage only. Forward history may contain the prompt for a retained
+    // fragment. Applying the fragment now could put the reply before its prompt.
+    for (const { event } of resume.text ?? []) rememberLiveText(event, event.type)
+    if (!transfer) resume.timeline = undefined
   }))
   cleanups.push(onEvent('replay_batch', (msg: any) => {
     if (msg.session_id !== sessionId.value || accessDenied.value) return
@@ -5922,7 +6163,7 @@ onMounted(() => {
       flushLiveContent()
       for (const event of latestEvents.takeFinal(replaySessionTrustContext())) {
         const key = overlapKey(event)
-        if (key && liveOverlap.delete(key)) continue
+        if (key && liveOverlap.delete(key)) { forgetLiveText(event); continue }
         if (key) replayOverlap.add(key)
         latestHadUpdates = true
         processEvent(event, messages.value, undefined, true)
@@ -5946,9 +6187,9 @@ onMounted(() => {
     if (historyPageTimer) clearTimeout(historyPageTimer)
     const resume = pendingResume
     if (msg.error && applySessionAccessError(msg)) return
-    if (resume && (msg.history_reset_required || !resume.accepted || !personalReadCache.canShowMemoryPreview(resume.ticket))) {
+    if (resume && (msg.history_reset_required || (!msg.error && !resume.accepted) || !personalReadCache.canShowMemoryPreview(resume.ticket))) {
       recentViews.delete(sessionId.value)
-      if (msg.history_reset_required) void personalReadCache.remove(historyCacheName())
+      if (msg.history_reset_required) { switchStats.reset++; void personalReadCache.discardHistory(historyCacheName()) }
       loadHistory(false)
       return
     }
@@ -5957,7 +6198,10 @@ onMounted(() => {
       msg = { ...msg, last_seq: resume.history.pages[0].proof.first, has_more: resume.history.hasMore }
     }
     if (!msg.error && (!resume || msg.history_window || msg.count !== 0)) {
-      warmPages = extendWarmPages(warmPages, pageCapture?.finish(msg.history_window), isLoadingBackward.value)
+      const older = isLoadingBackward.value
+      if (!older || warmPages?.[0]?.proof.first === loadedMinId.value) {
+        warmPages = extendWarmPages(warmPages, pageCapture?.finish(msg.history_window), older)
+      }
     }
     pageCapture = undefined
     if (msg.req_id === taskSnapshotReqId) {
@@ -5998,6 +6242,10 @@ onMounted(() => {
     if (resume) {
       liveContentBatcher.flushNow()
       pendingResume = undefined
+      // Historical events retire matched fragments as they are reduced. Feed
+      // only the remaining pieces through the same ordered stream assembler.
+      for (const { event } of [...liveText.values()]) processEvent(event)
+      if (!resume.timeline) restoreTextNodeKeys()
       for (const event of resume.live) {
         const key = overlapKey(event)
         if (!key || !resume.overlap.delete(key)) processEvent(event)
@@ -6014,7 +6262,9 @@ onMounted(() => {
     }
     // At the live edge the newest readable page can replace the preview now.
     // A saved reading anchor may still need an older page before handover.
-    if (cachedHistory.value.length && !cachedReadingAnchor && autoScroll.value &&
+    if (resume?.timeline && cachedHistory.value.length) {
+      publishHistoryPreview()
+    } else if (cachedHistory.value.length && !cachedReadingAnchor && autoScroll.value &&
         sourceMessages.value.some(row => loadedHistoryIDs.has(String(row.id)) &&
           (row.type === 'agent_text' || row.type === 'user_text') && row.content)) {
       publishHistoryPreview()
@@ -6060,7 +6310,7 @@ onMounted(() => {
       runtimeSnapshotReady.value = true
     }
     reconcileVisibleUnresolvedTools(status.value)
-    saveHistoryPreview()
+    if (!resume || msg.count !== 0 || resume.live.length) saveHistoryPreview()
     if (hasMore.value) void settleHistoryReplayPage(msg)
     else finishHistoryViewportFill(historyViewportFill.mode, true)
     if (moreNewer) refreshLatestMessages()
@@ -6276,15 +6526,19 @@ onMounted(() => {
         if (local.session === msg.old_session_id) local.session = msg.session_id
       }
     }
+    if (msg.old_session_id && msg.session_id && msg.old_session_id !== msg.session_id) {
+      for (const id of [msg.old_session_id, msg.session_id]) {
+        recentViews.delete(id)
+        void personalReadCache.discardHistory(historyCacheName(id))
+      }
+      if (previewOwner?.session === msg.old_session_id) previewOwner = undefined
+    }
     if (msg.old_session_id && msg.old_session_id === sessionId.value) {
       router.replace(`/session/${msg.session_id}`)
-      // 清空旧消息，重新拉取真实 ID 的历史
+      // The route watcher owns the sole replay for the new id.
       messages.value = []
       resetReplayTrustBuffers()
       replayReqId.value++
-      isLoading.value = true
-      taskSnapshotReqId = replayReqId.value
-      send({ type: 'replay', session_id: msg.session_id, direction: 'backward', limit: initialPageSize.value, req_id: replayReqId.value, task_snapshot: true, web_history: true })
     }
   }))
 
@@ -6299,6 +6553,7 @@ onMounted(() => {
     if (['replay','replay_subagent'].includes(msg.operation) && msg.req_id != null
       && msg.req_id !== replayReqId.value && msg.req_id !== latestRequest.value) return
     if (msg.session_id === sessionId.value && applySessionAccessError(msg)) return
+    if (msg.operation === 'get_tool_output') return // The open card owns retry and feedback.
     // 带可区分 code 的错误(来自 relay 路由层):停止操作的失败显示为按钮旁的
     // 临时提示,而非消息气泡 —— 避免把"daemon 重连中"这类可恢复状态写进消息流。
     const code = msg.code || msg.error
@@ -6446,17 +6701,25 @@ onMounted(() => {
   if(!isFileSession.value)void refreshSessionDocuments()
 })
 
-watch([sessionId, () => user.value?.id], ([id]) => {
+watch([sessionId, () => user.value?.id], ([id], _, cleanup) => {
   bindingGeneration++
   personalTeamBinding.value = null
   forkRelations.value = []
   if (id && id !== 'default' && !id.startsWith('pending-')) {
     if (accessDenied.value) verifySessionAccess()
     void refreshTeamBinding()
-    void markSessionSeen(id).then(() => {
-      const session = allSessions.value.find((s:any) => s.session_id === id)
-      if (session) session.new_badge_pending = false
-    }).catch(() => {})
+    const markSeen = () => {
+      if (accessDenied.value || cachePrivacyBlocked.value || id !== sessionId.value) return
+      void markSessionSeen(id).then(() => {
+        const session = allSessions.value.find((s:any) => s.session_id === id)
+        if (session) session.new_badge_pending = false
+      }).catch(() => {})
+    }
+    const delay = switchDelay()
+    if (delay) {
+      const timer = setTimeout(markSeen, delay)
+      cleanup(() => clearTimeout(timer))
+    } else markSeen()
   }
 }, { immediate: true })
 
@@ -6507,7 +6770,9 @@ function verifySessionAccess() {
 }
 
 function denySessionAccess() {
-  pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined
+  switchStats.revoked++
+  cancelSwitchRequest()
+  pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined; clearLiveText()
   bindingGeneration++
   personalTeamBinding.value = null
   forkRelations.value = []
@@ -6533,7 +6798,7 @@ function saveReadingPositionOnHide() {
   if (document.visibilityState === 'hidden') saveHistoryPreview()
   else void refreshTeamBinding()
 }
-onBeforeUnmount(() => { bindingGeneration++; rememberRecentView() })
+onBeforeUnmount(() => { cancelSwitchRequest(); bindingGeneration++; rememberRecentView() })
 onUnmounted(() => {
   finishCatalogRequest()
   cancelReceiptLookup()
@@ -7338,6 +7603,8 @@ onMounted(() => {
 .fork-links span { color: var(--fg-secondary); }
 .session-forks p { margin: 3px 0; color: var(--warning, #b46a13); }
 .reply-partial button:disabled { opacity: .55; cursor: wait; }
+.reply-spacer, .chat-messages > [data-window-row] { flex-shrink:0 }
+.chat-messages > .reply-message-entry[data-window-row] { display:flex; flex-direction:column; align-items:stretch; gap:inherit; max-width:none }
 .reply-message-entry{display:contents}.unified-reply{width:100%;min-width:0;align-self:stretch;display:flex;flex-direction:column;gap:14px;font-size:15px;line-height:1.75}.reply-identity{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:2px}.reply-mark{display:grid;place-items:center;width:23px;height:23px;border-radius:7px;background:var(--accent-muted);color:var(--accent);font-size:12px}.reply-partial{font-size:12px;color:var(--fg-tertiary);margin:0}.unified-reply .message-body{width:100%}.unified-reply :deep(.agent-body),.unified-reply :deep(.markdown-content){font-size:15px;line-height:1.75}.unified-reply :deep(.agent-block){animation:none}.unified-reply :deep(.md-prose p){margin:0 0 14px}.unified-reply :deep(.md-prose p:last-child){margin-bottom:0}.unified-reply .turn-group-header{margin:0}.unified-reply .turn-group-header:empty{display:none}.unified-reply :deep(.reply-footer){margin-top:8px}.unified-reply + .reply-message-entry{margin-top:12px}@media(max-width:768px){.unified-reply{line-height:1.65}.unified-reply :deep(.agent-body),.unified-reply :deep(.markdown-content){font-size:15px;line-height:1.65}}
 </style>
 

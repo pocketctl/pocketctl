@@ -1064,6 +1064,8 @@
   "session.stop_daemon_unreachable": "Host unreachable. Reconnect and try again.",
   "session.stop_session_not_found": "Couldn’t locate the session. Refresh and try again.",
   "session.tool_timeout": "Timed out (no result received)",
+  "session.tool_output_loading": "Loading output…",
+  "session.tool_output_unavailable": "Could not load this output.",
   "session.tool_result_unknown": "Result unavailable",
   "session.opencode_reasoning": "Reasoning",
   "session.reasoning_group": "Reasoning · {{count}} parts",

@@ -140,6 +140,11 @@ function delayedCreateHooks(hooks: MaterializationHooks | undefined, afterCommit
 // Both live delivery and replay must defer origin identity to the authorized
 // summary. The canonical event retains it for retrying an interrupted upsert.
 export function publicSessionPayload(type: string, payload: Record<string, unknown>) {
+  // Only Relay can mint lazy output references after a scoped replay read.
+  if ((type === 'tool_result' || payload?.type === 'tool_result') && payload && typeof payload === 'object' && 'output_ref' in payload) {
+    const { output_ref, ...rest } = payload
+    return rest
+  }
   if ((type !== 'session_created' && type !== 'session_discovered') || !payload || !('forked_from_id' in payload)) return payload
   const { forked_from_id, ...rest } = payload
   return { ...rest, has_fork_origin: Boolean(forked_from_id) }

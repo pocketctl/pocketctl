@@ -304,11 +304,172 @@ describe('SessionDetail history loading', () => {
   })
 
 
-  test('ten personal rooms resume at their confirmed cursor and recover an invalidated window', async () => {
+  test('retains a live-only prefix through an empty validated delta and continues it exactly once', async () => {
+    vi.spyOn(personalReadCache, 'canShowMemoryPreview').mockReturnValue(true)
+    vi.spyOn(personalReadCache, 'read').mockResolvedValue(null)
+    const writes = vi.spyOn(personalReadCache, 'write').mockResolvedValue()
+    const sid = 'session-http-lan'
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      const vm = wrapper.vm as any
+      const emit = (type: string, payload: object) => websocketMock.handlers.get(type)?.({ type, session_id: sid, ...payload })
+      const read = () => websocketMock.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'replay').at(-1)!
+      const proof = { first: 9, last: 9, count: 1, version: 'b'.repeat(64) }
+      emit('session_list', { sessions: [sid, 'other'].map(session_id => ({ session_id })) })
+      emit('replay_batch', {req_id:read().req_id, direction:'backward', events:[
+        {session_id:sid, type:'user_text', event_id:'q', text:'Question'},
+      ]})
+      emit('replay_end', {req_id:read().req_id, newest_seq:9, last_seq:9, has_more:false, history_window:proof})
+      await flushPromises()
+      const text = 'x'.repeat(18000) + 'last visible fragment'
+      const chunk = { session_id:sid, type:'agent_text', stream_id:'stream', chunk_seq:0, byte_offset:0, text, streaming:true }
+      vm.processEvent(chunk)
+      for (let pass = 0; pass < 2; pass++) {
+        routeMock.current.params.id = 'other'
+        await flushPromises()
+        expect(JSON.stringify(writes.mock.calls)).not.toContain('last visible fragment')
+        routeMock.current.params.id = sid
+        await flushPromises()
+        expect(read()).toMatchObject({direction:'forward',last_seq:9,resume_from:[proof]})
+        expect(vm.renderMessages[1].content).toBe(text)
+        const req_id = read().req_id
+        emit('replay_resume_accepted', {req_id})
+        if (pass) emit('replay_batch', {req_id,direction:'forward', events:[chunk]})
+        emit('replay_end', {req_id,newest_seq:pass ? 10 : 9, count:pass, has_more:false,
+          ...(pass ? {history_window:{...proof,first:10,last:10}} : {})})
+        await flushPromises()
+        expect(vm.renderMessages.map((row:any) => row.content)).toEqual(['Question', text])
+      }
+      vm.processEvent({...chunk,chunk_seq:1,byte_offset:text.length,text:'!',final:true,total_bytes:text.length+1})
+      expect(vm.messages[1]).toMatchObject({content:text+'!',streaming:false})
+    } finally { wrapper.unmount() }
+  })
+
+  test('merges the replayed prompt before the retained live answer even across separate batches', async () => {
+    vi.spyOn(personalReadCache, 'canShowMemoryPreview').mockReturnValue(true)
+    vi.spyOn(personalReadCache, 'read').mockResolvedValue(null)
+    const sid = 'session-http-lan'
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      const vm = wrapper.vm as any
+      const emit = (type: string, payload: object) => websocketMock.handlers.get(type)?.({ type, session_id:sid, ...payload })
+      const read = () => websocketMock.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'replay').at(-1)!
+      const proof = { first: 1, last: 1, count: 1, version: 'c'.repeat(64) }
+      emit('session_list', { sessions: [sid, 'other'].map(session_id => ({ session_id })) })
+      emit('replay_batch', {req_id:read().req_id, direction:'backward', events:[
+        {session_id:sid, type:'user_text', event_id:'old', text:'Earlier'},
+      ]})
+      emit('replay_end', {req_id:read().req_id, newest_seq:1, last_seq:1, has_more:false, history_window:proof})
+      await flushPromises()
+      const prompt = { session_id:sid, type:'user_text', turn_id:'t2', event_id:'new', text:'Question' }
+      const answer = { session_id:sid, type:'agent_text', turn_id:'t2', event_id:'answer', stream_id:'s', chunk_seq:0, byte_offset:0, text:'Answer', streaming:true }
+      vm.processEvent(prompt)
+      vm.processEvent(answer)
+      routeMock.current.params.id = 'other'
+      await flushPromises()
+      routeMock.current.params.id = sid
+      await flushPromises()
+      const req_id = read().req_id
+      expect(read().direction).toBe('forward')
+      emit('replay_resume_accepted', {req_id})
+      for (const event of [prompt,answer]) emit('replay_batch', {req_id,direction:'forward',events:[event]})
+      emit('replay_end', {req_id,newest_seq:3,last_seq:3,count:2,has_more:false,history_window:{...proof,first:2,last:3,count:2}})
+      await flushPromises()
+      expect(vm.messages.map((row:any) => row.content)).toEqual(['Earlier','Question','Answer'])
+    } finally { wrapper.unmount() }
+  })
+
+  test('keeps the DOM and stream assembler on a proven return, retaining unverified fragments in memory only', async () => {
+    vi.spyOn(personalReadCache, 'canShowMemoryPreview').mockReturnValue(true)
+    vi.spyOn(personalReadCache, 'read').mockResolvedValue(null)
+    const writes = vi.spyOn(personalReadCache, 'write').mockResolvedValue()
+    const sid = 'session-http-lan'
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      const vm = wrapper.vm as any
+      const emit = (type: string, payload: object) => websocketMock.handlers.get(type)?.({ type, session_id: sid, ...payload })
+      const read = () => websocketMock.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'replay').at(-1)!
+      const proof = { first: 9, last: 10, count: 2, version: 'b'.repeat(64) }
+      emit('session_list', { sessions: [sid, 'other'].map(session_id => ({ session_id })) })
+      const chunk = { session_id:sid, type:'agent_text', stream_id:'stream', chunk_seq:0, byte_offset:0, text:'fragment', streaming:true }
+      emit('replay_batch', {req_id:read().req_id, direction:'backward', events:[
+        {session_id:sid, type:'user_text', event_id:'q', text:'Question'}, chunk,
+      ]})
+      emit('replay_end', {req_id:read().req_id, newest_seq:10, last_seq:9, has_more:false, history_window:proof})
+      await flushPromises()
+      const original = vm.messages[1]
+      expect(original.content).toBe('fragment')
+      routeMock.current.params.id = 'other'
+      await flushPromises()
+      expect(JSON.stringify(writes.mock.calls)).not.toContain('fragment')
+      routeMock.current.params.id = sid
+      await flushPromises()
+      expect(read()).toMatchObject({direction:'forward',last_seq:10,resume_from:[proof],lazy_tool_results:true})
+      const req_id = read().req_id
+      expect(vm.renderMessages[1].content).toBe('fragment')
+      expect(vm.messages).toHaveLength(0)
+      const previewNode = wrapper.findAll('.session-timeline-entry')[1].element
+      emit('replay_resume_accepted', {req_id})
+      emit('replay_batch', {req_id,direction:'forward',events:[{...chunk,chunk_seq:1,byte_offset:8,text:'!',streaming:false,final:true,total_bytes:9}]})
+      emit('replay_end', {req_id,newest_seq:11,last_seq:11,has_more:false,history_window:{...proof,first:11,last:11,count:1}})
+      await flushPromises()
+      expect(vm.messages[1]).toBe(original)
+      expect(vm.messages[1].content).toBe('fragment!')
+      expect(wrapper.findAll('.session-timeline-entry')[1].element).toBe(previewNode)
+      routeMock.current.params.id = 'other'
+      await flushPromises()
+      routeMock.current.params.id = sid
+      await flushPromises()
+      const failed = read()
+      emit('replay_end', {req_id:failed.req_id,error:'history_unavailable'})
+      await flushPromises()
+      expect(read()).toBe(failed)
+      expect(vm.renderMessages[1].content).toBe('fragment!')
+      expect(vm.historyReadFailed).toBe(true)
+      vm.retryHistory()
+      expect(read()).toMatchObject({direction:'forward',last_seq:11})
+      emit('replay_end', {req_id:read().req_id,history_reset_required:true})
+      expect(read().direction).toBe('backward')
+      expect(vm.renderMessages).toHaveLength(0)
+    } finally { wrapper.unmount() }
+  })
+
+  test('sidebar navigation commits immediately but coalesces intermediate replay, list and command requests', async () => {
+    vi.useFakeTimers()
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      const vm = wrapper.vm as any
+      const ids = ['session-http-lan', 'B', 'C', 'D']
+      const sessions = ids.map(session_id => ({ session_id,agent_type:'codex' }))
+      websocketMock.handlers.get('session_list')?.({ sessions })
+      await flushPromises()
+      vm.sidebarBuckets = { ungrouped: sessions }
+      await wrapper.vm.$nextTick()
+      websocketMock.send.mockClear()
+      for (const row of sessions.slice(1)) {
+        expect(vm.currentSidebarRow(row.session_id)).toBeTruthy()
+        vm.openSidebarSession(row)
+        routeMock.current.params.id = row.session_id
+        await wrapper.vm.$nextTick()
+        // An outstanding cold request keeps the burst together even when
+        // rendering on a busy device delays the second event.
+        await vi.advanceTimersByTimeAsync(row.session_id === 'B' ? 310 : 40)
+        expect(vm.sessionId).toBe(row.session_id)
+      }
+      const requests = (type:string) => websocketMock.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === type)
+      expect(requests('replay').map(r=>r.session_id)).toEqual(['B'])
+      await vi.advanceTimersByTimeAsync(160)
+      expect(requests('replay').map(r=>r.session_id)).toEqual(['B','D'])
+      expect(requests('list_commands').map(r=>r.session_id)).toEqual(['B','D'])
+      expect(requests('list_sessions')).toHaveLength(2)
+    } finally { wrapper.unmount() }
+  })
+
+  test('fourteen personal rooms resume at their confirmed cursor and recover an invalidated window', async () => {
     vi.spyOn(personalReadCache, 'canShowMemoryPreview').mockReturnValue(true)
     vi.spyOn(personalReadCache, 'read').mockResolvedValue(null)
     const first = 'session-http-lan'
-    const ids = [first, ...Array.from({ length: 9 }, (_, i) => 'room-' + i)]
+    const ids = [first, ...Array.from({ length: 13 }, (_, i) => 'room-' + i)]
     const wrapper = shallowMount(SessionDetail)
     const emit = (type: string, payload: object) => websocketMock.handlers.get(type)?.(payload)
     const lastRead = () => websocketMock.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'replay').at(-1)!
@@ -327,11 +488,13 @@ describe('SessionDetail history loading', () => {
     const request = lastRead()
     expect(request).toMatchObject({direction:'forward',last_seq:10,resume_from:[proof]})
     expect((wrapper.vm as any).renderMessages.map((row:any)=>row.content)).toEqual(['Question '+first])
+    const question = wrapper.get('.session-timeline-entry').element
     emit('replay_resume_accepted', {req_id: request.req_id,session_id:first})
     emit('replay_batch', {req_id:request.req_id,session_id:first,direction:'forward',events:[{session_id:first,type:'agent_text',event_id:'a',text:'New answer'}]})
     emit('replay_end', {req_id:request.req_id,session_id:first,last_seq:11,newest_seq:11,has_more:false,history_window:{...proof,first:11,last:11},status:'idle'})
     await flushPromises()
     expect((wrapper.vm as any).messages.map((m:any)=>m.content)).toEqual(['Question '+first,'New answer'])
+    expect(wrapper.get('.session-timeline-entry').element).toBe(question)
     routeMock.current.params.id = ids[1]
     await flushPromises()
     const stale = lastRead()
@@ -421,6 +584,30 @@ describe('SessionDetail history loading', () => {
     expect(vm.openToolGroups.previousCall).toBe(true)
     expect(vm.canWriteWhenConnected).toBe(false)
     wrapper.unmount()
+  })
+
+  test('reveals a deep virtualized anchor when the disk preview arrives after authoritative history', async () => {
+    vi.spyOn(personalReadCache, 'valid').mockReturnValue(true)
+    let resolve!: (snapshot: any) => void
+    vi.spyOn(personalReadCache, 'read').mockImplementation(name => name.startsWith('history:') ? new Promise(r=>{resolve=r}) : Promise.resolve(null))
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      const vm = wrapper.vm as any
+      Object.defineProperties(vm.messagesEl, { clientHeight: {value:450}, clientWidth: {value:640} })
+      vm.replyWindow.resize()
+      const session_id = 'session-http-lan'
+      const events = Array.from({length:110}, (_,i) => ({session_id,type:'user_text',text:'Question '+i,event_id:'q'+i}))
+      websocketMock.handlers.get('replay_batch')?.({session_id,req_id:1,direction:'backward',events})
+      websocketMock.handlers.get('replay_end')?.({session_id,req_id:1,newest_seq:110,last_seq:1,has_more:false})
+      await flushPromises()
+      expect(vm.visibleReplies.start).toBeGreaterThan(20)
+      resolve({version:2,rows:[{id:'old',role:'user',type:'user_text',content:'Question 20',reading_event_id:'q20'}],
+        anchor:{id:'old',top:19},groups:{}})
+      await flushPromises()
+      expect(vm.cachedHistory).toEqual([])
+      expect(vm.visibleReplies.start).toBeLessThanOrEqual(20)
+      expect(vm.visibleReplies.end).toBeGreaterThan(20)
+    } finally { wrapper.unmount() }
   })
 
   test('late cache cannot replace a completed replay or another route', async () => {
