@@ -143,6 +143,16 @@ export class PersonalReadCache {
     if (!this.valid(ticket, name) || key !== this.key) return null
     return { key, keyId, scope, id, revision }
   }
+  // Same authenticated grant, separate database and lifetime. Cache eviction does
+  // not evict editor data. Never persist a key or trust a restored user profile.
+  async draftGrant() {
+    const ticket = this.ticket()
+    await (this.unlock ? this.unlock() : this.pending)
+    const key = this.key
+    const valid = () => this.authorized(ticket) && this.key === key && this.expires > Date.now()
+    if (!key || !valid()) throw new Error('draft storage locked')
+    return { key, valid }
+  }
   async read<T>(name: string, ticket = this.ticket()): Promise<T | null> {
     try {
       const context = await this.context(name, ticket)

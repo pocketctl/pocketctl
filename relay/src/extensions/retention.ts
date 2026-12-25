@@ -1,4 +1,18 @@
 import type pg from 'pg'
+import { MANDATORY_TEAM_REVOCATION_SQL } from './team-delivery-revocation-filter.js'
+
+// A snapshot cannot prove delivery of an individual privacy withdrawal.
+// Retain exact, outstanding controls even across snapshot recovery and hard expiry.
+const pendingWithdrawal = `NOT EXISTS (
+  SELECT 1 FROM extension_installations i
+  LEFT JOIN extension_checkpoints c ON c.installation_id=i.installation_id
+  WHERE i.owner_user_id=f.owner_user_id AND i.provider_id='pocketctl-memory'
+    AND i.owner_scope_kind='personal' AND i.status IN ('pending','active','paused')
+    AND COALESCE(c.ack_feed_id,i.start_feed_id)<f.feed_id
+    AND ${MANDATORY_TEAM_REVOCATION_SQL}
+)`
+const content = `f.source_kind='canonical_event' AND f.topic IN ('session.event.v1','session.lifecycle.v1','turn.lifecycle.v1')`
+
 
 /**
  * ADR-0003 feed retention.
@@ -17,6 +31,8 @@ import type pg from 'pg'
  */
 export interface FeedRetentionOptions {
   retentionDays: number
+  /** Optional shorter soft window for acknowledged content only. */
+  contentDays?: number
   /** Hard ceiling; defaults to twice the retention window. */
   hardMaxDays?: number
   batchSize?: number
@@ -38,6 +54,8 @@ export async function runFeedRetentionOnce(
   const hardMaxDays = options.hardMaxDays ?? options.retentionDays * 2
   const retentionCutoff = interval(options.retentionDays)
   const hardCutoff = interval(hardMaxDays)
+  const contentCutoff = interval(options.contentDays ?? retentionCutoff)
+  if (!Number.isSafeInteger(contentCutoff) || contentCutoff > retentionCutoff) throw Error('invalid content retention')
 
   // 1. Soft pass: rows past retention that every relevant active
   //    installation has already consumed (no checkpoint still below the row).
@@ -47,7 +65,9 @@ export async function runFeedRetentionOnce(
     `DELETE FROM extension_feed
      WHERE ctid IN (
        SELECT f.ctid FROM extension_feed f
-       WHERE f.created_at < NOW() - ($1 * INTERVAL '1 day')
+       WHERE f.created_at < NOW() - ($3 * INTERVAL '1 day')
+         AND ((${content}) OR f.created_at < NOW() - ($1 * INTERVAL '1 day'))
+         AND ${pendingWithdrawal}
          AND NOT EXISTS (
            SELECT 1 FROM extension_installations i
            LEFT JOIN extension_checkpoints c ON c.installation_id = i.installation_id
@@ -76,7 +96,7 @@ export async function runFeedRetentionOnce(
        LIMIT $2
        FOR UPDATE SKIP LOCKED
      )`,
-    [retentionCutoff, batch],
+    [retentionCutoff, batch, contentCutoff],
   )
 
   // 2. Hard pass: rows past the hard ceiling go regardless, but every
@@ -111,6 +131,7 @@ export async function runFeedRetentionOnce(
          )
        )
        AND f.created_at < NOW() - ($1 * INTERVAL '1 day')
+       AND ${pendingWithdrawal}
        AND COALESCE(cc.ack_feed_id, i.start_feed_id) < f.feed_id
        AND cc.snapshot_required_at IS NULL
      ORDER BY i.installation_id
@@ -125,6 +146,7 @@ export async function runFeedRetentionOnce(
      WHERE ctid IN (
        SELECT f.ctid FROM extension_feed f
        WHERE f.created_at < NOW() - ($1 * INTERVAL '1 day')
+         AND ${pendingWithdrawal}
        ORDER BY f.feed_id
        LIMIT $2
        FOR UPDATE SKIP LOCKED

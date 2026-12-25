@@ -771,17 +771,21 @@ func TestCodexInteractionsConcurrentApprovalHasOneWriter(t *testing.T) {
 	interactions := newCodexInteractions(sm, 8, client)
 	interactions.Handle(codexServerRequest(t, `42`, "item/commandExecution/requestApproval", `{
 		"threadId":"thr_1","turnId":"turn_1","itemId":"cmd_1","startedAtMs":1,
-		"availableDecisions":["accept"]
+		"availableDecisions":["accept","decline"]
 	}`))
 	asked := nextCodexEvent(t, output, "approval_request")
 	const writers = 20
 	var wg sync.WaitGroup
 	results := make(chan error, writers)
 	for i := 0; i < writers; i++ {
+		action := "once"
+		if i%2 != 0 {
+			action = "reject"
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results <- interactions.ResolveApproval(context.Background(), "thr_1", asked.RequestID, "once")
+			results <- interactions.ResolveApproval(context.Background(), "thr_1", asked.RequestID, action)
 		}()
 	}
 	wg.Wait()

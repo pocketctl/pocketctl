@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { ref } from 'vue'
 import SessionDetail from '../SessionDetail.vue'
 
-const websocketMock = vi.hoisted(() => ({ handlers: new Map<string, (message: any) => void>(), send: vi.fn(() => true) }))
+const websocketMock = vi.hoisted(() => ({ handlers: new Map<string, (message: any) => void>(), send: vi.fn((_message:Record<string,unknown>) => true) }))
 
 vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { id: 'claude-session' }, query: {} }),
@@ -46,7 +46,7 @@ describe('SessionDetail Claude Channel approval', () => {
     expect(card.availableDecisions).toEqual([])
     vm.onApprovalRespond(card, action)
     expect(websocketMock.send).toHaveBeenLastCalledWith({
-      type: 'approval_response', session_id: 'claude-session', request_id: 'hook-request', approved,
+      type: 'approval_response', session_id: 'claude-session', request_id: 'hook-request', approved, interaction_attempt_id:expect.any(String),
     })
     wrapper.unmount()
   })
@@ -97,4 +97,26 @@ describe('SessionDetail Claude Channel approval', () => {
       wrapper.unmount()
     },
   )
+})
+
+test('E06 approval and question use their own operation id and an old error cannot unlock the decision',()=>{
+  const wrapper=mountSession()
+  try {
+    const vm=wrapper.vm as any
+    for(const type of ['approval_request','question_request']) {
+      const request_id='native-'+type
+      vm.processEvent({type,session_id:'claude-session',request_id,tool:'Bash',questions:[{question:'Continue?'}]})
+      const card=vm.messages.find((m:any)=>m.request_id===request_id)
+      if (type==='approval_request') vm.onApprovalRespond(card,'once')
+      else vm.onQuestionReject(card)
+      const cmd=websocketMock.send.mock.calls.at(-1)![0]
+      expect(cmd.request_id).toBe(request_id)
+      expect(cmd.interaction_attempt_id).toBeTruthy()
+      expect(cmd.interaction_attempt_id).not.toBe(request_id)
+      websocketMock.handlers.get('error')?.({type:'error',session_id:'claude-session',
+        operation:cmd.type,request_id,interaction_attempt_id:'old',error:'retry'})
+      expect(card.resultUnknown).toBe(true)
+      expect(card.submitting).toBe(true)
+    }
+  } finally { wrapper.unmount() }
 })

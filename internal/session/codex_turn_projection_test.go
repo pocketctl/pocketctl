@@ -177,6 +177,7 @@ func TestCodexBackendReserveAndSteer(t *testing.T) {
 
 	// Steer path: activeTurn is set, so Send goes through turn/steer and the
 	// input binds to the same turn.
+	rpc.results["turn/steer"] = json.RawMessage(`{"turnId":"turn_r"}`)
 	if err := backend.Send(context.Background(), "thr_r", "and also"); err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +263,13 @@ func TestManagedQueueSteerStaysOnExpectedTurn(t *testing.T) {
 	if err := b.Send(ctx, "thread", "start"); err != nil {
 		t.Fatal(err)
 	}
+	rpc.results["turn/steer"] = json.RawMessage(`{"turnId":"one"}`)
 	in := UserMessageInput{SessionID: "thread", RequestID: "req", MsgID: "msg", Content: "urgent", QueueDispatch: true, InputMode: protocol.InputModeSteer, QueueTurnID: logicalCodexTurnID("thread", "one")}
+	missing := in
+	missing.QueueTurnID = ""
+	if err := sm.SendMessageWithInput(ctx, missing); !errors.Is(err, ErrQueuedSessionBusy) || len(rpc.calls) != 1 {
+		t.Fatalf("steered with missing target: %v", err)
+	}
 	if err := sm.SendMessageWithInput(ctx, in); err != nil {
 		t.Fatal(err)
 	}
@@ -271,5 +278,40 @@ func TestManagedQueueSteerStaysOnExpectedTurn(t *testing.T) {
 	coord.setActiveTurn("thread", "two")
 	if err := sm.SendMessageWithInput(ctx, in); !errors.Is(err, ErrQueuedSessionBusy) || len(rpc.calls) != before {
 		t.Fatalf("steered a different native turn: %v", err)
+	}
+}
+
+func TestManagedQueueAfterLateCodexRunning(t *testing.T) {
+	output := make(chan protocol.DaemonEvent, 32)
+	sm := NewSessionManager(output)
+	coord := newVerifiedTestCodexCoordinator(sm)
+	rpc := newFakeCodexRuntimeClient()
+	b := newCodexAppServerBackend(sm, coord, rpc, 1)
+	sm.sessions["thread"] = &ProcessState{SessionID: "thread", Agent: "codex", Source: "daemon", Backend: b, ControlMode: protocol.ControlManaged, Status: protocol.StatusIdle}
+	p := newCodexProjection(1)
+	start := codexNotification("turn/started", `{"threadId":"thread","turn":{"id":"first","status":"inProgress"}}`)
+	end := codexNotification("turn/completed", `{"threadId":"thread","turn":{"id":"first","status":"completed"}}`)
+	for _, frame := range []codexapp.Inbound{start, end} {
+		coord.observeTurnNotification(frame)
+		coord.publishProjected(p.Project(frame))
+	}
+	// A fast turn can finish before the outgoing consumer drains its start.
+	events := findEvents(drainEvents(output), protocol.EventTypeTurnStatus)
+	if len(events) != 2 || !sm.ObserveTurnStatusEvent(events[0]) || !sm.ObserveTurnStatusEvent(events[1]) {
+		t.Fatalf("missing initial lifecycle: %+v", events)
+	}
+	if sm.ObserveTurnStatusEvent(events[0]) {
+		t.Fatal("published replayed running")
+	}
+	rpc.results["turn/start"] = json.RawMessage(`{"turn":{"id":"second","status":"inProgress"}}`)
+	next := UserMessageInput{SessionID: "thread", RequestID: "r2", MsgID: "m2", Content: "second", QueueDispatch: true}
+	if err := sm.SendMessageWithInput(context.Background(), next); err != nil {
+		t.Fatalf("second queue entry: %v", err)
+	}
+	if active, ok := sm.ActiveTurn("thread"); !ok || active.SourceTurnID != "second" {
+		t.Fatalf("active: %+v", active)
+	}
+	if err := sm.SendMessageWithInput(context.Background(), next); !errors.Is(err, ErrQueuedSessionBusy) || len(rpc.calls) != 1 {
+		t.Fatalf("a real busy turn must still block dispatch: %v, calls=%d", err, len(rpc.calls))
 	}
 }

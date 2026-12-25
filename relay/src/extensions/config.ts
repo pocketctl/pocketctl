@@ -7,6 +7,7 @@ export interface ExtensionConfig {
   readonly projectorBatchSize: number
   /** extension_feed retention, 1..90 days. */
   readonly feedRetentionDays: number
+  readonly feedContentDays?: number
   /** Feed pull lease TTL, 10..300 seconds. */
   readonly leaseTtlSeconds: number
   /** Provider token signing secret (EXTENSION_PROVIDER_JWT_SECRET). */
@@ -228,10 +229,12 @@ export function resolveExtensionConfig(
     }
   }
 
+  const feedRetentionDays = boundedEnvInt(env, 'RELAY_EXTENSION_FEED_RETENTION_DAYS', 7, 1, 90)
   return Object.freeze({
     mode,
     projectorBatchSize: boundedEnvInt(env, 'RELAY_EXTENSION_PROJECTOR_BATCH', 200, 1, 500),
-    feedRetentionDays: boundedEnvInt(env, 'RELAY_EXTENSION_FEED_RETENTION_DAYS', 7, 1, 90),
+    feedRetentionDays,
+    feedContentDays: boundedEnvInt(env, 'RELAY_EXTENSION_FEED_CONTENT_DAYS', feedRetentionDays, 1, feedRetentionDays),
     leaseTtlSeconds: boundedEnvInt(env, 'RELAY_EXTENSION_LEASE_TTL_SECONDS', 60, 10, 300),
     providerJwtSecret,
     cursorSecret,

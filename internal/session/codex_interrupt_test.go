@@ -349,3 +349,53 @@ func TestCodexInterruptRechecksAfterAckWithoutNotification(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchTargetedInterrupt(t *testing.T) {
+	for _, tc := range []string{"empty", "wrong", "unsupported", "runtime_replaced", "unconfirmed", "not_written", "cleanup", "natural"} {
+		t.Run(tc, func(t *testing.T) {
+			b, client, broker, _ := interruptFixture(t)
+			b.sm.sessions["thread"].ControlMode = protocol.ControlManaged
+			rec, _ := b.sm.ActiveTurn("thread")
+			cmd := protocol.ClientMessage{Type: "session_interrupt", SessionID: "thread", RequestID: "stop-1", ExpectedTurnID: rec.TurnID, InterruptVersion: 1}
+			want := ErrCodexTurnChanged
+			calls := 0
+			client.beforeCall = func(method string) {
+				if method == "turn/interrupt" {
+					calls++
+				}
+			}
+			switch tc {
+			case "empty":
+				cmd.ExpectedTurnID = ""
+			case "wrong":
+				b.coord.setActiveTurn("thread", "T2")
+			case "unsupported":
+				cmd.InterruptVersion = 2
+			case "runtime_replaced":
+				b.coord.generation = 2
+			case "unconfirmed":
+				client.errs["turn/interrupt"] = context.DeadlineExceeded
+				want = ErrInterruptUnconfirmed
+			case "not_written":
+				client.errs["turn/interrupt"] = codexapp.ErrRequestNotWritten
+				want = codexapp.ErrRequestNotWritten
+			case "cleanup":
+				broker.Handle(chromeConfirmation(t, `0`, "thread", "turn"))
+				client.respondErr = errors.New("write failed")
+				want = ErrInterruptCleanup
+			case "natural":
+				client.results["thread/turns/list"] = json.RawMessage(`{"data":[{"id":"turn","status":"completed"}]}`)
+				want = nil
+			}
+			err := b.sm.InterruptCommand(cmd)
+			if !errors.Is(err, want) || (calls == 0) != (want == ErrCodexTurnChanged) || calls > 1 {
+				t.Fatalf("calls=%d err=%v want=%v", calls, err, want)
+			}
+			if tc == "natural" {
+				if _, ok := b.sm.ActiveTurn("thread"); ok {
+					t.Fatal("terminal not reconciled")
+				}
+			}
+		})
+	}
+}

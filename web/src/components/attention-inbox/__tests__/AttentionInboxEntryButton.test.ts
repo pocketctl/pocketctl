@@ -32,6 +32,7 @@ function testStore(available: boolean, count: number): {
     start: async () => undefined, stop: () => undefined, refresh,
     loadMore: async () => undefined, hasMore: () => false, itemsFor: () => [], itemById: () => undefined,
     recoveryItemsFor: () => [], recoveryById: () => undefined, attentionCount: () => count,
+    decision: () => ({ phase: 'syncing' }), verify: async () => undefined, beginDetail: () => false,
     allowedActions: () => [], markSeen: async () => false, snooze: async () => false,
     restore: async () => false, markRecoverySeen: async () => false,
     snoozeRecovery: async () => false, restoreRecovery: async () => false, submit: async () => false,

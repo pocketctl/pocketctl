@@ -61,6 +61,7 @@ describe('Attention Inbox action service', () => {
 
     expect(result).toEqual(expect.objectContaining({ outcome: 'submitted', final: false, receiptId: '42' }))
     expect(subject.router.submitAttentionInboxInteraction).toHaveBeenCalledWith(7, {
+      claim: { itemId: item().itemId, key: '11111111-1111-4111-8111-111111111111', personal: true },
       type: 'approval_response', session_id: 's1', request_id: 'r1', action: 'once',
     })
   })

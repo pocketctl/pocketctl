@@ -1,3 +1,4 @@
+import 'fake-indexeddb/auto'
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest'
 
 // --- localStorage mock（useAuth / useWebSocket 顶层都读 localStorage）---
@@ -298,4 +299,41 @@ test('concurrent callers share authentication and one connecting socket', async 
   expect(capturedUrls).toHaveLength(1)
   await socket.connect()
   expect(capturedUrls).toHaveLength(1)
+})
+
+test('D04 revocation fences pending drafts, without removing another relay or account', async () => {
+  vi.resetModules()
+  mockUser.value = {id:7}
+  mockAccessToken.value = makeToken({ exp:Math.floor(Date.now()/1000)+3600 })
+  const {useWebSocket} = await import('../useWebSocket')
+  const {personalReadCache} = await import('../../services/personalReadCache')
+  const {draftScope,draftStore} = await import('../../services/sessionDraftStore')
+  const login = (user:number,path='/ws') => {
+    const http = 'https://example.test', ws = 'wss://example.test'+path
+    personalReadCache.activate({origin:http+'|'+ws,user}, async () => ({
+      key:btoa('1'.repeat(32)),key_id:'grant',user_id:user,expires_at:Date.now()+600000,
+    }))
+    return draftScope(http,ws,user,'host','revoked')
+  }
+  try {
+    const edit = {version:'v1',text:'unsent'}
+    await draftStore.edit(login(9),'',edit)
+    await draftStore.edit(login(7,'/different'),'',edit)
+    const id = login(7)
+    await draftStore.edit(id,'',edit)
+    await useWebSocket().connect()
+    lastWs.onmessage({data:JSON.stringify({type:'error',code:'temporary_offline',session_id:'revoked'})})
+    expect((await draftStore.read(id)).edit?.text).toBe('unsent')
+    // Replayed native errors are timeline events, not authorization decisions.
+    for (const fields of [{resync:true}, {event_id:'event'}, {message_id:'message'}, {payload:{event_id:'wrapped'}}]) {
+      lastWs.onmessage({data:JSON.stringify({type:'error',code:'session_access_denied',session_id:'revoked',...fields})})
+    }
+    expect((await draftStore.read(id)).edit?.text).toBe('unsent')
+    lastWs.onmessage({data:JSON.stringify({type:'session_access_revoked',session_id:'revoked'})})
+    await vi.waitFor(async () => { await expect(draftStore.read(id)).rejects.toThrow('session removed') })
+    expect((await draftStore.read(login(9))).edit?.text).toBe('unsent')
+    expect((await draftStore.read(login(7,'/different'))).edit?.text).toBe('unsent')
+  } finally {
+    personalReadCache.invalidate()
+  }
 })

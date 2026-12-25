@@ -155,3 +155,100 @@ func TestOpenCodeBackendRecordsReceiptAfterNativeUserMessageIsAccepted(t *testin
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestBatchOpenCodeWaitsForNativeReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{"refused", 400, "rejected"}, {"unconfirmed", 503, "unknown"}, {"accepted", 200, "accepted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			server := startFakeOpenCodeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path != "/session/ses_1/message" {
+					http.NotFound(w, r)
+					return
+				}
+				if r.Method == http.MethodGet {
+					_ = json.NewEncoder(w).Encode([]any{})
+					return
+				}
+				var payload struct {
+					ID string `json:"messageID"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.ID == "" {
+					t.Errorf("bad source: %v", err)
+					return
+				}
+				started <- struct{}{}
+				<-release
+				if tc.status != 200 {
+					http.Error(w, "private failure", tc.status)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"info": map[string]any{"id": "msg_assistant", "role": "assistant", "parentID": payload.ID}})
+			}))
+			output := make(chan protocol.DaemonEvent, 32)
+			sm := NewSessionManager(output)
+			coord := newOpencodeCoordinator(sm)
+			coord.server, coord.started = server, true
+			sm.opencode = coord
+			sm.sessions["ses_1"] = &ProcessState{SessionID: "ses_1", Source: "daemon", Agent: adapter.AgentOpencode, ControlMode: protocol.ControlManaged, Status: protocol.StatusIdle, Cwd: "/repo", Backend: &serverBackend{coord: coord}}
+			out, err := sm.SendMessageWithOutcome(context.Background(), UserMessageInput{SessionID: "ses_1", Content: "marker", RequestID: "r", MsgID: "m", QueueDispatch: true})
+			if err != nil || !out.Deferred {
+				t.Fatalf("outcome=%+v err=%v", out, err)
+			}
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("prompt not started")
+			}
+			var turnID string
+			for _, event := range drainEvents(output) {
+				switch event.Type {
+				case "user_text":
+					turnID = event.TurnID
+				case "queue_dispatch_started", "user_message_receipt", "error":
+					t.Fatalf("premature %s", event.Type)
+				}
+			}
+			if turnID == "" {
+				t.Fatal("missing speculative user_text")
+			}
+			close(release)
+			dispatch := 0
+			for {
+				select {
+				case e := <-output:
+					switch e.Type {
+					case "queue_dispatch_started":
+						dispatch++
+						if tc.want != "accepted" || e.TurnID != turnID || e.RequestID != "r" || e.MsgID != "m" {
+							t.Fatal("invalid dispatch")
+						}
+					case "user_message_receipt":
+						if e.Status != tc.want || e.TurnID != turnID || e.ReceiptVersion != 0 || e.EventID == "" || e.Error != "" || (dispatch == 1) != (tc.want == "accepted") {
+							t.Fatalf("event=%+v dispatch=%d", e, dispatch)
+						}
+						return
+					case "error":
+						t.Fatal("second error instead of receipt")
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("receipt not emitted")
+				}
+			}
+		})
+	}
+}

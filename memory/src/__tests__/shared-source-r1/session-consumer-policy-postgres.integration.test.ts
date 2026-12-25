@@ -11,16 +11,16 @@ suite('versioned canonical body producer and external snapshot compatibility',()
  const load=(name:string)=>import(pathToFileURL(resolve('../relay/dist/'+name+'.js')).href)
  const count=async(id:string)=>(await f.pool.query("SELECT count(*)::int AS n FROM public.extension_source_outbox WHERE source_kind='canonical_event' AND source_id=$1",['event:'+id])).rows[0].n
  async function append(text:string,consumerPolicy=true,s=source){
-  const payload={text,turn_id:'consumer-policy-turn'},client=await f.publisher.connect()
+  const payload={text,turn_id:'consumer-policy-turn',actor_scope:'root'},client=await f.publisher.connect()
   try{await client.query('BEGIN');const id=(await client.query("INSERT INTO public.events(session_id,event_type,payload,event_hash,effect_status,user_id) VALUES($1,'agent_text',$2,$3,'completed',$4) RETURNING id::text",[s.session,payload,randomUUID().replaceAll('-',''),s.owner])).rows[0].id
    const input={sourceEventId:id,ownerUserId:s.owner,sessionId:s.session,eventType:'agent_text',occurredAt:null,payload}
    await journal.createPostgresExtensionJournalSink({sharedHeaders:true,consumerPolicy}).appendCanonicalEvent(client,input);await client.query('COMMIT');return{id,input}
   }catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}
  }
- async function external(policy:'from_now'|'retained_history'){
+ async function external(policy:'from_now'|'retained_history',ownerUserId=source.owner){
   const provider='external-'+randomUUID();await f.publisher.query("INSERT INTO public.extension_providers(provider_id,manifest_version,manifest,status) VALUES($1,1,'{}','enabled')",[provider])
   const{ExtensionInstallationRepository}=await load('extensions/installation-repository')
-  const created=await new ExtensionInstallationRepository(f.publisher).createInstallation({ownerUserId:source.owner,providerId:provider,grantedScopes:['session:events:read','session:snapshot:read'],subscriptions:['session.event.v1'],enabledServices:[],eventFilter:{},startPolicy:policy})
+  const created=await new ExtensionInstallationRepository(f.publisher).createInstallation({ownerUserId,providerId:provider,grantedScopes:['session:events:read','session:snapshot:read'],subscriptions:['session.event.v1'],enabledServices:[],eventFilter:{},startPolicy:policy})
   const id=created.installation_id
   await f.publisher.query("UPDATE public.extension_installations SET status='active',config_version=config_version+1 WHERE installation_id=$1",[id])
   const token=auth.signProviderExtensionToken({providerId:provider,credentialId:randomUUID(),secret,issuer})
@@ -51,6 +51,63 @@ suite('versioned canonical body producer and external snapshot compatibility',()
  test('legacy producer and unreviewed owners retain their original body contract',async()=>{
   expect(await count((await append('explicit legacy producer',false)).id)).toBe(1)
   const other=await f.source();expect(await count((await append('unreviewed other owner',true,other)).id)).toBe(1)
+ })
+ test('operator-enrolled owner omits bodies only while uninstalled and preserves the snapshot fence',async()=>{
+  const other=await f.source()
+  await expect(f.publisher.query('INSERT INTO shared.session_transport_pilot_owners VALUES($1)',[other.owner])).rejects.toMatchObject({code:'42501'})
+  await f.pool.query('INSERT INTO shared.session_transport_pilot_owners(owner_user_id) VALUES($1)',[other.owner])
+  // Organization control-only installs have NULL owner_user_id. They must not
+  // accidentally force body publication for every personal owner on the server.
+  const org=randomUUID(),provider='org-'+org
+  await f.pool.query("INSERT INTO public.extension_providers(provider_id,manifest_version,manifest,status) VALUES($1,1,'{}','enabled')",[provider])
+  await f.pool.query(`INSERT INTO public.extension_installations(installation_id,provider_id,owner_scope_kind,owner_scope_id,
+    status,granted_scopes,subscriptions,enabled_services,start_policy)
+    VALUES($1,$2,'organization',$1,'active',ARRAY['scope:control'],ARRAY['scope.lifecycle.v2'],'{}','from_now')`,[org,provider])
+  const policy=async()=>(await f.publisher.query('SELECT shared.session_transport_consumer_policy($1) AS decision',[other.owner])).rows[0].decision
+  expect(await policy()).toMatchObject({bodyRequired:false,scope:'pilot-uninstalled'})
+  await f.pool.query("UPDATE public.extension_installations SET subscriptions=ARRAY['session.event.v1'],status='paused',config_version=config_version+1 WHERE installation_id=$1",[org])
+  expect(await policy()).toMatchObject({bodyRequired:true})
+  await f.pool.query("UPDATE public.extension_installations SET subscriptions=ARRAY['scope.lifecycle.v2'],status='active',config_version=config_version+1 WHERE installation_id=$1",[org])
+  const reader=await f.publisher.connect()
+  try{
+   await reader.query('BEGIN')
+   await reader.query('SELECT shared.session_transport_consumer_policy($1)',[other.owner])
+   await expect(f.pool.query('DELETE FROM shared.session_transport_pilot_owners WHERE owner_user_id=$1',[other.owner])).rejects.toMatchObject({code:'55P03'})
+  }finally{await reader.query('ROLLBACK');reader.release()}
+  const missed=await append('pilot content',true,other)
+  expect(await count(missed.id)).toBe(0)
+  await replay(missed.input)
+  expect(await count(missed.id)).toBe(0)
+  // Exercise the API snapshot against a real cold binding, with the restricted Relay role.
+  await (await load('session-lifecycle/cold-schema')).enableSessionColdBodies(f.pool)
+  const {MemoryArchiveStorage}=await load('session-archive/storage')
+  const store=Object.assign(new MemoryArchiveStorage(),{namespace:'fixture:session-segment'})
+  const config=(await load('session-lifecycle/config')).sessionLifecycleConfig({
+    SESSION_LIFECYCLE_EFFECTIVE_AT:'2026-01-01T00:00:00Z',SESSION_LIFECYCLE_TRANSITION_DEADLINE:'2026-01-01T00:00:00Z'})
+  await f.publisher.query("UPDATE public.sessions SET status='idle',last_activity_at=now(),last_business_activity_at=now(),activity_verified=true WHERE session_id=$1",[other.session])
+  await f.publisher.query(`INSERT INTO public.events(session_id,event_type,payload,effect_status,user_id)
+    VALUES($1,'turn_status','{"turn_id":"consumer-policy-turn","actor_scope":"root","turn_status":"completed"}','completed',$2)`,[other.session,other.owner])
+  await f.publisher.query("UPDATE public.events SET created_at=now()-interval '8 days' WHERE session_id=$1",[other.session])
+  await f.publisher.query('UPDATE public.attention_projection_cursor SET last_event_id=(SELECT max(id) FROM public.events)')
+  const moved=await (await load('session-lifecycle/segment')).runSessionSegment(f.publisher,config,{userId:other.owner,sessionId:other.session},store)
+  expect(moved).toMatchObject({published:true,events:1})
+  await replay(missed.input)
+  expect(await count(missed.id)).toBe(0)
+  ;(await load('session-history/postgres-reader')).installPostgresHistoryBodyReader(f.publisher,store,{maxRawBytes:config.maxChunkBytes,maxCompressedBytes:config.maxCompressedBytes,maxRecords:1000})
+  const e=await external('retained_history',other.owner)
+  try{
+   const request='?installation_id='+e.id
+   const blocked=await app.inject({method:'GET',url:'/api/extensions/v1/feed'+request,headers:e.headers})
+   expect(blocked.json()).toMatchObject({error:{code:'cursor_expired',snapshot_required:true}})
+   const snapshot=await app.inject({method:'GET',url:'/api/extensions/v1/sessions/'+other.session+'/snapshot'+request,headers:e.headers})
+   expect(snapshot.statusCode).toBe(200)
+   expect(snapshot.json().events.some((v:any)=>String(v.event_id)===missed.id&&v.payload.text==='pilot content')).toBe(true)
+   await f.publisher.query("UPDATE public.extension_installations SET status='paused',config_version=config_version+1 WHERE installation_id=$1",[e.id])
+   expect(await count((await append('paused pilot',true,other)).id)).toBe(1)
+  }finally{await e.close()}
+  await f.pool.query('DELETE FROM shared.session_transport_pilot_owners WHERE owner_user_id=$1',[other.owner])
+  expect(await count((await append('after rollback',true,other)).id)).toBe(1)
+  expect((await f.pool.query('SELECT 1 FROM shared.session_transport_body_gaps WHERE owner_user_id=$1',[other.owner])).rowCount).toBe(1)
  })
  test('new from-now external consumers receive future bodies without implicit snapshot/history',async()=>{
   const e=await external('from_now');try{

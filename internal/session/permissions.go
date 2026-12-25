@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,6 +101,15 @@ func (sm *SessionManager) SetSessionEffort(sessionID, effort string) {
 // returns to idle state (driven by the JSONL tailer or the resume goroutine).
 func (sm *SessionManager) InterruptSession(sessionID string) error {
 	return sm.InterruptSessionTurn(sessionID, "", "")
+}
+
+// InterruptCommand preserves legacy untargeted requests, but a versioned
+// request can never degrade to the PTY or current-turn path.
+func (sm *SessionManager) InterruptCommand(cmd protocol.ClientMessage) error {
+	if cmd.InterruptVersion != 0 && (cmd.InterruptVersion != 1 || strings.TrimSpace(cmd.ExpectedTurnID) == "" || strings.TrimSpace(cmd.RequestID) == "" || !slices.Contains(sm.SessionCapabilities(cmd.SessionID), TargetedInterruptCapability)) {
+		return ErrCodexTurnChanged
+	}
+	return sm.InterruptSessionTurn(cmd.SessionID, cmd.ExpectedTurnID, cmd.RequestID)
 }
 
 // InterruptSessionTurn accepts the canonical turn ID visible to the caller.

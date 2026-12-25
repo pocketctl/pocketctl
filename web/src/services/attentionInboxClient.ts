@@ -171,3 +171,21 @@ export function submitAttentionAction(input: SubmitAttentionActionInput): Promis
     }),
   })
 }
+
+export interface InteractionTarget {
+  sessionId: string
+  kind: 'approval' | 'question'
+  requestId: string
+}
+export type InteractionLookup =
+  | { route: 'actions'; item: AttentionInboxItem }
+  | { route: 'detail' | 'syncing' }
+
+export function lookupInteraction(target: InteractionTarget): Promise<InteractionLookup> {
+  const query = new URLSearchParams({
+    session_id: target.sessionId, kind: target.kind, request_id: target.requestId,
+  })
+  return request(`/api/attention-inbox/v1/items/lookup?${query}`, {
+    method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(15000),
+  })
+}

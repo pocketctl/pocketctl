@@ -15,7 +15,17 @@ export type MessageAdmissionDecision =
   | { kind: 'conflict' }
   | { kind: 'forbidden'; reason?: string }
 
-export { isCollaborationManagedSession } from './team/personal-session-binding.js'
+import { isCollaborationManagedSession } from './team/personal-session-binding.js'
+export { isCollaborationManagedSession }
+export function personalControlDenied(policy: NonNullable<Awaited<ReturnType<typeof getSessionRuntimePolicy>>>) {
+  if (policy.personalReadOnly || policy.syncStoppedAt || policy.controlMode === 'legacy_read_only'
+      || policy.source === 'observer' || isObserverAgentType(policy.agentType)) return true
+  // Legacy daemon sessions predate explicit runtime metadata. Never infer
+  // management of a terminal-discovered session from its online state.
+  return ['codex','opencode','zcode-managed'].includes(policy.agentType)
+    && (policy.controlMode ? policy.controlMode !== 'managed'
+      : policy.source !== 'daemon')
+}
 
 // Recursive key ordering preserves array order and all actual wire semantics.
 // Transport identities and a client-supplied grant are bound separately/overwritten.
@@ -59,7 +69,7 @@ export async function admitSessionMessageInTransaction(client:pg.PoolClient,inpu
   const policy = await getSessionRuntimePolicy(scoped, input.sessionId, input.userId)
   if (!policy || policy.syncStoppedAt || policy.daemonId !== input.daemonId || !owner.rows[0]
     || isObserverAgentType(policy.agentType) || await isSessionDeleted(scoped, input.sessionId)
-    || policy.controlMode === 'legacy_read_only') {
+    || personalControlDenied(policy) || await isCollaborationManagedSession(client,input.userId,input.sessionId)) {
     return { kind: 'forbidden', reason: policy && isObserverAgentType(policy.agentType) ? 'observer_read_only' : 'session_not_found' }
   }
   const hash = messageCommandHash(input.command)
@@ -75,6 +85,7 @@ export async function admitSessionMessageInTransaction(client:pg.PoolClient,inpu
   if (!active || reservation.rows[0]) {
     const decision = await reserveConcurrentSessionInTransaction(client, { ...input, operation: 'resume', commandHash: hash })
     if (decision.allowed && !decision.reused) {
+      await client.query('UPDATE quota_reservations SET msg_id=$2 WHERE id=$1',[decision.reservationId,msgId])
       await client.query('UPDATE sessions SET activity_epoch=activity_epoch+1 WHERE session_id=$1', [input.sessionId])
     }
     return { kind: 'resume', decision }
@@ -85,14 +96,14 @@ export async function admitSessionMessageInTransaction(client:pg.PoolClient,inpu
   return { kind: 'continue', admission, reused: false }
 }
 
-export async function recoverContinueAdmission(pool: Pick<pg.Pool, 'query'>, input: { userId: number; daemonId: string; sessionId: string; requestId: string }, msgId?: string | null, outcome: 'session_active' | 'accepted' | 'rejected' = 'session_active'): Promise<ContinueAdmission | null> {
+export async function recoverContinueAdmission(pool: Pick<pg.Pool, 'query'>, input: { userId: number; daemonId: string; sessionId: string; requestId: string }, msgId?: string | null, outcome: 'session_active' | 'accepted' | 'rejected' | 'unknown' = 'session_active'): Promise<ContinueAdmission | null> {
   const result = await pool.query(`SELECT a.*, a.state='completed' AND EXISTS (
       SELECT 1 FROM deleted_sessions d WHERE d.session_id=COALESCE(a.canonical_session_id,a.session_id)
     ) AS session_deleted FROM session_message_admissions a
     WHERE a.user_id = $1 AND a.request_id = $2`, [input.userId,input.requestId])
   const row = result.rows[0]
   if (!row) return null
-  if (row.session_deleted || row.daemon_id !== input.daemonId || ![row.session_id,row.canonical_session_id,...(row.session_aliases ?? [])].includes(input.sessionId) || ['user_deleted','daemon_deleted','session_expired'].includes(row.outcome) || (row.outcome === 'rejected' && outcome !== 'rejected') || (['accepted','session_active'].includes(row.outcome) && outcome === 'rejected') || (msgId !== undefined && row.msg_id !== msgId)) throw new QuotaReservationBindingError()
+  if (row.session_deleted || row.daemon_id !== input.daemonId || ![row.session_id,row.canonical_session_id,...(row.session_aliases ?? [])].includes(input.sessionId) || ['user_deleted','daemon_deleted','session_expired'].includes(row.outcome) || (row.outcome === 'rejected' && outcome !== 'rejected' && outcome !== 'unknown') || (['accepted','session_active'].includes(row.outcome) && outcome === 'rejected') || (msgId !== undefined && row.msg_id !== msgId)) throw new QuotaReservationBindingError()
   // expires_at authorizes starting execution, not durable replay of its outcome.
   return { id: row.id, ...input, sessionId: row.session_id, canonicalSessionId: row.canonical_session_id ?? row.session_id, state: row.state, expiresAt: new Date(row.expires_at) }
 }
@@ -131,7 +142,7 @@ export async function resolveMessageSessionId(pool: pg.Pool, userId: number, com
 export class AdmissionSessionMovedError extends Error {}
 
 /** Claim compatibility inside the canonical fence; accounting stays unresolved. */
-export async function claimContinueAdmissionOutcome(pool: Pick<pg.Pool, 'query'>, admission: ContinueAdmission, outcome: 'accepted' | 'rejected' | 'session_active'): Promise<void> {
+export async function claimContinueAdmissionOutcome(pool: Pick<pg.Pool, 'query'>, admission: ContinueAdmission, outcome: 'accepted' | 'rejected' | 'session_active', allowConflict = false): Promise<boolean> {
   await pool.query('SELECT session_id FROM sessions WHERE session_id=$1 FOR UPDATE',[admission.canonicalSessionId ?? admission.sessionId])
   const row = (await pool.query('SELECT canonical_session_id,session_id FROM session_message_admissions WHERE id=$1 FOR UPDATE',[admission.id])).rows[0]
   if (row && (row.canonical_session_id ?? row.session_id) !== (admission.canonicalSessionId ?? admission.sessionId)) throw new AdmissionSessionMovedError('session renamed during admission recovery')
@@ -140,7 +151,8 @@ export async function claimContinueAdmissionOutcome(pool: Pick<pg.Pool, 'query'>
       AND (claimed_outcome IS NULL OR claimed_outcome=$6 OR (claimed_outcome IN ('accepted','session_active') AND $6 IN ('accepted','session_active')))
       AND (outcome IS NULL OR outcome=$6 OR (outcome IN ('accepted','session_active') AND $6 IN ('accepted','session_active')))
     RETURNING id`,[admission.id,admission.userId,admission.daemonId,admission.sessionId,admission.requestId,outcome])
-  if (!result.rows[0]) throw new QuotaReservationBindingError()
+  if (!result.rows[0] && !allowConflict) throw new QuotaReservationBindingError()
+  return !!result.rows[0]
 }
 
 /** Keep canonical resolution stable through one status + ledger mutation. */

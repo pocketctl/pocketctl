@@ -4,7 +4,7 @@
       <div class="approval-header">
         <span class="approval-icon" aria-hidden="true">⚠</span>
         <span class="approval-tag">{{ t('approval.title') }}</span>
-        <span v-if="isPending" class="approval-waiting">{{ message.submitting ? t('approval.submitting') : t('approval.waiting') }}</span>
+        <span v-if="isPending && !notice" class="approval-waiting">{{ message.submitting ? t('approval.submitting') : t('approval.waiting') }}</span>
       </div>
 
       <div class="approval-body">
@@ -27,12 +27,21 @@
         </details>
       </div>
 
+    <div v-if="isPending && targetLabel" class="interaction-readiness">{{ targetLabel }}</div>
+    <div v-if="notice" class="interaction-readiness" role="status">
+      <span>{{ t(notice) }}</span>
+      <template v-if="decision?.phase !== 'handled'">
+        <button type="button" @click.stop="verify">{{ t('interaction.verify_result') }}</button>
+        <button type="button" @click.stop="$emit('resync')">{{ t('interaction.original') }}</button>
+      </template>
+    </div>
       <div v-if="message.error" class="approval-error">{{ message.error }}</div>
-      <div v-if="isPending && disabledReason" class="interaction-readiness" role="status">
+      <div v-if="isPending && !notice && disabledReason" class="interaction-readiness" role="status">
         <span>{{ disabledReason }}</span>
         <button v-if="message.resultUnknown" type="button" @click.stop="$emit('resync')">{{ t('interaction.resync') }}</button>
       </div>
-      <div class="approval-actions">
+      <small v-if="sessionId && isPending && !notice">{{ t('interaction.scope') }}</small>
+      <div v-if="!notice" class="approval-actions">
         <template v-if="isPending">
           <button v-if="allowedActions.includes('once')" class="approval-btn once" :disabled="actionsDisabled" @click.stop="respond('once')">{{ supportsActions || hasExplicitDecisions ? t('approval.once') : t('approval.allow') }}</button>
           <button v-if="allowedActions.includes('always')" class="approval-btn always" :disabled="actionsDisabled || (supportsActions && !hasExplicitDecisions && !message.always?.length)" @click.stop="respond('always')">{{ t('approval.always') }}</button>
@@ -46,6 +55,7 @@
 </template>
 
 <script setup lang="ts">
+import { useInteractionDecision } from '../../composables/useInteractionDecision'
 import { computed } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 import { trustedApprovalActions } from '../../utils/trustedApprovalActions'
@@ -53,7 +63,7 @@ import { trustedApprovalActions } from '../../utils/trustedApprovalActions'
 type ApprovalAction = 'once' | 'always' | 'reject' | 'cancel'
 
 const { t } = useLocale()
-const props = withDefaults(defineProps<{ message: any; supportsActions?: boolean; trustedPolicy?: boolean; disabled?: boolean; disabledReason?: string }>(), {
+const props = withDefaults(defineProps<{ sessionId?: string; targetLabel?: string; message: any; supportsActions?: boolean; trustedPolicy?: boolean; disabled?: boolean; disabledReason?: string }>(), {
   supportsActions: false,
   trustedPolicy: false,
   disabled: false,
@@ -64,11 +74,12 @@ const emit = defineEmits<{
   (event: 'resync'): void
 }>()
 
+const { decision, notice, verify, permits, dispatch } = useInteractionDecision(props, 'approval')
 const isPending = computed(() => props.message.status === 'pending')
 const actionsDisabled = computed(() => props.disabled || !!props.message.submitting)
 const availableDecisions = computed<string[]>(() => Array.isArray(props.message.availableDecisions) ? props.message.availableDecisions : [])
 const hasExplicitDecisions = computed(() => availableDecisions.value.length > 0)
-const allowedActions = computed(() => trustedApprovalActions(props.message, props.supportsActions, props.trustedPolicy))
+const allowedActions = computed(() => trustedApprovalActions(props.message, props.supportsActions, props.trustedPolicy).filter(permits))
 const resolvedAction = computed<ApprovalAction>(() => {
   if (props.message.action === 'always' || props.message.action === 'once' || props.message.action === 'reject' || props.message.action === 'cancel') return props.message.action
   return props.message.status === 'allowed' ? 'once' : 'reject'
@@ -102,7 +113,7 @@ const hasDetails = computed(() => !!(props.message.patterns?.length || props.mes
 
 function respond(action: ApprovalAction) {
   if (!isPending.value || actionsDisabled.value || !allowedActions.value.includes(action)) return
-  emit('respond', props.message, action)
+  dispatch(action, () => emit('respond', props.message, action))
 }
 </script>
 

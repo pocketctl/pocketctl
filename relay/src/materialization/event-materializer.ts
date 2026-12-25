@@ -1,3 +1,4 @@
+import { receiptStatus } from '../session-message-receipts.js'
 import { recordWatchEvent } from '../session-watch/progress.js'
 import { loadReplayCanonical, loadReplayCanonicalEvent } from './replay-compatibility.js'
 import { inheritPostgresHistoryBodyReader } from '../session-history/postgres-reader.js'
@@ -192,22 +193,49 @@ export class EventMaterializer {
   private async recoverQuotaContext(input: MaterializationInput): Promise<MaterializationInput> {
     // A late receipt for a deleted session must not fail quota recovery first
     // and turn a harmless stale event into a daemon-wide policy disconnect.
-    if (input.eventType === 'user_message_receipt' && input.sessionId
+    const dispatch = input.eventType === 'queue_dispatch_started' && input.payload.receipt_version === 2
+    if ((input.eventType === 'user_message_receipt' || dispatch) && input.sessionId
       && await db.isSessionDeleted(this.effectPool, input.sessionId)) {
       throw new db.DeletedDaemonSessionError()
     }
-    if (input.eventType === 'user_message_receipt' && input.userId !== null && input.sessionId
+    if ((input.eventType === 'user_message_receipt' || dispatch) && input.userId !== null && input.sessionId
       && typeof input.payload.request_id === 'string'
-      && ['accepted','rejected'].includes(String(input.payload.status))) {
+      && (dispatch || ['accepted','rejected','unknown'].includes(String(input.payload.status)))) {
+      if (dispatch && (input.payload.msg_id !== input.payload.request_id ||
+        typeof input.payload.turn_id !== 'string' || !input.payload.turn_id.trim()))
+        throw new QuotaReservationBindingError()
+      if (input.payload.agent_id || input.payload.is_subagent || input.payload.actor_scope === 'subagent')
+        throw new QuotaReservationBindingError()
+      const status = receiptStatus(input.payload)
+      const payload = !dispatch && status === 'unknown' && input.payload.status !== 'unknown'
+        ? { ...input.payload, original_status: input.payload.status, status: 'unknown', retryable: false }
+        : input.payload
+      const enhanced = input.payload.receipt_version === 2
+      const msg = typeof input.payload.msg_id === 'string' ? input.payload.msg_id : null
+      if (enhanced && (!msg || !input.payload.request_id)) throw new QuotaReservationBindingError()
       const admission = await recoverContinueAdmission(this.options.pool, {
         userId: input.userId, daemonId: input.daemonId, sessionId: input.sessionId,
         requestId: input.payload.request_id,
-      }, typeof input.payload.msg_id === 'string' ? input.payload.msg_id : null, input.payload.status as 'accepted' | 'rejected')
+      }, msg, enhanced ? 'unknown' : status)
+      // A correlated start can advance the queue only. Never attach a quota
+      // settlement context or mark the session active based on this event.
+      if (dispatch && admission) {
+        const sessionId = admission.canonicalSessionId ?? admission.sessionId
+        return { ...input, sessionId, payload: { ...payload, session_id: sessionId } }
+      }
       if (admission) return { ...input, sessionId: admission.canonicalSessionId ?? admission.sessionId,
-        payload: {...input.payload,session_id:admission.canonicalSessionId ?? admission.sessionId}, context: { ...input.context, admission,
+        payload: {...payload,session_id:admission.canonicalSessionId ?? admission.sessionId}, context: { ...input.context, admission,
         requestId: admission.requestId, reservationId: null, quotaOperation: undefined } }
-      return input
+      if (enhanced) {
+        const reservation = await this.options.pool.query(`
+          SELECT 1 FROM quota_reservations WHERE user_id=$1 AND daemon_id=$2 AND session_id=$3
+            AND request_id=$4 AND operation='resume' AND msg_id=$5`,
+          [input.userId,input.daemonId,input.sessionId,input.payload.request_id,msg])
+        if (!reservation.rowCount) throw new QuotaReservationBindingError()
+      }
+      return { ...input, payload }
     }
+    if (dispatch || (input.eventType === 'user_message_receipt' && input.payload.receipt_version === 2)) throw new QuotaReservationBindingError()
     const outcome = this.quotaOutcome(input)
     if (!outcome) return input
     // This recovery runs before materializeUnlocked(), which owns the fenced
@@ -833,9 +861,9 @@ export class EventMaterializer {
           await effect.step(() => writeActivity(this.effectPool, input.sessionId!, activityAt))
         }
         // New effects append after all legacy effects, including activity.
-        if (input.context?.admission) {
-          await effect.step(() => completeContinueAdmission(this.effectPool, input.context!.admission!,
-            input.eventType === 'user_message_receipt' ? String(input.payload.status) as 'accepted' | 'rejected' : 'session_active'))
+        const outcome = input.eventType === 'user_message_receipt' ? receiptStatus(input.payload) : 'session_active'
+        if (input.context?.admission && outcome !== 'unknown') {
+          await effect.step(() => completeContinueAdmission(this.effectPool, input.context!.admission!,outcome))
           if (input.eventType === 'user_message_receipt' && input.userId !== null) {
             await effect.step(() => this.options.hooks?.broadcastQuota?.(input.userId!))
           }
@@ -1046,8 +1074,15 @@ export class EventMaterializer {
       throw new db.DeletedDaemonSessionError()
     }
     if (input.context?.admission) {
-      await claimContinueAdmissionOutcome(this.options.pool,input.context.admission,
-        input.eventType === 'user_message_receipt' ? input.payload.status as 'accepted' | 'rejected' : 'session_active')
+      const status = input.eventType === 'user_message_receipt' ? receiptStatus(input.payload) : 'session_active'
+      if (status !== 'unknown') {
+        const claimed = await claimContinueAdmissionOutcome(this.options.pool,input.context.admission,status,
+          input.eventType === 'user_message_receipt' && input.payload.receipt_version === 2)
+        if (!claimed) {
+          // Preserve both original results without releasing or charging a second time.
+          input = {...input,payload:{...input.payload,original_status:status,status:'unknown',reason:'evidence_conflict',retryable:false}}
+        }
+      }
     }
     // A daemon may replay the old address after a successful rename. Only
     // resume an existing, authenticated ledger row already pinned by this

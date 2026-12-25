@@ -169,23 +169,25 @@ export class TeamRunWorker {
     }
     const workerOfferIds = snapshot.bindings.filter(binding => binding.callable && binding.offerId !== run.coordinator_offer_id).map(binding => binding.offerId)
 
-    if (!latestCall || latestCall.runStep <= run.processed_call_step) {
-      await this.scheduleCoordinator(run, lease.leaseToken, workerOfferIds, latestCall?.runStep ?? 0, latestCall?.runRole==='worker' ? latestCall.response??undefined : snapshot.latestMemberInput ?? undefined)
-      return true
-    }
-    if (['pending', 'dispatched', 'accepted'].includes(latestCall.state)) {
+    if (latestCall && ['pending', 'dispatched', 'accepted'].includes(latestCall.state)) {
       await this.options.repository.defer(run.id, lease.leaseToken, this.pollIntervalMs)
       return true
     }
-    if (latestCall.state === 'uncertain') {
+    if (latestCall?.state === 'uncertain') {
       teamUncertainTotal.inc({ reason: 'run_dispatch' })
-      await this.transition({ ...transitionBase, state: 'blocked', terminalReason: 'dispatch_uncertain', processedCallStep: latestCall.runStep, content: 'Run is blocked because a call outcome is uncertain and will not be retried automatically.' })
+      await this.transition({ ...transitionBase, state: 'blocked', terminalReason: 'dispatch_uncertain',
+        processedCallStep: run.mode && latestCall.runRole === 'worker' ? run.processed_call_step : latestCall.runStep, content: 'Run is blocked because a call outcome is uncertain and will not be retried automatically.' })
+      return true
+    }
+    if (!latestCall || latestCall.runStep <= run.processed_call_step) {
+      const observation = latestCall?.runRole === 'worker' && !snapshot.hasSupplement
+        ? latestCall.response : snapshot.latestMemberInput
+      await this.scheduleCoordinator(run, lease.leaseToken, workerOfferIds, latestCall?.runStep ?? 0, observation ?? undefined)
       return true
     }
     if (latestCall.runRole === 'worker') {
       if(run.mode && this.options.repository.settleRound) {
         Object.assign(run,await this.options.repository.settleRound(run.id,lease.leaseToken,latestCall.runStep))
-        if((run.no_progress_count??0)>=2 && (run.max_rounds==null || (run.rounds_used??0)<run.max_rounds)){await this.transition({...transitionBase,state:'blocked',terminalReason:'no_progress',processedCallStep:latestCall.runStep,content:'Run blocked after two settled rounds without new structured evidence or conclusions.'});return true}
       }
       const observation = latestCall.state === 'completed'
         ? `Agent ${latestCall.offerId} completed:\n${latestCall.response ?? '(no public response)'}`
@@ -239,7 +241,14 @@ export class TeamRunWorker {
       })
       return
     }
-    if(run.mode && (run.no_progress_count??0)>=2){await this.transition({runId:run.id,leaseToken,state:'blocked',terminalReason:'no_progress',processedCallStep,content:'Run blocked after two settled rounds without new structured evidence or conclusions.'});return}
+    // Both immediate settlement and lease recovery enter here, after hard limits.
+    if (run.mode && (run.no_progress_count ?? 0) >= 2) {
+      await this.transition({
+        runId: run.id, leaseToken, state: 'blocked', terminalReason: 'no_progress', processedCallStep,
+        content: 'Two settled rounds supplied no new structured evidence. Add information to continue within the remaining budget.',
+      })
+      return
+    }
     await this.schedule({
       runId: run.id, leaseToken, offerId: run.coordinator_offer_id, role: 'coordinator', processedCallStep,
       content: coordinatorPrompt({

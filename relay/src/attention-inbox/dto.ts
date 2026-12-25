@@ -62,7 +62,7 @@ export function serializeAttentionItem(item: AttentionItemRecord | Record<string
     title: item.title,
     summary: item.summary,
     context: item.context ?? {},
-    allowed_actions: (item.allowedActions ?? []).map((action: any) => ({
+    allowed_actions: (item.state !== 'open' || (item.expiresAt && item.expiresAt.getTime() <= Date.now()) ? [] : item.allowedActions ?? []).map((action: any) => ({
       id: action.id, style: action.style, destructive: action.destructive, label_key: action.labelKey,
     })),
     seen_at: iso(item.seenAt),

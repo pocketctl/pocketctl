@@ -2660,6 +2660,23 @@ func normalizeWatcherSessionStatus(agentType string, discovered *watcher.Discove
 	discovered.Status = protocol.StatusIdle
 }
 
+func withInteractionAttempt(event protocol.DaemonEvent, cmd protocol.ClientMessage) protocol.DaemonEvent {
+	switch cmd.Type {
+	case "approval_response", "question_response", "question_reject", "mcp_elicitation_response", "interactive_response":
+		if cmd.InteractionAttemptID != "" {
+			event.InteractionAttemptID = cmd.InteractionAttemptID
+			event.EventID = "interaction-reply:" + cmd.InteractionAttemptID
+			if cmd.Type == "mcp_elicitation_response" {
+				event.EventID = "mcp-reply:" + cmd.InteractionAttemptID
+			}
+			if event.Type == "error" {
+				event.Error = "interaction response failed"
+			}
+		}
+	}
+	return event
+}
+
 func interactionCommandResultEvent(operation, sessionID, requestID string, err error) protocol.DaemonEvent {
 	if errors.Is(err, adapter.ErrObserverReadOnly) {
 		return session.ObserverReadOnlyEvent(operation, sessionID, requestID, "", err)
@@ -3888,10 +3905,8 @@ func setSessionControlMetadata(event *protocol.DaemonEvent, provider sessionCont
 }
 
 type userMessageSession interface {
-	SendMessage(context.Context, string, string) error
-	SendMessageWithInput(context.Context, session.UserMessageInput) error
+	SendMessageWithOutcome(context.Context, session.UserMessageInput) (session.InputOutcome, error)
 	GetSessionAgent(string) (string, bool)
-	SessionControlMode(string) string
 }
 
 func deliverUserMessage(
@@ -3902,12 +3917,12 @@ func deliverUserMessage(
 ) error {
 	agent, exists := sm.GetSessionAgent(cmd.SessionID)
 	emitsReceipt := exists && agent != "" && cmd.MsgID != ""
-	defersReceipt := agent == adapter.AgentOpencode && sm.SessionControlMode(cmd.SessionID) == protocol.ControlManaged
+
 	mode := protocol.InputModeAuto
 	if cmd.QueueDispatch && cmd.QueueSteer {
 		mode = protocol.InputModeSteer
 	}
-	err := sm.SendMessageWithInput(ctx, session.UserMessageInput{
+	out, err := sm.SendMessageWithOutcome(ctx, session.UserMessageInput{
 		TerminalSubmit:    cmd.TerminalSubmit,
 		QueueDispatch:     cmd.QueueDispatch,
 		MemoryContextHint: cmd.MemoryContextHint,
@@ -3920,76 +3935,40 @@ func deliverUserMessage(
 		InputMode:         mode,
 		QueueTurnID:       cmd.QueueTurnID,
 	})
-	if err == nil && cmd.QueueDispatch {
-		send(protocol.DaemonEvent{Type: "queue_dispatch_started", SessionID: cmd.SessionID, RequestID: cmd.RequestID, MsgID: cmd.MsgID})
-	}
-	if errors.Is(err, adapter.ErrObserverReadOnly) {
-		send(session.ObserverReadOnlyEvent("user_message", cmd.SessionID, cmd.RequestID, cmd.MsgID, err))
-		return err
-	}
-	// Typed interrupt-pending nack reaches the client for EVERY agent (review
-	// P1-3): without request_id/reason/retryable a client can neither correlate
-	// the rejection nor perform a controlled retry.
-	var pending *turn.InterruptPendingError
-	if errors.As(err, &pending) && cmd.RequestID != "" {
-		retryable := true
-		send(protocol.DaemonEvent{
-			Type:      "user_message_receipt",
-			SessionID: cmd.SessionID,
-			MsgID:     cmd.MsgID,
-			RequestID: cmd.RequestID,
-			Status:    "rejected",
-			Reason:    protocol.ReasonTurnInterruptPending,
-			Retryable: &retryable,
-		})
-		return err
-	}
-	if (errors.Is(err, session.ErrQueuedSessionBusy) || errors.Is(err, session.ErrOpenCodeSessionBusy) || errors.Is(err, session.ErrZcodeSessionBusy)) && cmd.MsgID != "" {
-		retryable := true
-		send(protocol.DaemonEvent{
-			Type: "user_message_receipt", SessionID: cmd.SessionID,
-			MsgID: cmd.MsgID, RequestID: cmd.RequestID,
-			Status: "rejected", Reason: protocol.ReasonSessionBusy, Retryable: &retryable,
-		})
-		return err
-	}
-	if err != nil && cmd.MsgID != "" {
-		reason := "dispatch_failed"
-		switch {
-		case errors.Is(err, session.ErrSessionExecutionIdentityUnavailable):
-			reason = "session_identity_unavailable"
-		case errors.Is(err, session.ErrCodexSkillMentionUnavailable):
-			reason = protocol.ReasonSkillMentionUnavailable
-		}
-		retryable := false
-		send(protocol.DaemonEvent{
-			Type: "user_message_receipt", SessionID: cmd.SessionID, MsgID: cmd.MsgID, RequestID: cmd.RequestID,
-			Status: "rejected", Reason: reason, Retryable: &retryable,
-		})
-		return err
-	}
-	if !emitsReceipt {
-		return err
-	}
-	if defersReceipt && err == nil {
+	if out.Deferred && err == nil {
 		return nil
 	}
-	status := "accepted"
-	reason := ""
-	if err != nil {
-		status = "rejected"
-		reason = err.Error()
-	}
 	retryable := false
-	send(protocol.DaemonEvent{
-		Type:      "user_message_receipt",
-		SessionID: cmd.SessionID,
-		MsgID:     cmd.MsgID,
-		RequestID: cmd.RequestID,
-		Status:    status,
-		Reason:    reason,
-		Retryable: &retryable,
-	})
+	event := protocol.DaemonEvent{Type: "user_message_receipt", SessionID: cmd.SessionID, RequestID: cmd.RequestID, MsgID: cmd.MsgID, Retryable: &retryable, Status: "rejected"}
+	var pending *turn.InterruptPendingError
+	switch {
+	case session.IsNativeSessionCreateUncertain(err) || out.Evidence == "write_unconfirmed":
+		event.Status, event.Reason = "unknown", "native_reply_lost"
+	case errors.Is(err, adapter.ErrObserverReadOnly):
+		event = session.ObserverReadOnlyEvent("user_message", cmd.SessionID, cmd.RequestID, cmd.MsgID, err)
+		out.Evidence = ""
+	case errors.As(err, &pending):
+		event.Reason, retryable = protocol.ReasonTurnInterruptPending, true
+	case errors.Is(err, session.ErrQueuedSessionBusy) || errors.Is(err, session.ErrOpenCodeSessionBusy) || errors.Is(err, session.ErrZcodeSessionBusy):
+		event.Reason, retryable = protocol.ReasonSessionBusy, true
+	case errors.Is(err, session.ErrSessionExecutionIdentityUnavailable):
+		event.Reason = "session_identity_unavailable"
+	case errors.Is(err, session.ErrCodexSkillMentionUnavailable):
+		event.Reason = protocol.ReasonSkillMentionUnavailable
+	case err != nil:
+		event.Reason = "dispatch_failed"
+	default:
+		event.Status = "accepted"
+		if cmd.QueueDispatch {
+			started := protocol.DaemonEvent{Type: "queue_dispatch_started", SessionID: cmd.SessionID, RequestID: cmd.RequestID, MsgID: cmd.MsgID}
+			session.StampInputEvent(&started, out.Evidence, out.TurnID)
+			send(started)
+		}
+	}
+	if emitsReceipt || (err != nil && (cmd.MsgID != "" || pending != nil && cmd.RequestID != "" || errors.Is(err, adapter.ErrObserverReadOnly))) {
+		session.StampInputEvent(&event, out.Evidence, out.TurnID)
+		send(event)
+	}
 	return err
 }
 
@@ -4002,6 +3981,13 @@ func handleUserMessageCommand(
 	logger *slog.Logger,
 	send func(protocol.DaemonEvent),
 ) {
+	emit := send
+	send = func(event protocol.DaemonEvent) {
+		if event.Type == "user_message_receipt" && event.EventID == "" {
+			session.StampInputEvent(&event, "", "")
+		}
+		emit(event)
+	}
 	err := sm.WithObserverDrive(ctx, cmd.SessionID, func(driveCtx context.Context) error {
 		logger.Info("user message", "session", cmd.SessionID)
 		if identityErr := sm.ValidateExecutionIdentity(cmd.SessionID); identityErr != nil {
@@ -4031,7 +4017,7 @@ func handleUserMessageCommand(
 			}
 		}
 		if err := deliverUserMessage(driveCtx, sm, cmd, send); err != nil {
-			if errors.Is(err, adapter.ErrObserverReadOnly) {
+			if cmd.MsgID != "" || errors.Is(err, adapter.ErrObserverReadOnly) {
 				return nil // deliverUserMessage already sent the single typed nack.
 			}
 			var pending *turn.InterruptPendingError
@@ -4171,7 +4157,12 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				continue
 			}
 			if event, rejected := observerCommandRejection(sm, cmd); rejected {
-				client.SendMsg(event)
+				if event.Type == "user_message_receipt" {
+					session.StampInputEvent(&event, "", "")
+					client.SendDurableEvent(event)
+				} else {
+					client.SendMsg(withInteractionAttempt(event, cmd))
+				}
 				continue
 			}
 			switch cmd.Type {
@@ -4442,7 +4433,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 
 			case "user_message":
 				handleUserMessageCommand(ctx, sm, cmd, quotaGrants, stateDirty, logger, func(event protocol.DaemonEvent) {
-					if cmd.QueueDispatch {
+					if cmd.QueueDispatch || event.Type == "user_message_receipt" {
 						client.SendDurableEvent(event)
 					} else {
 						client.SendMsg(event)
@@ -4461,11 +4452,21 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 			case "session_interrupt":
 				log := logger.With("session", cmd.SessionID, "request_id", cmd.RequestID, "expected_turn_id", cmd.ExpectedTurnID)
 				log.Info("interrupt session received")
-				if err := sm.InterruptSessionTurn(cmd.SessionID, cmd.ExpectedTurnID, cmd.RequestID); err != nil {
+				if err := sm.InterruptCommand(cmd); err != nil {
 					log.Error("interrupt session failed", "error", err)
 					event := controlCommandErrorEvent("session_interrupt", cmd.SessionID, cmd.RequestID, err)
-					if errors.Is(err, session.ErrCodexTurnChanged) || errors.Is(err, session.ErrNoActiveCodexTurn) {
+					switch {
+					case errors.Is(err, session.ErrCodexTurnChanged), errors.Is(err, session.ErrNoActiveCodexTurn):
 						event.Code = "interrupt_turn_changed"
+					case errors.Is(err, session.ErrInterruptUnconfirmed):
+						event.Code = "interrupt_unconfirmed"
+					case errors.Is(err, session.ErrInterruptCleanup):
+						event.Code = "interrupt_cleanup_failed"
+					case cmd.InterruptVersion == 1:
+						event.Code = "interrupt_not_written"
+					}
+					if errors.Is(err, session.ErrInterruptCleanup) {
+						event.Reason = "interrupt_cleanup_failed"
 					}
 					client.SendMsg(event)
 				}
@@ -4818,7 +4819,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				// Client answered a tool-use approval request (Yes/No). Resolves
 				// the blocked PreToolUse hook so Claude proceeds (allow) or is
 				// told to stop (deny).
-				logger.Info("approval response", "session", cmd.SessionID, "req", cmd.RequestID, "approved", cmd.Approved, "action", cmd.Action)
+				logger.Info("approval response", "session", cmd.SessionID, "req", cmd.RequestID)
 				var err error
 				if cmd.Action != "" {
 					err = sm.ResolveApprovalAction(cmd.SessionID, cmd.RequestID, cmd.Action)
@@ -4828,48 +4829,44 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				if err != nil {
 					event := interactionCommandResultEvent("approval_response", cmd.SessionID, cmd.RequestID, err)
 					if event.Type == "error" {
-						logger.Error("resolve approval failed", "error", err)
+						logger.Error("resolve approval failed", "error_type", fmt.Sprintf("%T", err))
 					} else {
 						logger.Info("approval already resolved", "session", cmd.SessionID, "req", cmd.RequestID)
 					}
-					client.SendMsg(event)
+					client.SendMsg(withInteractionAttempt(event, cmd))
 				}
 
 			case "question_response":
 				if err := sm.ResolveQuestion(cmd.SessionID, cmd.RequestID, cmd.Answers); err != nil {
 					event := interactionCommandResultEvent("question_response", cmd.SessionID, cmd.RequestID, err)
 					if event.Type == "error" {
-						logger.Error("resolve question failed", "error", err)
+						logger.Error("resolve question failed", "error_type", fmt.Sprintf("%T", err))
 					} else {
 						logger.Info("question already resolved", "session", cmd.SessionID, "req", cmd.RequestID)
 					}
-					client.SendMsg(event)
+					client.SendMsg(withInteractionAttempt(event, cmd))
 				}
 
 			case "question_reject":
 				if err := sm.RejectQuestion(cmd.SessionID, cmd.RequestID); err != nil {
 					event := interactionCommandResultEvent("question_reject", cmd.SessionID, cmd.RequestID, err)
 					if event.Type == "error" {
-						logger.Error("reject question failed", "error", err)
+						logger.Error("reject question failed", "error_type", fmt.Sprintf("%T", err))
 					} else {
 						logger.Info("question already resolved", "session", cmd.SessionID, "req", cmd.RequestID)
 					}
-					client.SendMsg(event)
+					client.SendMsg(withInteractionAttempt(event, cmd))
 				}
 
 			case "mcp_elicitation_response":
 				if err := sm.ResolveMcpElicitationAttempt(cmd.SessionID, cmd.RequestID, cmd.ElicitationAction, cmd.ElicitationContent, cmd.InteractionAttemptID); err != nil {
 					event := interactionCommandResultEvent("mcp_elicitation_response", cmd.SessionID, cmd.RequestID, err)
-					event.InteractionAttemptID = cmd.InteractionAttemptID
-					if cmd.InteractionAttemptID != "" {
-						event.EventID = "mcp-reply:" + cmd.InteractionAttemptID
-					}
 					if event.Type == "error" {
-						logger.Error("resolve MCP elicitation failed", "session", cmd.SessionID, "req", cmd.RequestID, "error", err)
+						logger.Error("resolve MCP elicitation failed", "session", cmd.SessionID, "req", cmd.RequestID, "error_type", fmt.Sprintf("%T", err))
 					} else {
 						logger.Info("MCP elicitation already resolved", "session", cmd.SessionID, "req", cmd.RequestID)
 					}
-					client.SendMsg(event)
+					client.SendMsg(withInteractionAttempt(event, cmd))
 				}
 
 			case "interactive_response":
@@ -4877,10 +4874,10 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				// — e.g. a host PreToolUse hook's "❯1.Yes 2.No" menu that the TUI
 				// rendered but never wrote to JSONL. Writes the chosen index back
 				// to the PTY so the agent's blocking prompt proceeds.
-				logger.Info("interactive response", "session", cmd.SessionID, "req", cmd.RequestID, "choice", cmd.Choice)
+				logger.Info("interactive response", "session", cmd.SessionID, "req", cmd.RequestID)
 				if err := sm.ResolveInteractivePrompt(cmd.SessionID, cmd.RequestID, cmd.Choice); err != nil {
-					logger.Error("resolve interactive prompt failed", "error", err)
-					client.SendMsg(controlCommandErrorEvent("interactive_response", cmd.SessionID, cmd.RequestID, err))
+					logger.Error("resolve interactive prompt failed", "error_type", fmt.Sprintf("%T", err))
+					client.SendMsg(withInteractionAttempt(controlCommandErrorEvent("interactive_response", cmd.SessionID, cmd.RequestID, err), cmd))
 				}
 
 			default:

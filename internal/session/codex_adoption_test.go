@@ -682,7 +682,8 @@ func TestAdoptionPublishesNativeStatusInsteadOfStaleWatcher(t *testing.T) {
 				}
 				switch e.Type {
 				case "session_discovered":
-					if e.Status != tc.want || !slices.Contains(e.Capabilities, "message_steer_v1") {
+					if e.Status != tc.want || !slices.Contains(e.Capabilities, "message_steer_v1") ||
+						!slices.Contains(e.Capabilities, InputReceiptCapability) || !slices.Contains(e.Capabilities, TargetedInterruptCapability) {
 						t.Fatalf("status=%q capabilities=%v", e.Status, e.Capabilities)
 					}
 					discovered = true

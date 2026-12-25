@@ -19,7 +19,7 @@
     </div>
 
     <div v-if="questions.length" class="question-stack">
-      <fieldset v-for="(question, questionIndex) in questions" :key="question.id || questionIndex">
+      <fieldset :disabled="waiting || readOnly || !actions.length" v-for="(question, questionIndex) in questions" :key="question.id || questionIndex">
         <legend>{{ question.header || question.question }}</legend>
         <p v-if="question.header">{{ question.question }}</p>
         <button
@@ -59,7 +59,14 @@
     <div v-if="readOnly" class="read-only-note">{{ t('attention.observe_read_only') }}</div>
     <div v-else-if="item.state === 'result_unknown'" class="unknown-note">{{ t('attention.result_unknown_help') }}</div>
 
-    <div class="detail-actions">
+    <small v-if="item.kind === 'approval' && actions.length">{{ t('interaction.scope') }}</small>
+    <div v-if="waiting" class="unknown-note" role="status">
+      {{ t('interaction.check_result') }}
+      <button class="action-button quiet" @click="$emit('verify')">{{ t('interaction.verify_result') }}</button>
+      <button class="action-button quiet" @click="$emit('open-session')">{{ t('interaction.original') }}</button>
+    </div>
+    <div v-else-if="item.state === 'resolved'">{{ t(resolutionLabel) }}</div>
+    <div v-else class="detail-actions">
       <button
         v-for="action in actions"
         :key="action.id"
@@ -105,10 +112,12 @@ const props = defineProps<{
   actions: AttentionInboxAction[]
   readOnly: boolean
   mobile?: boolean
+  pending?: boolean
   busy?: boolean
 }>()
 const emit = defineEmits<{
   (event: 'submit', actionID: AttentionActionID, answers?: string[][]): void
+  (event: 'verify'): void
   (event: 'snooze'): void
   (event: 'restore'): void
   (event: 'open-session'): void
@@ -117,6 +126,19 @@ const emit = defineEmits<{
 const { t } = useLocale()
 const selectedAnswers = ref<string[][]>([])
 const customAnswers = ref<string[]>([])
+const resolutionLabel = computed(() => {
+  const resolution = props.item.resolution
+  if (resolution?.reason === 'resolved_elsewhere') return 'approval.resolved_elsewhere'
+  if (!resolution || resolution.reason || resolution.source !== 'daemon') return 'interaction.handled'
+  if (props.item.kind === 'question') {
+    return resolution.rejected === true ? 'question.rejected' : resolution.rejected === false ? 'question.answered' : 'interaction.handled'
+  }
+  if (resolution.action === 'always') return 'approval.always_resolved'
+  if (resolution.action === 'once') return 'approval.allowed'
+  if (resolution.action === 'reject' || resolution.action === 'cancel') return 'approval.denied'
+  return 'interaction.handled'
+})
+const waiting = computed(() => props.pending || ['submitting','result_unknown'].includes(props.item.state))
 const questions = computed(() => props.item.context.questions ?? [])
 const providerLabel = computed(() => teamProviderLabel(props.item.provider))
 const footerLabel = computed(() => {
@@ -194,6 +216,7 @@ const answersComplete = computed(() => questions.value.length > 0 && answers.val
 
 function submit(actionID: AttentionActionID): void {
   emit('submit', actionID, actionID === 'answer' ? answers.value : undefined)
+  resetAnswers()
 }
 
 function actionLabel(actionID: AttentionActionID): string {

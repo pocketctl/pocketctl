@@ -1,3 +1,4 @@
+import { receiptIdentity } from './ingress/event-policy.js'
 import { initQuotaPolicy } from './quota-policy.js';
 import { LEGACY_LOCAL_SESSION } from './legacy-session.js';
 import { initSessionWatchSchema } from './session-watch/schema.js';
@@ -470,6 +471,7 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   // the later daemon event that claims the reservation.
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS agent_type VARCHAR(64)`);
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS cwd TEXT`);
+  await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS msg_id TEXT`);
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS command_hash TEXT`);
   await pool.query(`ALTER TABLE quota_reservations ADD COLUMN IF NOT EXISTS create_failure_reason VARCHAR(64)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_quota_reservations_expiring_receipts
@@ -1847,6 +1849,8 @@ function stripTurnEnrichment(payload: any): any {
 }
 
 function eventHashInput(sessionId: string, eventType: string, payload: any): string {
+  const receipt = receiptIdentity(sessionId,eventType,payload)
+  if (receipt) return receipt
   const stableEventId = typeof payload?.event_id === 'string' ? payload.event_id : '';
   if (stableEventId) return `${sessionId}:${eventType}:event:${stableEventId}`;
   const stableRequestId = typeof payload?.request_id === 'string' ? payload.request_id : '';
@@ -2766,6 +2770,7 @@ export interface SessionRuntimePolicy {
   controlMode: string | null;
   capabilities: string[];
   syncStoppedAt?: Date | null;
+  personalReadOnly?: boolean;
   status: string | null;
 }
 
@@ -2784,8 +2789,10 @@ export async function getSessionRuntimePolicy(
        SELECT 1 FROM sessions
        WHERE session_id = $1 AND user_id = $2 AND session_id NOT LIKE 'pending-%' AND content_state NOT IN ('deleting','deleted')
      )
-     SELECT s.daemon_id, s.agent_type, s.source, s.control_mode, s.capabilities, s.status, s.sync_stopped_at, s.is_subagent
-     FROM sessions s
+     SELECT s.daemon_id, s.agent_type, s.source, s.control_mode, s.capabilities, s.status, s.sync_stopped_at, s.is_subagent,
+       (s.archived_at IS NOT NULL OR COALESCE(s.is_subagent,false) OR s.parent_session_id IS NOT NULL
+         OR s.source='observer' OR d.daemon_id IS NULL) AS personal_read_only
+     FROM sessions s LEFT JOIN daemons d ON d.daemon_id=s.daemon_id AND d.user_id=s.user_id
      WHERE EXISTS (SELECT 1 FROM owned_session)
        AND s.session_id = $1 AND s.user_id = $2 AND s.session_id NOT LIKE 'pending-%'`,
     [sessionId, userId],
@@ -2801,6 +2808,7 @@ export async function getSessionRuntimePolicy(
     status: typeof row.status === 'string' ? row.status : null,
     ...(row.sync_stopped_at ? {syncStoppedAt: row.sync_stopped_at} : {}),
     ...(row.is_subagent ? {isSubagent: true} : {}),
+    ...(row.personal_read_only ? {personalReadOnly:true} : {}),
   };
 }
 

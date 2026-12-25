@@ -1,3 +1,5 @@
+import { receiptStatus } from './session-message-receipts.js'
+import { personalControlDenied } from './session-message-admissions.js'
 import { confirmTeamPause } from './team/sync-pause.js';
 import { deferToolOutputs, readToolOutput } from './tool-output.js';
 import { compactCompletedText } from './replay-page.js';
@@ -20,7 +22,7 @@ import {
   type MemoryMcpGrantBroker,
 } from './extensions/grant-service.js';
 import type pg from 'pg';
-import { controlPoolTimeouts, queueHoldDuration, queueHoldFailures, sessionAccessCheckFailures, sessionInterruptFailures, ephemeralSessionRejections, replayPageBytes, replayPageReads } from './metrics.js';
+import { controlPoolTimeouts, inputGuard, queueHoldDuration, queueHoldFailures, sessionAccessCheckFailures, sessionInterruptFailures, ephemeralSessionRejections, replayPageBytes, replayPageReads } from './metrics.js';
 import type { RelayPools } from './db-pools.js';
 import { randomUUID, randomBytes } from 'crypto';
 import {
@@ -77,7 +79,8 @@ import type {
   AttentionInteractionCommand,
   AttentionInteractionRouteResult,
 } from './attention-inbox/types.js';
-import { lockPendingInboxApproval } from './attention-inbox/approval-lifecycle.js';
+import { isDecision, type DetailInteractionRouter } from './attention-inbox/interaction-routing.js'
+import { lockPendingInboxInteraction } from './attention-inbox/approval-lifecycle.js';
 import {
   isCreateCapableAgentType,
   isObserverAgentType,
@@ -112,7 +115,8 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
 
 import { applyReceipt, latestJob, uuid as updateUUID } from './daemon-update/jobs.js';
 
-interface DaemonConnection { supportsSessionSync?: boolean; usageSync?:UsageSync; supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
+const inputTransports = ['input_receipt_v2', 'targeted_interrupt_v1']
+interface DaemonConnection { inputTransports?: string[]; supportsSessionSync?: boolean; usageSync?:UsageSync; supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
 interface SessionListStatus {
   type: 'session_status'
   session_id: string
@@ -128,6 +132,7 @@ interface SessionListWatch {
 }
 
 interface ClientConnection {
+  inputReceiptV2?: boolean;
   // Queue dispatch borrows client routing but cannot acknowledge a user's receipt.
   queueDispatch: boolean;
   lastQuotaRevision?: number;
@@ -363,7 +368,7 @@ export class Router {
         const daemon = this.daemons.get(id);
         return !!daemon && daemon.ws.readyState === 1 && this.sameUser(daemon.userId, user);
       },
-      async (userId, sessionId, item) => {
+      async (userId, sessionId, item, daemonId) => {
         let rejection: string | undefined;
         // Reuse the ordinary owner's authorization, quota admission and routing.
         // This transport only captures synchronous pre-dispatch rejections;
@@ -381,7 +386,7 @@ export class Router {
         this.registerClient(virtual, userId, 'queue');
         try {
           await this.routeUserMessage(virtual, {
-            type: 'user_message', session_id: sessionId, content: item.content,
+            type: 'user_message', session_id: sessionId, daemon_id: daemonId, content: item.content,
             msg_id: item.request_id, request_id: item.request_id, queue_dispatch: true,
             ...(item.steer ? { queue_steer: true, queue_turn_id: item.expected_turn_id } : {}),
           });
@@ -392,6 +397,7 @@ export class Router {
         type: 'message_queue_state', session_id: sessionId,
         version: state.version, items: state.items, blocked: state.blocked,
       }),
+      id => this.daemons.get(id)?.inputTransports?.includes('input_receipt_v2') === true,
     );
     this.messageQueue.start();
   }
@@ -421,7 +427,10 @@ export class Router {
   private pendingSessionCreate = new Map<string, WebSocket>();
   private pendingSessionMeta = new Map<string, { agent_type: string; cwd: string }>();
   private pendingSessionOperations = new Map<string, PendingSessionOperation>();
-  private pendingInteractionClients = new Map<string, { ws: WebSocket; attempt?: string; timer?: NodeJS.Timeout }[]>();
+  private detailInteractions?: DetailInteractionRouter;
+  setDetailInteractions(router: DetailInteractionRouter) { this.detailInteractions = router }
+
+  private pendingInteractionClients = new Map<string, { ws: WebSocket; attempt?: string; clientAttempt?: string; timer?: NodeJS.Timeout }[]>();
   private pendingOriginClient = new Map<string, WebSocket>(); // pending session_id → origin client (for session_id_changed 补发)
   private takeoverTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; newDaemonId: string; newHostname: string }>();
   // Pending offline-transition timers, keyed by daemonId. On WS close we defer
@@ -471,11 +480,17 @@ export class Router {
     maxPending: nonNegativeInteger(process.env.RELAY_LEGACY_PERSIST_QUEUE_MAX, 1_024),
   });
 
+  private interactionAttempt(msg: { type: string; interaction_attempt_id?: unknown }): string | undefined {
+    if (!isDecision(msg.type) && msg.type !== 'mcp_elicitation_response') return undefined
+    const id = msg.interaction_attempt_id
+    return typeof id === 'string' && updateUUID.test(id) ? id : undefined
+  }
+
   private interactionClientKey(sessionId: string, requestId: string, operation: string): string {
     return `${sessionId}\u0000${requestId}\u0000${operation}`;
   }
 
-  private trackInteractionClient(sessionId: string, requestId: string, operation: string, ws: WebSocket, attempt?: string): void {
+  private trackInteractionClient(sessionId: string, requestId: string, operation: string, ws: WebSocket, attempt?: string, clientAttempt?: string): void {
     if (!requestId) return;
     const key = this.interactionClientKey(sessionId, requestId, operation);
     const pending = this.pendingInteractionClients.get(key) ?? [];
@@ -483,11 +498,13 @@ export class Router {
       this.takeInteractionClient(sessionId, requestId, operation, attempt)
     }, 90_000) : undefined
     timer?.unref()
-    pending.push({ ws, attempt, timer });
+    // Only the Relay's opaque ID routes a result. A client's own ID is
+    // meaningful only on the socket that supplied it, even if two IDs collide.
+    pending.push({ ws, attempt, timer, clientAttempt });
     this.pendingInteractionClients.set(key, pending);
   }
 
-  private takeInteractionClient(sessionId: string, requestId: string, operation: string, attempt?: string): WebSocket | undefined {
+  private takeInteractionClient(sessionId: string, requestId: string, operation: string, attempt?: string) {
     const key = this.interactionClientKey(sessionId, requestId, operation);
     const pending = this.pendingInteractionClients.get(key);
     if (!pending?.length) return undefined
@@ -497,7 +514,7 @@ export class Router {
     const [origin] = pending.splice(index, 1)
     if (origin.timer) clearTimeout(origin.timer)
     if (!pending.length) this.pendingInteractionClients.delete(key)
-    return origin.ws
+    return origin
   }
 
   // Grace window before a disconnected daemon is declared offline.
@@ -865,18 +882,16 @@ export class Router {
         this.pendingSessionMeta.delete(daemonId);
       }
     }
+    if (delivery.type === 'approval_resolved' || delivery.type === 'question_resolved') {
+      const operations = delivery.type === 'approval_resolved' ? ['approval_response'] : ['question_response','question_reject']
+      for (const operation of operations) {
+        while (this.takeInteractionClient(sessionId, delivery.requestId ?? '', operation)) { /* discard all stale attempts */ }
+      }
+    }
     if (delivery.payload.reason !== 'resolved_elsewhere') {
       if (delivery.type === 'mcp_elicitation_resolved') {
         this.takeInteractionClient(sessionId, delivery.requestId ?? '', 'mcp_elicitation_response',
           typeof delivery.payload.interaction_attempt_id === 'string' ? delivery.payload.interaction_attempt_id : undefined)
-      } else if (delivery.type === 'approval_resolved') {
-        this.takeInteractionClient(sessionId, delivery.requestId ?? '', 'approval_response');
-      } else if (delivery.type === 'question_resolved') {
-        this.takeInteractionClient(
-          sessionId,
-          delivery.requestId ?? '',
-          delivery.payload.rejected ? 'question_reject' : 'question_response',
-        );
       }
     }
   }
@@ -907,19 +922,25 @@ export class Router {
     }
     if (delivery.audience === 'interaction-origin') {
       const operation = String(delivery.payload.operation ?? '');
-      const origin = this.takeInteractionClient(
-        delivery.sessionId ?? '', delivery.requestId ?? '', operation,
-        operation === 'mcp_elicitation_response' && typeof delivery.payload.interaction_attempt_id === 'string'
-          ? delivery.payload.interaction_attempt_id : undefined,
+      const attempt = typeof delivery.payload.interaction_attempt_id === 'string'
+        ? delivery.payload.interaction_attempt_id : undefined
+      // Without an echoed attempt, FIFO would assign a late rejection to a
+      // different decision. Leave the request pending authoritative replay.
+      if (isDecision(operation) && this.detailInteractions && !attempt) return true
+      const pending = this.takeInteractionClient(
+        delivery.sessionId ?? '', delivery.requestId ?? '', operation, attempt,
       );
+      const origin = pending?.ws
       const target = origin && this.clients.get(origin);
       if (origin?.readyState === 1 && target && !target.queueDispatch && this.sameUser(target.userId, delivery.userId)) {
-        this.send(origin, delivery.payload);
+        this.send(origin, pending?.clientAttempt
+          ? { ...delivery.payload, interaction_attempt_id: pending.clientAttempt }
+          : delivery.payload);
         return true;
       }
       // A private attempt result must not resolve another device's pending
       // card. The durable resolution is replayed separately to the session.
-      if (operation === 'mcp_elicitation_response') return true;
+      if (operation === 'mcp_elicitation_response' || (isDecision(operation) && attempt)) return true;
       // The origin map is intentionally process-local. After a Relay restart,
       // recover to exactly one connected client belonging to the durable owner;
       // never acknowledge the outbox row merely because the original socket is
@@ -1550,7 +1571,8 @@ export class Router {
         .catch(() => { console.warn('[usage-sync] shadow unavailable'); return undefined })
       : undefined;
     const supportsSessionSync = !!userId && Array.isArray(msg.capabilities) && msg.capabilities.includes(syncCapability);
-    this.daemons.set(daemonId, { supportsSessionSync, usageSync, updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
+    const transports = inputTransports.filter(cap => Array.isArray(msg.capabilities) && msg.capabilities.includes(cap))
+    this.daemons.set(daemonId, { inputTransports: transports, supportsSessionSync, usageSync, updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
     if (tokenJti) this.authLeases.confirm(registrationId);
     console.log('[ws] daemon registered', daemonId, 'agents:', JSON.stringify(agents), 'userId:', userId);
     if (previousDaemon && previousDaemon.ws !== ws) {
@@ -1578,6 +1600,7 @@ export class Router {
       ? ['session_document_snapshot_v1']
       : [];
     const adoptionCapabilities = supportsSessionAdoption ? ['codex_session_adoption_v1'] : [];
+    adoptionCapabilities.push(...transports)
     if (supportsSessionSync) adoptionCapabilities.push(syncCapability);
     else if (!userId && Array.isArray(msg.capabilities) && msg.capabilities.includes(syncCapability)) adoptionCapabilities.push('session_sync_unmetered');
     if (supportsDaemonUpdate) adoptionCapabilities.push('daemon_update_v1');
@@ -3037,6 +3060,8 @@ export class Router {
     if (typeof msg.type === 'string' && msg.type.startsWith('daemon_update')) return;
     const client = this.clients.get(clientWs);
     if (!client) return;
+    if ((msg.type === 'set_locale' || msg.type === 'replay') && msg.input_receipt_v2 === true)
+      client.inputReceiptV2 = true
     if (msg.type==='session_sync_list' || msg.type==='session_sync_stop') return this.syncCommand(client,msg);
     if (typeof msg.type==='string' && msg.type.startsWith('session_sync_')) return;
     // Deletion retries authenticate against the checkpoint or receipt after the session becomes invisible.
@@ -3114,6 +3139,15 @@ export class Router {
       });
       return;
     }
+    // These envelopes are authored only by the authenticated Team dispatcher.
+    // The personal-session fallback must never become a second dispatch API.
+    if (String(msg?.type ?? '').startsWith('collaboration_')
+      || ['collaboration', 'team_context', 'team_config', 'applied_config', 'config_hash', 'config_revision']
+        .some(key => Object.prototype.hasOwnProperty.call(msg ?? {}, key))) {
+      this.send(clientWs, { type: 'error', request_id: msg?.request_id,
+        code: 'team_internal_command_forbidden', error: 'internal Team command is not a client operation' });
+      return;
+    }
     if (msg.type === 'message_queue') {
       const reply = (value: Record<string, unknown>) => this.send(clientWs, {
         type: 'message_queue_state', session_id: msg.session_id, request_id: msg.request_id, ...value,
@@ -3129,7 +3163,11 @@ export class Router {
       const started = Date.now()
       try {
         const state = await this.messageQueue.command(client.userId, msg.session_id, msg);
-        reply({ version: state.version, items: state.items, blocked: state.blocked });
+        reply({
+          version: state.version, items: state.items, blocked: state.blocked,
+          ...(msg.action === 'read' ? { queue_lookup_v1: true } : {}),
+          ...(state.lookup ? { lookup: state.lookup } : {}),
+        })
       } catch (error) {
         const known = ['queue_unavailable', 'daemon_offline', 'invalid_request', 'request_id_conflict',
           'queue_limit', 'queue_changed', 'already_started', 'execution_unresolved'];
@@ -3139,17 +3177,47 @@ export class Router {
       }
       return;
     }
-    if (msg.type === 'session_interrupt' && msg.expected_turn_id !== undefined
-      && (typeof msg.expected_turn_id !== 'string' || !msg.expected_turn_id.trim() || msg.expected_turn_id.length > 128)) {
+    let interrupt: { daemon:DaemonConnection; hold?:Awaited<ReturnType<MessageQueueService['hold']>> } | undefined
+    const targeted = msg.type === 'session_interrupt' && msg.interrupt_version !== undefined
+    if (msg.type === 'session_interrupt' && (
+        (targeted && (msg.interrupt_version !== 1 || !msg.expected_turn_id || !normalizeSessionId(msg.session_id)
+          || typeof msg.request_id !== 'string' || !msg.request_id.trim() || msg.request_id.length > 128))
+        || (msg.expected_turn_id !== undefined && (typeof msg.expected_turn_id !== 'string'
+          || !msg.expected_turn_id.trim() || msg.expected_turn_id.length > 128)))) {
       this.send(clientWs, { type: 'error', operation: msg.type, session_id: msg.session_id, request_id: msg.request_id,
         code: 'invalid_request', error: 'Invalid interrupt target' })
       return
+    }
+    if (targeted) {
+      try {
+        const policy = client.userId && await db.getSessionRuntimePolicy(this.controlPool,msg.session_id,client.userId)
+        const daemon = policy && policy.daemonId && this.daemons.get(policy.daemonId)
+        if (!policy || personalControlDenied(policy) || policy.agentType!=='codex'
+            || !policy.capabilities.includes('targeted_interrupt_v1') || !daemon || daemon.ws.readyState!==1
+            || !daemon.inputTransports?.includes('targeted_interrupt_v1')
+            || daemon.userId!==client.userId || (msg.daemon_id && msg.daemon_id!==policy.daemonId)
+            || await isCollaborationManagedSession(this.controlPool,client.userId!,msg.session_id)) {
+          this.sessionPolicyFailure(clientWs,msg,'denied')
+          return
+        }
+        if (!this.messageQueue) {
+          this.send(clientWs,{type:'error',operation:msg.type,session_id:msg.session_id,request_id:msg.request_id,
+            code:'queue_hold_failed',error:'queue_hold_failed',retryable:false})
+          return
+        }
+        interrupt={daemon}
+      } catch {
+        this.sessionPolicyFailure(clientWs,msg,'unavailable')
+        return
+      }
     }
     if ((msg.type === 'session_interrupt' || (msg.type === 'user_message' && msg.retry_of_turn_id))
       && client.userId != null && typeof msg.session_id === 'string' && this.messageQueue) {
       const started = Date.now()
       try {
-        const stats = await this.messageQueue.hold(client.userId, msg.session_id)
+        const stats = await this.messageQueue.hold(client.userId, msg.session_id,
+          ...(msg.daemon_id === undefined ? [] : [msg.daemon_id]))
+        if (interrupt) interrupt.hold=stats
         console.info('[router] session queue hold complete', {
           session_id: msg.session_id.slice(0, 64), request_id: String(msg.request_id ?? '').slice(0, 128),
           operation: msg.type, duration_ms: Date.now() - started, ...stats,
@@ -3159,21 +3227,12 @@ export class Router {
         if (msg.type === 'session_interrupt') sessionInterruptFailures.inc()
         this.reportSessionFailure(msg, 'queue_hold_failed', started, error)
         this.send(clientWs, { type: 'error', session_id: msg.session_id, request_id: msg.request_id,
-          operation: msg.type, code: 'queue_hold_failed', error: 'queue_hold_failed', retryable: true,
+          operation: msg.type, code: 'queue_hold_failed', error: 'queue_hold_failed', retryable: !targeted,
           ...(msg.type === 'user_message' ? { msg_id: msg.msg_id, reason: 'queue_hold_failed' } : {}) });
         return;
       } finally {
         queueHoldDuration.observe(Date.now() - started)
       }
-    }
-    // These envelopes are authored only by the authenticated Team dispatcher.
-    // The personal-session fallback must never become a second dispatch API.
-    if (String(msg?.type ?? '').startsWith('collaboration_')
-      || ['collaboration', 'team_context', 'team_config', 'applied_config', 'config_hash', 'config_revision']
-        .some(key => Object.prototype.hasOwnProperty.call(msg ?? {}, key))) {
-      this.send(clientWs, { type: 'error', request_id: msg?.request_id,
-        code: 'team_internal_command_forbidden', error: 'internal Team command is not a client operation' });
-      return;
     }
     if (msg.type === 'team_collaboration_subscribe' || msg.type === 'team_collaboration_unsubscribe') {
       const teamSessionId = typeof msg.team_session_id === 'string' ? msg.team_session_id : '';
@@ -3217,6 +3276,26 @@ export class Router {
     const sessionId = typeof msg.session_id === 'string' && msg.session_id
       ? msg.session_id
       : null;
+    // An Inbox submission acquires its own materialization fence. Never call
+    // it from the already-fenced legacy branch, even on retries or conflicts.
+    if (this.detailInteractions && isDecision(msg.type)) {
+      if (!sessionId || client.userId === null) return this.sessionPolicyFailure(clientWs, msg, 'denied')
+      try {
+        const outcome = await this.detailInteractions.route(client.userId, msg)
+        if (this.clients.get(clientWs) !== client) return
+        if (outcome !== 'detail') {
+          const pending = ['submitted','already_submitted','already_submitting'].includes(outcome)
+          this.send(clientWs, { type: pending ? 'interaction_result' : 'error', operation: msg.type,
+            session_id: sessionId, request_id: msg.request_id, final: false,
+            interaction_attempt_id: this.interactionAttempt(msg),
+            ...(pending ? { status: 'submitted' } : { code: outcome, error: 'Refresh interaction' }) })
+          return
+        }
+      } catch {
+        this.sessionPolicyFailure(clientWs, msg, 'unavailable')
+        return
+      }
+    }
     const needsControlFence = sessionId !== null
       && msg.type !== 'local_command_log'
       && msg.type !== 'computer_use_check'
@@ -3242,7 +3321,14 @@ export class Router {
           this.sessionPolicyFailure(clientWs, msg, 'denied');
           return;
         }
-        await this.handleClientMessageWithRuntimePolicy(clientWs, msg, policy, lockedClient);
+        if (interrupt && (policy.daemonId!==interrupt.daemon.daemonId || policy.agentType!=='codex'
+            || !policy.capabilities.includes('targeted_interrupt_v1')
+            || this.daemons.get(policy.daemonId)!==interrupt.daemon)) {
+          this.send(clientWs,{type:'error',operation:msg.type,session_id:msg.session_id,request_id:msg.request_id,
+            code:'interrupt_turn_changed',error:'interrupt_turn_changed',queue_hold:interrupt.hold?.queue_hold,retryable:false})
+          return
+        }
+        await this.handleClientMessageWithRuntimePolicy(clientWs, msg, policy, lockedClient, interrupt);
       });
     } catch (error) {
       this.reportSessionFailure(msg, 'session_control_unavailable', started, error)
@@ -3286,6 +3372,7 @@ export class Router {
     this.send(ws, {
       type: invocation ? 'invocation_result' : replay ? 'replay_end' : 'error',
       operation: msg.type, session_id: msg.session_id, request_id: msg.request_id, req_id: msg.req_id,
+      interaction_attempt_id: this.interactionAttempt(msg),
       ...(replay ? { agent_id: msg.agent_id, count: 0, has_more: false, last_seq: msg.last_seq ?? 0 } : {}),
       code, error: unavailable ? code : 'session not found or not owned',
       // A transaction error can occur after a mutation has already been forwarded.
@@ -3298,6 +3385,7 @@ export class Router {
     msg: any,
     sessionRuntimePolicy: db.SessionRuntimePolicy | null,
     controlTransaction?: pg.PoolClient,
+    interrupt?: {daemon:DaemonConnection;hold?:Awaited<ReturnType<MessageQueueService['hold']>>},
   ): Promise<void> {
     const client = this.clients.get(clientWs);
     if (!client) return;
@@ -3384,7 +3472,17 @@ export class Router {
         }
         return;
       }
-      if (['set_session_model','set_effort','set_permission_config','set_session_agent','invoke_command'].includes(msg.type)
+      const personalAction = ['approval_response','question_response','question_reject','mcp_elicitation_response',
+        'interactive_response','session_interrupt','session_kill','invoke_command'].includes(msg.type)
+      // Each operation checks its own capabilities. Receipt support is
+      // independent of the right to interrupt or answer an interaction.
+      if (personalAction && (personalControlDenied(sessionRuntimePolicy)
+        || (msg.daemon_id && msg.daemon_id !== sessionRuntimePolicy.daemonId)
+        || await isCollaborationManagedSession(controlTransaction ?? this.pool,client.userId,msg.session_id))) {
+        this.sessionPolicyFailure(clientWs,msg,'denied')
+        return
+      }
+      if (['set_session_model','set_effort','set_permission_config','set_session_agent'].includes(msg.type)
         && await isCollaborationManagedSession(this.pool,client.userId,msg.session_id)) {
         this.send(clientWs,{type:'error',session_id:msg.session_id,request_id:msg.request_id,
           code:'collaboration_session_requires_team_dispatch',error:'Team configuration must use its Binding authorization'});
@@ -3889,6 +3987,10 @@ export class Router {
         if (daemon && daemon.ws.readyState === 1 && daemon.userId === client.userId) {
           let outbound = msg;
           if (msg.type === 'user_message' && client.userId !== null) {
+            if (msg.daemon_id && msg.daemon_id !== daemonId) {
+              this.sessionPolicyFailure(clientWs,msg,'denied')
+              return
+            }
             if (await isCollaborationManagedSession(this.pool, client.userId, msg.session_id)) {
               this.send(clientWs, { type: 'user_message_nack', msg_id: msg.msg_id,
                 request_id: msg.request_id, reason: 'collaboration_session_requires_team_dispatch', retryable: false });
@@ -3916,6 +4018,7 @@ export class Router {
               return;
             }
             if (admitted.kind === 'conflict' || admitted.kind === 'forbidden') {
+              if (admitted.kind === 'conflict') inputGuard.inc({reason: 'request_conflict'})
               this.send(clientWs, { type: 'user_message_nack', msg_id: msg.msg_id,
                 request_id: requestId, reason: admitted.kind === 'conflict'
                   ? 'quota_reservation_binding_conflict' : admitted.reason ?? 'session_not_found', retryable: false });
@@ -3934,8 +4037,9 @@ export class Router {
             }
             client.subscribedSessions.add(msg.session_id);
             if (decision.reused) {
+              inputGuard.inc({reason: 'reused_admission'})
               this.messageRequestLog.record('admitted', { reused: true, admission_kind: admitted.kind });
-              // A durable admission proves acceptance, never permission to resend.
+              // A durable admission proves registration only. Never send it again.
               this.send(clientWs, { type: 'user_message_ack', msg_id: msg.msg_id,
                 request_id: requestId, reason: 'request_in_progress' });
               return;
@@ -3965,13 +4069,23 @@ export class Router {
           if (msg.type === 'mcp_elicitation_response') {
             if (typeof msg.request_id !== 'string' || !msg.request_id || daemon.ws.readyState !== 1 || daemon.ws.bufferedAmount > 4 * 1024 * 1024) {
               this.send(clientWs, { type: 'error', operation: msg.type, session_id: msg.session_id,
-                request_id: msg.request_id, code: 'daemon_unreachable', error: 'Interaction delivery unavailable' })
+                request_id: msg.request_id, interaction_attempt_id: this.interactionAttempt(msg),
+                code: 'daemon_unreachable', error: 'Interaction delivery unavailable' })
               return
             }
             const attempt = randomUUID()
             outbound = { ...outbound, interaction_attempt_id: attempt }
-            this.trackInteractionClient(msg.session_id, msg.request_id, msg.type, clientWs, attempt)
-          } else if (['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(msg.type) && typeof msg.request_id === 'string') {
+            this.trackInteractionClient(msg.session_id, msg.request_id, msg.type, clientWs, attempt, this.interactionAttempt(msg))
+          } else if (isDecision(msg.type) && this.detailInteractions) {
+            if (!controlTransaction || client.userId === null
+              || !await this.detailInteractions.canDeliverDetail(controlTransaction, client.userId, msg, daemonId)) {
+              this.sessionPolicyFailure(clientWs, msg, 'denied')
+              return
+            }
+            const attempt = randomUUID()
+            outbound = { ...outbound, interaction_attempt_id: attempt }
+            this.trackInteractionClient(msg.session_id, msg.request_id, msg.type, clientWs, attempt, this.interactionAttempt(msg))
+          } else if ((isDecision(msg.type) || msg.type === 'interactive_response') && typeof msg.request_id === 'string') {
             this.trackInteractionClient(msg.session_id, msg.request_id, msg.type, clientWs);
           }
           if (['list_invocations', 'invoke_command', 'read_codex_rate_limits'].includes(msg.type)) {
@@ -3995,19 +4109,37 @@ export class Router {
             this.send(daemon.ws,{type:msg.type,session_id:msg.session_id,request_id:id,content:msg.content,invocation_id:msg.invocation_id,command_receipt_id:receiptID});
             return;
           }
+          if (this.clients.get(clientWs) !== client || this.daemons.get(daemonId) !== daemon) return
+          if (daemon.ws.readyState !== 1) {
+            // Admission can yield while the daemon disconnects. Record the
+            // skipped write without calling send or implying agent acceptance.
+            if (msg.type === 'user_message') this.messageRequestLog.sent(daemon.ws, outbound, false)
+            return
+          }
+          if (interrupt && (interrupt.daemon!==daemon || daemon.ws.bufferedAmount > 4*1024*1024)) {
+            this.send(clientWs,{type:'error',operation:msg.type,session_id:msg.session_id,request_id:msg.request_id,
+              code:'daemon_unreachable',queue_hold:interrupt.hold?.queue_hold,retryable:false})
+            return
+          }
           if (platformStatisticsConfig().enabled && client.userId !== null
             && ['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(msg.type)
             && typeof msg.request_id === 'string' && msg.request_id.length > 0) {
             // Drive commands already hold this session's fence while validating its runtime policy.
             if (!controlTransaction || daemon.ws.readyState !== 1 || daemon.ws.bufferedAmount > 4 * 1024 * 1024) {
               this.send(clientWs, { type: 'error', operation: msg.type, session_id: msg.session_id,
-                request_id: msg.request_id, code: 'daemon_unreachable', error: 'Interaction delivery unavailable' });
+                request_id: msg.request_id, interaction_attempt_id: this.interactionAttempt(msg),
+                code: 'daemon_unreachable', error: 'Interaction delivery unavailable' });
               return;
             }
             this.send(daemon.ws, outbound);
             await recordHumanDecision(controlTransaction, { userId: client.userId, sessionId: msg.session_id, requestId: msg.request_id, type: msg.type });
           } else this.send(daemon.ws, outbound);
           if (msg.type === 'session_interrupt') {
+            if (interrupt?.hold) {
+              this.send(clientWs,{type:'session_interrupt_receipt',session_id:msg.session_id,request_id:msg.request_id,
+                expected_turn_id:msg.expected_turn_id,status:'forwarded',queue_hold:interrupt.hold.queue_hold,
+                queue_version:interrupt.hold.queue_version,remaining:interrupt.hold.queue_length})
+            }
             console.info('[router] session interrupt forwarded', {
               session_id: msg.session_id, daemon_id: daemonId, request_id: typeof msg.request_id === 'string' ? msg.request_id.slice(0, 128) : undefined,
               expected_turn_id: msg.expected_turn_id,
@@ -4027,7 +4159,8 @@ export class Router {
           if (msg.type === 'session_interrupt') sessionInterruptFailures.inc()
           this.send(clientWs, {
             type: ['list_invocations','invoke_command','read_codex_rate_limits'].includes(msg.type) ? 'invocation_result' : 'error', session_id: msg.session_id, request_id: msg.request_id,
-            ...(msg.type === 'mcp_elicitation_response' || msg.type === 'session_interrupt' ? { operation: msg.type } : {}),
+            ...(isDecision(msg.type) || msg.type === 'mcp_elicitation_response' || msg.type === 'session_interrupt'
+              ? { operation: msg.type, interaction_attempt_id: this.interactionAttempt(msg) } : {}),
             code: 'daemon_unreachable',
             error: 'daemon offline or reconnecting',
           });
@@ -4062,6 +4195,7 @@ export class Router {
     command: AttentionInteractionCommand,
     automatic = false,
   ): Promise<AttentionInteractionRouteResult> {
+    let attempted = false
     try {
       return await db.withSessionMaterializationFence(
         this.controlPool,
@@ -4083,47 +4217,36 @@ export class Router {
           const daemonId = policy.daemonId;
           if (daemonId) this.sessionToDaemon.set(command.session_id, daemonId);
           if (!daemonId) return { accepted: false, code: 'daemon_unreachable' };
-          if (command.type === 'approval_response' && !await lockPendingInboxApproval(
-            lockedClient, userId, daemonId, command.session_id, command.request_id,
-          )) return { accepted: false, code: 'approval_inactive' };
+          const daemon = this.daemons.get(daemonId)
+          if (this.detailInteractions?.acceptsInboxActions === false || policy.personalReadOnly || policy.syncStoppedAt
+            || !await lockPendingInboxInteraction(lockedClient, userId, daemonId, command, daemon?.registrationId)
+            || this.daemons.get(daemonId) !== daemon) return { accepted: false, code: 'approval_inactive' }
 
-          const daemon = this.daemons.get(daemonId);
           if (!daemon || daemon.ws.readyState !== 1 || daemon.userId !== userId) {
             if(!await this.isSharedTeamDaemonOnline(daemonId,userId))return {accepted:false,code:'daemon_unreachable'};
             // Only Inbox's already claimed, owner-authorized action reaches
             // this path. The outbox carries delivery, never approval truth.
-            await lockedClient.query(`WITH queued AS (
+            const queued = await lockedClient.query(`WITH queued AS (
                 INSERT INTO team_private_command_outbox(owner_user_id,daemon_id,session_id,request_id,command)
                 VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(owner_user_id,session_id,request_id) DO NOTHING RETURNING 1
               ) SELECT pg_notify('team_private_commands','') FROM queued`,[userId,daemonId,command.session_id,command.request_id,JSON.stringify(command)]);
+            if (!queued.rows.length) return { accepted:false, code:'approval_inactive' }
+            attempted = true
             if (!automatic) await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
             return {accepted:true};
           }
 
           // Rebuild the outbound object so API-only or caller-controlled fields can
           // never leak into the daemon protocol.
-          if (platformStatisticsConfig().enabled && daemon.ws.bufferedAmount > 4 * 1024 * 1024) return { accepted: false, code: 'daemon_unreachable' };
-          if (command.type === 'approval_response') {
-            this.send(daemon.ws,attentionNativeCommand(command,daemon.collaborationCapabilities,policy.agentType));
-          } else if (command.type === 'question_response') {
-            this.send(daemon.ws, {
-              type: command.type,
-              session_id: command.session_id,
-              request_id: command.request_id,
-              answers: command.answers,
-            });
-          } else {
-            this.send(daemon.ws, {
-              type: command.type,
-              session_id: command.session_id,
-              request_id: command.request_id,
-            });
-          }
+          if (daemon.ws.bufferedAmount > 4 * 1024 * 1024) return { accepted: false, code: 'daemon_unreachable' };
+          attempted = true
+          this.send(daemon.ws,attentionNativeCommand(command,daemon.collaborationCapabilities,policy.agentType))
           if (!automatic) await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
           return { accepted: true };
         },
       );
-    } catch {
+    } catch (error) {
+      if (attempted) throw error
       return { accepted: false, code: 'daemon_unreachable' };
     }
   }
@@ -4781,14 +4904,17 @@ export class Router {
   async drainTeamPrivateCommands():Promise<number>{
     const ids=[...this.daemons.values()].filter(d=>d.ws.readyState===1).map(d=>d.daemonId);
     if(!ids.length)return 0;
+    const decisions: pg.QueryResultRow[] = []
+    let count = 0
     const client=await this.controlPool.connect();
     try{
       await client.query('BEGIN');
       const rows=(await client.query(`SELECT * FROM team_private_command_outbox WHERE state='pending' AND daemon_id=ANY($1::text[]) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 20`,[ids])).rows;
+      count = rows.length
       for(const row of rows){
         const daemon=this.daemons.get(row.daemon_id);
         if(!daemon||daemon.userId!==Number(row.owner_user_id)||daemon.ws.readyState!==1)continue;
-        if(new Date(row.expires_at).getTime()<=Date.now()){await client.query(`UPDATE team_private_command_outbox SET state='expired' WHERE command_id=$1`,[row.command_id]);continue;}
+        if(new Date(row.expires_at).getTime()<=Date.now()){await client.query(`UPDATE team_private_command_outbox SET state='expired',command=command-'answers' WHERE command_id=$1`,[row.command_id]);continue;}
         const command=row.command;
         if(command?.type==='session_sync_detach'){
           if(command.registration_id!==daemon.registrationId)continue;
@@ -4803,19 +4929,31 @@ export class Router {
           continue;
         }
         if(!['approval_response','question_response','question_reject'].includes(command?.type)||command.session_id!==row.session_id||command.request_id!==row.request_id)continue;
-        const policy=await db.getSessionRuntimePolicy(client as unknown as pg.Pool,row.session_id,Number(row.owner_user_id));
-        if(!policy||policy.daemonId!==row.daemon_id||isObserverAgentType(policy.agentType)
-          || (command.type === 'approval_response' && !await lockPendingInboxApproval(
-            client, Number(row.owner_user_id), row.daemon_id, row.session_id, row.request_id,
-          ))){
-          await client.query(`UPDATE team_private_command_outbox SET state='expired' WHERE command_id=$1`,[row.command_id]);continue;
-        }
-        this.send(daemon.ws,attentionNativeCommand(command,daemon.collaborationCapabilities,policy.agentType));
-        await client.query(`UPDATE team_private_command_outbox SET state='delivered' WHERE command_id=$1`,[row.command_id]);
+        // Consume the right to dispatch durably BEFORE any socket write.
+        // A crash in either phase must never make a possibly sent row pending.
+        await client.query("UPDATE team_private_command_outbox SET state='expired',command='{}' WHERE command_id=$1",[row.command_id])
+        decisions.push(row)
       }
-      await client.query('COMMIT');
-      return rows.length;
-    }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+      await client.query('COMMIT')
+    } catch(error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+
+    for (const row of decisions) {
+      await db.withSessionMaterializationFence(this.controlPool, row.session_id, async locked => {
+        const userId = Number(row.owner_user_id)
+        const daemon = this.daemons.get(row.daemon_id)
+        const policy = await db.getSessionRuntimePolicy(locked as unknown as pg.Pool, row.session_id, userId)
+        if (!daemon || daemon.userId !== userId || !policy || policy.daemonId !== row.daemon_id
+          || policy.personalReadOnly || policy.syncStoppedAt || isObserverAgentType(policy.agentType)
+          || this.detailInteractions?.acceptsInboxActions === false
+          || !await lockPendingInboxInteraction(locked, userId, row.daemon_id, row.command, daemon.registrationId)
+          || new Date(row.expires_at).getTime() <= Date.now()
+          || this.daemons.get(row.daemon_id) !== daemon || daemon.ws.readyState !== 1
+          || daemon.ws.bufferedAmount > 4 * 1024 * 1024) return
+        this.send(daemon.ws, attentionNativeCommand(row.command, daemon.collaborationCapabilities, policy.agentType))
+        await locked.query("UPDATE team_private_command_outbox SET state='delivered' WHERE command_id=$1",[row.command_id])
+      })
+    }
+    return count
   }
 
   localPauseDaemons(): string[] {
@@ -4954,6 +5092,32 @@ export class Router {
   }
 
   private send(ws: WebSocket, data: any): void {
+    const client = this.clients.get(ws)
+    if (client) {
+      // Stored capabilities belong to a session, never to a replacement
+      // daemon registration. Historical frames cannot renew control.
+      const projectControl = (row: any, historical = false) => {
+        if (!Array.isArray(row?.capabilities) || !row.capabilities.some((c: string) => inputTransports.includes(c))) return row
+        const host = row.daemon_id ?? this.sessionToDaemon.get(row.session_id)
+        const current = host && this.daemons.get(host)
+        const live = !historical && current && current.userId === client.userId && current.ws.readyState === 1
+        return { ...row, capabilities: row.capabilities.filter((cap: string) => !inputTransports.includes(cap)
+          || (live && current.inputTransports?.includes(cap))) }
+      }
+      if (data.type === 'session_list' && Array.isArray(data.sessions)) {
+        data = { ...data, sessions: data.sessions.map((row: any) => projectControl(row)) }
+      } else if (data.type === 'replay_batch') {
+        data = { ...data, events: data.events.map((row: any) => projectControl(row, true)) }
+      } else if (data.session_id) data = projectControl(data)
+    }
+    if (client && (data.type === 'user_message_receipt' || data.type === 'replay_batch')) {
+      const project = (event: any) => {
+        if (event?.type !== 'user_message_receipt' || receiptStatus(event) !== 'unknown') return event
+        return client.inputReceiptV2 ? {...event,status:'unknown',retryable:false} : null
+      }
+      if (data.type === 'replay_batch') data = {...data,events:data.events.map(project).filter(Boolean)}
+      else if (!(data = project(data))) return
+    }
     if (ws.readyState !== 1) {
       this.messageRequestLog.sent(ws, data, false);
       return;
@@ -4970,13 +5134,14 @@ export class Router {
 // Older native daemons use the original boolean Claude Hook reply. Preserve
 // that protocol for already admitted Inbox requests after a daemon rollback.
 function attentionNativeCommand(command:Record<string,any>,capabilities?:string[],provider?:string):Record<string,unknown>{
+ const base={type:command.type,session_id:command.session_id,request_id:command.request_id,
+   ...(command.claim?.personal ? {interaction_attempt_id:randomUUID()} : {})}
  if(command.type==='approval_response'){
-  const base={type:command.type,session_id:command.session_id,request_id:command.request_id}
   if(['claude-code','dsh'].includes(provider??'')&&!capabilities?.includes('team_private_interactions_v2')&&['once','reject'].includes(command.action))return {...base,approved:command.action==='once'}
   return {...base,action:command.action}
  }
- if(command.type==='question_response')return {type:command.type,session_id:command.session_id,request_id:command.request_id,answers:command.answers}
- return {type:command.type,session_id:command.session_id,request_id:command.request_id}
+ if(command.type==='question_response')return {...base,answers:command.answers}
+ return base
 }
 
 // Deliberately omit credentials, account IDs, upsells and redeemable credit IDs.

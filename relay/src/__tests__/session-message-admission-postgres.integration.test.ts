@@ -87,6 +87,62 @@ suite('durable session message admission PostgreSQL', () => {
     return admitSessionMessage(pool,{ userId,daemonId:'admission-daemon',sessionId,requestId,limit:2,
       command:{type:'user_message',session_id:sessionId,msg_id:requestId,content} })
   }
+  test('A03 read-only, archived, child, stale and wrong host admissions do not issue any grant', async () => {
+    for (const assignment of [
+      "archived_at=now()", "parent_session_id='other-active'", 'is_subagent=true',
+      "source='observer'", "control_mode='legacy_read_only'", "source='terminal',control_mode=NULL",
+    ]) {
+      await pool.query("UPDATE sessions SET archived_at=NULL,parent_session_id=NULL,is_subagent=false,source='daemon',control_mode='managed'")
+      await pool.query("UPDATE sessions SET "+assignment+" WHERE session_id='admission-session'")
+      expect(await admit('blocked')).toMatchObject({kind:'forbidden'})
+    }
+    expect((await pool.query("SELECT count(*)::int AS n FROM session_message_admissions")).rows[0].n).toBe(0)
+  })
+
+  test('B04 persisted claim before socket write cannot be dispatched by a replacement router', async () => {
+    const {router, client, daemon} = await route()
+    await admit('before-write')
+    const cmd = {type:'user_message',session_id:'admission-session',msg_id:'before-write',content:'continue'}
+    await router.handleClientMessage(client,cmd)
+    await router.handleClientMessage(client,{...cmd,content:'different'})
+    expect(client._sent).toContainEqual(expect.objectContaining({msg_id:cmd.msg_id,reason:'request_in_progress'}))
+    expect(client._sent).toContainEqual(expect.objectContaining({msg_id:cmd.msg_id,reason:'quota_reservation_binding_conflict'}))
+    expect(daemon._sent.filter((f:any)=>f.msg_id===cmd.msg_id)).toHaveLength(0)
+    await router.handleClientMessage(client,{...cmd,msg_id:'new-intent'})
+    expect(daemon._sent.filter((f:any)=>f.msg_id==='new-intent')).toHaveLength(1)
+  })
+
+  test('C04 v2 dispatch proof validates the grant without settling acceptance on its own', async () => {
+    const m = new EventMaterializer({pool})
+    const receive = (id:number,msg_id:string) => m.materialize({inboxId:id,userId,daemonId:'admission-daemon',
+      sessionId:'admission-session',eventType:'queue_dispatch_started',payload:{
+        type:'queue_dispatch_started',request_id:'queue-proof',msg_id,receipt_version:2,turn_id:'T1',
+      }})
+    await expect(receive(99810,'queue-proof')).rejects.toMatchObject({code:'quota_reservation_binding_mismatch'})
+    await admit('queue-proof')
+    await expect(receive(99811,'wrong')).rejects.toMatchObject({code:'quota_reservation_binding_mismatch'})
+    await receive(99812,'queue-proof')
+    expect((await pool.query("SELECT claimed_outcome,outcome FROM session_message_admissions WHERE request_id='queue-proof'")).rows)
+      .toEqual([{claimed_outcome:null,outcome:null}])
+  })
+
+  test('v2 unknown validates identity but never settles the original grant', async () => {
+    await admit('b05')
+    const materializer=new EventMaterializer({pool})
+    const receive = (status:string,id:number,msg_id='b05')=>materializer.materialize({inboxId:id,userId,daemonId:'admission-daemon',
+      sessionId:'admission-session',eventType:'user_message_receipt',payload:{type:'user_message_receipt',
+      request_id:'b05',msg_id,status,receipt_version:2,event_id:'b05:'+status,evidence:status==='accepted'?'native_ack':status==='rejected'?'native_rejected':'write_unconfirmed'}})
+    await expect(receive('unknown',99801,'wrong')).rejects.toMatchObject({code:'quota_reservation_binding_mismatch'})
+    await receive('unknown',99802)
+    const grant=async ()=>(await pool.query("SELECT state,claimed_outcome,outcome FROM session_message_admissions WHERE request_id='b05'")).rows[0]
+    expect(await grant()).toMatchObject({state:'issued',claimed_outcome:null,outcome:null})
+    await receive('accepted',99803)
+    await receive('unknown',99804)
+    await receive('rejected',99805)
+    expect(await grant()).toMatchObject({state:'completed',outcome:'accepted'})
+    expect((await pool.query("SELECT payload->>'reason' AS reason FROM events WHERE payload->>'request_id'='b05' ORDER BY id")).rows)
+      .toEqual([{reason:null},{reason:null},{reason:'evidence_conflict'}])
+  })
   test('unresolved legacy grants stay one held slot across inactive transitions and expiry', async () => {
     await admit('one'); await admit('two')
     expect(await snapshot()).toMatchObject({used:2,reserved:0})

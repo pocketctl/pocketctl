@@ -1,4 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
+import { interactionScopeSQL, liveInteractionSQL, personalItemSQL } from './approval-lifecycle.js'
 import type pg from 'pg'
 
 import type {
@@ -100,8 +101,8 @@ async function notifyChanged(client: Queryable, row: ChangedRow): Promise<void> 
 async function upsertRequest(client: Queryable, item: AttentionItemDraft): Promise<ChangedRow | null> {
   const result = await client.query<ChangedRow>(
     `WITH owned_session AS (
-       SELECT CASE WHEN $7::varchar='approval' THEN COALESCE(attention_approval_expiry_reason(status,archived_at),
-         CASE WHEN $15::bigint <= approval_closed_through_event_id THEN approval_closure_reason END) END AS reason
+       SELECT COALESCE(attention_approval_expiry_reason(status,archived_at),
+         CASE WHEN $15::bigint <= approval_closed_through_event_id THEN approval_closure_reason END) AS reason
        FROM sessions WHERE session_id=$4 AND user_id=$2 AND daemon_id=$3 FOR SHARE
      )
      INSERT INTO attention_items (
@@ -205,7 +206,7 @@ async function resolveRequest(
        AND session_id = $3
        AND request_id = $4
        AND kind = $5
-       AND (state NOT IN ('resolved', 'expired') OR (state='expired' AND resolution->>'source'='session_lifecycle')
+       AND (state NOT IN ('resolved', 'expired') OR (state='expired' AND (resolution->>'source'='session_lifecycle' OR resolution IS NULL))
          OR (state='resolved' AND provider='claude-code' AND kind='approval'
            AND resolution->>'source'='daemon' AND resolution->>'reason'='claude_result_unconfirmed'
            AND $6>COALESCE(resolution_event_id,source_event_id,0)
@@ -243,22 +244,37 @@ export class AttentionInboxRepository {
     idempotencyKey: string
     requestHash: string
     request: AttentionActionRequest
+    personal?: boolean
   }): Promise<AttentionActionClaim> {
     if (!this.pool) throw new Error('AttentionInboxRepository pool is required for actions')
     const client = await this.pool.connect()
     try {
       await client.query('BEGIN')
       const selected = await client.query(
-        `SELECT * FROM attention_items
-         WHERE item_id = $1 AND user_id = $2
-         FOR UPDATE`,
+        `SELECT i.*, s.agent_type, s.source, d.registration_id, ${personalItemSQL} AS personal,
+            ${liveInteractionSQL} AS live
+         FROM sessions s JOIN daemons d USING (daemon_id,user_id)
+         JOIN attention_items i USING(session_id,user_id,daemon_id)
+         WHERE i.item_id = $1 AND i.user_id = $2
+         FOR SHARE OF s,d FOR UPDATE OF i`,
         [input.itemId, input.userId],
       )
       if ((selected.rowCount ?? 0) === 0) {
         await client.query('ROLLBACK')
         return { outcome: 'not_found' }
       }
-      let item = mapAttentionItemRow(selected.rows[0])
+      const row = selected.rows[0]
+      const personal = row.personal === true
+      if (!personal && (input.personal || !(await client.query(`SELECT 1 FROM attention_items i
+          WHERE i.item_id=$1 AND ${interactionScopeSQL(false)}`,[input.itemId])).rows.length)) {
+        await client.query('ROLLBACK')
+        return { outcome: 'not_found' }
+      }
+      if (row.agent_type === 'codex-desktop' || row.source === 'observer') {
+        await client.query('ROLLBACK')
+        return { outcome: 'observer_read_only' }
+      }
+      let item = mapAttentionItemRow(row)
       const receipt = await client.query(
         `SELECT receipt_id, request_hash, status, response->>'error_code' AS error_code
          FROM attention_action_receipts
@@ -292,7 +308,7 @@ export class AttentionInboxRepository {
         await client.query('COMMIT')
         return { outcome: 'already_submitting', item }
       }
-      if (item.state !== 'open' && item.state !== 'result_unknown') {
+      if (item.state !== 'open' || !row.live) {
         await client.query('COMMIT')
         return { outcome: 'action_not_allowed', item }
       }
@@ -313,7 +329,7 @@ export class AttentionInboxRepository {
              submission_key = $3, last_error_code = NULL,
              revision = revision + 1, updated_at = NOW()
          WHERE item_id = $1 AND user_id = $2
-           AND revision = $4 AND state = $5
+           AND revision = $4 AND state = $5 AND (expires_at IS NULL OR expires_at>clock_timestamp())
          RETURNING *`,
         [input.itemId, input.userId, input.idempotencyKey, input.request.expectedRevision, previousState],
       )
@@ -322,6 +338,7 @@ export class AttentionInboxRepository {
         return { outcome: 'stale_revision', item }
       }
       item = mapAttentionItemRow(updated.rows[0])
+      item.teamPrivate = !personal
       const inserted = await client.query(
         `INSERT INTO attention_action_receipts (
            user_id, item_id, idempotency_key, action_id, request_hash, status, response
@@ -329,7 +346,8 @@ export class AttentionInboxRepository {
          RETURNING receipt_id`,
         [
           input.userId, input.itemId, input.idempotencyKey, input.request.actionId,
-          input.requestHash, JSON.stringify({ previous_state: previousState }),
+          input.requestHash, JSON.stringify({ previous_state: previousState, source_event_id: row.source_event_id,
+            registration_id: row.registration_id, scope: personal ? 'personal' : 'team' }),
         ],
       )
       await notifyChanged(client, {
@@ -424,20 +442,20 @@ export class AttentionInboxRepository {
     }
     const rows = await this.pool.query(
       `WITH ranked AS (
-         SELECT item.*,
-           COALESCE(daemon.alias, daemon.hostname, item.daemon_id) AS daemon_display_name,
-           COALESCE(session.title, item.summary) AS session_title,
-           session.status AS session_status,
-           CASE item.state
+         SELECT i.*,
+           COALESCE(daemon.alias, daemon.hostname, i.daemon_id) AS daemon_display_name,
+           COALESCE(s.title, i.summary) AS session_title,
+           s.status AS session_status,
+           CASE i.state
              WHEN 'open' THEN 0 WHEN 'result_unknown' THEN 0
              WHEN 'submitting' THEN 1 WHEN 'snoozed' THEN 2 ELSE 3 END AS state_rank,
-           CASE item.risk_level
+           CASE i.risk_level
              WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END AS risk_rank
-         FROM attention_items AS item
-         LEFT JOIN daemons AS daemon ON daemon.daemon_id = item.daemon_id
-         LEFT JOIN sessions AS session ON session.session_id = item.session_id
-         WHERE item.user_id = $1 AND item.state = ANY($2::varchar[])
-           AND ($3::varchar IS NULL OR item.daemon_id = $3)
+         FROM attention_items AS i
+         JOIN daemons AS daemon ON daemon.daemon_id = i.daemon_id AND daemon.user_id=i.user_id
+         LEFT JOIN sessions AS s ON s.session_id = i.session_id
+         WHERE ${personalItemSQL} AND i.user_id = $1 AND i.state = ANY($2::varchar[])
+           AND ($3::varchar IS NULL OR i.daemon_id = $3)
        )
        SELECT * FROM ranked WHERE TRUE ${cursorClause}
        ORDER BY state_rank ASC, risk_rank ASC, updated_at DESC, item_id DESC
@@ -446,13 +464,15 @@ export class AttentionInboxRepository {
     )
     const countResult = await this.pool.query(
       `SELECT
-         COUNT(*) FILTER (WHERE state IN ('open', 'result_unknown') AND jsonb_array_length(allowed_actions) > 0)::int AS actionable,
-         COUNT(*) FILTER (WHERE state = 'open')::int AS open,
-         COUNT(*) FILTER (WHERE state = 'snoozed')::int AS snoozed,
-         COUNT(*) FILTER (WHERE state = 'submitting')::int AS submitting,
-         COUNT(*) FILTER (WHERE state = 'result_unknown')::int AS result_unknown
-       FROM attention_items
-       WHERE user_id = $1 AND ($2::varchar IS NULL OR daemon_id = $2)`,
+         COUNT(*) FILTER (WHERE i.state='open' AND (i.expires_at IS NULL OR i.expires_at>NOW()) AND jsonb_array_length(allowed_actions) > 0)::int AS actionable,
+         COUNT(*) FILTER (WHERE i.state = 'open')::int AS open,
+         COUNT(*) FILTER (WHERE i.state = 'snoozed')::int AS snoozed,
+         COUNT(*) FILTER (WHERE i.state = 'submitting')::int AS submitting,
+         COUNT(*) FILTER (WHERE i.state = 'result_unknown')::int AS result_unknown
+       FROM attention_items i
+       JOIN daemons d ON d.daemon_id=i.daemon_id AND d.user_id=i.user_id
+       LEFT JOIN sessions s ON s.session_id=i.session_id
+       WHERE ${personalItemSQL} AND i.user_id = $1 AND ($2::varchar IS NULL OR i.daemon_id = $2)`,
       [input.userId, input.daemonId],
     )
     const hasMore = rows.rows.length > input.limit
@@ -477,18 +497,18 @@ export class AttentionInboxRepository {
   async getItem(userId: number, itemId: string, revision?: number): Promise<AttentionItemRecord | null> {
     if (!this.pool) throw new Error('AttentionInboxRepository pool is required for reads')
     const result = await this.pool.query(
-      `SELECT item.*,
-         COALESCE(daemon.alias, daemon.hostname, item.daemon_id) AS daemon_display_name,
-         COALESCE(session.title, item.summary) AS session_title,
-         session.status AS session_status
-       FROM attention_items AS item
-       LEFT JOIN daemons AS daemon ON daemon.daemon_id = item.daemon_id
-       LEFT JOIN sessions AS session ON session.session_id = item.session_id
-       WHERE item.user_id = $1 AND item.item_id = $2
-         AND ($3::bigint IS NULL OR item.revision >= $3)`,
+      `SELECT i.*, ${personalItemSQL} AS personal,
+         COALESCE(daemon.alias, daemon.hostname, i.daemon_id) AS daemon_display_name,
+         COALESCE(s.title, i.summary) AS session_title,
+         s.status AS session_status
+       FROM attention_items AS i
+       JOIN daemons AS daemon ON daemon.daemon_id = i.daemon_id AND daemon.user_id=i.user_id
+       LEFT JOIN sessions AS s ON s.session_id = i.session_id
+       WHERE i.user_id = $1 AND i.item_id = $2
+         AND ($3::bigint IS NULL OR i.revision >= $3)`,
       [userId, itemId, revision ?? null],
     )
-    return result.rows[0] ? mapAttentionItemRow(result.rows[0]) : null
+    return result.rows[0] ? { ...mapAttentionItemRow(result.rows[0]), teamPrivate: !result.rows[0].personal } : null
   }
 
   async mutateMetadata(input: {
@@ -503,7 +523,9 @@ export class AttentionInboxRepository {
     try {
       await client.query('BEGIN')
       const selected = await client.query(
-        `SELECT * FROM attention_items WHERE item_id = $1 AND user_id = $2 FOR UPDATE`,
+        `SELECT i.* FROM attention_items i JOIN sessions s USING(session_id,user_id,daemon_id)
+         JOIN daemons d USING(daemon_id,user_id)
+         WHERE i.item_id=$1 AND i.user_id=$2 AND ${personalItemSQL} FOR UPDATE OF i`,
         [input.itemId, input.userId],
       )
       if ((selected.rowCount ?? 0) === 0) {
@@ -566,19 +588,19 @@ export class AttentionInboxRepository {
          FROM attention_items
          WHERE (state = 'snoozed' AND snoozed_until <= NOW())
             OR (state = 'submitting' AND submission_deadline_at <= NOW())
-            OR (state IN ('open', 'snoozed', 'result_unknown') AND expires_at <= NOW())
+            OR (state IN ('open', 'snoozed') AND expires_at <= NOW())
          ORDER BY COALESCE(submission_deadline_at, snoozed_until, expires_at), item_id
          LIMIT 100
          FOR UPDATE SKIP LOCKED
        ), changed AS (
          UPDATE attention_items AS item SET
            state = CASE
-             WHEN item.state IN ('open', 'snoozed', 'result_unknown') AND item.expires_at <= NOW() THEN 'expired'
+             WHEN item.state IN ('open', 'snoozed') AND item.expires_at <= NOW() THEN 'expired'
              WHEN item.state = 'submitting' AND item.submission_deadline_at <= NOW() THEN 'result_unknown'
              WHEN item.state = 'snoozed' AND item.snoozed_until <= NOW() THEN 'open'
              ELSE item.state END,
            snoozed_until = CASE WHEN item.state = 'snoozed' AND item.snoozed_until <= NOW() THEN NULL ELSE item.snoozed_until END,
-           handled_at = CASE WHEN item.state IN ('open', 'snoozed', 'result_unknown') AND item.expires_at <= NOW() THEN NOW() ELSE item.handled_at END,
+           handled_at = CASE WHEN item.state IN ('open', 'snoozed') AND item.expires_at <= NOW() THEN NOW() ELSE item.handled_at END,
            last_error_code = CASE WHEN item.state = 'submitting' AND item.submission_deadline_at <= NOW() THEN 'result_unknown' ELSE item.last_error_code END,
            revision = item.revision + 1, updated_at = NOW()
          FROM candidates

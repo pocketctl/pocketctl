@@ -67,6 +67,31 @@ describeWithDatabase('extension feed retention (PostgreSQL)', () => {
     return installation.installation_id
   }
 
+  test('shorter content window preserves controls and the normal hard deadline', async () => {
+    for (const id of [1,2,3]) await seedFeedRow(id, 4)
+    await pool.query("UPDATE extension_feed SET source_kind='session_deleted',topic='session.deleted.v1' WHERE feed_id=2")
+    await createInstallationWithAck(1)
+    expect(await runFeedRetentionOnce(pool,{retentionDays:7,contentDays:3})).toMatchObject({deleted:1,markedInstallations:0})
+    expect((await pool.query('SELECT feed_id::int FROM extension_feed ORDER BY feed_id')).rows).toEqual([{feed_id:2},{feed_id:3}])
+  })
+
+  test('unacknowledged mandatory Team revocations survive both deadlines without capture scopes', async () => {
+    const installation = await createInstallationWithAck(0)
+    await pool.query("UPDATE extension_installations SET subscriptions='{}',granted_scopes='{}',status='paused',config_version=config_version+1 WHERE installation_id=$1",[installation])
+    const session = 'team_'+'a'.repeat(32)
+    const source = 'team-access:ts:u'+userId+':b1:p1'
+    const packet = {envelope_version:1,topic:'session.access.revoked.v1',
+      source:{kind:'session_access_revoked',id:source,recorded_at:'2026-01-01T00:00:00.000Z'},
+      subject:{session_id:session,event_type:'session_access_revoked'},classification:{},
+      data:{reason:'participant_removed',team_id:'t',team_session_id:'ts',team_memory_binding_id:'b',
+        team_memory_binding_revision:1,participant_revision:1,participant_user_id:userId}}
+    await pool.query(`INSERT INTO extension_feed(feed_id,owner_user_id,session_id,topic,source_kind,source_id,payload,created_at)
+      VALUES(1,$1,$2,'session.access.revoked.v1','session_access_revoked',$3,$4,NOW()-interval '30 days')`,[userId,session,source,packet])
+    expect(await runFeedRetentionOnce(pool,{retentionDays:7})).toMatchObject({deleted:0,markedInstallations:0})
+    await pool.query('UPDATE extension_checkpoints SET ack_feed_id=1 WHERE installation_id=$1',[installation])
+    expect(await runFeedRetentionOnce(pool,{retentionDays:7})).toMatchObject({deleted:1})
+  })
+
   test('deletes aged rows below the ack but keeps rows a live installation still needs', async () => {
     await seedFeedRow(1, 30)
     await seedFeedRow(2, 30)

@@ -17,6 +17,7 @@ export interface AttentionActionRepository {
     idempotencyKey: string
     requestHash: string
     request: AttentionActionRequest
+    personal?: boolean
   }): Promise<AttentionActionClaim>
   restoreSubmission(input: {
     userId: number
@@ -128,6 +129,7 @@ export class AttentionInboxService {
     itemId: string
     idempotencyKey: string
     request: AttentionActionRequest
+    personal?: boolean
     automatic?: boolean
   }): Promise<AttentionSubmissionResult> {
     if (this.dependencies.mode === 'off') return { outcome: 'error', code: 'feature_disabled' }
@@ -146,6 +148,7 @@ export class AttentionInboxService {
       return { outcome: 'error', code: 'submission_failed' }
     }
     switch (claim.outcome) {
+      case 'observer_read_only': return { outcome: 'error', code: 'observer_read_only' }
       case 'not_found': return { outcome: 'error', code: 'item_not_found' }
       case 'stale_revision': return { outcome: 'error', code: claim.outcome, item: claim.item }
       case 'idempotency_key_reused': return { outcome: 'error', code: claim.outcome, item: claim.item }
@@ -183,11 +186,14 @@ export class AttentionInboxService {
       return { outcome: 'error', code: 'submission_failed' }
     }
 
+    command.claim = { itemId: claim.item.itemId, key: input.idempotencyKey, personal: input.personal ?? !claim.item.teamPrivate }
     let routed: AttentionInteractionRouteResult
     try {
       routed = await this.dependencies.router.submitAttentionInboxInteraction(input.userId, command, ...(input.automatic ? [true] as const : []))
     } catch {
-      routed = { accepted: false, code: 'daemon_unreachable' }
+      // A failed commit or lost route response cannot prove a negative.
+      // Preserve the durable claim until resolution or the unknown deadline.
+      return { outcome: 'submitted', receiptId: claim.receiptId, item: claim.item, final: false }
     }
     if (!routed.accepted) {
       const errorCode = routed.code === 'daemon_unreachable' || routed.code === 'observer_read_only'
@@ -197,12 +203,10 @@ export class AttentionInboxService {
         userId: input.userId, itemId: input.itemId,
         idempotencyKey: input.idempotencyKey, errorCode,
       })
-      if (command.type === 'approval_response') {
-        const current = await this.dependencies.repository.getItem(input.userId, input.itemId)
-        if (!current) return { outcome: 'error', code: 'item_not_found' }
-        if (current.state === 'expired' || current.state === 'resolved') {
-          return { outcome: 'resolved_elsewhere', item: current, final: true }
-        }
+      const current = await this.dependencies.repository.getItem(input.userId, input.itemId)
+      if (!current || (input.personal && current.teamPrivate)) return { outcome: 'error', code: 'item_not_found' }
+      if (current.state === 'expired' || current.state === 'resolved') {
+        return { outcome: 'resolved_elsewhere', item: current, final: true }
       }
       return { outcome: 'error', code: errorCode }
     }

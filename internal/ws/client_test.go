@@ -988,6 +988,15 @@ func TestRetryableRegisterRejectionReconnects(t *testing.T) {
 }
 
 func TestDurableAdmissionDisconnectReplaysSameSequence(t *testing.T) {
+	for _, event := range []protocol.DaemonEvent{
+		{Type: "agent_text", SessionID: "s1", Text: "durable"},
+		{Type: "user_message_receipt", SessionID: "s1", RequestID: "r1", MsgID: "m1", EventID: "input:r1:uncertain", ReceiptVersion: 2, Status: "unknown", Evidence: "write_unconfirmed"},
+	} {
+		t.Run(event.Type, func(t *testing.T) { checkDurableDisconnectReplay(t, event) })
+	}
+}
+
+func checkDurableDisconnectReplay(t *testing.T, event protocol.DaemonEvent) {
 	received := make(chan int64, 2)
 	var conns atomic.Int32
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -1013,7 +1022,11 @@ func TestDurableAdmissionDisconnectReplaysSameSequence(t *testing.T) {
 					Type: "register_ack", Status: "ok", SupportsEventAck: true,
 					Capabilities: []string{"flow_control"}, EventWindow: 128,
 				})
-			case "agent_text":
+			case event.Type:
+				if event.Type == "user_message_receipt" && (message["event_id"] != event.EventID || message["status"] != "unknown" || message["evidence"] != event.Evidence || message["request_id"] != "r1" || message["receipt_version"] != float64(2)) {
+					t.Errorf("replay changed evidence: %v", message)
+					return
+				}
 				seq := int64(message["seq"].(float64))
 				received <- seq
 				if connection == 1 {
@@ -1039,11 +1052,43 @@ func TestDurableAdmissionDisconnectReplaysSameSequence(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go c.Run(ctx)
-	out <- protocol.DaemonEvent{Type: "agent_text", SessionID: "s1", Text: "durable"}
+	if event.Type == "user_message_receipt" {
+		c.SendDurableEvent(event)
+	} else {
+		out <- event
+	}
 	first := waitSeq(t, received, 2*time.Second)
 	second := waitSeq(t, received, 2*time.Second)
 	if first != second {
 		t.Fatalf("replayed seq=%d, want original seq=%d", second, first)
+	}
+	t.Logf("%s seq=%d replay=%d", event.Type, first, second)
+}
+
+func TestBatchInputReceiptSpoolRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spool")
+	first := newTestClient("ws://example")
+	if err := first.InitSpool(path); err != nil {
+		t.Fatal(err)
+	}
+	receipt := protocol.DaemonEvent{Type: "user_message_receipt", SessionID: "s1", RequestID: "r1", MsgID: "m1", EventID: "input:r1:uncertain", ReceiptVersion: 2, Status: "unknown", Evidence: "write_unconfirmed"}
+	first.SendDurableEvent(receipt)
+	first.spool.Close()
+	next := newTestClient("ws://example")
+	if err := next.InitSpool(path); err != nil {
+		t.Fatal(err)
+	}
+	defer next.spool.Close()
+	if len(next.outBuf) != 1 {
+		t.Fatalf("spool=%d", len(next.outBuf))
+	}
+	var got protocol.DaemonEvent
+	if err := json.Unmarshal(next.outBuf[0].data, &got); err != nil {
+		t.Fatal(err)
+	}
+	receipt.Seq = 1
+	if !reflect.DeepEqual(got, receipt) {
+		t.Fatalf("unexpected restored evidence %+v", got)
 	}
 }
 

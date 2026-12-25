@@ -1413,15 +1413,30 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 		}
 	}
 	correlation := userMessageCorrelationFrom(ctx)
-	emitAcceptanceReceipt := func(status, reason string, retryable bool) {
+	setInputOutcome(ctx, InputOutcome{Deferred: true})
+	emitAcceptanceReceipt := func(status, reason string) {
 		if correlation.MsgID == "" {
 			return
 		}
-		b.coord.sm.outputCh <- protocol.DaemonEvent{
-			Type: "user_message_receipt", SessionID: sessionID,
-			MsgID: correlation.MsgID, RequestID: correlation.RequestID,
-			Status: status, Reason: reason, Retryable: &retryable,
+		retryable := false
+		receipt := protocol.DaemonEvent{Type: "user_message_receipt", SessionID: sessionID, MsgID: correlation.MsgID, RequestID: correlation.RequestID, Status: status, Reason: reason, Retryable: &retryable}
+		switch status {
+		case "accepted":
+			if correlation.QueueDispatch && correlation.TurnID != "" {
+				started := protocol.DaemonEvent{Type: "queue_dispatch_started", SessionID: sessionID, RequestID: correlation.RequestID, MsgID: correlation.MsgID}
+				StampInputEvent(&started, "", correlation.TurnID)
+				b.coord.sm.outputCh <- started
+			}
+		case "rejected":
+			receipt.Evidence = "native_rejected"
+			if reason == "command_list_unavailable" {
+				receipt.Evidence = "not_written"
+			}
+		case "unknown":
+			receipt.Evidence = "write_unconfirmed"
 		}
+		StampInputEvent(&receipt, "", correlation.TurnID)
+		b.coord.sm.outputCh <- receipt
 	}
 	if name, arguments, isSlash := parseOpenCodeSlashCommand(content); isSlash {
 		cwd, _ := b.coord.sm.GetSessionCwd(sessionID)
@@ -1431,7 +1446,7 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 				Type: "command_receipt", SessionID: sessionID, Command: "/" + name,
 				ReceiptStatus: "failed", Message: "无法加载 OpenCode 命令列表: " + err.Error(),
 			}
-			emitAcceptanceReceipt("rejected", "dispatch_failed", false)
+			emitAcceptanceReceipt("rejected", "command_list_unavailable")
 			return nil
 		}
 		known := false
@@ -1451,9 +1466,9 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 				status, message := "success", ""
 				if err := b.coord.srv().ExecuteCommand(context.Background(), sessionID, cwd, name, arguments); err != nil {
 					status, message = "failed", err.Error()
-					emitAcceptanceReceipt("rejected", "dispatch_failed", false)
+					emitAcceptanceReceipt(openCodeFailure(err))
 				} else {
-					emitAcceptanceReceipt("accepted", "", false)
+					emitAcceptanceReceipt("accepted", "")
 				}
 				b.coord.sm.outputCh <- protocol.DaemonEvent{
 					Type: "command_receipt", SessionID: sessionID, Command: "/" + name,
@@ -1509,10 +1524,7 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 	// background so Send returns promptly (mirrors claude/codex). The message
 	// poller surfaces the streaming response; errors are forwarded to the client.
 	model, _ := b.coord.sm.GetSessionModel(sessionID) // "providerID/modelID"; Prompt falls back to the session's own model when empty
-	baselineMessageIDs := make(map[string]struct{}, len(messages))
-	for _, message := range messages {
-		baselineMessageIDs[message.Info.ID] = struct{}{}
-	}
+
 	cwd, _ := b.coord.sm.GetSessionCwd(sessionID)
 	// The outer send returns before the HTTP request has even started.
 	// Handoff is safe only after the server has published the native input
@@ -1528,18 +1540,18 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 			})
 		}
 		var acceptanceReceiptOnce sync.Once
-		recordAcceptanceReceipt := func(delivered bool, code string) {
+		recordAcceptanceReceipt := func(promptErr error) {
 			acceptanceReceiptOnce.Do(func() {
-				if delivered {
-					emitAcceptanceReceipt("accepted", "", false)
+				if promptErr == nil {
+					emitAcceptanceReceipt("accepted", "")
 				} else {
-					emitAcceptanceReceipt("rejected", code, false)
+					emitAcceptanceReceipt(openCodeFailure(promptErr))
 				}
 			})
 		}
 		acceptanceCtx, cancelAcceptance := context.WithCancel(context.Background())
 		defer cancelAcceptance()
-		if hidden != nil || correlation.MsgID != "" {
+		if sourceMessageID != "" && (hidden != nil || correlation.MsgID != "") {
 			go func() {
 				ticker := time.NewTicker(25 * time.Millisecond)
 				defer ticker.Stop()
@@ -1556,10 +1568,10 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 						observed, pollErr := b.coord.srv().GetMessages(pollCtx, sessionID, cwd)
 						cancel()
 						if pollErr == nil && opencodeUserMessageAccepted(
-							observed, sourceMessageID, baselineMessageIDs, content,
+							observed, sourceMessageID,
 						) {
 							recordMemoryReceipt(true, "accepted")
-							recordAcceptanceReceipt(true, "accepted")
+							recordAcceptanceReceipt(nil)
 							releaseDelivery()
 							return
 						}
@@ -1583,16 +1595,16 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 			observed, pollErr := b.coord.srv().GetMessages(pollCtx, sessionID, cwd)
 			cancel()
 			if pollErr == nil && opencodeUserMessageAccepted(
-				observed, sourceMessageID, baselineMessageIDs, content,
+				observed, sourceMessageID,
 			) {
 				recordMemoryReceipt(true, "accepted")
-				recordAcceptanceReceipt(true, "accepted")
+				recordAcceptanceReceipt(nil)
 			} else {
 				recordMemoryReceipt(false, "dispatch_failed")
-				recordAcceptanceReceipt(false, "dispatch_failed")
+				recordAcceptanceReceipt(err)
 			}
-			slog.Default().Error("opencode prompt POST failed", "session", sessionID, "error", err)
-			if !b.coord.sm.finishOpenCodePromptDispatch(sessionID, sourceMessageID, adapter.OpencodeMessageWithParts{}, err) {
+			slog.Default().Error("opencode prompt POST failed", "session", sessionID, "error_type", fmt.Sprintf("%T", err))
+			if !b.coord.sm.finishOpenCodePromptDispatch(sessionID, sourceMessageID, adapter.OpencodeMessageWithParts{}, err, correlation.MsgID != "") && correlation.MsgID == "" {
 				b.coord.sm.outputCh <- protocol.DaemonEvent{
 					Type:      "error",
 					SessionID: sessionID,
@@ -1603,46 +1615,39 @@ func (b *serverBackend) send(ctx context.Context, sessionID, content string, hid
 			// A successful blocking response is a final acceptance proof if the
 			// message poll could not observe the user row sooner.
 			recordMemoryReceipt(true, "accepted")
-			recordAcceptanceReceipt(true, "accepted")
-			b.coord.sm.finishOpenCodePromptDispatch(sessionID, sourceMessageID, result, nil)
+			recordAcceptanceReceipt(nil)
+			b.coord.sm.finishOpenCodePromptDispatch(sessionID, sourceMessageID, result, nil, correlation.MsgID != "")
 			slog.Default().Info("opencode prompt POST ok", "session", sessionID)
 		}
 	}()
 	return nil
 }
 
-func opencodeUserMessageAccepted(
-	messages []adapter.OpencodeMessageWithParts,
-	sourceMessageID string,
-	baseline map[string]struct{},
-	content string,
-) bool {
+// A matching text from another terminal is not an acknowledgement.
+func opencodeUserMessageAccepted(messages []adapter.OpencodeMessageWithParts, sourceMessageID string) bool {
 	for _, message := range messages {
-		if !strings.EqualFold(message.Info.Role, "user") {
-			continue
-		}
-		if sourceMessageID != "" {
-			if message.Info.ID == sourceMessageID {
-				return true
-			}
-			continue
-		}
-		if _, existed := baseline[message.Info.ID]; existed {
-			continue
-		}
-		for _, part := range message.Parts {
-			if part.Type == "text" && part.Text == content {
-				return true
-			}
+		if sourceMessageID != "" && strings.EqualFold(message.Info.Role, "user") && message.Info.ID == sourceMessageID {
+			return true
 		}
 	}
 	return false
 }
 
+func openCodeFailure(err error) (string, string) {
+	var response *adapter.OpencodeHTTPStatusError
+	if errors.As(err, &response) {
+		switch response.StatusCode {
+		case 400, 401, 403, 404, 405, 422:
+			return "rejected", "dispatch_failed"
+		}
+	}
+	return "unknown", "native_reply_lost"
+}
+
 // finishOpenCodePromptDispatch applies the blocking POST's authoritative
 // response after validating its assistant parent against the reserved source.
 // It returns true when the result belonged to the current canonical turn.
-func (sm *SessionManager) finishOpenCodePromptDispatch(sessionID, sourceMessageID string, result adapter.OpencodeMessageWithParts, promptErr error) bool {
+func (sm *SessionManager) finishOpenCodePromptDispatch(sessionID, sourceMessageID string, result adapter.OpencodeMessageWithParts, promptErr error, correlated bool) bool {
 	if !sm.turnEnabled() || sourceMessageID == "" {
 		return false
 	}
@@ -1652,14 +1657,16 @@ func (sm *SessionManager) finishOpenCodePromptDispatch(sessionID, sourceMessageI
 		return false
 	}
 	if promptErr != nil {
-		sm.outputCh <- protocol.DaemonEvent{
-			Type:           "error",
-			SessionID:      sessionID,
-			TurnID:         active.TurnID,
-			SourceTurnID:   active.SourceTurnID,
-			TurnOrigin:     active.Origin,
-			TurnConfidence: active.Confidence,
-			Error:          "opencode prompt 失败: " + promptErr.Error(),
+		if !correlated {
+			sm.outputCh <- protocol.DaemonEvent{
+				Type:           "error",
+				SessionID:      sessionID,
+				TurnID:         active.TurnID,
+				SourceTurnID:   active.SourceTurnID,
+				TurnOrigin:     active.Origin,
+				TurnConfidence: active.Confidence,
+				Error:          "opencode prompt 失败: " + promptErr.Error(),
+			}
 		}
 		// Prompt's HTTP error is not proof that OpenCode rejected the supplied
 		// message id: the native user row can be committed before the provider

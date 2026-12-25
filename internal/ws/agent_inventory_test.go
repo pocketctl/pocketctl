@@ -16,6 +16,11 @@ func TestAgentInventoryRefreshRegistrationAndRemoval(t *testing.T) {
 		t.Fatal("new installation was not detected")
 	}
 	snapshot := c.agentRegisterMessage()
+	for _, capability := range []string{"input_receipt_v2", "targeted_interrupt_v1"} {
+		if !slices.Contains(snapshot.Capabilities, capability) {
+			t.Errorf("register lacks input transport %s", capability)
+		}
+	}
 	if !slices.Contains(snapshot.Agents, "dsh") || !slices.Contains(snapshot.Capabilities, protocol.CapabilityTeamDSHV1) || snapshot.AgentLatests["codex"] != "1.2" {
 		t.Fatalf("incomplete register: %+v", snapshot)
 	}

@@ -95,7 +95,9 @@ export type AttentionProjection =
       resolution: Record<string, unknown>
     }
 
-export type AttentionInteractionCommand =
+export type AttentionInteractionCommand = {
+  claim?: { itemId: string; key: string; personal: boolean }
+} & (
   | {
       type: 'approval_response'
       session_id: string
@@ -113,6 +115,7 @@ export type AttentionInteractionCommand =
       session_id: string
       request_id: string
     }
+)
 
 export type AttentionInteractionRouteResult =
   | { accepted: true }
@@ -127,6 +130,7 @@ export type AttentionInteractionRouteResult =
     }
 
 export interface AttentionItemRecord {
+  teamPrivate?: boolean
   itemId: string
   userId: number
   daemonId: string
@@ -169,6 +173,7 @@ export type AttentionActionClaim =
   | { outcome: 'idempotent'; item: AttentionItemRecord; receiptId: string; status: string; errorCode?: string }
   | { outcome: 'already_submitting'; item: AttentionItemRecord }
   | { outcome: 'resolved_elsewhere'; item: AttentionItemRecord }
+  | { outcome: 'observer_read_only' }
   | { outcome: 'not_found' }
   | { outcome: 'stale_revision'; item: AttentionItemRecord }
   | { outcome: 'idempotency_key_reused'; item: AttentionItemRecord }

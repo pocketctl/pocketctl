@@ -102,13 +102,39 @@ testWithDatabase('session projects, archive, and NEW PostgreSQL contract', () =>
     }
   })
 
+  test('B05 strong evidence wins over unknown, conflicts stay unresolved', async () => {
+    const sessionId = `org-session-1-${suffix}`
+    const entries = { strong:['unknown','accepted','unknown'], conflict:['rejected','accepted'], legacy:['rejected'] }
+    for (const [request_id,values] of Object.entries(entries)) for (const status of values)
+      await insertEvent(pool,sessionId,'user_message_receipt',{request_id,status,...(request_id==='legacy'?{reason:'dispatch_failed'}:{receipt_version:2,evidence:status==='accepted'?'native_ack':status==='rejected'?'not_written':'write_unconfirmed'})})
+    const response = await request('GET',`/api/sessions/${sessionId}/message-receipts?ids=strong,conflict,legacy`, tokenA)
+    expect(response.json().receipts).toMatchObject([{status:'accepted'},{status:'unknown',reason:'evidence_conflict'},{status:'unknown'}])
+  })
+
+  test('B06 B08 OpenCode echo and unrelated actors are not equivalent to an input acknowledgement', async()=>{
+    const id = `org-session-2-${suffix}`
+    await pool.query("UPDATE sessions SET agent_type='opencode' WHERE session_id=$1",[id])
+    const lookup = (ids:string[])=>request('GET',`/api/sessions/${id}/message-receipts?ids=${ids.join(',')}&receipt_version=2`,tokenA)
+    await insertEvent(pool,id,'user_text',{msg_id:'m6',request_id:'r6',text:'must not appear'})
+    await insertEvent(pool,id,'user_message_receipt',{msg_id:'m6',request_id:'r6',agent_id:'child',status:'accepted'})
+    expect((await lookup(['r6'])).json().receipts[0].status).toBe('unknown')
+    await insertEvent(pool,id,'user_message_receipt',{msg_id:'m6',request_id:'r6',status:'rejected',reason:'dispatch_failed',evidence:'native_rejected'})
+    const ids=Array.from({length:21},(_,i)=>'r'+i)
+    expect((await lookup(ids)).statusCode).toBe(400)
+    const first=await lookup(ids.slice(0,20))
+    expect(first.json().receipts[6].status).toBe('rejected')
+    expect(first.body).not.toContain('must not appear')
+    expect((await lookup(['m6'])).json().receipts[0].status).toBe('unknown')
+  })
+
   test('receipt lookup reports only durable evidence for the requested owner and session', async () => {
     const sessionId = `org-session-1-${suffix}`
     const otherId = `org-session-2-${suffix}`
+    await pool.query("UPDATE sessions SET agent_type='codex' WHERE session_id=$1",[sessionId])
     const events: Array<[string, string, Record<string, unknown>]> = [
       [sessionId, 'user_message_receipt', { request_id: 'accepted-1', status: 'accepted', text: 'private prompt' }],
       [sessionId, 'user_message_receipt', { msg_id: 'rejected-1', status: 'rejected' }],
-      [sessionId, 'user_text', { msg_id: 'echo-1', text: 'confirmed by the canonical echo' }],
+      [sessionId, 'user_text', { msg_id: 'echo-1', event_id:'native-input:echo-1', turn_id:'logical', source_turn_id:'native', text: 'confirmed by the canonical echo' }],
       [sessionId, 'user_text', { msg_id: 'child-1', agent_id: 'child', text: 'different actor' }],
       [otherId, 'user_message_receipt', { msg_id: 'other-1', status: 'accepted' }],
     ]
