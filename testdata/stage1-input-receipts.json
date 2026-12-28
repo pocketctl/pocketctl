@@ -1,0 +1,6 @@
+[
+ {"type":"user_message_ack","session_id":"s1","request_id":"r1","msg_id":"m1","reason":"request_in_progress"},
+ {"type":"user_message_receipt","session_id":"s1","request_id":"r1","msg_id":"m1","receipt_version":2,"status":"unknown","reason":"native_reply_lost","evidence":"write_unconfirmed","retryable":false},
+ {"type":"user_message_receipt","session_id":"s1","request_id":"r1","msg_id":"m1","receipt_version":2,"status":"accepted","evidence":"native_ack","turn_id":"t1"},
+ {"type":"user_message_receipt","session_id":"s1","request_id":"r1","msg_id":"m1","receipt_version":2,"status":"rejected","evidence":"not_written","reason":"dispatch_failed"}
+]
