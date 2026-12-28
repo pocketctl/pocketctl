@@ -46,7 +46,9 @@ func (c *Client) SetAgentInventory(inventory []discovery.AgentInfo) bool {
 func (c *Client) agentRegisterMessage() protocol.RegisterMessage {
 	c.agentMu.RLock()
 	defer c.agentMu.RUnlock()
-	capabilities := []string{protocol.CodexSessionAdoptionCapability, protocol.CapabilityTeamDispatchV1, protocol.CapabilityTeamContextV1, protocol.CapabilityTeamReconcileV1, protocol.CapabilityTeamPrivateInteractionsV2}
+	// These advertise transport support only. Session control is negotiated
+	// separately by the managed adapter for each live runtime.
+	capabilities := []string{protocol.InputReceiptCapability, protocol.TargetedInterruptCapability, protocol.CodexSessionAdoptionCapability, protocol.CapabilityTeamDispatchV1, protocol.CapabilityTeamContextV1, protocol.CapabilityTeamReconcileV1, protocol.CapabilityTeamPrivateInteractionsV2}
 	if c.syncGate != nil {
 		capabilities = append(capabilities, sessionSyncCapability, "team_sync_pause_v1")
 	}

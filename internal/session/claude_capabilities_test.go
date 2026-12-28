@@ -158,3 +158,30 @@ func TestQueueCapabilityIsLimitedToOwnedSupportedRuntimes(t *testing.T) {
 		t.Fatal("queue needs authoritative turns")
 	}
 }
+
+func TestBatchResyncCapabilities(t *testing.T) {
+	sm := NewSessionManager(nil)
+	state := &ProcessState{SessionID: "thread", Agent: adapter.AgentCodex, Source: "daemon", ControlMode: protocol.ControlManaged, Status: protocol.StatusRunning, Backend: newCodexAppServerBackend(sm, newVerifiedTestCodexCoordinator(sm), newFakeCodexRuntimeClient(), 1)}
+	sm.sessions[state.SessionID] = state
+	for _, tc := range []struct {
+		agent, mode string
+		want        bool
+	}{
+		{adapter.AgentCodex, protocol.ControlManaged, true},
+		{adapter.AgentCodex, protocol.ControlLegacyReadOnly, false},
+		{adapter.AgentOpencode, protocol.ControlManaged, false},
+		{adapter.AgentClaude, protocol.ControlManaged, false},
+		{adapter.AgentCodexDesktop, protocol.ControlLegacyReadOnly, false},
+	} {
+		state.Agent, state.ControlMode = tc.agent, tc.mode
+		rows := sm.ListSessions()
+		if len(rows) != 1 {
+			t.Fatalf("expected one session, got %d", len(rows))
+		}
+		for _, cap := range []string{InputReceiptCapability, TargetedInterruptCapability} {
+			if testContainsCapability(rows[0].Capabilities, cap) != tc.want {
+				t.Fatalf("unexpected capabilities for %s: %v", tc.agent, rows[0].Capabilities)
+			}
+		}
+	}
+}

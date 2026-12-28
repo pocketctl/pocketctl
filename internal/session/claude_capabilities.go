@@ -34,6 +34,8 @@ func (sm *SessionManager) claudeCapabilitiesLocked(state *ProcessState) []string
 	return capabilities
 }
 
+const InputReceiptCapability = protocol.InputReceiptCapability
+const TargetedInterruptCapability = protocol.TargetedInterruptCapability
 const CodexTerminalSubmitCapability = "codex_terminal_submit_v1"
 
 func supportsCodexTerminalSubmit(state *ProcessState) bool {
@@ -52,7 +54,7 @@ func (sm *SessionManager) sessionCapabilitiesLocked(state *ProcessState) []strin
 	if state != nil && sm.turnEnabled() && (state.Agent == adapter.AgentClaude && state.Source == "daemon" || state.Agent == adapter.AgentDSH || (state.Agent == adapter.AgentCodex || state.Agent == adapter.AgentOpencode) && state.ControlMode == protocol.ControlManaged) {
 		caps = append(caps, "message_queue_v1")
 		if backend, ok := state.Backend.(*CodexAppServerBackend); state.Agent == adapter.AgentCodex && ok && backend != nil {
-			caps = append(caps, "message_steer_v1")
+			caps = append(caps, "message_steer_v1", InputReceiptCapability, TargetedInterruptCapability)
 		}
 	}
 	return caps

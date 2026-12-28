@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vit
 
 import { deleteSession, initDB, renameOwnedDaemonSession } from '../db.js'
 import { initApprovalLifecycleSchema } from '../attention-inbox/approval-lifecycle.js'
+import { DetailInteractionRouter } from '../attention-inbox/interaction-routing.js'
 import { attentionInboxConfig } from '../attention-inbox/config.js'
 import { createAttentionProjectionWorker } from '../attention-inbox/projection-worker.js'
 import { AttentionInboxRepository } from '../attention-inbox/repository.js'
@@ -87,14 +88,15 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
     }
   }
 
-  function httpApp(router: Router): FastifyInstance {
+  function httpApp(router: Router, mode: 'on'|'observe'|'off' = 'on'): FastifyInstance {
     const app = Fastify()
     const service = new AttentionInboxService({
-      mode: 'on', repository, router, requestHashSecret: 'integration-request-secret',
+      mode, repository, router, requestHashSecret: 'integration-request-secret',
     })
+    router.setDetailInteractions(new DetailInteractionRouter(pool, mode, service))
     registerAttentionInboxRoutes(app, {
       pool,
-      config: attentionInboxConfig({ ATTENTION_INBOX_V1: 'on' }),
+      config: attentionInboxConfig({ ATTENTION_INBOX_V1: mode }),
       repository,
       recoveryRepository: new AttentionRecoveryRepository(pool),
       service,
@@ -111,6 +113,222 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
     )
     await createAttentionProjectionWorker({ pool, repository }).runOnce()
   }
+
+  async function question(requestId: string) {
+    await pool.query(`INSERT INTO events(session_id,event_type,payload) VALUES($1,'question_request',$2)`,
+      [sessionId, { request_id:requestId, questions:[{ options:['A','B'] }], auto_resolution_ms:60_000 }])
+    await createAttentionProjectionWorker({ pool, repository }).runOnce()
+    return (await repository.listItems({userId,daemonId:null,states:['open'],cursor:null,limit:10})).items[0]
+  }
+
+  function socketPair(router: Router) {
+    const client = daemonSocket(), daemon = daemonSocket()
+    ;(router as any).daemons.set('attention-daemon', { ws:daemon, daemonId:'attention-daemon', userId })
+    router.registerClient(client,userId)
+    return {client,daemon}
+  }
+
+  const headers = {authorization:'Bearer valid'}
+  const lookup = (requestId: string) => '/api/attention-inbox/v1/items/lookup?session_id='+sessionId+'&kind=approval&request_id='+requestId
+
+  const rounds = process.env.POCKETCTL_REPEAT_INTERACTIONS === '1' ? 10 : 1
+  describe.each(Array.from({ length: rounds }, (_, i) => i + 1))('stage one interactions, round %i', () => {
+    test('E01 E03 detail and Inbox share a single versioned opposite-action claim, only the winner is delivered', async () => {
+      const router=new Router(pool), app=httpApp(router)
+      const {client,daemon}=socketPair(router)
+      try {
+        await insertRequest('race')
+        const msg={type:'approval_response',session_id:sessionId,request_id:'race',action:'reject'}
+        const url=lookup('race')
+        expect((await app.inject({url})).statusCode).toBe(401)
+        expect((await app.inject({url,headers})).json()).toEqual({route:'syncing'})
+        await router.handleClientMessage(client,msg)
+        expect(client._sent.at(-1)).toMatchObject({code:'interaction_syncing'})
+        await createAttentionProjectionWorker({pool,repository}).runOnce()
+        const response=await app.inject({url,headers})
+        expect(response.json()).toMatchObject({route:'actions',item:{request_id:'race',state:'open'}})
+        const {item_id,revision}=response.json().item
+        await router.handleClientMessage(client,msg)
+        expect(client._sent.at(-1)).toMatchObject({code:'stale_revision'})
+        expect(daemon._sent).toHaveLength(0)
+        const action={url:'/api/attention-inbox/v1/items/'+item_id+'/actions',method:'POST' as const,
+          headers:{...headers,'idempotency-key':randomUUID()},payload:{action_id:'once',expected_revision:revision}}
+        const detail={...msg,item_id,expected_revision:revision,idempotency_key:randomUUID()}
+        const [http]=await Promise.all([app.inject(action),router.handleClientMessage(client,detail)])
+        expect(http.statusCode).toBe(202)
+        expect(http.json().final).toBe(false)
+        expect(daemon._sent).toHaveLength(1)
+        const winner=daemon._sent[0].action
+        const same={...action,headers:{...headers,'idempotency-key':winner==='once'?action.headers['idempotency-key']:detail.idempotency_key},
+          payload:{...action.payload,action_id:winner}}
+        expect((await app.inject(same)).json().outcome).toBe('already_submitted')
+        expect((await app.inject({...same,payload:{...same.payload,action_id:winner==='once'?'reject':'once'}})).json().error.code).toBe('idempotency_key_reused')
+        await resolveRequest('race','reject')
+        expect((await app.inject({url,headers})).json().item).toMatchObject({state:'resolved',resolution:{action:'reject'},allowed_actions:[]})
+        expect(daemon._sent).toHaveLength(1)
+        await pool.query('UPDATE sessions SET sync_stopped_at=now() WHERE session_id=$1',[sessionId])
+        expect((await app.inject({url,headers})).statusCode).toBe(404)
+      } finally { router.stop();await app.close() }
+    })
+
+    test.each(['local','remote','local-commit','remote-commit'])('E02 %s socket wrote then failed, timeout never reopens and a late native decision wins',async path=>{
+      const router=new Router(pool), receiver=new Router(pool)
+      const target=path.startsWith('local') ? router : receiver
+      const socket=socketPair(target).daemon
+      let failedCommit=false
+      if (path.endsWith('-commit')) {
+        // Keep the real fenced transaction, then abort COMMIT after the socket
+        // write. The cross-node outbox consumption must have committed earlier.
+        ;(target as any).controlPool = {
+          query:pool.query.bind(pool),
+          async connect() {
+            const client=await pool.connect()
+            return {
+              release:()=>client.release(),
+              query(sql:string,params?:unknown[]) {
+                if (!failedCommit && sql==='COMMIT' && socket._sent.length) {
+                  failedCommit=true
+                  throw new Error('injected commit failure')
+                }
+                return client.query(sql,params)
+              },
+            }
+          },
+        }
+      } else {
+        const send=socket.send.bind(socket)
+        socket.send=(raw:string)=>{send(raw);throw new Error('connection lost after write')}
+      }
+      try {
+        const item=await question('q')
+        const service=new AttentionInboxService({mode:'on',repository,router})
+        const request={userId,itemId:item.itemId,idempotencyKey:randomUUID(),request:{expectedRevision:item.revision,actionId:'answer' as const,answers:[['A']]}}
+        await pool.query("UPDATE daemons SET last_heartbeat=now() WHERE daemon_id='attention-daemon'")
+        expect(await service.submitAction(request)).toMatchObject({outcome:'submitted',final:false})
+        if (path.startsWith('remote')) {
+          await receiver.drainTeamPrivateCommands().catch(()=>undefined)
+          await receiver.drainTeamPrivateCommands()
+        }
+        expect(socket._sent).toHaveLength(1)
+        expect(failedCommit).toBe(path.endsWith('-commit'))
+        expect((await service.submitAction(request)).outcome).toBe('already_submitted')
+        await pool.query("UPDATE attention_items SET submission_deadline_at=now()-interval '1s',expires_at=now()-interval '1s' WHERE item_id=$1",[item.itemId])
+        await repository.runMaintenance()
+        await repository.runMaintenance()
+        const unknown=await repository.getItem(userId,item.itemId)
+        expect(unknown?.state).toBe('result_unknown')
+        expect((await service.submitAction({...request,idempotencyKey:randomUUID(),request:{...request.request,expectedRevision:unknown!.revision}})).outcome).toBe('error')
+        expect(socket._sent).toHaveLength(1)
+        await pool.query("INSERT INTO events(session_id,event_type,payload) VALUES($1,'question_resolved',$2)",[sessionId,{request_id:'q',reason:'resolved_elsewhere'}])
+        await createAttentionProjectionWorker({pool,repository}).runOnce()
+        expect(await repository.getItem(userId,item.itemId)).toMatchObject({state:'resolved',resolution:{source:'daemon',reason:'resolved_elsewhere'}})
+      } finally {router.stop();receiver.stop()}
+    })
+
+    test.each(['expiry','key','source','deadline','revocation','registration'])('E04 %s invalidates a queued question before delivery',async change=>{
+      const router=new Router(pool), receiver=new Router(pool)
+      const {daemon}=socketPair(receiver)
+      try {
+        const item=await question('queued')
+        const service=new AttentionInboxService({mode:'on',repository,router})
+        await pool.query("UPDATE daemons SET last_heartbeat=now() WHERE daemon_id='attention-daemon'")
+        expect(await service.submitAction({userId,itemId:item.itemId,idempotencyKey:randomUUID(),
+          request:{expectedRevision:item.revision,actionId:'reject'}})).toMatchObject({outcome:'submitted'})
+        if(change==='source') await pool.query("INSERT INTO events(session_id,event_type,payload) VALUES($1,'question_resolved',$2)",[sessionId,{request_id:'queued'}])
+        else if(change==='registration') await pool.query("UPDATE daemons SET registration_id='replacement' WHERE daemon_id='attention-daemon'")
+        else if(change==='revocation') await pool.query('UPDATE sessions SET sync_stopped_at=now() WHERE session_id=$1',[sessionId])
+        else await pool.query(`UPDATE attention_items SET ${change==='expiry'?'expires_at=now()':change==='deadline'?'submission_deadline_at=now()':'submission_key=gen_random_uuid()'} WHERE item_id=$1`,[item.itemId])
+        expect(await receiver.drainTeamPrivateCommands()).toBe(1)
+        expect(daemon._sent).toHaveLength(0)
+      } finally {router.stop();receiver.stop()}
+    })
+
+    test('E04 expired question cannot be claimed without maintenance, including after local claim and before send',async()=>{
+      const router=new Router(pool)
+      const {daemon}=socketPair(router)
+      try {
+        const item=await question('expired')
+        const expire=()=>pool.query('UPDATE attention_items SET expires_at=now() WHERE item_id=$1',[item.itemId])
+        const service=new AttentionInboxService({mode:'on',repository,router:{
+          async submitAttentionInboxInteraction(owner,command) {await expire();return router.submitAttentionInboxInteraction(owner,command)}
+        }})
+        const request={userId,itemId:item.itemId,idempotencyKey:randomUUID(),request:{expectedRevision:item.revision,actionId:'reject' as const}}
+        expect((await service.submitAction(request)).outcome).toBe('error')
+        const current=await repository.getItem(userId,item.itemId)
+        expect((await service.submitAction({...request,idempotencyKey:randomUUID(),request:{...request.request,expectedRevision:current!.revision}}))).toMatchObject({outcome:'error',code:'action_not_allowed'})
+        expect(daemon._sent).toHaveLength(0)
+      } finally {router.stop()}
+    })
+
+    test.each(['off','observe'] as const)('E05 E06 %s preserves legacy pending-only replies and matches out-of-order private failures',async mode=>{
+      const router=new Router(pool), app=httpApp(router,mode)
+      const {client,daemon}=socketPair(router), second=daemonSocket()
+      router.registerClient(second,userId)
+      try {
+        await insertRequest('legacy')
+        await createAttentionProjectionWorker({pool,repository}).runOnce()
+        const url=lookup('legacy')
+        expect((await app.inject({url,headers})).json()).toEqual({route:'detail'})
+        const msg={type:'approval_response',session_id:sessionId,request_id:'legacy',action:'reject',interaction_attempt_id:'forged'}
+        const clientAttempt = randomUUID()
+        await router.handleClientMessage(client,msg)
+        await router.handleClientMessage(second,{ ...msg, interaction_attempt_id:clientAttempt })
+        const ids=daemon._sent.map((m:any)=>m.interaction_attempt_id)
+        expect(new Set(ids).size).toBe(2)
+        expect(ids).not.toContain('forged')
+        expect(ids).not.toContain(clientAttempt)
+        const fail=(attempt?:string)=>router.deliverMaterializedEvent({sessionId,requestId:'legacy',type:'error',userId,
+          audience:'interaction-origin',payload:{type:'error',operation:msg.type,interaction_attempt_id:attempt}} as any)
+        client._sent.length=second._sent.length=0
+        fail(ids[1]); fail(); fail(ids[1])
+        expect(client._sent).toHaveLength(0)
+        expect(second._sent).toHaveLength(1)
+        expect(second._sent[0]).toMatchObject({ interaction_attempt_id:clientAttempt })
+        fail(ids[0])
+        expect(client._sent).toHaveLength(1)
+        expect(client._sent[0].interaction_attempt_id).not.toBe('forged')
+        await resolveRequest('legacy')
+        const staleAttempt = randomUUID()
+        await router.handleClientMessage(client,{ ...msg, interaction_attempt_id: staleAttempt })
+        expect(daemon._sent).toHaveLength(2)
+        expect(client._sent.at(-1)).toMatchObject({type:'error', operation: msg.type, interaction_attempt_id: staleAttempt})
+      } finally {router.stop();await app.close()}
+    })
+
+
+    test('E05 on preserves an unprojected personal Claude Hook approval with native pending evidence',async()=>{
+      await pool.query("UPDATE sessions SET agent_type='claude-code',capabilities='[\"remote_approval\"]' WHERE session_id=$1",[sessionId])
+      await insertRequest('hook')
+      const router=new Router(pool), app=httpApp(router)
+      const {client,daemon}=socketPair(router)
+      try {
+        expect((await app.inject({url:lookup('hook'),headers})).json()).toEqual({route:'detail'})
+        await router.handleClientMessage(client,{type:'approval_response',session_id:sessionId,request_id:'hook',approved:false})
+        expect(daemon._sent).toEqual([expect.objectContaining({approved:false,interaction_attempt_id:expect.any(String)})])
+      } finally {router.stop();await app.close()}
+    })
+
+    test('E06 private item hidden from exact lookup, list, metadata and action, including its owner',async()=>{
+      await insertRequest('private')
+      await createAttentionProjectionWorker({pool,repository}).runOnce()
+      const row=(await pool.query(`UPDATE attention_items SET context='{"team_native_request":true,"command":"PRIVATE"}'
+        WHERE session_id=$1 RETURNING item_id,revision`,[sessionId])).rows[0]
+      const router=new Router(pool), app=httpApp(router)
+      const {client,daemon}=socketPair(router)
+      try {
+        expect((await app.inject({url:lookup('private'),headers})).statusCode).toBe(404)
+        const list=(await app.inject({url:'/api/attention-inbox/v1/items',headers})).json()
+        expect(list).toMatchObject({items:[],counts:{actionable:0}})
+        const url='/api/attention-inbox/v1/items/'+row.item_id
+        expect((await app.inject({url,method:'PATCH',headers,payload:{operation:'mark_seen',expected_revision:Number(row.revision)}})).statusCode).toBe(404)
+        expect((await app.inject({url:url+'/actions',method:'POST',headers:{...headers,'idempotency-key':randomUUID()},
+          payload:{action_id:'once',expected_revision:Number(row.revision)}})).statusCode).toBe(404)
+        await router.handleClientMessage(client,{type:'approval_response',session_id:sessionId,request_id:'private',action:'once'})
+        expect(daemon._sent).toHaveLength(0)
+      } finally {router.stop();await app.close()}
+    })
+
+  })
 
   test('two projector instances claim one cursor batch without duplicate items', async () => {
     await insertRequest('projection-race')
@@ -225,6 +443,11 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
       `SELECT status FROM attention_action_receipts WHERE item_id = $1 AND idempotency_key = $2`,
       [itemId, key],
     )).rows[0].status).toBe('result_unknown')
+    const current = await pool.query('SELECT revision FROM attention_items WHERE item_id=$1',[itemId])
+    expect((await repository.claimAction({
+      userId, itemId, idempotencyKey: randomUUID(), requestHash: 'second-after-timeout',
+      request: { expectedRevision: Number(current.rows[0].revision), actionId: 'once' },
+    })).outcome).not.toBe('claimed')
 
     await pool.query(
       `UPDATE attention_items
@@ -386,7 +609,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
         item: expect.objectContaining({ state: 'submitting' }),
       }))
       expect(daemon._sent).toEqual([{
-        type: 'approval_response', session_id: sessionId,
+        type: 'approval_response', session_id: sessionId, interaction_attempt_id: expect.any(String),
         request_id: 'http-first', action: 'once',
       }])
 
@@ -410,7 +633,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
     }
   })
 
-  test('observer HTTP action returns observer_read_only, restores open state, and sends nothing', async () => {
+  test('observer HTTP action returns observer_read_only, preserves open state, and sends nothing', async () => {
     await insertRequest('observer-http')
     await createAttentionProjectionWorker({ pool, repository }).runOnce()
     await pool.query(
@@ -449,7 +672,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
       expect((await pool.query(
         `SELECT state, last_error_code FROM attention_items WHERE item_id = $1`,
         [row.rows[0].item_id],
-      )).rows[0]).toEqual({ state: 'open', last_error_code: 'observer_read_only' })
+      )).rows[0]).toEqual({ state: 'open', last_error_code: null })
 
       const replay = await app.inject(request)
       expect(replay.statusCode).toBe(409)
@@ -572,7 +795,7 @@ describeWithDatabase('Attention Inbox PostgreSQL transaction boundaries', () => 
       })
       expect(response.statusCode).toBe(202)
       expect(daemon._sent).toEqual([{
-        type: 'approval_response', session_id: sessionId,
+        type: 'approval_response', session_id: sessionId, interaction_attempt_id: expect.any(String),
         request_id: 'opencode-http', action: 'once',
       }])
     } finally {

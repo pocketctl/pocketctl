@@ -464,3 +464,71 @@ func TestRegistryMetricsHook(t *testing.T) {
 		t.Errorf("inferred terminal metric = %d", inferred)
 	}
 }
+
+func TestBatchNativeCompletionWinsInterruptRace(t *testing.T) {
+	r := newTestRegistry(t)
+	rec, _ := r.Start(startInput("thread", "r1"))
+	if _, err := r.RequestInterrupt(rec.Actor, "user_requested"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Terminalize(rec.Actor, rec.TurnID, protocol.TurnStateCompleted, "", protocol.TurnConfidenceInferred); err == nil {
+		t.Fatal("inference overrode pending interruption")
+	}
+	done, err := r.Terminalize(rec.Actor, rec.TurnID, protocol.TurnStateCompleted, "", protocol.TurnConfidenceNative)
+	if err != nil || done.State != protocol.TurnStateCompleted {
+		t.Fatalf("done=%+v err=%v", done, err)
+	}
+}
+
+func TestReconcileNeverReopensTerminalTurn(t *testing.T) {
+	for _, terminal := range []string{protocol.TurnStateCompleted, protocol.TurnStateFailed, protocol.TurnStateInterrupted, protocol.TurnStateAbandoned} {
+		t.Run(terminal, func(t *testing.T) {
+			j, err := OpenJournal(filepath.Join(t.TempDir(), "turns.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := NewRegistry(j, nil)
+			rec, err := r.Start(startInput("thread", "first"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Terminalize(rec.Actor, rec.TurnID, terminal, "", protocol.TurnConfidenceNative); err != nil {
+				t.Fatal(err)
+			}
+			for _, state := range []string{protocol.TurnStateRunning, protocol.TurnStateInterruptRequested} {
+				rec.State = state
+				if _, err := r.Reconcile(rec); !errors.Is(err, ErrStaleTurn) {
+					t.Errorf("late %s returned %v, want stale", state, err)
+				}
+			}
+			if entries, err := j.Load(); err != nil || len(entries) != 0 {
+				t.Errorf("terminal turn persisted as active: %+v, err=%v", entries, err)
+			}
+			if _, err := r.Start(startInput("thread", "second")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestTerminalObservationWithoutStartRejectsLateActiveFacts(t *testing.T) {
+	r := newTestRegistry(t)
+	in := startInput("thread", "observed")
+	id, _ := in.Identity.Resolve(in.Actor.SessionID, in.Actor.AgentID)
+	fact := TurnRecord{Actor: in.Actor, TurnID: id}
+	if !r.ClaimEmission(fact.TurnID, protocol.TurnStateCompleted) {
+		t.Fatal("missed terminal observation")
+	}
+	for _, state := range []string{protocol.TurnStateRunning, protocol.TurnStateInterruptRequested} {
+		fact.State = state
+		if _, err := r.Reconcile(fact); !errors.Is(err, ErrStaleTurn) || r.ClaimEmission(fact.TurnID, state) {
+			t.Fatalf("late %s after terminal, err=%v", state, err)
+		}
+	}
+	if _, err := r.Start(in); !errors.Is(err, ErrStaleTurn) {
+		t.Fatalf("late reservation after observed terminal: %v", err)
+	}
+	if _, active := r.Active(in.Actor); active {
+		t.Fatal("late reservation occupied the active slot")
+	}
+}

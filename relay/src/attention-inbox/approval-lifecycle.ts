@@ -1,3 +1,5 @@
+import { personalTeamBindingSQL } from '../team/personal-session-binding.js'
+import type { AttentionInteractionCommand } from './types.js'
 import type pg from 'pg'
 
 /** Install after session organization and alias schemas. Status writers include
@@ -22,7 +24,7 @@ export async function initApprovalLifecycleSchema(db: Pick<pg.Pool, 'query'>): P
           resolution=jsonb_build_object('source','session_lifecycle','reason',reason),
           snoozed_until=NULL, submitted_at=NULL, submission_deadline_at=NULL, submission_key=NULL,
           last_error_code=NULL, revision=revision+1, updated_at=NOW()
-        WHERE user_id=owner_id AND kind='approval' AND state NOT IN ('resolved','expired')
+        WHERE user_id=owner_id AND kind IN ('approval','question') AND state NOT IN ('resolved','expired')
           AND (session_id=sid OR session_id IN (
             SELECT jsonb_array_elements_text(public.native_session_authority(sid,owner_id)->'sessionIds')
             WHERE EXISTS (SELECT 1 FROM session_aliases WHERE next_session_id=sid)
@@ -75,14 +77,14 @@ export async function initApprovalLifecycleSchema(db: Pick<pg.Pool, 'query'>): P
       SELECT DISTINCT i.user_id, CASE WHEN EXISTS (SELECT 1 FROM session_aliases WHERE old_session_id=i.session_id)
         THEN public.native_session_authority(i.session_id,i.user_id,i.daemon_id)->>'sessionId'
         ELSE i.session_id END AS session_id
-      FROM attention_items i WHERE i.kind='approval' AND i.state NOT IN ('resolved','expired')
+      FROM attention_items i WHERE i.kind IN ('approval','question') AND i.state NOT IN ('resolved','expired')
     )
     SELECT expire_session_approvals(s.session_id,s.user_id,attention_approval_expiry_reason(s.status,s.archived_at))
       FROM pending JOIN sessions s USING(session_id,user_id)
       WHERE attention_approval_expiry_reason(s.status,s.archived_at) IS NOT NULL;
 
     WITH orphans AS (
-      SELECT DISTINCT i.session_id,i.user_id FROM attention_items i WHERE i.kind='approval'
+      SELECT DISTINCT i.session_id,i.user_id FROM attention_items i WHERE i.kind IN ('approval','question')
         AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.session_id=i.session_id)
         AND NOT EXISTS (SELECT 1 FROM session_aliases a WHERE a.old_session_id=i.session_id
           AND public.native_session_authority(i.session_id,i.user_id,i.daemon_id)->>'state'='current')
@@ -91,15 +93,84 @@ export async function initApprovalLifecycleSchema(db: Pick<pg.Pool, 'query'>): P
   `)
 }
 
-/** Serialize actual delivery with expiration or deletion of the claimed approval.
- * A command queued on another Relay repeats this check just before sending. */
-export async function lockPendingInboxApproval(
-  db: Pick<pg.PoolClient, 'query'>, userId: number, daemonId: string, sessionId: string, requestId: string,
+/** Use with an owned session s and its item i. A historical private item
+ * remains private when its Team binding is no longer active. */
+export const personalItemSQL = `(
+  i.context->>'team_native_request' IS DISTINCT FROM 'true'
+  AND NOT EXISTS (SELECT 1 FROM team_private_interaction_links l WHERE l.attention_item_id=i.item_id)
+  AND NOT EXISTS (SELECT 1 FROM collaboration_events e WHERE e.native_source_event_id=i.source_event_id
+    AND e.kind='status' AND e.content='waiting_owner')
+  AND ${personalTeamBindingSQL} IS NULL
+)`
+
+// Authenticated Team callers hold their own admission locks. Recheck the
+// binding, participant and exact call again on the Relay owning the socket.
+const teamItemSQL = `EXISTS (
+  SELECT 1 FROM collaboration_calls c
+  JOIN collaboration_sessions g ON g.team_session_id=c.team_session_id AND g.state IN ('active','paused')
+  JOIN collaboration_teams t ON t.team_id=g.team_id AND t.state='active'
+  JOIN collaboration_session_agent_bindings b ON b.binding_id=c.binding_id AND b.team_session_id=g.team_session_id
+    AND b.offer_id=c.offer_id AND b.state='active'
+  JOIN team_agent_offers o ON o.offer_id=c.offer_id AND o.owner_user_id=b.owner_user_id AND o.state='active'
+  JOIN collaboration_team_memberships m ON m.team_id=t.team_id AND m.user_id=o.owner_user_id AND m.state='active'
+  JOIN collaboration_session_participants p ON p.team_session_id=g.team_session_id AND p.user_id=o.owner_user_id AND p.state='active'
+  JOIN users u ON u.id=o.owner_user_id AND u.team_enabled
+  WHERE c.native_session_id=i.session_id AND o.owner_user_id=i.user_id AND o.daemon_id=i.daemon_id
+    AND c.finished_at IS NULL AND (
+      EXISTS (SELECT 1 FROM team_private_interaction_links l WHERE l.attention_item_id=i.item_id
+        AND l.call_id=c.call_id AND l.binding_id=c.binding_id AND l.owner_user_id=i.user_id)
+      OR EXISTS (SELECT 1 FROM collaboration_events e WHERE e.native_source_event_id=i.source_event_id
+        AND e.call_id=c.call_id AND e.kind='status' AND e.content='waiting_owner'))
+  FOR SHARE OF c,g,t,b,o,m,p,u
+)`
+
+/** Compare to the native source, not just a possibly lagging projection.
+ * Session, daemon and item rows are locked by both callers. */
+export const liveInteractionSQL = `(
+  s.agent_type=i.provider AND s.session_id NOT LIKE 'app-review-demo-%'
+  AND s.session_id NOT LIKE 'pending-%' AND s.content_state NOT IN ('deleting','deleted')
+  AND NOT COALESCE(s.is_subagent,false) AND s.parent_session_id IS NULL AND s.sync_stopped_at IS NULL AND s.source IS DISTINCT FROM 'observer'
+  AND s.control_mode IS DISTINCT FROM 'legacy_read_only'
+  AND (s.agent_type NOT IN ('codex','opencode') OR s.control_mode='managed')
+  AND attention_approval_expiry_reason(s.status,s.archived_at) IS NULL
+  AND i.source_event_id>s.approval_closed_through_event_id
+  AND EXISTS (SELECT 1 FROM events e WHERE e.id=i.source_event_id AND e.session_id=i.session_id
+    AND e.event_type=i.kind||'_request' AND e.payload->>'request_id'=i.request_id)
+  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id=i.session_id AND e.id>i.source_event_id
+    AND e.event_type IN (i.kind||'_request',i.kind||'_resolved') AND e.payload->>'request_id'=i.request_id)
+  AND (i.expires_at IS NULL OR i.expires_at>clock_timestamp())
+)`
+
+export function interactionScopeSQL(personal: boolean) {
+  return personal ? personalItemSQL : teamItemSQL
+}
+
+export async function lockPendingInboxInteraction(
+  db: Pick<pg.PoolClient, 'query'>, userId: number, daemonId: string, command: AttentionInteractionCommand, registrationId?: string,
 ): Promise<boolean> {
-  const result = await db.query(`SELECT 1 FROM sessions s
-    JOIN attention_items i USING (session_id, user_id, daemon_id)
-    WHERE s.user_id=$1 AND s.daemon_id=$2 AND s.session_id=$3 AND i.request_id=$4 AND i.kind='approval'
-      AND attention_approval_expiry_reason(s.status,s.archived_at) IS NULL
-      AND i.state IN ('submitting','result_unknown') FOR SHARE OF s, i`, [userId, daemonId, sessionId, requestId])
+  const { claim } = command
+  if (!claim?.itemId || !claim.key || typeof claim.personal !== 'boolean') return false
+  const approval = command.type === 'approval_response'
+  const action = approval ? command.action : command.type === 'question_reject' ? 'reject' : 'answer'
+  // A row lock can wait past the deadline. Re-evaluate the clock after
+  // acquiring all locks, including when the conflicting writer rolled back.
+  const result = await db.query(`WITH locked_interaction AS MATERIALIZED (
+    SELECT i.expires_at,i.submission_deadline_at FROM sessions s
+    JOIN daemons d USING (daemon_id,user_id)
+    JOIN attention_items i USING (session_id,user_id,daemon_id)
+    JOIN attention_action_receipts r ON r.user_id=i.user_id AND r.item_id=i.item_id
+      AND r.idempotency_key=i.submission_key AND r.action_id=$6 AND r.status='accepted'
+    WHERE s.user_id=$1 AND s.daemon_id=$2 AND s.session_id=$3 AND i.request_id=$4 AND i.kind=$5
+      AND i.item_id=$7 AND i.submission_key=$8 AND i.state='submitting'
+      AND r.response->>'source_event_id'=i.source_event_id::text
+      AND (r.response->>'registration_id') IS NOT DISTINCT FROM d.registration_id
+      AND ($10::text IS NULL OR d.registration_id=$10)
+      AND r.response->>'scope'=$9 AND i.allowed_actions @> jsonb_build_array(jsonb_build_object('id',$6::text))
+      AND ${interactionScopeSQL(claim.personal)} AND ${liveInteractionSQL}
+      FOR SHARE OF s,d,i,r
+    ) SELECT 1 FROM locked_interaction
+      WHERE submission_deadline_at>clock_timestamp() AND (expires_at IS NULL OR expires_at>clock_timestamp())`,
+    [userId, daemonId, command.session_id, command.request_id, approval ? 'approval' : 'question', action,
+      claim.itemId, claim.key, claim.personal ? 'personal' : 'team', registrationId ?? null])
   return result.rows.length > 0
 }

@@ -2,6 +2,7 @@ import { computed, reactive, ref, type ComputedRef, type Ref } from 'vue'
 import {
   AttentionInboxApiError,
   listAttentionInbox,
+  lookupInteraction, type InteractionLookup, type InteractionTarget,
   mutateAttentionItem,
   mutateAttentionRecovery,
   submitAttentionAction,
@@ -29,7 +30,18 @@ import { createClientId } from '../utils/clientId'
 
 export type AttentionLifecycleFilter = 'active' | 'snoozed' | 'handled'
 
+export function interactionTarget(item: AttentionInboxItem): InteractionTarget {
+  return { sessionId: item.session.id, requestId: item.request_id, kind: item.kind }
+}
+
+function key(target: InteractionTarget) {
+  return JSON.stringify([target.sessionId, target.kind, target.requestId])
+}
+
+type Decision = { phase: 'syncing' | 'detail' | 'actions' | 'unknown' | 'handled'; item?: AttentionInboxItem }
+
 interface AttentionInboxAPI {
+  lookup?(target: InteractionTarget): Promise<InteractionLookup>
   list(input: ListAttentionInboxInput): Promise<AttentionInboxSnapshot>
   mutate(input: MutateAttentionItemInput): Promise<AttentionInboxItemResponse>
   mutateRecovery?(input: MutateAttentionRecoveryInput): Promise<AttentionRecoveryResponse>
@@ -70,6 +82,9 @@ export interface AttentionInboxStore {
   markRecoverySeen(recoveryID: string): Promise<boolean>
   snoozeRecovery(recoveryID: string, until: Date): Promise<boolean>
   restoreRecovery(recoveryID: string): Promise<boolean>
+  decision(target: InteractionTarget): Decision
+  verify(target: InteractionTarget): Promise<void>
+  beginDetail(target: InteractionTarget): boolean
   submit(itemID: string, actionID: AttentionActionID, answers?: string[][]): Promise<boolean>
 }
 
@@ -126,6 +141,53 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
   const isLoading = ref(false)
   const errorMessage = ref('')
   const inFlight = new Set<string>()
+  const routes = reactive(new Map<string, InteractionLookup>())
+  const attempts = reactive(new Map<string, { target: InteractionTarget; uuid: string; revision?: number; itemID?: string; notDelivered?: boolean }>())
+  const reads = new Map<string, number>()
+
+  function decision(target: InteractionTarget): Decision {
+    const id = key(target)
+    const route = routes.get(id)
+    const item = route?.route === 'actions' ? itemById(route.item.item_id) : undefined
+    if (item?.state === 'resolved' || item?.state === 'expired') return { phase: 'handled', item }
+    if (attempts.has(id) || item?.state === 'submitting' || item?.state === 'result_unknown') return { phase: 'unknown', item }
+    if (route?.route === 'detail') return { phase: 'detail' }
+    if (route?.route !== 'actions' || !item || item.revision !== route.item.revision || !allowedActions(item).length) return { phase: 'syncing', item }
+    return { phase: 'actions', item }
+  }
+
+  const projectionDelays = [250, 750, 2000, 4000, 8000]
+  async function verify(target: InteractionTarget, round = 0): Promise<void> {
+    const id = key(target)
+    const serial = ++requestSequence
+    reads.set(id, serial)
+    let result: InteractionLookup | undefined
+    try { result = await dependencies.api.lookup?.(target) } catch { /* fail closed */ }
+    if (reads.get(id) !== serial) return
+    if (decision(target).phase === 'handled') { reads.delete(id); return }
+    let waiting = result?.route === 'syncing'
+    if (result?.route === 'actions' && result.item?.session && key(interactionTarget(result.item)) === id) {
+      upsert(result.item)
+      const latest = itemById(result.item.item_id)
+      if (latest?.revision === result.item.revision) routes.set(id, result)
+      else waiting = !!latest && latest.revision > result.item.revision
+    } else if (!waiting || routes.get(id)?.route !== 'actions') {
+      routes.set(id, { route: result?.route === 'detail' ? 'detail' : 'syncing' })
+    }
+    // Projection may lag the native request. Only repeat the read, and invalidate
+    // this chain on logout, a manual check, or a newer WS projection.
+    if (waiting && round < projectionDelays.length && decision(target).phase === 'syncing') {
+      setTimeout(() => {
+        if (reads.get(id) === serial) void verify(target, round + 1)
+      }, projectionDelays[round])
+    } else reads.delete(id)
+  }
+
+  function beginDetail(target: InteractionTarget): boolean {
+    if (decision(target).phase !== 'detail') return false
+    attempts.set(key(target), { target, uuid: dependencies.uuid() })
+    return true
+  }
   const removedRevisions = new Map<string, number>()
   const removedRecoveryRevisions = new Map<string, number>()
   const latestScopeRequest = new Map<string, number>()
@@ -253,16 +315,33 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
     }
   }
 
+  function reconcileNonDelivery(item: AttentionInboxItem): boolean {
+    const id = key(interactionTarget(item))
+    const attempt = attempts.get(id)
+    if (!attempt?.notDelivered || attempt.itemID !== item.item_id || attempt.revision === undefined ||
+        item.revision <= attempt.revision || item.state !== 'open' || item.submitted_at !== null ||
+        item.last_error?.code !== 'daemon_unreachable') return false
+    attempts.delete(id)
+    routes.set(id, {route:'actions', item})
+    return true
+  }
+
   function upsert(item: AttentionInboxItem, adjustCounts = true, skippedCountKeys: ReadonlySet<string> = new Set()): void {
     const removedRevision = removedRevisions.get(item.item_id)
     if (removedRevision !== undefined && removedRevision >= item.revision) return
     const existing = items.value.get(item.item_id)
     if (existing && existing.revision >= item.revision) return
     if (removedRevision !== undefined) removedRevisions.delete(item.item_id)
+    if (item.state === 'resolved' || item.state === 'expired') {
+      const id = key(interactionTarget(item))
+      routes.set(id, {route:'actions', item})
+      attempts.delete(id)
+    }
     if (adjustCounts) adjustLoadedCounts(existing, item, skippedCountKeys)
     const next = new Map(items.value)
     next.set(item.item_id, item)
     items.value = next
+    reconcileNonDelivery(item)
   }
 
   function remove(itemID: string, lastRevision?: number, skippedCountKeys: ReadonlySet<string> = new Set()): void {
@@ -423,6 +502,12 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
         }
       }
       upsert(item, true, new Set(uncertainScopes.keys()))
+      const target = interactionTarget(item)
+      const id = key(target)
+      if (item.state === 'open' && (!existing || item.revision > existing.revision) &&
+          (reads.has(id) || routes.has(id)) && decision(target).phase === 'syncing') {
+        void verify(target)
+      }
       for (const scope of uncertainScopes.values()) void refresh(scope)
       return
     }
@@ -448,6 +533,7 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
       return
     }
     if (event?.type === 'connection_restored') {
+      for (const { target } of attempts.values()) void verify(target)
       const loadedScopes = [...scopes.values()]
       void (async () => {
         for (const scope of loadedScopes) await refresh(scope)
@@ -474,6 +560,9 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
     scopes.clear()
     latestScopeRequest.clear()
     inFlight.clear()
+    routes.clear()
+    attempts.clear()
+    reads.clear()
     removedRevisions.clear()
     removedRecoveryRevisions.clear()
     isLoading.value = false
@@ -481,7 +570,9 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
   }
 
   function allowedActions(item: AttentionInboxItem): AttentionInboxAction[] {
-    if (item.state !== 'open' && item.state !== 'result_unknown') return []
+    if (item.state !== 'open' || attempts.has(key(interactionTarget(item)))) return []
+    if (item.expires_at && !(Date.parse(item.expires_at) > Date.now())) return []
+    if (capabilities.value.mode !== 'on') return []
     if (!capabilities.value.remote_response_enabled) return []
     if (!capabilities.value.providers[item.provider]?.remote_response) return []
     return item.allowed_actions
@@ -565,27 +656,48 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
   async function submit(itemID: string, actionID: AttentionActionID, answers?: string[][]): Promise<boolean> {
     const current = itemById(itemID)
     if (!current || inFlight.has(itemID) || !allowedActions(current).some(action => action.id === actionID)) return false
-    if (current.state !== 'open' && current.state !== 'result_unknown') return false
     const requestGeneration = generation
+    const target = interactionTarget(current)
+    const id = key(target)
+    const uuid = dependencies.uuid()
+    attempts.set(id, {target, uuid, itemID, revision: current.revision})
+    routes.set(id, {route:'actions', item: current})
     inFlight.add(itemID)
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const response = await dependencies.api.submit({
-        itemId: itemID,
-        expectedRevision: current.revision,
-        actionId: actionID,
-        answers,
-        idempotencyKey: dependencies.uuid(),
-      })
-      if (requestGeneration !== generation) return false
+      const response = await Promise.race([
+        dependencies.api.submit({
+          itemId: itemID, expectedRevision: current.revision, actionId: actionID,
+          answers: actionID === 'answer' ? answers : undefined, idempotencyKey: uuid,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Timeout')), 15000)
+        }),
+      ])
+      if (requestGeneration !== generation || response.item.item_id !== itemID ||
+          key(interactionTarget(response.item)) !== id) return false
+      // A receipt is not a native result. Only the item can resolve this attempt.
       upsert(response.item)
       errorMessage.value = ''
       return true
     } catch (error) {
-      if (requestGeneration !== generation) return false
-      acceptError(itemID, error)
+      const attempt = attempts.get(id)
+      if (requestGeneration !== generation || attempt?.uuid !== uuid) return false
+      if (error instanceof AttentionInboxApiError && error.status === 503 && error.code === 'daemon_unreachable') {
+        attempt.notDelivered = true
+        // The authoritative restore can arrive via WebSocket before this response.
+        const latest = itemById(itemID)
+        if (latest && reconcileNonDelivery(latest)) return false
+      }
+      if (error instanceof AttentionInboxApiError && error.status >= 400 && error.status < 500) {
+        acceptError(itemID, error)
+        if (['stale_revision','action_not_allowed','answers_invalid','invalid_request'].includes(error.code)) attempts.delete(id)
+      }
+      void verify(target)
       return false
     } finally {
-      inFlight.delete(itemID)
+      clearTimeout(timer)
+      if (requestGeneration === generation) inFlight.delete(itemID)
     }
   }
 
@@ -626,7 +738,7 @@ export function createAttentionInboxStore(dependencies: AttentionInboxStoreDepen
     markRecoverySeen: recoveryID => mutateRecovery(recoveryID, 'mark_seen'),
     snoozeRecovery: (recoveryID, until) => mutateRecovery(recoveryID, 'snooze', until.toISOString()),
     restoreRecovery: recoveryID => mutateRecovery(recoveryID, 'restore'),
-    submit,
+    submit, decision, verify, beginDetail,
   }
 }
 
@@ -638,6 +750,7 @@ export function useAttentionInbox(): AttentionInboxStore {
     singleton = createAttentionInboxStore({
       api: {
         list: listAttentionInbox,
+        lookup: lookupInteraction,
         mutate: mutateAttentionItem,
         mutateRecovery: mutateAttentionRecovery,
         submit: submitAttentionAction,

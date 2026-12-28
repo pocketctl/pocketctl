@@ -55,7 +55,12 @@
             </div>
             <div class="tool-detail-panel" data-detail-panel="input" :hidden="tabFor(message, index) !== 'input'"><pre><ToolCommandText :tool="message.tool" :text="inputText(message) || '—'" /></pre></div>
             <div class="tool-detail-panel" data-detail-panel="output" :hidden="tabFor(message, index) !== 'output'">
-              <div v-if="message.status === 'running' && !outputText(message)" class="tool-detail-pending"><span class="tool-step-spinner"></span>{{ t('session.tool_running') }}</div>
+              <div v-if="outputState === 'loading'" role="status" class="tool-detail-pending"><span class="tool-step-spinner"></span>{{ t('session.tool_output_loading') }}</div>
+              <div v-else-if="outputState !== 'idle'" role="status" class="tool-detail-pending">
+                {{ t('session.tool_output_unavailable') }}
+                <button v-if="outputState === 'error'" class="btn-link" type="button" data-output-retry @click="retry">{{ t('common.retry') }}</button>
+              </div>
+              <div v-else-if="message.status === 'running' && !outputText(message)" class="tool-detail-pending"><span class="tool-step-spinner"></span>{{ t('session.tool_running') }}</div>
               <div v-else-if="message.status === 'timeout' && !outputText(message)" class="tool-detail-pending timeout">{{ t('session.tool_timeout') }}</div>
               <div v-else-if="message.status === 'unknown' && !outputText(message)" class="tool-detail-pending unknown">{{ t('session.tool_result_unknown') }}</div>
               <pre v-else :class="['tool-detail-output', { collapsed: isLongOutput(message) && !isOutputExpanded(message, index), expanded: isLongOutput(message) && isOutputExpanded(message, index) }]">{{ outputText(message) || '—' }}</pre>
@@ -81,10 +86,11 @@
 <script setup lang="ts">
 import ToolCommandText from './ToolCommandText.vue'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useToolOutput } from '../../composables/useToolOutput'
 import { useLocale } from '../../composables/useLocale'
 import { isShellTool, parseSimpleToolCommand, toolArgs, toolInputText } from '../../utils/toolDisplay'
 
-const props = withDefaults(defineProps<{ messages: any[]; expanded?: boolean }>(), { expanded: false })
+const props = withDefaults(defineProps<{ messages: any[]; expanded?: boolean; sessionId?: string }>(), { expanded: false })
 const { t } = useLocale()
 const emit = defineEmits<{ 'change-expanded': [expanded: boolean] }>()
 const groupExpanded = ref(props.expanded)
@@ -95,7 +101,14 @@ function toggleGroup() {
 watch(() => props.expanded, expanded => {
   groupExpanded.value = expanded
 })
-const selectedKey = ref<string | null>(null)
+const selectedKey = ref<string | null>(props.messages[0]?.openToolDetail ?? null)
+watch(selectedKey, key => {
+  if (props.sessionId && props.messages[0]) props.messages[0].openToolDetail = key
+})
+const selected = computed(() => groupExpanded.value && selectedKey.value
+  ? props.messages.find((message, index) => messageKey(message, index) === selectedKey.value)
+  : undefined)
+const { output, state: outputState, retry } = useToolOutput(() => props.sessionId, () => selected.value)
 const activeTabs = reactive<Record<string, 'input' | 'output'>>({})
 const expandedOutputs = reactive<Record<string, boolean>>({})
 const copiedKey = ref<string | null>(null)
@@ -143,7 +156,7 @@ function actionLabel(tool: string): string {
 function argsFor(message: any): string { return toolArgs(message) }
 function inputText(message: any): string { return toolInputText(message) }
 function outputText(message: any): string {
-  const value = message?.output
+  const value = message?.output ?? (message === selected.value ? output.value : undefined)
   if (value === undefined || value === null) return ''
   if (typeof value === 'string') return value
   try { return JSON.stringify(value, null, 2) } catch { return String(value) }
@@ -154,12 +167,16 @@ function outputMeta(message: any): string {
   return t('session.tool_output_meta', { lines: outputLineCount(message), size: new Blob([text]).size })
 }
 function isLongOutput(message: any): boolean { return outputLineCount(message) > 12 }
-function tabFor(message: any, index: number): 'input' | 'output' { return activeTabs[messageKey(message, index)] || 'input' }
-function setTab(message: any, index: number, tab: 'input' | 'output'): void { activeTabs[messageKey(message, index)] = tab }
-function isOutputExpanded(message: any, index: number): boolean { return !!expandedOutputs[messageKey(message, index)] }
+function tabFor(message: any, index: number): 'input' | 'output' { return activeTabs[messageKey(message, index)] || message.toolDetailTab || 'input' }
+function setTab(message: any, index: number, tab: 'input' | 'output'): void {
+  activeTabs[messageKey(message, index)] = tab
+  if (props.sessionId) message.toolDetailTab = tab
+}
+function isOutputExpanded(message: any, index: number): boolean { return expandedOutputs[messageKey(message, index)] ?? !!message.outputExpanded }
 function toggleOutput(message: any, index: number): void {
   const key = messageKey(message, index)
-  expandedOutputs[key] = !expandedOutputs[key]
+  expandedOutputs[key] = !isOutputExpanded(message, index)
+  if (props.sessionId) message.outputExpanded = expandedOutputs[key]
 }
 function toggleDetail(message: any, index: number): void {
   const key = messageKey(message, index)

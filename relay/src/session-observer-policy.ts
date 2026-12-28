@@ -36,6 +36,7 @@ export const OBSERVER_READ_ONLY_SESSION_MESSAGE_TYPES: ReadonlySet<string> = new
   'replay',
   'replay_subagent',
   'replay_task_snapshot',
+  'get_tool_output',
   'list_commands',
   'list_session_agents',
   'get_session_meta',

@@ -157,3 +157,10 @@ describe('production enabled key requirements', () => {
     expect(() => { config.mode = 'enabled' }).toThrow()
   })
 })
+
+test('content soft expiry inherits the normal window and can only shorten it',()=>{
+  expect(resolveExtensionConfig({NODE_ENV:'test'}).feedContentDays).toBe(7)
+  expect(resolveExtensionConfig({NODE_ENV:'test',RELAY_EXTENSION_FEED_RETENTION_DAYS:'5',RELAY_EXTENSION_FEED_CONTENT_DAYS:'3'}))
+    .toMatchObject({feedRetentionDays:5,feedContentDays:3})
+  expect(()=>resolveExtensionConfig({NODE_ENV:'test',RELAY_EXTENSION_FEED_CONTENT_DAYS:'8'})).toThrow('RELAY_EXTENSION_FEED_CONTENT_DAYS')
+})

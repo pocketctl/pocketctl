@@ -3,6 +3,7 @@ package zcode
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/pocketctl/pocketctl/internal/quotareset"
 	"net/http"
 	"net/http/httptest"
@@ -11,16 +12,19 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestZcodeResetUsesBothTokensAndKeepsMillisecondsPrivate(t *testing.T) {
 	uses := 0
+	expiresAt := time.Now().Add(24 * time.Hour).Unix()
+	expiresAtMillis := expiresAt*1000 + 321
 	r := quotaFixture(t, func(w http.ResponseWriter, q *http.Request) {
 		if q.URL.Path == "/status" {
 			if q.Header.Get("Authorization") != "Bearer zcode-jwt" || q.Header.Get("X-Bigmodel-Authorization") != "platform-jwt" || q.Header.Get("Bigmodel-Target-Type") != "PERSONAL" {
 				t.Error("wrong reset authorization")
 			}
-			w.Write([]byte(`{"code":0,"data":{"available_five_hour_resets":[],"available_week_resets":[{"expire_at":1797955199000}]}}`))
+			fmt.Fprintf(w, `{"code":0,"data":{"available_five_hour_resets":[],"available_week_resets":[{"expire_at":%d}]}}`, expiresAtMillis)
 			return
 		}
 		if q.URL.Path == "/use" {
@@ -48,7 +52,7 @@ func TestZcodeResetUsesBothTokensAndKeepsMillisecondsPrivate(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if snapshot.ResetCards.Status != "ok" || snapshot.ResetCards.Cards[1].AvailableCount != 1 || snapshot.ResetCards.Cards[1].ExpiresAt[0] != 1797955199 {
+	if snapshot.ResetCards.Status != "ok" || snapshot.ResetCards.Cards[1].AvailableCount != 1 || snapshot.ResetCards.Cards[1].ExpiresAt[0] != expiresAt {
 		t.Fatalf("bad cards %+v", snapshot.ResetCards)
 	}
 	store := quotareset.New(t.TempDir())

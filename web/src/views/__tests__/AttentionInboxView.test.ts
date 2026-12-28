@@ -319,7 +319,7 @@ describe('AttentionInboxView', () => {
     await wrapper.get('[data-testid="attention-open-session"]').trigger('click')
     await flushPromises()
 
-    expect(router.currentRoute.value.fullPath).toBe('/session/session-approval')
+    expect(router.currentRoute.value.fullPath).toBe('/session/session-approval?request_id=request-approval')
   })
 
   test('renders recovery separately and only navigates to the host or mutates metadata', async () => {

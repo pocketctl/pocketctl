@@ -36,6 +36,7 @@ import (
 )
 
 type promptReceiptSessionStub struct {
+	outcome     *session.InputOutcome
 	agent       string
 	controlMode string
 	sendErr     error
@@ -74,11 +75,18 @@ func (s promptReceiptSessionStub) SendMessage(context.Context, string, string) e
 	return s.sendErr
 }
 
-func (s promptReceiptSessionStub) SendMessageWithInput(_ context.Context, in session.UserMessageInput) error {
+func (s promptReceiptSessionStub) SendMessageWithOutcome(_ context.Context, in session.UserMessageInput) (session.InputOutcome, error) {
+	mode := s.SessionControlMode(in.SessionID)
 	if s.onSend != nil {
 		s.onSend()
 	}
-	return s.sendErr
+	if s.outcome != nil {
+		return *s.outcome, s.sendErr
+	}
+	if mode == protocol.ControlManaged && s.agent == adapter.AgentCodex && s.sendErr == nil {
+		return session.InputOutcome{Evidence: "native_ack", TurnID: "original"}, nil
+	}
+	return session.InputOutcome{Deferred: mode == protocol.ControlManaged && s.agent == adapter.AgentOpencode}, s.sendErr
 }
 
 func (s promptReceiptSessionStub) GetSessionAgent(string) (string, bool) {
@@ -2671,6 +2679,60 @@ func TestQueuedDispatchEvidenceRequiresSuccessfulDispatch(t *testing.T) {
 			}
 		} else if len(events) != 1 || events[0].Type != "user_message_receipt" || events[0].Status != "rejected" || events[0].Reason != protocol.ReasonSessionBusy {
 			t.Fatalf("busy dispatch evidence: %+v", events)
+		}
+	}
+}
+
+func TestBatchReceiptEvidence(t *testing.T) {
+	raw, err := os.ReadFile("../../testdata/stage1-input-receipts.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture []protocol.DaemonEvent
+	if err = json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, sample := range fixture[1:] {
+		var previous string
+		for _, queue := range []bool{true, false} {
+			var events []protocol.DaemonEvent
+			s := promptReceiptSessionStub{agent: adapter.AgentCodex, controlMode: protocol.ControlManaged, outcome: &session.InputOutcome{Evidence: sample.Evidence, TurnID: sample.TurnID}}
+			if sample.Status != "accepted" {
+				s.sendErr = errors.New("secret test error")
+			}
+			_ = deliverUserMessage(context.Background(), s, protocol.ClientMessage{Type: "user_message", SessionID: "s1", RequestID: "r1", MsgID: "m1", QueueDispatch: queue, Content: "sensitive"}, func(e protocol.DaemonEvent) { events = append(events, e) })
+			if sample.Status == "accepted" && queue {
+				if len(events) != 2 || events[0].Type != "queue_dispatch_started" || events[0].TurnID != "t1" || events[0].ReceiptVersion != 2 || events[0].EventID == events[1].EventID {
+					t.Fatalf("queue evidence=%+v", events)
+				}
+				events = events[1:]
+			}
+			if len(events) != 1 {
+				t.Fatalf("receipts=%+v", events)
+			}
+			got := events[0]
+			if got.Type != sample.Type || got.Status != sample.Status || got.Reason != sample.Reason || got.Evidence != sample.Evidence || got.TurnID != sample.TurnID || got.MsgID != "m1" || got.RequestID != "r1" || got.ReceiptVersion != 2 || got.EventID == "" || got.Text != "" || got.Error != "" || got.Retryable == nil || *got.Retryable {
+				t.Fatalf("receipt=%+v", got)
+			}
+			if previous != "" && previous != got.EventID || seen[got.EventID] {
+				t.Fatalf("unstable or conflicting id %s", got.EventID)
+			}
+			previous = got.EventID
+		}
+		seen[previous] = true
+	}
+}
+
+func TestBatchInteractionAttempt(t *testing.T) {
+	for _, op := range []string{"approval_response", "question_response", "question_reject", "mcp_elicitation_response", "interactive_response"} {
+		var previous string
+		for _, id := range []string{"new", "old"} {
+			event := withInteractionAttempt(interactionCommandResultEvent(op, "s", "question", errors.New("private answer")), protocol.ClientMessage{Type: op, InteractionAttemptID: id})
+			if event.InteractionAttemptID != id || event.EventID == previous || event.RequestID != "question" || strings.Contains(event.Error, "private answer") {
+				t.Fatal(event)
+			}
+			previous = event.EventID
 		}
 	}
 }

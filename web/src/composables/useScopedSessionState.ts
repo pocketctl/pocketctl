@@ -17,6 +17,7 @@ export function scopedSessionStateKey(
 }
 
 const draftStore = new Map<string, string>()
+export function clearScopedDrafts() { draftStore.clear() }
 const readingPositionStore = new Map<string, number>()
 
 export function useScopedSessionDraft(
@@ -59,4 +60,15 @@ export function getScopedReadingPosition(scope: SessionScope, sessionId: string)
 
 export function setScopedReadingPosition(scope: SessionScope, sessionId: string, position: number): void {
   readingPositionStore.set(scopedSessionStateKey(scope, sessionId, 'reading-position'), Math.max(0, position))
+}
+
+export function clearPersonalSessionDrafts(owner: string, sessions: Set<string>) {
+  const fields = new Set([...sessions].map(id => scopedSessionStateKey({type:'personal'},id,'draft')))
+  for (const key of draftStore.keys()) {
+    const [scope, field] = JSON.parse(key)
+    if (typeof scope !== 'string' || !scope.startsWith('[')) continue
+    try {
+      if (JSON.parse(scope)[0] === owner && fields.has(field)) draftStore.delete(key)
+    } catch { /* An unrelated owner can use an opaque key. */ }
+  }
 }

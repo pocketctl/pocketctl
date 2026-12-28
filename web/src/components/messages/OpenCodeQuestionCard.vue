@@ -3,7 +3,7 @@
     <div class="question-header">
       <span class="question-icon">?</span>
       <strong>{{ t('question.title') }}</strong>
-      <span v-if="isPending" class="question-waiting">{{ message.submitting ? t('question.submitting') : t('question.waiting') }}</span>
+      <span v-if="isPending && !notice" class="question-waiting">{{ message.submitting ? t('question.submitting') : t('question.waiting') }}</span>
     </div>
 
     <div v-for="(question, questionIndex) in questions" :key="question.id || questionIndex" class="question-block">
@@ -39,20 +39,29 @@
       />
     </div>
 
+    <div v-if="isPending && targetLabel" class="interaction-readiness">{{ targetLabel }}</div>
+    <div v-if="notice" class="interaction-readiness" role="status">
+      <span>{{ t(notice) }}</span>
+      <template v-if="decision?.phase !== 'handled'">
+        <button type="button" @click.stop="verify">{{ t('interaction.verify_result') }}</button>
+        <button type="button" @click.stop="$emit('resync')">{{ t('interaction.original') }}</button>
+      </template>
+    </div>
     <div v-if="message.error" class="question-error">{{ message.error }}</div>
-    <div v-if="isPending && disabledReason" class="interaction-readiness" role="status">
+    <div v-if="isPending && !notice && disabledReason" class="interaction-readiness" role="status">
       <span>{{ disabledReason }}</span>
       <button v-if="message.resultUnknown" type="button" @click="$emit('resync')">{{ t('interaction.resync') }}</button>
     </div>
-    <div v-if="isPending" class="question-actions">
-      <button class="question-submit" type="button" :disabled="controlsDisabled || !valid" @click="submit">{{ t('question.submit') }}</button>
-      <button class="question-reject" type="button" :disabled="controlsDisabled" @click="$emit('reject', message)">{{ t('question.reject') }}</button>
+    <div v-if="isPending && !notice" class="question-actions">
+      <button v-if="permits('answer')" class="question-submit" type="button" :disabled="controlsDisabled || !valid" @click="submit">{{ t('question.submit') }}</button>
+      <button v-if="permits('reject')" class="question-reject" type="button" :disabled="controlsDisabled" @click="dispatch('reject', () => emit('reject', message))">{{ t('question.reject') }}</button>
     </div>
-    <div v-else class="question-result">{{ message.reason === 'resolved_elsewhere' ? t('question.resolved_elsewhere') : (message.rejected ? t('question.rejected') : t('question.answered')) }}</div>
+    <div v-else-if="!isPending" class="question-result">{{ message.reason === 'resolved_elsewhere' ? t('question.resolved_elsewhere') : (message.rejected ? t('question.rejected') : t('question.answered')) }}</div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { useInteractionDecision } from '../../composables/useInteractionDecision'
 import { computed, reactive, watch } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 
@@ -60,7 +69,7 @@ interface QuestionOption { label: string; description?: string }
 interface QuestionInfo { id?: string; header?: string; question: string; options?: QuestionOption[]; multiple?: boolean; custom?: boolean; secret?: boolean }
 
 const { t } = useLocale()
-const props = withDefaults(defineProps<{ message: any; disabled?: boolean; disabledReason?: string }>(), {
+const props = withDefaults(defineProps<{ sessionId?: string; targetLabel?: string; message: any; disabled?: boolean; disabledReason?: string }>(), {
   disabled: false,
   disabledReason: '',
 })
@@ -73,8 +82,9 @@ const emit = defineEmits<{
 const questions = computed<QuestionInfo[]>(() => Array.isArray(props.message.questions) ? props.message.questions : [])
 const selected = reactive<Array<Set<string>>>([])
 const custom = reactive<string[]>([])
+const { decision, notice, verify, permits, dispatch } = useInteractionDecision(props, 'question')
 const isPending = computed(() => props.message.status === 'pending')
-const controlsDisabled = computed(() => props.disabled || !!props.message.submitting || !isPending.value)
+const controlsDisabled = computed(() => props.disabled || !!notice.value || !!props.message.submitting || !isPending.value)
 
 function resetState() {
   selected.splice(0, selected.length, ...questions.value.map(() => new Set<string>()))
@@ -109,7 +119,9 @@ const valid = computed(() => questions.value.length > 0 && answers().every((answ
 
 function submit() {
   if (!valid.value || controlsDisabled.value) return
-  emit('submit', props.message, answers())
+  const values = answers()
+  dispatch('answer', () => emit('submit', props.message, values), values)
+  resetState()
 }
 </script>
 

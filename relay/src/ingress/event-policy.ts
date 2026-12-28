@@ -7,7 +7,7 @@ const control = new Set([
   'approval_request', 'approval_resolved', 'question_request', 'question_resolved',
   'mcp_elicitation_request', 'mcp_elicitation_resolved',
   'interactive_prompt', 'interactive_resolved', 'interaction_result', 'permission_config_changed',
-  'command_receipt',
+  'user_message_receipt', 'queue_dispatch_started', 'command_receipt',
   'collaboration_dispatch_receipt', 'collaboration_context_receipt', 'collaboration_config_receipt',
   // Turn lifecycle control frames: always durable, never droppable content.
   // Producers force a stable event_id (turn:<hash>:status:<state>) so the
@@ -52,6 +52,16 @@ export function classifyDaemonEvent(payload: Record<string, unknown>): {
   return { durable: true, priority: 'live' };
 }
 
+// The inbox and the canonical event table must distinguish late evidence
+// identically, even if a producer omits or reuses its transport event_id.
+export function receiptIdentity(session: string, type: string, payload: Record<string, unknown>) {
+  if (type !== 'user_message_receipt' || !payload?.request_id) return
+  if (payload.agent_id || payload.is_subagent || payload.actor_scope === 'subagent')
+    return JSON.stringify([session,type,'child',payload.agent_id,payload.request_id,payload.msg_id,payload.status])
+  if (payload.receipt_version !== 2) return
+  return JSON.stringify([session,type,payload.request_id,payload.msg_id,payload.original_status ?? payload.status,payload.turn_id,payload.evidence])
+}
+
 export function buildDedupKey(
   daemonId: string,
   generation: number,
@@ -60,6 +70,8 @@ export function buildDedupKey(
 ): string {
   const session = String(payload.session_id ?? '');
   const type = String(payload.type ?? '');
+  const receipt = receiptIdentity(session,type,payload)
+  if (receipt) return receipt
   if (typeof payload.event_id === 'string' && payload.event_id !== '') {
     return `${session}:${type}:event:${payload.event_id}`;
   }

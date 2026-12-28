@@ -60,6 +60,8 @@
         <section v-else-if="selectedDelivery" class="delivery-inbox-detail"><button v-if="isMobile" class="btn" @click="selectedKey=''">返回提醒</button><h2>{{ selectedDelivery.title }}</h2><RouterLink :to="{path:'/teams',query:{team:selectedDelivery.team_id,tab:'tasks',task:selectedDelivery.task_id}}">打开团队任务 ›</RouterLink><TeamTaskDeliveryPanel :key="selectedDelivery.item_id" :task-id="selectedDelivery.task_id" :attempt-id="selectedDelivery.attempt_id || undefined" :current-user-id="user?.id||0" :onRevoked="revokeDelivery(selectedDelivery.team_id)" /></section>
         <AttentionInboxDetail v-else-if="selectedItem" :item="selectedItem" :actions="store.allowedActions(selectedItem)"
           :read-only="store.capabilities.value.mode === 'observe'" :mobile="isMobile" :busy="busy"
+          :pending="store.decision(interactionTarget(selectedItem)).phase === 'unknown'"
+          @verify="store.verify(interactionTarget(selectedItem))"
           @submit="submit" @snooze="snooze" @restore="restore" @open-session="openSession" @close="selectedKey = ''" />
         <AttentionRecoveryDetail v-else-if="selectedRecovery" :item="selectedRecovery" :mobile="isMobile" :busy="busy"
           @snooze="snoozeRecovery" @restore="restoreRecovery" @open-host="openHost" @close="selectedKey = ''" />
@@ -81,6 +83,7 @@
 </template>
 
 <script setup lang="ts">
+import { interactionTarget } from '../composables/useAttentionInbox'
 import {useAuth} from '../composables/useAuth'
 import {useTeamDeliveryInbox} from '../composables/useTeamDeliveryInbox'
 import {markDeliverySeen} from '../services/teamDeliveryClient'
@@ -257,7 +260,7 @@ async function restoreRecovery(): Promise<void> {
   if (ok) selectedKey.value = ''
 }
 function openSession(): void {
-  if (selectedItem.value) void router.push(`/session/${encodeURIComponent(selectedItem.value.session.id)}`)
+  if (selectedItem.value) void router.push({path: `/session/${encodeURIComponent(selectedItem.value.session.id)}`, query: {request_id: selectedItem.value.request_id}})
 }
 function openHost(): void {
   if (selectedRecovery.value) {

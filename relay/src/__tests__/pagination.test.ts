@@ -21,6 +21,11 @@ function createMockPool() {
     query: vi.fn((sql: string, params?: any[]) => {
       queries.push({ sql, params: params || [] })
       const native=nativeAliasUnitResult(sql,params);if(native)return Promise.resolve(native)
+      // The owner policy also projects is_subagent and parent_session_id.
+      // Only a child lookup should use the independent-session fixture.
+      if (sql.startsWith('WITH owned_session AS') && sql.includes('SELECT 1 FROM sessions')) {
+        return Promise.resolve({ rows: [{ is_subagent: false }], rowCount: 1 })
+      }
       if (sql.includes('is_subagent') && sql.includes('parent_session_id')) {
         return Promise.resolve({ rows: childSessionHit ? [{ session_id: params ? params[0] : '' }] : [], rowCount: childSessionHit ? 1 : 0 })
       }

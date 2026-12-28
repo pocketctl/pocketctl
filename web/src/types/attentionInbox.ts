@@ -191,7 +191,7 @@ export interface AttentionInboxItemResponse { item: AttentionInboxItem }
 export interface AttentionRecoveryResponse { recovery: AttentionRecoveryItem }
 
 export interface AttentionInboxActionResponse {
-  outcome: 'submitted' | 'idempotent' | 'resolved_elsewhere'
+  outcome: 'submitted' | 'already_submitted' | 'idempotent' | 'resolved_elsewhere'
   receipt_id?: string | number
   item: AttentionInboxItem
   final: boolean

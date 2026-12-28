@@ -12,6 +12,22 @@ import {
 export const registry = new Registry()
 collectDefaultMetrics({ register: registry, prefix: 'pocketctl_' })
 
+export const inputRecovery = new Counter({
+  name: 'pocketctl_relay_input_recovery_total',
+  help: 'Individual inputs checked by authorized receipt lookup, including unresolved results',
+  labelNames: ['result'], registers: [registry],
+})
+export const inputConfirmation = new Histogram({
+  name: 'pocketctl_relay_input_confirmation_seconds',
+  help: 'Continue grant to definitive event delay sampled by receipt lookup, in seconds',
+  buckets: [0.1, 0.5, 1, 3, 10, 30, 60, 300, 3600], registers: [registry],
+})
+export const inputGuard = new Counter({
+  name: 'pocketctl_relay_input_guard_total',
+  help: 'Duplicate dispatch, conflict or turn mismatch prevented before forwarding',
+  labelNames: ['reason'], registers: [registry],
+})
+
 export const queueHoldFailures = new Counter({
   name: 'pocketctl_relay_queue_hold_failed_total',
   help: 'Failed queue holds before a stop or interrupted retry', registers: [registry],
@@ -380,6 +396,13 @@ export const teamDuplicateSuppressedTotal = new Counter({
   name: 'pocketctl_team_duplicate_suppressed_total',
   help: 'Duplicate Team work suppressed before execution by bounded source.',
   labelNames: ['source'] as const,
+  registers: [registry],
+})
+
+export const teamProgressDifferencesTotal = new Counter({
+  name: 'pocketctl_team_progress_differences_total',
+  help: 'Settled Team rounds with different no-progress decisions under v1 and v2.',
+  labelNames: ['direction'] as const,
   registers: [registry],
 })
 

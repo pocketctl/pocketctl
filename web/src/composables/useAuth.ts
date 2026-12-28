@@ -1,3 +1,4 @@
+import { clearScopedDrafts } from './useScopedSessionState'
 import { clearReceiptJournals } from '../services/sessionReceiptJournal'
 import { personalReadCache } from '../services/personalReadCache'
 import { ref, computed } from 'vue'
@@ -295,6 +296,8 @@ function saveTokens(data: any) {
   })
   if (user.value && user.value.id !== data.user?.id) {
     clearTeamDrafts()
+    clearScopedDrafts()
+    clearReceiptJournals()
     void teamDeliveryCache.purge().catch(() => {})
   }
   accessToken.value = data.access_token
@@ -343,6 +346,7 @@ async function refreshAuthToken(): Promise<boolean> {
 function clearAuthState() {
   personalReadCache.invalidate()
   clearTeamDrafts()
+  clearScopedDrafts()
   clearReceiptJournals()
   authGeneration++
   offlineIdentity.value = false
@@ -378,6 +382,7 @@ if (typeof window !== 'undefined') window.addEventListener('storage', event => {
   // Another tab owns the new identity. Never remove its profile or rebroadcast a logout.
   personalReadCache.invalidate(false)
   clearTeamDrafts()
+  clearScopedDrafts()
   clearReceiptJournals()
   authGeneration++
   accessToken.value = ''; user.value = null; offlineIdentity.value = false

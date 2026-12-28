@@ -33,6 +33,33 @@ it.skipIf(process.env.RUN_POSTGRES_INTEGRATION!=='1')('commits progress with wor
     expect(await get()).toMatchObject({verified_count:'1',attempts:0,cursor:{last:2},status:'done'})
     await installMaintenance(pool)
     expect((await get()).status).toBe('done')
+    await pool.query(`INSERT INTO maintenance_job_progress(job_kind,scope_key,generation,status,cursor) VALUES
+       ('usage','42','fixture','ready','{"continuous":true,"days":365}'),
+       ('retirement','global','fixture','ready','{}')`)
+    await due()
+    const advance=async()=>({...await success(),done:false,cursor:{continuous:true,days:365}})
+    expect(await runMaintenance(pool,tick(),advance,'retirement','fixture')).toBe('advanced')
+    // Offline cooldown cannot consume the reserved usage slot.
+    expect(await runMaintenance(pool,tick(),advance,'usage','fixture')).toBe('advanced')
+    await pool.query("UPDATE maintenance_job_progress SET next_run_at=now() WHERE generation='fixture'")
+    expect(await runMaintenance(pool,tick(),advance,'usage','fixture')).toBe('cooldown')
+    expect(await runMaintenance(pool,tick(),advance,'retirement','fixture')).toBe('cooldown')
+    await pool.query("UPDATE storage_maintenance_control SET usage_next_run_at='-infinity'")
+    // A timed out scan aborts its savepoint, never the queue or the worker.
+    expect(await runMaintenance(pool,tick(),advance,'usage','fixture',async db=>{
+      await db.query('SELECT pg_sleep(0.6)')
+      throw Error('scan should have timed out')
+    })).toBe('advanced')
+    await pool.query("UPDATE storage_maintenance_control SET paused=true")
+    expect(await runMaintenance(pool,tick(),advance,'usage','fixture')).toBe('paused')
+    // An older installation has just one clock until the explicit migration.
+    await pool.query("ALTER TABLE storage_maintenance_control DROP COLUMN usage_next_run_at")
+    try{
+      await due()
+      await pool.query("UPDATE maintenance_job_progress SET next_run_at=now() WHERE generation='fixture'")
+      expect(await runMaintenance(pool,tick(),advance,'retirement','fixture')).toBe('advanced')
+      expect(await runMaintenance(pool,tick(),advance,'usage','fixture')).toBe('cooldown')
+    }finally{await installMaintenance(pool)}
   }finally{
     await pool.query("DELETE FROM maintenance_job_progress WHERE generation='fixture'; UPDATE storage_maintenance_control SET paused=true")
     await pool.end()

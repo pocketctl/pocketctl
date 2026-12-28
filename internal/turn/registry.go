@@ -163,6 +163,11 @@ func (r *Registry) Start(in StartInput) (TurnRecord, error) {
 			return TurnRecord{}, &TransitionError{TurnID: turnID, From: st.recent[i].State, To: protocol.TurnStateRunning}
 		}
 	}
+	// An observer can publish a terminal before a delayed native start
+	// acknowledgement arrives, even without a prior local reservation.
+	if r.terminalEmittedLocked(turnID) {
+		return TurnRecord{}, ErrStaleTurn
+	}
 	rec := &TurnRecord{
 		Actor:              in.Actor,
 		Agent:              in.Identity.Agent,
@@ -355,6 +360,11 @@ func (r *Registry) Reconcile(fact TurnRecord) (TurnRecord, error) {
 		if !IsActive(fact.State) || !ValidState(fact.State) {
 			return TurnRecord{}, ErrStaleTurn
 		}
+		// Native projection can finish before the outgoing consumer sees
+		// the start. A replay must never put that turn back in the journal.
+		if _, closed := r.recentLocked(fact.Actor, fact.TurnID); closed || r.terminalEmittedLocked(fact.TurnID) {
+			return TurnRecord{}, ErrStaleTurn
+		}
 		rec := fact // adopt the observed active turn (e.g. journal-less observers)
 		st.active = &rec
 		r.persistLocked()
@@ -418,9 +428,19 @@ func (r *Registry) ActiveAll() map[ActorKey]TurnRecord {
 	return out
 }
 
-// ClaimEmission reports whether a turn_status event for (turnID, state) has
-// not been emitted yet, marking it emitted atomically. This is the single
-// dedup point enforcing "one event per turn_id + state".
+// A terminal event may be observed without an active record, or after
+// the record has aged out of the bounded history. Reuse the emission log.
+func (r *Registry) terminalEmittedLocked(turnID string) bool {
+	for _, state := range [...]string{protocol.TurnStateCompleted, protocol.TurnStateInterrupted, protocol.TurnStateFailed, protocol.TurnStateAbandoned} {
+		if _, ok := r.emitted[turnID+"|"+state]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// ClaimEmission atomically claims each (turnID, state) once. Active
+// transitions cannot be published after a terminal claim for that turn.
 func (r *Registry) ClaimEmission(turnID, state string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -429,6 +449,11 @@ func (r *Registry) ClaimEmission(turnID, state string) bool {
 		r.emitted = make(map[string]struct{})
 	}
 	if _, dup := r.emitted[key]; dup {
+		return false
+	}
+	// Keep a buffered start that precedes its terminal on the wire, but
+	// never publish active states after that terminal has gone out.
+	if IsActive(state) && r.terminalEmittedLocked(turnID) {
 		return false
 	}
 	r.emitted[key] = struct{}{}
@@ -485,7 +510,10 @@ func (r *Registry) stateFor(key ActorKey) *actorState {
 }
 
 func (r *Registry) transitionLocked(rec *TurnRecord, to, reason, confidence string) error {
-	if !ValidState(to) || !CanTransition(rec.State, to) {
+	// A stop request can lose the race to a natural completion. Only
+	// authoritative native evidence for this exact turn can settle that race.
+	nativeCompletion := rec.State == protocol.TurnStateInterruptRequested && to == protocol.TurnStateCompleted && confidence == protocol.TurnConfidenceNative
+	if !ValidState(to) || (!CanTransition(rec.State, to) && !nativeCompletion) {
 		if r.metrics != nil {
 			r.metrics.InvalidTransition(rec.TurnID, rec.State, to)
 		}

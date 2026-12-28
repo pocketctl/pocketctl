@@ -94,3 +94,18 @@ describe('approval provider identity', () => {
     expect(detail.get('.detail-meta').text()).toBe(`${label} · Test host · Command acceptance`)
   })
 })
+
+test('unconfirmed result offers read-only checks and a neutral close is not approval', async () => {
+  const wrapper = render({}, 'codex')
+  await wrapper.setProps({pending:true})
+  expect(wrapper.text()).toContain('interaction.check_result')
+  expect(wrapper.find('[data-action-id]').exists()).toBe(false)
+  await wrapper.get('.unknown-note button').trigger('click')
+  expect(wrapper.emitted('verify')).toHaveLength(1)
+  const resolved = {...item({},'codex'), state:'resolved' as const}
+  await wrapper.setProps({pending:false, item:{...resolved, resolution:{source:'daemon'}}})
+  expect(wrapper.text()).toContain('interaction.handled')
+  expect(wrapper.text()).not.toContain('approval.allowed')
+  await wrapper.setProps({item:{...resolved,resolution:{source:'daemon',action:'reject'}}})
+  expect(wrapper.text()).toContain('approval.denied')
+})

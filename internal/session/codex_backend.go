@@ -426,6 +426,19 @@ func (sm *SessionManager) bindCodexContextRuntime(ctx context.Context, sessionID
 	return withUserMessageCorrelation(ctx, correlation), nil
 }
 
+// A reply from a replaced runtime cannot authenticate the current binding.
+func (b *CodexAppServerBackend) inputRuntimeCurrent() bool {
+	b.coord.mu.Lock()
+	defer b.coord.mu.Unlock()
+	if b.coord.shuttingDown {
+		return false
+	}
+	if b.coord.runtime == nil {
+		return b.coord.generation == 0
+	}
+	return b.coord.generation == b.generation && b.coord.runtime.Client == b.client
+}
+
 func (b *CodexAppServerBackend) Send(ctx context.Context, sessionID, content string) error {
 	current, release, err := b.beginThreadOperation(ctx, sessionID, true)
 	if err != nil {
@@ -465,12 +478,21 @@ func (b *CodexAppServerBackend) send(ctx context.Context, sessionID, content str
 		var result struct {
 			TurnID string `json:"turnId"`
 		}
+		releaseGeneration, err := b.reserveGeneration()
+		if err != nil {
+			return err
+		}
+		defer releaseGeneration()
+		if !b.inputRuntimeCurrent() || b.coord.currentTurn(sessionID) != turnID {
+			return ErrQueuedSessionBusy
+		}
 		if err := b.client.Call(ctx, "turn/steer", params, &result); err != nil {
-			return fmt.Errorf("Codex turn/steer: %w", err)
+			return fmt.Errorf("Codex turn/steer: %w", codexInputError(err))
 		}
-		if result.TurnID == turnID {
-			b.emitAcceptedCodexInput(ctx, sessionID, turnID, content, true, nil)
+		if result.TurnID != turnID || !b.inputRuntimeCurrent() {
+			return fmt.Errorf("%w: Codex steer acknowledgement mismatch", errNativeSessionCreateUncertain)
 		}
+		b.emitAcceptedCodexInput(ctx, sessionID, turnID, content, true, nil)
 		// Steering binds to the running turn — never a new turn.
 		if b.sm != nil && b.sm.turnEnabled() {
 			_, _ = b.sm.turns.Addendum(turn.ActorKey{SessionID: sessionID}, "")
@@ -633,6 +655,7 @@ func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, 
 	defer releaseGeneration()
 	writer, unwatch := b.watchTUIOverlap(threadID)
 	defer unwatch()
+	_, revision := b.coord.turnSnapshot(threadID)
 	err = call(ctx, turnMethod, params, &response)
 	busy := turnMethod == idleTurnMethod && codexIdleTurnRejected(err)
 	if busy && (correlation.InputMode == protocol.InputModeNewTurn || correlation.RequireContext) {
@@ -643,27 +666,32 @@ func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, 
 		// explicitly rejected it without retaining input. Only send user text.
 		delete(params, "additionalContext")
 		evidenceSent = false
+		_, revision = b.coord.turnSnapshot(threadID)
 		err = b.client.Call(ctx, "turn/start", params, &response)
 	}
 	if err != nil {
-		turnErr := fmt.Errorf("Codex turn/start: %w", err)
-		if !codexCreateRejected(err) {
-			// The native turn may have started before its response was lost.
-			// Creation rollback must retain the exact thread and binding.
-			return false, errors.Join(turnErr, errNativeSessionCreateUncertain)
-		}
-		return false, turnErr
+		return false, fmt.Errorf("Codex turn/start: %w", codexInputError(err))
 	}
-	if (evidenceSent || correlation.MsgID != "") && response.Turn.ID == "" {
+	if (evidenceSent || correlation.MsgID != "") && (strings.TrimSpace(response.Turn.ID) == "" || !b.inputRuntimeCurrent()) {
 		return false, fmt.Errorf("%w: Codex turn acknowledgement missing turn id", errNativeSessionCreateUncertain)
 	}
 	if response.Turn.ID != "" {
-		b.coord.setActiveTurn(threadID, response.Turn.ID)
-		b.reserveNativeTurn(threadID, response.Turn.ID)
+		b.projectAcknowledgedTurn(threadID, response.Turn.ID, revision)
 		b.emitAcceptedCodexInput(ctx, threadID, response.Turn.ID, content, false, writer)
 	}
 	finishMemoryDispatch(true)
 	return evidenceSent, nil
+}
+
+// A native completion or a newer turn can arrive before the start ACK.
+// Keep the original input identity without reviving an already finished turn.
+func (b *CodexAppServerBackend) projectAcknowledgedTurn(threadID, turnID string, revision uint64) {
+	b.coord.projectionMu.Lock()
+	defer b.coord.projectionMu.Unlock()
+	if active, latest := b.coord.turnSnapshot(threadID); latest == revision || active == turnID {
+		b.coord.setActiveTurn(threadID, turnID)
+		b.reserveNativeTurn(threadID, turnID)
+	}
 }
 
 // A native ACK authenticates this input only. Shared runtimes require the
@@ -676,6 +704,7 @@ func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, thre
 	}
 	input := UserMessageInput{SessionID: threadID, RequestID: correlation.RequestID, MsgID: correlation.MsgID, InvocationID: codexInvocationFrom(ctx)}
 	turnID := logicalCodexTurnID(threadID, nativeTurn)
+	setInputOutcome(ctx, InputOutcome{TurnID: turnID, Evidence: "native_ack"})
 	causalRoot := ""
 	b.coord.mu.Lock()
 	runtime := b.coord.runtime
@@ -792,6 +821,8 @@ func (b *CodexAppServerBackend) reserveNativeTurn(threadID, nativeTurnID string)
 // most recent turn (plan stage 3).
 var ErrNoActiveCodexTurn = errors.New("no active codex turn to interrupt")
 
+var ErrInterruptUnconfirmed = errors.New("interrupt delivery unconfirmed")
+var ErrInterruptCleanup = errors.New("interrupt interaction cleanup failed")
 var ErrCodexTurnChanged = errors.New("Codex turn changed; refresh the session before retrying")
 
 func (b *CodexAppServerBackend) Interrupt(sessionID string) error {
@@ -802,7 +833,7 @@ func (b *CodexAppServerBackend) interruptTurn(sessionID, expectedTurnID, request
 	turnID := b.coord.currentTurn(sessionID)
 	if expectedTurnID != "" {
 		rec, ok := b.sm.ActiveTurn(sessionID)
-		if !ok || rec.TurnID != expectedTurnID || rec.SourceTurnID != turnID {
+		if !ok || rec.Restored || rec.TurnID != expectedTurnID || rec.SourceTurnID != turnID || rec.TurnID != logicalCodexTurnID(sessionID, turnID) {
 			return ErrCodexTurnChanged
 		}
 	}
@@ -818,14 +849,28 @@ func (b *CodexAppServerBackend) interruptTurn(sessionID, expectedTurnID, request
 		client, generation = runtime.Client, b.coord.generation
 	}
 	b.coord.mu.Unlock()
-	if b.coord.transferBlocked(sessionID) || b.coord.currentTurn(sessionID) != turnID {
+	if expectedTurnID != "" && (generation != b.generation || client != b.client) {
+		return ErrCodexTurnChanged
+	}
+	target := *b
+	target.client, target.generation = client, generation
+	current := func() bool {
+		return !b.coord.transferBlocked(sessionID) && b.coord.currentTurn(sessionID) == turnID && target.inputRuntimeCurrent() && b.coord.admissionGenerationCurrent(generation)
+	}
+	if !current() {
 		return ErrCodexTurnChanged
 	}
 	log := slog.With("session", sessionID, "request_id", requestID, "native_turn", turnID, "generation", generation)
 	b.markInterruptRequested(sessionID, turnID)
 	var cancelErr error
 	if broker != nil {
-		cancelErr = broker.CancelTurn(sessionID, turnID)
+		if err := broker.CancelTurn(sessionID, turnID); err != nil {
+			cancelErr = errors.Join(ErrInterruptCleanup, err)
+		}
+	}
+	// Cancellation can complete the turn or race a runtime replacement.
+	if !current() {
+		return errors.Join(cancelErr, ErrCodexTurnChanged)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -843,6 +888,9 @@ func (b *CodexAppServerBackend) interruptTurn(sessionID, expectedTurnID, request
 		go b.recheckInterrupt(client, generation, sessionID, turnID, log)
 	}
 	if err != nil {
+		if !errors.Is(err, codexapp.ErrRequestNotWritten) {
+			err = errors.Join(ErrInterruptUnconfirmed, err)
+		}
 		return errors.Join(cancelErr, fmt.Errorf("Codex turn/interrupt: %w", err))
 	}
 	return cancelErr

@@ -48,12 +48,32 @@ export async function claimHealthyMaintenance(db:pg.PoolClient){
 }
 
 export type Job={job_kind:'usage'|'retirement';scope_key:string;generation:string;page_size:number;cursor:Record<string,unknown>;cutoff:Date;attempts:number}
+export type PickOnlineJob=(db:pg.PoolClient,generation?:string)=>Promise<Job|undefined>
+// Ranking is an optimization. Keep the ordinary due-time queue available if
+// a busy database or an invalid historical cursor prevents a priority scan.
+async function rankedJob(db:pg.PoolClient,pick:PickOnlineJob,generation?:string){
+ await db.query('SAVEPOINT rank_usage')
+ try{
+  await db.query("SET LOCAL statement_timeout='250ms'")
+  const job=await pick(db,generation)
+  await db.query("SET LOCAL statement_timeout='1s'")
+  await db.query('RELEASE SAVEPOINT rank_usage')
+  return job
+ }catch(error){
+  const code=(error as {code?:string}).code
+  if(!code || !['57014','22P02','22003','22007','22008'].includes(code))throw error
+  await db.query('ROLLBACK TO SAVEPOINT rank_usage')
+  console.warn('[usage-history] priority scan deferred',{code})
+  return undefined
+ }
+}
+
 export type Batch=(db:pg.PoolClient,job:Job)=>Promise<{cursor:object;count:number;done:boolean;phase:string}>
 
 // Keep the claim and work in the same bounded transaction. A disconnected
 // claimant cannot publish after its successor. No wall-clock lease to steal.
 export type MaintenancePool={connect():Promise<pg.PoolClient>}
-export async function runMaintenance(pool:MaintenancePool, sample:Health|undefined, work:Batch, kind:Job['job_kind']='usage', generation?:string){
+export async function runMaintenance(pool:MaintenancePool, sample:Health|undefined, work:Batch, kind:Job['job_kind']='usage', generation?:string, pickOnline?:PickOnlineJob){
   const db=await pool.connect()
   let discard=false
   try{
@@ -73,15 +93,27 @@ export async function runMaintenance(pool:MaintenancePool, sample:Health|undefin
     // A stale heartbeat or a changed service boot identity restarts the cooldown.
     const fresh=ctl.generation===sample.generation && ctl.last_sample && now-Number(ctl.last_sample)<=20000
     const reset=!fresh||!ctl.healthy_since
+    // Both classes share the transaction lock, health and startup jitter.
+    // A rolling upgrade keeps the legacy single clock until the additive migration.
+    const dual=Object.hasOwn(ctl,'usage_next_run_at')
+    const jitter=(clock:'next_run_at'|'usage_next_run_at')=>
+      `${clock}=CASE WHEN generation IS DISTINCT FROM $1 THEN clock_timestamp()+make_interval(secs=>$4) ELSE ${clock} END`
     await db.query(`UPDATE public.storage_maintenance_control SET generation=$1,last_sample=$2,
       healthy_since=CASE WHEN $3 THEN clock_timestamp() ELSE healthy_since END,
-      next_run_at=CASE WHEN generation IS DISTINCT FROM $1 THEN clock_timestamp()+make_interval(secs=>$4) ELSE next_run_at END
+      ${jitter('next_run_at')}${dual?', '+jitter('usage_next_run_at'):''}
       WHERE singleton`,[sample.generation,new Date(sample.sampledAt),reset,randomInt(61)])
-    if(reset||now-Number(ctl.healthy_since)<300000||Number(ctl.next_run_at)>now)return await finish('cooldown')
-    const job=(await db.query<Job>(`SELECT * FROM public.maintenance_job_progress
-      WHERE job_kind=$1 AND ($2::text IS NULL OR generation=$2) AND status='ready' AND next_run_at<=now() ORDER BY next_run_at,job_kind
-      LIMIT 1 FOR UPDATE SKIP LOCKED`,[kind,generation])).rows[0]
-    if(!job)return await finish('idle')
+    if(reset||now-Number(ctl.healthy_since)<300000)return await finish('cooldown')
+    const offlineDue=Number(ctl.next_run_at)<=now
+    const onlineDue=dual && kind==='usage' && Number(ctl.usage_next_run_at)<=now
+    if(!offlineDue&&!onlineDue)return await finish('cooldown')
+    const online=onlineDue && pickOnline ? await rankedJob(db,pickOnline,generation) : undefined
+    const job=online??(await db.query<Job>(`SELECT * FROM public.maintenance_job_progress
+      WHERE job_kind=$1 AND ($2::text IS NULL OR generation=$2) AND status='ready' AND next_run_at<=now()
+        AND CASE WHEN $3 AND job_kind='usage' AND cursor @> '{"continuous":true}' THEN $4::boolean ELSE $5::boolean END
+      ORDER BY next_run_at,scope_key LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      [kind,generation,dual,onlineDue,offlineDue])).rows[0]
+    if(!job)return await finish(offlineDue && (!dual || kind!=='usage' || onlineDue)?'idle':'cooldown')
+    const clock=dual && kind==='usage' && job.cursor.continuous===true?'usage_next_run_at':'next_run_at'
     const key=[job.job_kind,job.scope_key,job.generation]
     const start=performance.now()
     await db.query('SAVEPOINT batch')
@@ -92,9 +124,12 @@ export async function runMaintenance(pool:MaintenancePool, sample:Health|undefin
       if(elapsed>2000)throw Error('batch_deadline')
       const updated=await db.query(`UPDATE public.maintenance_job_progress
         SET cursor=$4,verified_count=verified_count+$5,phase=$6,status=$7,page_size=$8,
-            next_run_at=clock_timestamp()+interval '2 seconds',attempts=0,last_error_code=NULL
+            next_run_at=CASE WHEN $9::boolean THEN LEAST(clock_timestamp()+interval '60 seconds',
+              (date_trunc('hour',clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')+interval '1 hour')
+            ELSE clock_timestamp()+interval '2 seconds' END,attempts=0,last_error_code=NULL
         WHERE job_kind=$1 AND scope_key=$2 AND generation=$3 AND status='ready'`,
-        [...key,step.cursor,step.count,step.phase,step.done?'done':'ready',nextBatch(job.page_size,elapsed)])
+        [...key,step.cursor,step.count,step.phase,step.done?'done':'ready',nextBatch(job.page_size,elapsed),
+          clock==='usage_next_run_at' && step.phase==='current'])
       if(updated.rowCount!==1)throw Error('claim_lost')
       if(step.done)result='done'
     }catch(error){
@@ -107,7 +142,7 @@ export async function runMaintenance(pool:MaintenancePool, sample:Health|undefin
         [...key,/^[A-Z0-9]{5}$/.test(code)?code:'batch_failed',Math.min(3600,30*2**job.attempts)+randomInt(15)])
       result='retry'
     }
-    await db.query("UPDATE public.storage_maintenance_control SET next_run_at=clock_timestamp()+interval '2 seconds' WHERE singleton")
+    await db.query(`UPDATE public.storage_maintenance_control SET ${clock}=clock_timestamp()+interval '2 seconds' WHERE singleton`)
     return await finish(result)
   }catch(e){
     try{await db.query('ROLLBACK')}catch{discard=true}

@@ -7,6 +7,8 @@ import (
 )
 
 const (
+	InputReceiptCapability        = "input_receipt_v2"
+	TargetedInterruptCapability   = "targeted_interrupt_v1"
 	ControlManaged                = "managed"
 	ControlUnmanagedActive        = "unmanaged_active"
 	ControlLegacyReadOnly         = "legacy_read_only"
@@ -113,6 +115,7 @@ type ClientMessage struct {
 	Unarchive         bool                        `json:"unarchive,omitempty"`
 	TerminalSubmit    bool                        `json:"terminal_submit,omitempty"`
 	QueueSteer        bool                        `json:"queue_steer,omitempty"`
+	InterruptVersion  int                         `json:"interrupt_version,omitempty"`
 	ExpectedTurnID    string                      `json:"expected_turn_id,omitempty"`
 	QueueTurnID       string                      `json:"queue_turn_id,omitempty"`
 	QueueDispatch     bool                        `json:"queue_dispatch,omitempty"`
@@ -278,7 +281,9 @@ type DaemonEvent struct {
 	// highest contiguous seq it has persisted so the daemon can trim its
 	// outbound replay buffer. Zero/omitted means a legacy event (no dedup).
 	Seq                    int64                      `json:"seq,omitempty"`
-	EventID                string                     `json:"event_id,omitempty"`          // stable JSONL record identity across daemon restarts
+	EventID                string                     `json:"event_id,omitempty"` // stable JSONL record identity across daemon restarts
+	ReceiptVersion         int                        `json:"receipt_version,omitempty"`
+	Evidence               string                     `json:"evidence,omitempty"`
 	PreviousEventID        string                     `json:"previous_event_id,omitempty"` // causal predecessor for mutable native snapshots
 	SessionID              string                     `json:"session_id"`
 	TurnID                 string                     `json:"turn_id,omitempty"`

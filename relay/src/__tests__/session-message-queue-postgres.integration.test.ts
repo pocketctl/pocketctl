@@ -26,7 +26,13 @@ suite('personal message queue PostgreSQL', () => {
     if (!/test/i.test(db.rows[0].name)) throw Error('test database required')
     await initDB(pool)
   }, 30000)
-  afterAll(async () => { await pool?.end() })
+  afterAll(async () => {
+    // Quota broadcasts started by the router can outlive the dispatch callback.
+    if (pool) {
+      await vi.waitFor(() => expect(pool.idleCount).toBe(pool.totalCount), {timeout:5000})
+      await pool.end()
+    }
+  })
   beforeEach(async () => {
     await pool.query('TRUNCATE session_aliases, deleted_sessions, users, daemons, sessions, events RESTART IDENTITY CASCADE')
     userId = (await pool.query("INSERT INTO users(email,password_hash) VALUES('queue@test.invalid','x') RETURNING id")).rows[0].id
@@ -34,6 +40,28 @@ suite('personal message queue PostgreSQL', () => {
     await pool.query(`INSERT INTO sessions(session_id,daemon_id,agent_type,cwd,source,status,user_id,control_mode,capabilities)
       VALUES('queue-session','queue-daemon','codex','/repo','daemon','idle',$1,'managed','["message_queue_v1","message_acceptance_receipt"]')`, [userId])
     online = true; sent = []; service = makeService()
+  })
+  test('C01 C02 C03 private lookup and exact steer identity survive cancellation and switching turns',async()=>{
+    await pool.query(`UPDATE sessions SET status='running',capabilities=capabilities || '["message_steer_v1","input_receipt_v2"]'::jsonb`)
+    await event('turn_status',{turn_id:'T1',turn_status:'running'})
+    const draft = { item_id:'stable',content:'urgent',expected_turn_id:'T1' }
+    const get=async(id:string)=>(await command('read',{lookup_item_id:id}) as any).lookup
+    await expect(command('steer',{...draft,expected_turn_id:'T2'})).rejects.toThrow()
+    await command('steer',draft)
+    expect(await get('stable')).toEqual({item_id:'stable',status:'present',request_id:sent[0].request_id})
+    await event('queue_dispatch_started',{request_id:sent[0].request_id,msg_id:sent[0].request_id,turn_id:'T2',receipt_version:2})
+    expect((await command('read')).items).toHaveLength(1)
+    await event('queue_dispatch_started',{request_id:sent[0].request_id,msg_id:sent[0].request_id,turn_id:'T1',receipt_version:2})
+    await event('turn_status',{turn_id:'T2',turn_status:'running'})
+    expect(await get('stable')).toEqual({item_id:'stable',status:'seen',request_id:sent[0].request_id})
+    await command('steer',draft)
+    await expect(command('steer',{...draft,expected_turn_id:'T2'})).rejects.toThrow('request_id_conflict')
+    await expect(command('enqueue',{item_id:draft.item_id,content:draft.content})).rejects.toThrow('request_id_conflict')
+    const q=await enqueue('cancel')
+    await command('cancel',{item_id:'cancel',version:q.version})
+    expect(await get('cancel')).toEqual({item_id:'cancel',status:'seen'})
+    expect(await get('never')).toEqual({item_id:'never',status:'unknown'})
+    expect(sent).toHaveLength(1)
   })
   test('owner and runtime capability authorize every queue operation', async () => {
     await expect(service.command(userId + 1, 'queue-session', { action: 'read' })).rejects.toThrow('queue_unavailable')
@@ -78,12 +106,153 @@ suite('personal message queue PostgreSQL', () => {
     await service.hold(userId, 'queue-session')
     await service.hold(userId, 'queue-session')
     expect(changed).toHaveBeenCalledOnce()
-    expect(await snapshot()).toEqual({ ...queued, blocked: 'stopped', version: queued.version + 1 })
+    expect(await snapshot()).toEqual({ ...queued, manual_hold:true, blocked: 'stopped', version: queued.version + 1 })
     await service.tick()
     expect(sent).toEqual([])
     expect(await command('read')).toMatchObject({ busy: false, blocked: 'stopped' })
   })
 
+  test.each(['same page', 'next page', 'after read', 'after next dispatch', 'steer'])(
+    'R1 a settled request with contradictory evidence fences later dispatches • %s', async mode => {
+      await pool.query(`UPDATE sessions SET capabilities=capabilities || '["input_receipt_v2","message_steer_v1"]'::jsonb`)
+      if (mode === 'steer') {
+        await pool.query("UPDATE sessions SET status='running'")
+        await event('turn_status', {turn_id: 'T1', turn_status: 'running'})
+        await command('steer', {item_id: 'a', content: 'adjust', expected_turn_id: 'T1'})
+      } else await enqueue('a')
+      await enqueue('b')
+      await enqueue('c')
+      await service.tick()
+      const proof = (index: number, turn_id: string) => ({
+        request_id: sent[index].request_id, msg_id: sent[index].request_id, turn_id, receipt_version: 2,
+      })
+      const a = proof(0, 'T1')
+      await event('queue_dispatch_started', a)
+      if (mode === 'next page') await pool.query(`INSERT INTO events(session_id,event_type,payload)
+        SELECT 'queue-session','session_status','{"status":"idle"}' FROM generate_series(1,498)`)
+      await event('turn_status', {turn_id:'T1', turn_status:'completed'})
+      await pool.query("UPDATE sessions SET status='idle'")
+      if (mode === 'after read') {
+        expect((await command('read')).items.map(i => i.id)).toEqual(['b','c'])
+        service = makeService()
+      }
+      if (mode === 'after next dispatch') await service.tick()
+      for (let i = 0; i < 2; i++) await event('user_message_receipt', {
+        ...a, status:'unknown', reason:'evidence_conflict', original_status:'rejected',
+      })
+      if (mode === 'after next dispatch') {
+        await event('queue_dispatch_started', proof(1,'T2'))
+        await event('turn_status', {turn_id:'T2',turn_status:'completed'})
+      }
+      await service.tick()
+      const state = await command('read', {lookup_item_id:'a'})
+      expect(sent.map(i => i.id)).toEqual(mode === 'after next dispatch' ? ['a','b'] : ['a'])
+      expect(state.blocked).toBe('execution_unresolved')
+      expect(state.lookup).toMatchObject({status:'seen',request_id:a.request_id})
+      await expect(command('resume', {version:state.version})).rejects.toThrow('execution_unresolved')
+      expect(state.items.every(i => i.state === 'pending')).toBe(true)
+    })
+
+  test.each(['tick', 'read', 'hold'])('R2 an unbound legacy queue never adopts the current host • %s', async mode => {
+    await enqueue('old')
+    await pool.query("UPDATE session_message_queues SET state=state-'owner_daemon_id'-'intents'")
+    await pool.query("INSERT INTO daemons(daemon_id,hostname,status,user_id) VALUES('new-host','test','online',$1)", [userId])
+    await pool.query("UPDATE sessions SET daemon_id='new-host'")
+    if (mode === 'hold') await service.hold(userId,'queue-session','new-host')
+    if (mode === 'read') await command('read')
+    await service.tick()
+    const read = await command('read')
+    expect(sent).toHaveLength(0)
+    expect(read.owner_daemon_id).toBeUndefined()
+    expect(read.blocked).toBeTruthy()
+    await expect(command('resume',{version:read.version})).rejects.toThrow('queue_unavailable')
+    await expect(enqueue('later')).rejects.toThrow('queue_unavailable')
+    await pool.query(`UPDATE sessions SET status='running',capabilities=capabilities || '["message_steer_v1"]'::jsonb`)
+    await event('turn_status',{turn_id:'live',turn_status:'running'})
+    const current = await command('read')
+    await expect(command('steer',{item_id:'old',version:current.version})).rejects.toThrow('queue_unavailable')
+    expect(sent).toHaveLength(0)
+    await command('cancel',{item_id:'old',version:current.version})
+    await event('turn_status',{turn_id:'live',turn_status:'completed'})
+    await pool.query("UPDATE sessions SET status='idle'")
+    expect((await enqueue('fresh')).owner_daemon_id).toBe('new-host')
+    await service.tick()
+    expect(sent.map(i => i.id)).toEqual(['fresh'])
+  })
+
+  test.each([
+    [0,'completed'], [15,'completed'], [16,'completed'], [501,'completed'],
+    [16,'failed'], [16,'missing'], [16,'contradictory'],
+  ] as const)('R3 exact proof after %i unrelated root turns • %s', async (count, outcome) => {
+    await pool.query(`UPDATE sessions SET capabilities=capabilities || '["input_receipt_v2"]'::jsonb`)
+    const finish = (turn_status: string, extra = {}) => event('turn_status', {turn_id:'T1',turn_status,...extra})
+    await finish('completed') // Outside the dispatch window.
+    await enqueue('a')
+    await enqueue('b')
+    await service.tick()
+    const request_id = sent[0].request_id
+    await finish('completed',{actor_scope:'subagent'})
+    await finish('completed',{resync:true})
+    if (outcome === 'contradictory') await finish('failed')
+    await finish(outcome === 'failed' ? 'failed' : 'completed')
+    await pool.query(`INSERT INTO events(session_id,event_type,payload)
+      SELECT 'queue-session','turn_status',jsonb_build_object('turn_id','other-'||i,'turn_status','completed')
+      FROM generate_series(1,$1::int) i`, [count])
+    await command('read')
+    if (outcome === 'missing') {
+      await pool.query(`DELETE FROM events WHERE session_id='queue-session' AND id>1 AND payload->>'turn_id'='T1'
+        AND NOT payload ? 'actor_scope' AND NOT payload ? 'resync'`)
+    }
+    service = makeService()
+    await event('queue_dispatch_started',{request_id,msg_id:request_id,turn_id:'T1',receipt_version:2})
+    await service.tick()
+    await service.tick()
+    const state = await command('read')
+    if (outcome === 'completed') {
+      expect(sent.map(i=>i.id)).toEqual(['a','b'])
+      expect(state.items.map(i=>i.id)).toEqual(['b'])
+    } else {
+      expect(sent.map(i=>i.id)).toEqual(['a'])
+      expect(state.blocked).toBe(outcome === 'failed' ? 'failed' : 'execution_unresolved')
+      if (outcome !== 'failed') {
+        await expect(command('resume',{version:state.version})).rejects.toThrow('execution_unresolved')
+        await finish('completed')
+        await service.tick()
+        expect(sent.map(i=>i.id)).toEqual(outcome === 'missing' ? ['a','b'] : ['a'])
+      }
+    }
+  })
+
+  test('A01 old host cannot enqueue or dispatch retained work after rebinding', async () => {
+    const draft = {item_id:'one',content:'same'}
+    await expect(command('enqueue', {...draft,daemon_id:'stale-host'})).rejects.toThrow('queue_unavailable')
+    await command('enqueue', {...draft,daemon_id:'queue-daemon'})
+    await pool.query("INSERT INTO daemons(daemon_id,hostname,status,user_id) VALUES('new-host','test','online',$1)", [userId])
+    await pool.query("UPDATE sessions SET daemon_id='new-host' WHERE session_id='queue-session'")
+    await service.tick()
+    expect(sent).toHaveLength(0)
+    const state = await command('read',{daemon_id:'new-host'})
+    expect(state.blocked).toBe('daemon_changed')
+    expect(state.items[0].state).toBe('pending')
+    await expect(command('resume',{version:state.version,daemon_id:'new-host'})).rejects.toThrow('queue_unavailable')
+  })
+  test('A03 wrong host legacy stop and retry are rejected before mutating retained work', async () => {
+    await pool.query("UPDATE sessions SET status='running'")
+    const {version} = await enqueue('queued')
+    const socket=()=>({readyState:1,send:vi.fn(),close:vi.fn()})
+    const router = new Router(pool), client = socket()
+    try {
+      router.registerClient(client as any,userId)
+      router.startMessageQueue()
+      for (const command of [{type:'session_interrupt'}, {type:'user_message',retry_of_turn_id:'T1',msg_id:'r',content:'test'},
+          {type:'session_interrupt',daemon_id:'queue-daemon',team_context:{}}]) {
+        await router.handleClientMessage(client as any, {session_id:'queue-session',daemon_id:'other-host',...command})
+      }
+      expect((await pool.query("SELECT state FROM session_message_queues")).rows[0].state).toMatchObject({blocked:'',version})
+    } finally {
+      router.stop()
+    }
+  })
   test('hold serializes with the first uncommitted enqueue', async () => {
     const client = await pool.connect()
     try {
@@ -391,6 +560,42 @@ suite('personal message queue PostgreSQL', () => {
     expect(sent).toHaveLength(0)
     expect((await command('read')).blocked).toBe('stopped')
   })
+  test('F01 F02 F03 target required, queue lock failure aborts, private hold receipt precedes release', async () => {
+    const socket=()=>{const sent:any[]=[];return {readyState:1,send:(s:string)=>sent.push(JSON.parse(s)),close:vi.fn(),sent}}
+    const control=new pg.Pool({connectionString:process.env.TEST_DATABASE_URL,statement_timeout:1000})
+    const router=new Router(control), daemon=socket(), client=socket(), peer=socket()
+    const block=await pool.connect()
+    try {
+      await router.registerDaemon(daemon as any,{type:'register',daemon_id:'queue-daemon',hostname:'test',agents:[],capabilities:['targeted_interrupt_v1','input_receipt_v2'],active_session_ids:['queue-session']},userId)
+      router.registerClient(client as any,userId)
+      router.registerClient(peer as any,userId)
+      router.startMessageQueue()
+      await pool.query(`UPDATE sessions SET status='running', capabilities=capabilities || '["targeted_interrupt_v1","input_receipt_v2"]'::jsonb`)
+      const stop=(expected_turn_id?:string)=>router.handleClientMessage(client as any,{type:'session_interrupt',session_id:'queue-session',
+        interrupt_version:1,request_id:'stop-'+client.sent.length,expected_turn_id})
+      await enqueue('a');await enqueue('b')
+      await stop()
+      expect((await command('read')).blocked).toBe('')
+      await block.query('BEGIN')
+      await block.query("SELECT pg_advisory_xact_lock(hashtextextended('queue-session',742))")
+      await stop('T1')
+      expect(client.sent.at(-1)).toMatchObject({code:'queue_hold_failed'})
+      expect(daemon.sent.filter(m=>m.type==='session_interrupt')).toHaveLength(0)
+      await block.query('ROLLBACK')
+      await stop('T1')
+      expect(daemon.sent.filter(m=>m.type==='session_interrupt')).toMatchObject([{expected_turn_id:'T1'}])
+      expect(client.sent.at(-1)).toMatchObject({type:'session_interrupt_receipt',status:'forwarded',queue_hold:'held',remaining:2,queue_version:3})
+      expect(peer.sent.some(m=>m.type==='session_interrupt_receipt')).toBe(false)
+      expect(await service.hold(userId,'queue-session')).toMatchObject({queue_hold:'already_held',queue_version:3})
+      expect((await command('read')).manual_hold).toBe(true)
+      await sessionStatus('idle')
+      await service.tick()
+      expect(sent).toHaveLength(0)
+    } finally {
+      await block.query('ROLLBACK');block.release()
+      router.stop();await control.end()
+    }
+  })
   test('interrupt reaches the daemon even when the history table cannot be read', async () => {
     const socket = () => {
       const sent: any[] = []
@@ -429,6 +634,8 @@ suite('personal message queue PostgreSQL', () => {
     router.registerClient(client as any, userId)
     router.startMessageQueue()
     try {
+      await router.handleClientMessage(client as any, { type: 'message_queue', session_id: 'queue-session', request_id: 'caps', action: 'read' })
+      expect(client._sent).toContainEqual(expect.objectContaining({type:'message_queue_state',request_id:'caps',queue_lookup_v1:true}))
       await router.handleClientMessage(client as any, { type: 'message_queue', session_id: 'queue-session', request_id: 'enqueue', item_id: 'a', action: 'enqueue', content: 'queued prompt' })
       expect(client._sent).toContainEqual(expect.objectContaining({ type: 'message_queue_state', request_id: 'enqueue', items: [expect.objectContaining({ id: 'a' })] }))
       await vi.waitFor(() => expect(daemon._sent.filter(m => m.type === 'user_message')).toHaveLength(1), { timeout: 5000 })

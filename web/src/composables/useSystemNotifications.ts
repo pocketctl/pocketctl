@@ -1,7 +1,7 @@
 import { ref } from 'vue'
 import { AttentionInboxApiError, getSystemNotification, listSystemNotifications, markSystemNotificationRead } from '../services/attentionInboxClient'
 import type { AttentionInboxScope, SystemNotification } from '../types/attentionInbox'
-import { deliverReconciledSessionDeletion, useWebSocket } from './useWebSocket'
+import { deliverReconciledSessionDeletions, useWebSocket } from './useWebSocket'
 import { getRelayOrigin } from './useEnv'
 import { useAuth } from './useAuth'
 
@@ -141,7 +141,7 @@ export async function reconcileSessionDeletions() {
     if (!Array.isArray(page.session_ids) || page.session_ids.some(id => typeof id !== 'string' || !id || id.length > 128)) {
       throw new Error('invalid deletion page')
     }
-    for (const id of new Set(page.session_ids)) deliverReconciledSessionDeletion(id)
+    await deliverReconciledSessionDeletions(new Set(page.session_ids))
     // The Relay cursor is a page boundary, never a persistent time watermark.
     cursor = page.next_cursor
     if (cursor === null) return

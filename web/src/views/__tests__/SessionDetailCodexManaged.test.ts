@@ -159,9 +159,9 @@ describe('SessionDetail managed Codex terminal control', () => {
     expect(wrapper.get('.stop-error-hint').text()).toBe('session.stop_busy')
   })
 
-  test('scopes stop to the visible Codex turn, deduplicates taps and retries without closing', async () => {
+  test('scopes stop to the visible Codex turn and only checks an unknown result', async () => {
     const wrapper = mountSession()
-    websocketMock.handlers.get('session_list')?.({ sessions: [session({ status: 'running', control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })] })
+    websocketMock.handlers.get('session_list')?.({ sessions: [session({ status: 'running', control_mode: 'managed', capabilities: ['message_acceptance_receipt','targeted_interrupt_v1'] })] })
     websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'running' })
     websocketMock.handlers.get('turn_status')?.({ session_id: 'thr_1', type: 'turn_status', turn_status: 'running', turn_id: 'turn-a' })
     await nextTick()
@@ -171,17 +171,22 @@ describe('SessionDetail managed Codex terminal control', () => {
       await stop.trigger('click')
       await stop.trigger('click')
       const stops = () => websocketMock.send.mock.calls.map(([m]) => m).filter(m => m.type === 'session_interrupt' || m.type === 'session_kill')
-      expect(stops()).toEqual([{ type: 'session_interrupt', session_id: 'thr_1', request_id: expect.any(String), expected_turn_id: 'turn-a' }])
+      expect(stops()).toEqual([{ type: 'session_interrupt', session_id: 'thr_1', request_id: expect.any(String), expected_turn_id: 'turn-a', daemon_id:'d1', interrupt_version:1 }])
       expect(stop.attributes('aria-label')).toBe('session.stopping')
       vi.advanceTimersByTime(10000)
       await nextTick()
-      expect(wrapper.get('.stop-error-hint').text()).toBe('session.stop_unavailable')
+      expect(wrapper.text()).toContain('session.stop_unknown')
       await stop.trigger('click')
-      expect(stops()[1]).toMatchObject({ type: 'session_interrupt', expected_turn_id: 'turn-a' })
-      expect(stops()[1].request_id).not.toBe(stops()[0].request_id)
-      websocketMock.handlers.get('error')?.({ session_id: 'thr_1', operation: 'session_interrupt', request_id: stops()[0].request_id, code: 'interrupt_turn_changed' })
+      expect(stops()).toHaveLength(1)
+      websocketMock.handlers.get('session_interrupt_receipt')?.({...stops()[0],status:'forwarded',queue_hold:'held',remaining:2})
+      websocketMock.handlers.get('turn_status')?.({session_id:'thr_1',type:'turn_status',turn_id:'turn-b',turn_status:'interrupted'})
       await nextTick()
       expect(stop.attributes('disabled')).toBeDefined()
+      expect(wrapper.text()).toContain('session.stop_held')
+      websocketMock.handlers.get('turn_status')?.({session_id:'thr_1',type:'turn_status',turn_id:'turn-a',turn_status:'completed'})
+      await nextTick()
+      expect(wrapper.text()).toContain('session.stop_completed')
+      expect(wrapper.text()).toContain('session.stop_held')
       websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'idle' })
       await nextTick()
       expect(wrapper.find('.stop-btn').exists()).toBe(false)
@@ -201,12 +206,8 @@ describe('SessionDetail managed Codex terminal control', () => {
     await wrapper.get('.chat-textarea').setValue('Keep this draft')
     expect(wrapper.find('.send-btn').exists()).toBe(false)
     await wrapper.get('.stop-btn').trigger('click')
-    expect(websocketMock.send).toHaveBeenCalledWith({ type: 'session_interrupt', session_id: 'thr_1', request_id: expect.any(String) })
-    websocketMock.handlers.get('error')?.({ operation: 'session_interrupt', session_id: 'thr_1', code: 'queue_hold_failed' })
-    await nextTick()
-    expect(wrapper.get('.stop-error-hint').text()).toBe('session.stop_queue_failed')
-    await wrapper.get('.stop-btn').trigger('click')
-    expect(websocketMock.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'session_interrupt' }))
+    expect(websocketMock.send.mock.calls.some(([m])=>m.type==='session_interrupt')).toBe(false)
+    expect(wrapper.text()).toContain('session.stop_no_target')
     expect((wrapper.get('.chat-textarea').element as HTMLTextAreaElement).value).toBe('Keep this draft')
     expect(wrapper.find('.stop-btn').exists()).toBe(true)
     websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'idle' })
@@ -491,7 +492,7 @@ describe('SessionDetail managed Codex terminal control', () => {
     expect(wrapper.find('.chat-input-container').exists()).toBe(false)
   })
 
-  test('offline managed Codex hides the composer and shows a host-offline notice', async () => {
+  test('offline managed Codex preserves local editing and shows a host-offline notice', async () => {
     const wrapper = mountSession()
     setTerminalSession({
       control_mode: 'managed', daemon_online: false,
@@ -499,12 +500,13 @@ describe('SessionDetail managed Codex terminal control', () => {
     })
     await nextTick()
 
-    expect(wrapper.find('.chat-input-container').exists()).toBe(false)
-    expect(wrapper.get('.host-offline-notice').text()).toContain('session.host_offline_notice')
+    expect(wrapper.get('.chat-textarea').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('.send-btn').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('session.daemon_offline')
     expect(wrapper.find('.ended-text').exists()).toBe(false)
   })
 
-  test('daemon_status offline hides the managed Codex composer without ending the session', async () => {
+  test('daemon_status offline preserves the managed Codex composer without ending the session', async () => {
     const wrapper = mountSession()
     setTerminalSession({
       control_mode: 'managed',
@@ -518,9 +520,9 @@ describe('SessionDetail managed Codex terminal control', () => {
     await nextTick()
 
     expect(wrapper.get('.session-panel-presence .status-dot').classes()).not.toContain('online')
-    expect(wrapper.find('.chat-input-container').exists()).toBe(false)
-    expect(wrapper.find('.chat-textarea').exists()).toBe(false)
-    expect(wrapper.get('.host-offline-notice').text()).toContain('session.host_offline_notice')
+    expect(wrapper.get('.chat-textarea').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('.send-btn').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('session.daemon_offline')
     expect(wrapper.find('.ended-text').exists()).toBe(false)
 
     websocketMock.handlers.get('daemon_status')?.({ type: 'daemon_status', daemon_id: 'd1', status: 'online' })
@@ -554,8 +556,9 @@ describe('SessionDetail managed Codex terminal control', () => {
     websocketMock.handlers.get('session_status')?.({ session_id: 'thr_1', status: 'disconnected' })
     await nextTick()
 
-    expect(wrapper.find('.chat-input-container').exists()).toBe(false)
-    expect(wrapper.get('.host-offline-notice').text()).toContain('session.host_offline_notice')
+    expect(wrapper.get('.chat-textarea').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('.send-btn').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('session.daemon_offline')
     expect(wrapper.find('.ended-text').exists()).toBe(false)
   })
 
@@ -741,7 +744,7 @@ describe('SessionDetail managed Codex terminal control', () => {
     expect(websocketMock.send.mock.calls.filter(([message]) => message.type === 'user_message')).toHaveLength(1)
   })
 
-  test('keeps a rejected managed Codex prompt bubble without retrying it', async () => {
+  test('keeps an unverified managed Codex prompt bubble without retrying it', async () => {
     const wrapper = mountSession()
     setTerminalSession({
       control_mode: 'managed',
@@ -763,12 +766,12 @@ describe('SessionDetail managed Codex terminal control', () => {
     })
     await nextTick()
 
-    expect(deliveryStatus(wrapper, 'keep this prompt')).toBe('failed')
-    expect(wrapper.text()).toContain('session.send_failed')
+    expect(deliveryStatus(wrapper, 'keep this prompt')).toBe('unknown')
+    expect(wrapper.text()).toContain('session.delivery_unknown')
     expect(websocketMock.send.mock.calls.filter(([payload]) => payload.type === 'user_message')).toHaveLength(sendsBeforeReceipt)
   })
 
-  test('marks an accepted prompt failed when its correlated execution later fails', async () => {
+  test('separates acceptance from a subsequent execution failure', async () => {
 	const wrapper = mountSession()
 	setTerminalSession({ control_mode: 'managed', capabilities: ['message_acceptance_receipt'] })
 	await nextTick()
@@ -786,7 +789,7 @@ describe('SessionDetail managed Codex terminal control', () => {
 	  request_id: sent.request_id, msg_id: msgId, error: 'Agent process exited with code 17',
 	})
 	await nextTick()
-	expect(deliveryStatus(wrapper, 'accepted then crashed')).toBe('failed')
+	expect(deliveryStatus(wrapper, 'accepted then crashed')).toBe('accepted')
 	expect(wrapper.text()).toContain('session.prompt_execution_failed')
   })
 
@@ -802,7 +805,8 @@ describe('SessionDetail managed Codex terminal control', () => {
 	  type: 'user_message_receipt', session_id: 'thr_1', msg_id: msgId, status: 'accepted',
 	})
 	await nextTick()
-	expect(deliveryStatus(wrapper, 'fast crash')).toBe('failed')
+	expect(deliveryStatus(wrapper, 'fast crash')).toBe('accepted')
+    expect(wrapper.text()).toContain('session.prompt_execution_failed')
   })
 
   test('preserves canonical request and message linkage when user_text merges the optimistic bubble', async () => {
@@ -839,7 +843,7 @@ describe('SessionDetail managed Codex terminal control', () => {
 
     const rows = (wrapper.vm as any).messages.filter((item: any) => item.content === 'replayed prompt')
     expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({ request_id: 'req-replayed', msg_id: 'msg-replayed', deliveryStatus: 'failed' })
+    expect(rows[0]).toMatchObject({ request_id: 'req-replayed', msg_id: 'msg-replayed', deliveryStatus: 'accepted', deliveryDetail:'session.prompt_execution_failed' })
   })
 
   test('does not migrate equal-text correlation when canonical echoes arrive out of order', async () => {
@@ -862,8 +866,8 @@ describe('SessionDetail managed Codex terminal control', () => {
 
     const rows = (wrapper.vm as any).messages.filter((item: any) => item.content === 'same prompt')
     expect(rows).toHaveLength(2)
-    expect(rows.find((item: any) => item.__msg_id === msgA)).toMatchObject({ request_id: 'req-a', msg_id: msgA, deliveryStatus: 'failed' })
-    expect(rows.find((item: any) => item.__msg_id === msgB)).toMatchObject({ request_id: 'req-b', msg_id: msgB, deliveryStatus: 'accepted' })
+    expect(rows.find((item: any) => item.__msg_id === msgA)).toMatchObject({ request_id: 'req-a', msg_id: msgA, deliveryStatus:'pending',deliveryDetail:'session.prompt_execution_failed' })
+    expect(rows.find((item: any) => item.__msg_id === msgB)).toMatchObject({ request_id: 'req-b', msg_id: msgB, deliveryStatus:'pending' })
   })
 
   test('shows recovery and read-only receipt failures for prompts without receipt capability', async () => {
@@ -924,15 +928,8 @@ describe('SessionDetail managed Codex terminal control', () => {
 
     receipt({ type: 'user_message_receipt', session_id: 'thr_1', msg_id: msgId, status: 'rejected', reason: 'turn_interrupt_pending', retryable: true })
     await nextTick()
-    expect(deliveryStatus(wrapper, 'rejected prompt')).toBeUndefined()
+    expect(deliveryStatus(wrapper, 'rejected prompt')).toBe('conflict')
     expect((wrapper.find('.chat-textarea').element as HTMLTextAreaElement).value).toBe('newer draft')
-    expect(wrapper.find('.interrupt-pending-retry').exists()).toBe(true)
-    const sendsBeforeRetry = websocketMock.send.mock.calls.filter(([payload]) => payload.type === 'user_message').length
-    await wrapper.find('.interrupt-pending-retry').trigger('click')
-    expect((wrapper.find('.chat-textarea').element as HTMLTextAreaElement).value).toBe('newer draft')
-    const sendsAfterRetry = websocketMock.send.mock.calls.filter(([payload]) => payload.type === 'user_message')
-    expect(sendsAfterRetry).toHaveLength(sendsBeforeRetry + 1)
-    expect(sendsAfterRetry.at(-1)?.[0]).toMatchObject({ content: 'rejected prompt', input_mode: 'auto' })
     expect(wrapper.find('.interrupt-pending-retry').exists()).toBe(false)
   })
 
@@ -1022,12 +1019,14 @@ describe('managed follow-ups', () => {
   async function busy(steer: boolean, initialSnapshot = true) {
     const wrapper = mountSession()
     const capabilities = ['message_acceptance_receipt', 'message_queue_v1']
-    if (steer) capabilities.push('message_steer_v1')
+    if (steer) capabilities.push('message_steer_v1','input_receipt_v2')
     websocketMock.handlers.get('session_list')?.({sessions:[session({status:'running',control_mode:'managed',capabilities})]})
     websocketMock.handlers.get('session_status')?.({session_id:'thr_1',status:'running'})
     await flushPromises()
+    websocketMock.handlers.get('turn_status')?.({type:'turn_status',session_id:'thr_1',turn_id:'t1',turn_status:'running'})
     if (!initialSnapshot) return wrapper
-    websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1', items:[],version:2, blocked:''})
+    const query=websocketMock.send.mock.calls.map(([m])=>m).filter(m=>m.action==='read').at(-1)
+    websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1', request_id:query.request_id,queue_lookup_v1:true, items:[],version:2, blocked:''})
     await nextTick()
     return wrapper
   }
@@ -1053,7 +1052,7 @@ describe('managed follow-ups', () => {
     expect((input.element as HTMLTextAreaElement).value).toBe('keep this draft')
     expect(websocketMock.send.mock.calls.some(([m]) => m.action === 'enqueue' || m.action === 'steer')).toBe(false)
   })
-  test('Enter queues one follow-up and only clears the acknowledged draft', async () => {
+  test('Enter queues one follow-up and freezes the submitted draft', async () => {
     const w = await busy(false)
     expect(w.find('.steer-btn').exists()).toBe(false)
     const input = w.get('.chat-textarea')
@@ -1062,8 +1061,8 @@ describe('managed follow-ups', () => {
     const msg = websocketMock.send.mock.calls.map(([m])=>m).find(m=>m.action==='enqueue')
     expect(msg).toMatchObject({type:'message_queue',session_id:'thr_1',content:'next task'})
     expect(websocketMock.send.mock.calls.some(([m])=>m.type==='user_message')).toBe(false)
-    expect((input.element as HTMLTextAreaElement).value).toBe('next task')
-    websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1',request_id:msg.item_id,version:3,blocked:'',items:[{id:msg.item_id,state:'pending',content:'next task'}]})
+    expect((input.element as HTMLTextAreaElement).value).toBe('')
+    websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1',request_id:msg.request_id,version:3,blocked:'',items:[{id:msg.item_id,state:'pending',content:'next task'}]})
     await nextTick()
     expect((input.element as HTMLTextAreaElement).value).toBe('')
     expect(w.get('.followup-queue').text()).toContain('next task')
@@ -1077,8 +1076,9 @@ describe('managed follow-ups', () => {
     await w.get('.steer-btn').trigger('click')
     const msg = websocketMock.send.mock.calls.map(([m]) => m).find(m => m.action === 'steer')
     expect(msg.item_id).toBeTruthy()
-    expect(msg.request_id).toBe(msg.item_id)
-    websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1', request_id:msg.item_id, version:3, items:[],blocked:''})
+    expect(msg.request_id).not.toBe(msg.item_id)
+    expect(msg.expected_turn_id).toBe('t1')
+    websocketMock.handlers.get('message_queue_state')?.({session_id:'thr_1', request_id:msg.request_id, version:3, items:[],blocked:''})
     await nextTick()
     expect((w.get('.chat-textarea').element as HTMLTextAreaElement).value).toBe('')
   })
@@ -1091,4 +1091,101 @@ describe('managed follow-ups', () => {
     await nextTick()
     expect(w.text()).not.toContain('foreign')
   })
+})
+
+test('v2 requires native evidence, preserves conflicts and never resends', async () => {
+  const wrapper = mountSession()
+  setTerminalSession({ control_mode: 'managed', capabilities: ['message_acceptance_receipt','input_receipt_v2'] })
+  await nextTick()
+  const id = await sendPrompt(wrapper,'stage one')
+  const event = { session_id:'thr_1',msg_id:id,request_id:id,receipt_version:2 }
+  websocketMock.handlers.get('user_message_ack')?.({...event,reason:'request_in_progress'})
+  await nextTick()
+  expect(wrapper.text()).toContain('session.delivery_registered')
+  for (const [status,evidence,expected] of [
+    ['unknown','write_unconfirmed','unknown'], ['accepted','native_ack','accepted'],
+    ['unknown','write_unconfirmed','accepted'], ['rejected','not_written','conflict'],
+  ]) {
+    websocketMock.handlers.get('user_message_receipt')?.({...event,status,evidence})
+    await nextTick()
+    expect(wrapper.text()).toContain('session.delivery_'+expected)
+  }
+  expect(websocketMock.send.mock.calls.filter(([m])=>m.type==='user_message')).toHaveLength(1)
+})
+
+test('F05 repeated PTY stop never kills, only a separate confirmed force quit can terminate the process',async()=>{
+  vi.useFakeTimers()
+  const confirm=vi.fn(()=>false)
+  vi.stubGlobal('confirm',confirm)
+  const wrapper=mountSession()
+  try {
+    websocketMock.handlers.get('session_list')?.({sessions:[session({agent_type:'dsh',source:'daemon',control_mode:'managed',status:'running',capabilities:['message_acceptance_receipt']})]})
+    websocketMock.handlers.get('session_status')?.({session_id:'thr_1',status:'running'})
+    await nextTick()
+    await wrapper.get('.stop-btn').trigger('click')
+    await wrapper.get('.stop-btn').trigger('click')
+    const commands=()=>websocketMock.send.mock.calls.map(([m])=>m.type).filter(type=>['session_interrupt','session_kill'].includes(type))
+    expect(commands()).toEqual(['session_interrupt'])
+    expect(wrapper.find('.force-stop').exists()).toBe(false)
+    vi.advanceTimersByTime(2500)
+    await nextTick()
+    await wrapper.get('.force-stop').trigger('click')
+    expect(commands()).toEqual(['session_interrupt'])
+    confirm.mockReturnValue(true)
+    await wrapper.get('.force-stop').trigger('click')
+    expect(commands()).toEqual(['session_interrupt','session_kill'])
+  } finally {
+    wrapper.unmount()
+    vi.useRealTimers()
+  }
+})
+
+test('F02 appended user text shares its precise terminal turn despite a stale running session',async()=>{
+  const wrapper=mountSession()
+  websocketMock.handlers.get('session_list')?.({sessions:[session({control_mode:'managed',status:'running',capabilities:['message_acceptance_receipt','input_receipt_v2']})]})
+  const emit=(type:string,fields:Record<string,string>)=>websocketMock.handlers.get(type)?.({type,session_id:'thr_1',turn_id:'original',...fields})
+  emit('session_status',{status:'running'})
+  emit('user_text',{text:'hold',msg_id:'a'})
+  emit('turn_status',{turn_status:'running'})
+  emit('user_text',{text:'addition',msg_id:'b'})
+  emit('turn_status',{turn_status:'interrupted'})
+  await nextTick()
+  const vm=wrapper.vm as any
+  const group={prompt:{turn_id:'original'},messages:[{type:'turn_status',turn_id:'original',turn_status:'running'}]}
+  expect(vm.statusForReply(group)).toBe('interrupted')
+  expect(vm.statusForReply({prompt:{turn_id:'other'},messages:[]})).not.toBe('interrupted')
+  emit('turn_status',{turn_id:'before',turn_status:'completed'})
+  await nextTick()
+  const prior={prompt:{turn_id:'before'},messages:[
+    {type:'agent_text',turn_id:'before',content:'completed prior answer'},
+    {type:'turn_status',turn_id:'original',turn_status:'running'},
+  ]}
+  expect(vm.statusForReply(prior)).toBe('completed')
+})
+
+test('F02 an empty token_count in the next denied turn cannot retag the previous answer',()=>{
+  const wrapper=mountSession(), vm=wrapper.vm as any
+  const emit=(type:string,turn_id:string,extra:Record<string,unknown>)=>vm.processEvent({session_id:'thr_1',type,turn_id,...extra})
+  emit('agent_text','allowed',{text:'previous answer'})
+  emit('agent_text','allowed',{usage:{output_tokens:4}})
+  emit('turn_status','allowed',{turn_status:'completed'})
+  emit('turn_status','denied',{turn_status:'running'})
+  emit('agent_text','denied',{text:'',usage:{output_tokens:2}})
+  emit('turn_status','denied',{turn_status:'interrupted'})
+  const answer=vm.messages.find((m:any)=>m.content==='previous answer')
+  expect(answer).toMatchObject({turn_id:'allowed',usage:{output_tokens:4}})
+  expect(vm.statusForReply({messages:[answer]})).toBe('completed')
+})
+
+test('B02 an unnumbered same-text echo cannot confirm an older adapter input',async()=>{
+  const wrapper=mountSession()
+  setTerminalSession({control_mode:'managed',capabilities:['message_acceptance_receipt']})
+  await nextTick()
+  const id=await sendPrompt(wrapper,'weak echo')
+  const vm=wrapper.vm as any
+  const row=vm.messages.find((m:any)=>m.__msg_id===id)
+  row.__expects_receipt=false
+  vm.processEvent({session_id:'thr_1',type:'user_text',text:'weak echo'})
+  expect(row.deliveryStatus).toBe('pending')
+  expect(websocketMock.send.mock.calls.find(([m])=>m.msg_id===id)?.[0].daemon_id).toBe('d1')
 })

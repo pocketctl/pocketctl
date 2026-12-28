@@ -2,6 +2,8 @@ import {nativeAliasUnitResult} from './fixtures/native-alias-unit.js'
 import { describe, expect, test, vi } from 'vitest'
 import { Router } from '../router.js'
 
+const claim = { itemId: '11111111-1111-4111-8111-111111111111', key: '22222222-2222-4222-8222-222222222222', personal: true }
+
 function ws(): any {
   const sent: any[] = []
   return {
@@ -35,7 +37,7 @@ function pool(options: {
           rowCount: owned ? 1 : 0,
         }
       }
-      if (/SELECT 1 FROM sessions/i.test(sql)) {
+      if (sql.includes('WITH locked_interaction') || /SELECT 1 FROM sessions/i.test(sql)) {
         return { rows: owned ? [{ ok: 1 }] : [], rowCount: owned ? 1 : 0 }
       }
       if (/SELECT daemon_id FROM sessions/i.test(sql)) {
@@ -53,7 +55,7 @@ describe('Attention Inbox router adapter', () => {
     const router = new Router(pool({agentType:'claude-code'})), daemon=ws()
     ;(router as any).daemons.set('d1', {ws:daemon,daemonId:'d1',userId:7,collaborationCapabilities:[]})
     try {
-      expect(await router.submitAttentionInboxInteraction(7,{type:'approval_response',session_id:'s',request_id:'r',action:'reject'})).toEqual({accepted:true})
+      expect(await router.submitAttentionInboxInteraction(7,{claim:{...claim,personal:false},type:'approval_response',session_id:'s',request_id:'r',action:'reject'})).toEqual({accepted:true})
       expect(daemon._sent).toEqual([{type:'approval_response',session_id:'s',request_id:'r',approved:false}])
     } finally {router.stop()}
   })
@@ -63,6 +65,7 @@ describe('Attention Inbox router adapter', () => {
     ;(router as any).daemons.set('d1', { ws: daemon, daemonId: 'd1', userId: 7 })
 
     const result = await router.submitAttentionInboxInteraction(7, {
+      claim,
       type: 'approval_response',
       session_id: 'ses_1',
       request_id: 'req_1',
@@ -71,11 +74,25 @@ describe('Attention Inbox router adapter', () => {
 
     expect(result).toEqual({ accepted: true })
     expect(daemon._sent).toEqual([{
+      interaction_attempt_id: expect.any(String),
       type: 'approval_response',
       session_id: 'ses_1',
       request_id: 'req_1',
       action: 'once',
     }])
+  })
+
+  test('never sends an unclaimed approval or question', async () => {
+    const router = new Router(pool())
+    const daemon = ws()
+    ;(router as any).daemons.set('d1', { ws:daemon, daemonId:'d1', userId:7 })
+    try {
+      for (const type of ['question_reject','approval_response'] as const) {
+        expect(await router.submitAttentionInboxInteraction(7,{type, action:'once',session_id:'s',request_id:'r'}))
+          .toEqual({accepted:false,code:'approval_inactive'})
+      }
+      expect(daemon._sent).toHaveLength(0)
+    } finally {router.stop()}
   })
 
   test('does not send when the session is not owned by the caller', async () => {
@@ -95,6 +112,7 @@ describe('Attention Inbox router adapter', () => {
     const router = new Router(pool({ daemonId: 'offline' }))
 
     const result = await router.submitAttentionInboxInteraction(7, {
+      claim,
       type: 'question_response',
       session_id: 'ses_1',
       request_id: 'req_1',

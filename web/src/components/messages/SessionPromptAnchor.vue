@@ -14,7 +14,7 @@ import { ref, watch, onUnmounted, nextTick } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 import type { SessionPrompt } from '../../utils/sessionPrompt'
 
-const props = defineProps<{ message: SessionPrompt | null; container: HTMLElement | null; context: string }>()
+const props = defineProps<{ message: SessionPrompt | null; container: HTMLElement | null; context: string; aboveWindow?: boolean }>()
 const emit = defineEmits<{ navigate: [] }>()
 const { t } = useLocale()
 const visible = ref(false)
@@ -30,11 +30,13 @@ function source(): HTMLElement | undefined {
 }
 function measure() {
   const element = source(), container = props.container
-  // Missing DOM is not evidence of scrolling past a message.
+  // Only the parent can distinguish a virtualized prompt from a missing one.
+  if (props.aboveWindow && !element) { visible.value = true; return }
   visible.value = !!element && !!container && container.clientHeight > 0
     && element.getBoundingClientRect().height > 0
     && element.getBoundingClientRect().bottom < container.getBoundingClientRect().top - 2
 }
+watch(() => props.aboveWindow, measure, { flush: 'post' })
 function clearHighlight() {
   clearTimeout(highlightTimer)
   highlighted?.classList.remove('prompt-return-highlight')

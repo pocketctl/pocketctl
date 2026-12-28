@@ -2,10 +2,13 @@ import { ref, watch } from 'vue'
 import { getRelayOrigin, getRelayWs } from './useEnv'
 import { isTokenExpired, useAuth } from './useAuth'
 import { applyQuotaPayload, quotaStatus } from './useQuota'
+import { personalDraftOwner, purgePersonalSessions } from '../services/sessionPrivacy'
 import type { TeamEvent } from '../types/team'
 
 export interface DaemonEvent {
   type: string
+  receipt_version?: number
+  evidence?: string
   session_id?: string
   text?: string
   snapshot?: string
@@ -70,6 +73,8 @@ export type InputMode = 'new_turn' | 'steer' | 'auto'
 
 /** The only browser-originated command that carries user-provided turn input. */
 export interface UserMessageCommand {
+  daemon_id?: string
+  request_id?: string
   invocation_id?: string
   retry_of_turn_id?: string
   type: 'user_message'
@@ -223,7 +228,7 @@ async function connect(url?: string) {
 			connected.value = true; reconnecting.value = false; connecting = false; reconnectAttempt = 0
       // Report current locale to relay for language-aware title generation
       const locale = localStorage.getItem('pocketctl-locale') || 'zh'
-      send({ type: 'set_locale', locale })
+      send(localeFrame(locale, true))
       // Flush pending messages
 			if (pendingMessages.length > 0) {
 				const msgs = pendingMessages; pendingMessages = []
@@ -232,6 +237,7 @@ async function connect(url?: string) {
 			if (restored) handlers.forEach(h => h({ type: 'connection_restored' }))
 		}
     ws.value.onmessage = (event) => {
+      if (generation !== connectionGeneration) return
       try {
         const data = JSON.parse(event.data)
         // Handle daemon_status and daemon_list internally to track online state
@@ -250,9 +256,12 @@ async function connect(url?: string) {
           }
         }
         if (data.type === 'quota_status') applyQuotaPayload(data)
-        if (data.type === 'session_deleted' || data.type === 'session_access_revoked'
-          || (data.type === 'error' && data.code === 'session_access_denied')
-          || data.type === 'auth_ok' || data.type?.startsWith('team_collaboration_')) {
+        if (data.type === 'session_deleted' || data.type === 'session_access_revoked' ||
+            (data.type === 'error' && !data.resync && !data.event_id && !data.message_id && !data.payload?.event_id &&
+             !data.payload?.message_id && ['session_access_denied','session_access_revoked','access_revoked'].includes(data.code))) {
+          if (data.session_id) void purgeSessionPage(new Set([data.session_id]),data.type === 'session_deleted')
+          notifySessionListeners(data)
+        } else if (data.type === 'auth_ok' || data.type?.startsWith('team_collaboration_')) {
           notifySessionListeners(data)
         } else handlers.forEach(h => h(data))
       } catch {}
@@ -328,6 +337,20 @@ async function handleAuthRejected(): Promise<void> {
   }
 }
 
+// The view must opt in only once all receipt consumers understand v2.
+export function localeFrame(locale: string, v2 = false) {
+  return { type: 'set_locale', locale, ...(v2 ? { input_receipt_v2: true } : {}) }
+}
+
+const handshakeReads = new Set([
+  'list_sessions', 'list_daemons', 'list_commands', 'list_invocations', 'list_session_agents',
+  'replay', 'replay_subagent', 'session_meta', 'team_collaboration_subscribe',
+  'team_collaboration_unsubscribe', 'session_adopt_status', 'set_locale',
+])
+export function canBufferDuringHandshake(data: Record<string, unknown>) {
+  return handshakeReads.has(String(data.type))
+}
+
 function send(data: Record<string, unknown>): boolean {
   if (data.type === 'list_sessions' && !data.daemon_id) data = { ...data, watch_status: true }
   try {
@@ -335,8 +358,7 @@ function send(data: Record<string, unknown>): boolean {
       ws.value.send(JSON.stringify(data))
       return true
     }
-    // Browsing is ephemeral: never execute an abandoned query after reconnect.
-    if (['list_directories', 'validate_directory', 'cancel_directory', 'session_document_resolve', 'session_sync_stop', 'session_sync_list', 'session_kill'].includes(String(data.type))) return false
+    if (!canBufferDuringHandshake(data)) return false
     // 连接流程进行中（含 connect 前的 token 刷新）或正在握手：buffer 到 onopen flush
     if (connecting || (ws.value && ws.value.readyState === WebSocket.CONNECTING)) {
       pendingMessages.push(data)
@@ -366,13 +388,13 @@ function unsubscribeTeamSession(teamSessionID: string): boolean {
 
 function reportLocale() {
   const locale = localStorage.getItem('pocketctl-locale') || 'zh'
-  send({ type: 'set_locale', locale })
+  send(localeFrame(locale, true))
 }
 
 // Watch locale changes and re-report to relay
 if (typeof window !== 'undefined') {
   window.addEventListener('pocketctl-locale-change', ((e: CustomEvent) => {
-    send({ type: 'set_locale', locale: e.detail.locale })
+    send(localeFrame(e.detail.locale, true))
   }) as EventListener)
 }
 
@@ -411,6 +433,42 @@ export function useWebSocket() {
 /** Authoritative REST deletion reconciliation uses the same idempotent client
  * invalidation path as live delivery; it is never persisted or sent upstream. */
 export function deliverReconciledSessionDeletion(sessionId:string){
-  const event={type:'session_deleted',session_id:sessionId,reason:'deletion_reconciliation'}
-  notifySessionListeners(event)
+  return deliverReconciledSessionDeletions(new Set([sessionId]))
+}
+
+export function deliverReconciledSessionDeletions(ids: Set<string>) {
+  const cleanup = purgeSessionPage(ids,true)
+  for (const session_id of ids) {
+    notifySessionListeners({type:'session_deleted',session_id,reason:'deletion_reconciliation'})
+  }
+  return cleanup
+}
+
+// A list-only tab may be the only one to receive a deletion. Other tabs
+// must also clear their in-memory editor, stop target and receipt journal.
+let privacyChannel: BroadcastChannel | undefined
+if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+  try {
+    privacyChannel = new BroadcastChannel('pocketctl-personal-session-removal')
+    privacyChannel.onmessage = ({data}) => {
+      if (!data?.owner || data.owner !== personalDraftOwner(user?.value?.id) ||
+          !Array.isArray(data.ids) || !data.ids.every((id: unknown) => typeof id === 'string' && id)) return
+      const ids = new Set<string>(data.ids)
+      void purgeSessionPage(ids,data.deleted,false)
+      for (const session_id of ids) {
+        notifySessionListeners({type:data.deleted ? 'session_deleted' : 'session_access_revoked',session_id})
+      }
+    }
+  } catch { /* IndexedDB still fences writes when tab messaging is unavailable. */ }
+}
+
+function purgeSessionPage(ids: Set<string>, deleted: boolean, broadcast = true) {
+  if (!ids.size) return
+  const owner = personalDraftOwner(user?.value?.id)
+  if (!owner) return
+  const cleanup = purgePersonalSessions(owner,ids,daemons.value.keys())
+  if (broadcast) {
+    try { privacyChannel?.postMessage({owner,ids:[...ids],deleted}) } catch { /* Tab closing. */ }
+  }
+  return cleanup.catch(() => console.warn('Personal session cleanup incomplete'))
 }

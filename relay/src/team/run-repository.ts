@@ -1,4 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { compareProgress, initialProgress, legacyProgress } from './run-progress.js'
+import { workerProgressPrompt } from './run-decision.js'
+import { teamProgressDifferencesTotal } from '../metrics.js'
 import type pg from 'pg'
 import { TeamAgentConfigService, readOnlyQuestionsEnabled } from './agent-config-service.js'
 
@@ -60,6 +63,7 @@ export interface TeamRunWorkSnapshot {
   bindings: TeamRunBinding[]
   latestCall: TeamRunCallSnapshot | null
   latestMemberInput: string | null
+  hasSupplement?: boolean
   continuationBlockReason?: 'session_ended' | 'initiator_unavailable' | null
 }
 
@@ -264,13 +268,15 @@ export class TeamRunRepository {
           participantConfigs[offer]=frozen
         }
       }
+      const progress = input.mode && !input.strategy && process.env.TEAM_RUN_PROGRESS_V2 === 'on'
+        ? initialProgress(input.contextVersion, Number(session.latest_event_seq)) : null
       const runId = `crn_${randomUUID()}`
       const inserted = await client.query(
         `INSERT INTO collaboration_runs
-          (run_id, team_session_id, initiator_user_id, coordinator_offer_id, context_version, budget, deadline_at,mode,participant_offer_ids,max_rounds,input_through_event_seq,participant_configs,strategy,topic)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW() + ($7 * INTERVAL '1 second'),$8,$9::jsonb,$10,$11,$12::jsonb,$13,$14) RETURNING *`,
+          (run_id, team_session_id, initiator_user_id, coordinator_offer_id, context_version, budget, deadline_at,mode,participant_offer_ids,max_rounds,input_through_event_seq,participant_configs,strategy,topic,progress_snapshot)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW() + ($7 * INTERVAL '1 second'),$8,$9::jsonb,$10,$11,$12::jsonb,$13,$14,$15::jsonb) RETURNING *`,
         [runId, input.sessionId, input.actorUserId, input.coordinatorOfferId, input.contextVersion,
-          JSON.stringify(input.budget), input.budget.max_duration_seconds,input.mode??null,input.mode?JSON.stringify(input.participantOfferIds):null,input.mode?(input.maxRounds??3):null,input.mode?Number(session.latest_event_seq):null,input.mode?JSON.stringify(participantConfigs):null,input.strategy??null,input.topic??null],
+          JSON.stringify(input.budget), input.budget.max_duration_seconds,input.mode??null,input.mode?JSON.stringify(input.participantOfferIds):null,input.mode?(input.maxRounds??3):null,input.mode?Number(session.latest_event_seq):null,input.mode?JSON.stringify(participantConfigs):null,input.strategy??null,input.topic??null,progress],
       ).catch(error => {
         if ((error as { code?: string }).code === '23505') throw new TeamRepositoryError('invalid_state', 'shared session already has an active run')
         throw error
@@ -391,6 +397,8 @@ export class TeamRunRepository {
       if (run.strategy && Number(run.initiator_user_id)!==input.actorUserId)throw new TeamRepositoryError('creator_required','Initiator required')
       if (!(run.strategy && run.state==='paused' && !run.stop_requested) && run.state !== 'waiting_input' && !(run.state==='blocked'&&run.terminal_reason==='no_progress')) throw new TeamRepositoryError('invalid_state', 'collaboration run is not waiting for input')
       if (Number(run.revision) !== input.expectedRevision) throw new TeamRepositoryError('revision_conflict', 'revision mismatch', Number(run.revision))
+      if (!input.content.trim()) throw new TeamRepositoryError('invalid_request', 'Run input cannot be empty')
+      if (run.progress_snapshot != null && run.progress_snapshot.version !== 2) throw new TeamRepositoryError('invalid_state', 'unknown Run progress version')
       const sequence = await client.query<{ latest_event_seq: string }>(
         `UPDATE collaboration_sessions SET latest_event_seq = latest_event_seq + 1, updated_at = NOW()
          WHERE team_session_id = $1 RETURNING latest_event_seq`, [run.team_session_id],
@@ -405,9 +413,11 @@ export class TeamRunRepository {
       if(run.strategy)await client.query("UPDATE collaboration_runs SET topic=left(topic || E'\\n' || $2,2400) WHERE run_id=$1",[input.runId,input.content])
       const updated = await client.query(
         `UPDATE collaboration_runs SET state = 'running', waiting_question = NULL, terminal_reason = NULL,no_progress_count=0,progress_hash=NULL,
+           progress_snapshot=$2::jsonb,
            revision = revision + 1, next_wake_at = NOW(), lease_owner = NULL,
            lease_token = lease_token + 1, lease_expires_at = NULL, updated_at = NOW()
-         WHERE run_id = $1 RETURNING *`, [input.runId],
+         WHERE run_id = $1 RETURNING *`, [input.runId, run.progress_snapshot == null ? null :
+             initialProgress(Number(run.context_version), Number(sequence.rows[0].latest_event_seq))],
       )
       await client.query(`UPDATE collaboration_runs SET input_through_event_seq=$2 WHERE run_id=$1 AND mode IS NOT NULL AND strategy IS NULL`,[input.runId,Number(sequence.rows[0].latest_event_seq)])
       const response = { run: teamRunView(updated.rows[0]), event: teamEventView(insertedEvent.rows[0]), participantUserIds: await this.participants(client, run.team_session_id) }
@@ -480,7 +490,7 @@ export class TeamRunRepository {
        WHERE binding.team_session_id = $1`, [run.team_session_id],
     )
     const latest = (await this.pool.query(
-      `SELECT call.call_id, call.run_step, call.run_role, call.offer_id, call.state, call.outcome,
+      `SELECT call.call_id, call.run_step, call.run_role, call.offer_id, call.state, call.outcome, call.history_through_event_seq,
               response.content AS response
        FROM collaboration_calls call
        LEFT JOIN LATERAL (
@@ -490,7 +500,7 @@ export class TeamRunRepository {
        WHERE call.run_id = $1 ORDER BY call.run_step DESC LIMIT 1`, [runId],
     )).rows[0]
     const latestMember = (await this.pool.query(
-      `SELECT content FROM collaboration_events WHERE team_session_id = $1 AND kind = 'member_message' AND ($2::bigint IS NULL OR event_seq<=$2)
+      `SELECT event_seq, content FROM collaboration_events WHERE team_session_id = $1 AND kind = 'member_message' AND ($2::bigint IS NULL OR event_seq<=$2)
        ORDER BY event_seq DESC LIMIT 1`, [run.team_session_id,run.input_through_event_seq],
     )).rows[0]
     return {
@@ -501,6 +511,7 @@ export class TeamRunRepository {
         offerId: latest.offer_id, state: latest.state, outcome: latest.outcome, response: latest.response,
       } : null,
       latestMemberInput: latestMember?.content ?? null,
+      hasSupplement: run.progress_snapshot != null && Number(latestMember?.event_seq) > Number(latest?.history_through_event_seq),
       continuationBlockReason: ['ended', 'archived'].includes(session.state) ? 'session_ended'
         : session.initiator_authorized !== true ? 'initiator_unavailable' : null,
     }
@@ -539,10 +550,12 @@ export class TeamRunRepository {
       if(original && (!frozen || original.config_hash!==frozen.config_hash || original.config_revision!==frozen.config_revision))throw new TeamRepositoryError('agent_unavailable','Run configuration changed; start a new Run to use it')
       if(run.participant_offer_ids && !run.participant_offer_ids.includes(input.offerId))throw new TeamRepositoryError('agent_unavailable','Agent is not a Run participant')
       if(input.role==='coordinator' && run.max_rounds!=null && Number(run.rounds_used)>=Number(run.max_rounds))throw new TeamRunBudgetError('rounds')
+      if (run.progress_snapshot != null && run.progress_snapshot.version !== 2) throw new TeamRepositoryError('invalid_state', 'unknown Run progress version')
       const step = Number(run.next_step)
       const event = await this.appendEvent(client, {
         sessionId: run.team_session_id, contextVersion: Number(run.context_version),
-        content: input.content,
+        content: run.progress_snapshot && input.role === 'worker'
+          ? input.content + '\n\n' + workerProgressPrompt : input.content,
       })
       const callId = `ccl_${randomUUID()}`
       await client.query(
@@ -567,23 +580,43 @@ export class TeamRunRepository {
   }
 
   async settleRound(runId:string,leaseToken:number,step:number):Promise<TeamRun>{
-    return this.transaction(async client=>{
+    let difference: 'v2_stops' | 'v1_stops' | undefined
+    const result = await this.transaction(async client=>{
       const run=(await client.query(`SELECT * FROM collaboration_runs WHERE run_id=$1 FOR UPDATE`,[runId])).rows[0]
       if(!run||(Number(run.lease_token)!==leaseToken || (!run.lease_expires_at || new Date(run.lease_expires_at).getTime()<=Date.now())))throw new Error('run lease lost')
-      if(!run.mode||Number(run.processed_call_step)>=step)return teamRunView(run)
+      if(!run.mode||run.strategy||Number(run.processed_call_step)>=step)return teamRunView(run)
       const call=(await client.query(`SELECT c.*,e.content AS instruction,
         (SELECT string_agg(content,'' ORDER BY event_seq) FROM collaboration_events WHERE call_id=c.call_id AND kind='agent_message') AS response
         FROM collaboration_calls c JOIN collaboration_events e ON e.event_id=c.event_id
         WHERE c.run_id=$1 AND c.run_step=$2 AND c.run_role='worker' AND c.state IN ('completed','failed','blocked','cancelled')`,[runId,step])).rows[0]
       if(!call)throw new TeamRepositoryError('invalid_state','round calls have not settled')
-      const normalize=(text:string)=>[...new Set(text.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}_/.-]+/gu)??[])].sort()
-      let evidence:unknown[]=[]
-      try{const parsed=JSON.parse(call.response??'{}');evidence=[...(Array.isArray(parsed.conclusions)?parsed.conclusions:[]),...(Array.isArray(parsed.artifacts)?parsed.artifacts:[])]}catch{}
-      const progress=canonicalHash({target:call.offer_id,instruction:normalize(call.instruction),result:normalize(call.response??''),evidence})
-      const noProgress=evidence.length===0 ? (run.progress_hash===progress?Number(run.no_progress_count)+1:1) : (run.progress_hash===progress?Number(run.no_progress_count)+1:0)
-      const updated=(await client.query(`UPDATE collaboration_runs SET rounds_used=rounds_used+1,no_progress_count=$3,progress_hash=$4,processed_call_step=$2,revision=revision+1 WHERE run_id=$1 RETURNING *`,[runId,step,noProgress,progress])).rows[0]
-      return teamRunView(updated)
+      const previous = run.progress_snapshot
+      const legacy = legacyProgress({
+        instruction: call.instruction, response: call.response, offerId: call.offer_id,
+      }, previous == null ? run.progress_hash : previous.shadow?.hash ?? null,
+      previous == null ? Number(run.no_progress_count) : previous.shadow?.count ?? 0)
+      let count = legacy.count
+      let snapshot = null
+      if (previous != null) {
+        if (previous.version !== 2 || previous.context !== Number(run.context_version) ||
+            previous.inputSeq !== Number(run.input_through_event_seq)) {
+          throw new TeamRepositoryError('invalid_state', 'Run progress scope mismatch')
+        }
+        const progress = compareProgress(previous, Number(run.no_progress_count), step, call.state === 'completed' ? call.response : null)
+        count = progress.count
+        // The shadow counter only measures disagreement, never controls a v2 Run.
+        snapshot = { ...progress.snapshot, shadow: legacy }
+        if ((legacy.count >= 2) !== (count >= 2)) difference = count >= 2 ? 'v2_stops' : 'v1_stops'
+      }
+      const updated = await client.query(
+        `UPDATE collaboration_runs SET rounds_used=rounds_used+1, no_progress_count=$3, progress_hash=$4,
+         processed_call_step=$2, progress_snapshot=$5::jsonb, revision=revision+1 WHERE run_id=$1 RETURNING *`,
+        [runId, step, count, snapshot ? null : legacy.hash, snapshot],
+      )
+      return teamRunView(updated.rows[0])
     })
+    if (difference) teamProgressDifferencesTotal.inc({ direction: difference })
+    return result
   }
 
   async transition(input: {

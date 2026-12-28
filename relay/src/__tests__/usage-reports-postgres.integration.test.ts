@@ -129,7 +129,11 @@ test('allows bounded stale hours, rejects stale attribution, and never recompute
  const previous=await request()
  expect(previous.meta.report_state).toBe('updating')
  expect(previous.meta.as_of).toBe(now.toISOString())
- vi.setSystemTime(+now+3*3600000)
+ vi.setSystemTime(+now+6*3600000)
+ const delayed=await request()
+ expect(delayed.meta).toMatchObject({report_state:'updating',as_of:now.toISOString()})
+ expect(delayed.analysis).toEqual(previous.analysis)
+ vi.setSystemTime(+now+7*3600000)
  await expect(request()).rejects.toThrow('usage_report_preparing')
  vi.setSystemTime(now)
  const token=(await request()).meta.snapshot_token

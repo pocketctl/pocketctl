@@ -85,6 +85,7 @@ var ErrQueuedSessionBusy = errors.New("queued session busy")
 var ErrSessionExecutionIdentityUnavailable = errors.New("session execution identity unavailable")
 
 type userMessageCorrelation struct {
+	QueueDispatch     bool
 	QueueTurnID       string
 	TerminalSubmit    bool
 	MemorySource      *protocol.MemorySourceProvenance
@@ -382,7 +383,7 @@ func (sm *SessionManager) SendMessageWithInput(ctx context.Context, in UserMessa
 			}
 		}
 		sm.mu.RUnlock()
-		if !supported || in.TerminalSubmit || in.RetryOfTurnID != "" || in.InvocationID != "" || in.MsgID == "" || in.RequestID == "" || usesCodexSkillMention(in.Content, "") {
+		if !supported || in.QueueTurnID == "" || in.TerminalSubmit || in.RetryOfTurnID != "" || in.InvocationID != "" || in.MsgID == "" || in.RequestID == "" || usesCodexSkillMention(in.Content, "") {
 			return ErrQueuedSessionBusy
 		}
 		// Do not turn an explicit steer into an ordinary send or prepare a fresh context.
@@ -437,7 +438,7 @@ func (sm *SessionManager) SendMessageWithInput(ctx context.Context, in UserMessa
 		in.InputMode = protocol.InputModeNewTurn
 	}
 	ctx = context.WithValue(ctx, codexInvocationKey{}, in.InvocationID)
-	ctx = withUserMessageCorrelation(ctx, userMessageCorrelation{TerminalSubmit: in.TerminalSubmit, RequestID: in.RequestID, MsgID: in.MsgID, InputMode: in.InputMode, RetryOfTurnID: in.RetryOfTurnID, RequireContext: in.SkipMemoryContext && in.HiddenContext != nil})
+	ctx = withUserMessageCorrelation(ctx, userMessageCorrelation{QueueDispatch: in.QueueDispatch, TerminalSubmit: in.TerminalSubmit, RequestID: in.RequestID, MsgID: in.MsgID, InputMode: in.InputMode, RetryOfTurnID: in.RetryOfTurnID, RequireContext: in.SkipMemoryContext && in.HiddenContext != nil})
 	if agent == adapter.AgentCodex && (in.InvocationID == "command:review" || in.InvocationID == "command:compact") {
 		_, err := sm.invokeCodexCommand(ctx, in.SessionID, in.Content, in.InvocationID, true)
 		return err
@@ -536,22 +537,24 @@ func (sm *SessionManager) SendMessageWithInput(ctx context.Context, in UserMessa
 		return err
 	}
 	sm.emitTurnStatus(rec, protocol.TurnStateRunning, "")
-	ctx = withUserMessageCorrelation(ctx, userMessageCorrelation{RequestID: in.RequestID, MsgID: in.MsgID, TurnID: rec.TurnID, RetryOfTurnID: in.RetryOfTurnID, MemorySource: sm.trackMemoryInput(in, rec.TurnID, agent, "", true)})
+	ctx = withUserMessageCorrelation(ctx, userMessageCorrelation{QueueDispatch: in.QueueDispatch, RequestID: in.RequestID, MsgID: in.MsgID, TurnID: rec.TurnID, RetryOfTurnID: in.RetryOfTurnID, MemorySource: sm.trackMemoryInput(in, rec.TurnID, agent, "", true)})
 
 	if dispatchErr := sm.dispatchUserMessageWithContext(ctx, in.SessionID, in.Content, in.HiddenContext); dispatchErr != nil {
 		sm.discardMemoryInput(in.SessionID, rec.TurnID)
 		if !in.SuppressContextReceipt {
 			sm.recordMemoryContextReceipt(ctx, in.HiddenContext, false, "dispatch_failed")
 		}
-		sm.outputCh <- protocol.DaemonEvent{
-			Type:           "error",
-			SessionID:      rec.Actor.SessionID,
-			AgentID:        rec.Actor.AgentID,
-			TurnID:         rec.TurnID,
-			SourceTurnID:   rec.SourceTurnID,
-			TurnOrigin:     rec.Origin,
-			TurnConfidence: rec.Confidence,
-			Error:          dispatchErr.Error(),
+		if in.MsgID == "" {
+			sm.outputCh <- protocol.DaemonEvent{
+				Type:           "error",
+				SessionID:      rec.Actor.SessionID,
+				AgentID:        rec.Actor.AgentID,
+				TurnID:         rec.TurnID,
+				SourceTurnID:   rec.SourceTurnID,
+				TurnOrigin:     rec.Origin,
+				TurnConfidence: rec.Confidence,
+				Error:          dispatchErr.Error(),
+			}
 		}
 		sm.terminalizeTurn(key, rec, protocol.TurnStateFailed, protocol.TurnReasonInputDispatchFailed, protocol.TurnConfidenceDerived)
 		return dispatchErr

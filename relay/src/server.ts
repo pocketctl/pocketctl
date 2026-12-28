@@ -168,6 +168,7 @@ import { registerAttentionInboxRoutes } from './attention-inbox/routes.js';
 import { AttentionNotificationRepository } from './attention-inbox/notification-repository.js';
 import { registerAttentionNotificationRoutes, systemNotificationsEnabled } from './attention-inbox/notification-routes.js';
 import { createAttentionInboxRuntime } from './attention-inbox/runtime.js';
+import { DetailInteractionRouter } from './attention-inbox/interaction-routing.js'
 import { AttentionInboxService } from './attention-inbox/service.js';
 import {
   assertTokenUsageFeatureDependencies,
@@ -1200,6 +1201,7 @@ async function main() {
     router,
     requestHashSecret: process.env.JWT_SECRET!,
   })
+  router.setDetailInteractions(new DetailInteractionRouter(pool, attentionConfig.mode, attentionService))
   const teamInteractions=new TeamInteractionService(pool,attentionService,attentionRepository)
   const teamFanout = new TeamEventFanout(pool, process.env.TEAM_RELAY_NODE_ID || teamRelayHostname(),
     (events, db) => {
@@ -1245,7 +1247,7 @@ async function main() {
       if (item?.context.team_native_request === true &&
         (['open','snoozed','submitting','result_unknown'].includes(item.state)
           || item.resolution?.reason === 'claude_result_unconfirmed')) teamResolutions.wake()
-      return item ? serializeAttentionItem(item) : null
+      return item && !item.teamPrivate ? serializeAttentionItem(item) : null
     },
     loadRecovery: async (userId, itemId, revision) => {
       const item = await recoveryRepository.getItem(userId, itemId, revision)

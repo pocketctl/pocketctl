@@ -18,6 +18,7 @@ vi.mock('../../composables/useEnv', () => ({
 const {
   AttentionInboxApiError,
   listAttentionInbox,
+  lookupInteraction,
   mutateAttentionItem,
   mutateAttentionRecovery,
   submitAttentionAction,
@@ -84,6 +85,16 @@ beforeEach(() => {
 })
 
 describe('attentionInboxClient', () => {
+  test('looks up the native request without caching or accidentally sending answers', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(200, { route: 'detail' }))
+    const result = await lookupInteraction({sessionId: 'session/1', kind: 'question', requestId: 'q+2&/'})
+    expect(result.route).toBe('detail')
+    expect(spy).toHaveBeenCalledWith(
+      'https://relay.example/api/attention-inbox/v1/items/lookup?session_id=session%2F1&kind=question&request_id=q%2B2%26%2F',
+      expect.objectContaining({method:'GET', cache:'no-store'}),
+    )
+  })
+
   test('builds literal global and daemon snapshot queries', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(response(200, snapshot))

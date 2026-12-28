@@ -26,13 +26,14 @@ test('reset-card expiry invalidates availability before the next polling interva
  start();const p:any=payload();p.reset_supported=true;p.reset_cards={status:'ok',cards:[{reset_type:'FIVE_HOUR',available_count:1,expires_at:[Math.floor(Date.now()/1000)+2]},{reset_type:'WEEK',available_count:0,expires_at:[]}]};reply(p);expect(state.stale.value).toBe(false);await vi.advanceTimersByTimeAsync(3000);expect(state.stale.value).toBe(true)
 })
 test('locks old card counts during the forced post-redemption reread',async()=>{
- localStorage.clear();const p:any=payload();p.scope_id='d'.repeat(32);p.reset_supported=true;p.reset_cards={status:'ok',cards:[{reset_type:'FIVE_HOUR',available_count:0,expires_at:[]},{reset_type:'WEEK',available_count:3,expires_at:[1797955199,1797955199,1797955199]}]}
+ const expires = Math.floor(Date.now()/1000) + 86400
+ localStorage.clear();const p:any=payload();p.scope_id='d'.repeat(32);p.reset_supported=true;p.reset_cards={status:'ok',cards:[{reset_type:'FIVE_HOUR',available_count:0,expires_at:[]},{reset_type:'WEEK',available_count:3,expires_at:[expires,expires,expires]}]}
  wrapper=mount(ZcodeQuota,{attachTo:document.body,props:{daemonId:'d',hostname:'Mac',variant:'agent'}});reply(p);await nextTick();await wrapper.get('.zcode-quota-entry').trigger('click');reply(p);await nextTick()
  document.querySelector<HTMLButtonElement>('.reset-use')!.click();await nextTick();document.querySelector<HTMLButtonElement>('.reset-confirm footer .primary')!.click();await nextTick()
  const operation=wire.send.mock.calls.at(-1)![0];expect(operation.type).toBe('consume_zcode_reset_credit')
  emit({type:'invocation_result',daemon_id:'d',request_id:operation.request_id,invocation:{kind:'quota_reset',scope_id:p.scope_id,outcome:'reset'}});await nextTick()
  expect(wire.send.mock.calls.at(-1)![0].type).toBe('read_zcode_quota');expect(document.querySelector<HTMLButtonElement>('.reset-use')!.disabled).toBe(true)
- p.reset_cards.cards[1].available_count=2;p.reset_cards.cards[1].expires_at=[1797955199,1797955199];reply(p);await nextTick()
+ p.reset_cards.cards[1].available_count=2;p.reset_cards.cards[1].expires_at=[expires,expires];reply(p);await nextTick()
  expect(document.querySelector<HTMLButtonElement>('.reset-use')!.disabled).toBe(false);expect(document.querySelector('.reset-total')!.textContent).toContain('2')
 })
 

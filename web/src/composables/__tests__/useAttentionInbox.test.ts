@@ -69,17 +69,18 @@ function harness(initial = snapshot([baseItem])) {
   const submit = vi.fn(async (): Promise<AttentionInboxActionResponse> => ({
     outcome: 'submitted', item: { ...baseItem, revision: 5, state: 'submitting' }, final: false,
   }))
+  const lookup = vi.fn(async (): Promise<import('../../services/attentionInboxClient').InteractionLookup> => ({route: 'actions', item: baseItem}))
   const connect = vi.fn()
   const unsubscribe = vi.fn()
   const store = createAttentionInboxStore({
-    api: { list, mutate, mutateRecovery, submit },
+    api: { lookup, list, mutate, mutateRecovery, submit },
     webSocket: {
       connect,
       onEvent: vi.fn((next: (event: any) => void) => { handler = next; return unsubscribe }),
     },
     uuid: () => '33ee7974-f12a-4877-bbe9-00f2244e84ff',
   })
-  return { store, list, mutate, mutateRecovery, submit, connect, unsubscribe, event: (value: any) => handler?.(value) }
+  return { store, lookup, list, mutate, mutateRecovery, submit, connect, unsubscribe, event: (value: any) => handler?.(value) }
 }
 
 beforeEach(() => vi.clearAllMocks())
@@ -519,5 +520,164 @@ describe('useAttentionInbox store', () => {
       idempotencyKey: '33ee7974-f12a-4877-bbe9-00f2244e84ff',
     })
     expect(store.itemById(baseItem.item_id)?.state).toBe('submitting')
+  })
+
+  const target = {sessionId: baseItem.session.id, kind: baseItem.kind, requestId: baseItem.request_id}
+
+  test('only explicit detail routing allows legacy submission, never a second click', async () => {
+    const { store, lookup } = harness()
+    lookup.mockResolvedValueOnce({route:'syncing'}).mockResolvedValueOnce({route:'detail'})
+    await store.verify(target)
+    expect(store.beginDetail(target)).toBe(false)
+    await store.verify(target)
+    expect(store.beginDetail(target)).toBe(true)
+    expect(store.beginDetail(target)).toBe(false)
+  })
+
+  test('timeout pins a single action across surfaces and a late native result wins', async () => {
+    vi.useFakeTimers()
+    try {
+      const { store, submit, event } = harness()
+      await store.start()
+      await store.verify(target)
+      submit.mockReturnValueOnce(new Promise(() => {}))
+      const pending = store.submit(baseItem.item_id, 'once')
+      expect(await store.submit(baseItem.item_id, 'reject')).toBe(false)
+      await vi.advanceTimersByTimeAsync(15000)
+      expect(await pending).toBe(false)
+      await store.verify(target)
+      expect(store.decision(target).phase).toBe('unknown')
+      expect(store.allowedActions(baseItem)).toEqual([])
+      expect(store.beginDetail(target)).toBe(false)
+      event({type:'attention_item_changed',item:{...baseItem,revision:8,state:'resolved'}})
+      await store.verify(target)
+      expect(store.decision(target).phase).toBe('handled')
+      expect(submit).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+
+  test('a missing item or mismatched route cannot authorize a decision', async () => {
+    const { store, lookup } = harness()
+    lookup.mockResolvedValueOnce({route:'actions',item:{...baseItem, request_id:'different'}})
+    await store.verify(target)
+    expect(store.decision(target).phase).toBe('syncing')
+    expect(store.allowedActions({...baseItem,state:'result_unknown'})).toEqual([])
+  })
+
+  test('reconnect and an opposite click do not repeat a private question response', async () => {
+    const question: AttentionInboxItem = {
+      ...baseItem, kind:'question', request_id:'question',
+      allowed_actions: [{id:'answer', style:'primary',destructive:false,label_key:'answer'}, baseItem.allowed_actions[1]],
+    }
+    const {store, lookup, submit, event} = harness(snapshot([question]))
+    lookup.mockResolvedValue({route:'actions',item:question})
+    submit.mockRejectedValueOnce(new AttentionInboxApiError(0, {error:{code:'network_error'}}))
+    await store.start()
+    expect(await store.submit(question.item_id,'answer',[['example']])).toBe(false)
+    event({type:'connection_restored'})
+    await Promise.resolve()
+    expect(await store.submit(question.item_id,'reject')).toBe(false)
+    expect(lookup).toHaveBeenCalledWith({...target,kind:'question',requestId:'question'})
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(store.errorMessage.value).toBe('')
+  })
+
+  const restored: AttentionInboxItem = {
+    ...baseItem, revision: 6, last_error: { code: 'daemon_unreachable' },
+    allowed_actions: [baseItem.allowed_actions[0], { ...baseItem.allowed_actions[1], id: 'cancel' }],
+  }
+
+  test('explicit non-delivery and a newer restored item allow only its current Codex actions', async () => {
+    const { store, lookup, submit, event } = harness()
+    await store.start()
+    submit.mockRejectedValueOnce(new AttentionInboxApiError(503, {error:{code:'daemon_unreachable'}}))
+    lookup.mockResolvedValueOnce({route:'actions',item:{...restored,revision:baseItem.revision}})
+    expect(await store.submit(baseItem.item_id, 'once')).toBe(false)
+    expect(store.decision(target).phase).toBe('unknown')
+    event({type:'attention_item_changed',item:{...restored,item_id:'unrelated'}})
+    expect(store.decision(target).phase).toBe('unknown')
+    event({type:'attention_item_changed',item:restored})
+    expect(store.decision(target).phase).toBe('actions')
+    expect(store.allowedActions(restored).map(action => action.id)).toEqual(['once','cancel'])
+    expect(await store.submit(restored.item_id,'reject')).toBe(false)
+    expect(submit).toHaveBeenCalledTimes(1)
+    await store.submit(restored.item_id,'cancel')
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({actionId:'cancel',expectedRevision:6}))
+  })
+
+  test('a restored event before the HTTP error needs confirmation for this attempt', async () => {
+    const {store, lookup, submit, event} = harness()
+    await store.start()
+    lookup.mockResolvedValue({route:'actions',item:restored})
+    submit.mockImplementationOnce(async () => {
+      event({type:'attention_item_changed',item:restored})
+      expect(store.decision(target).phase).toBe('unknown')
+      throw new AttentionInboxApiError(503, {error:{code:'daemon_unreachable'}})
+    })
+    await store.submit(baseItem.item_id,'once')
+    expect(store.decision(target).phase).toBe('actions')
+  })
+
+  test('lost HTTP response stays locked even when a newer open snapshot has a prior failure', async () => {
+    const {store, lookup, submit} = harness()
+    await store.start()
+    lookup.mockResolvedValue({route:'actions',item:restored})
+    submit.mockRejectedValueOnce(new Error('timeout'))
+    await store.submit(baseItem.item_id,'once')
+    await store.verify(target)
+    expect(store.allowedActions(restored)).toEqual([])
+    expect(store.decision(target).phase).toBe('unknown')
+  })
+
+  test('a projected WS item supersedes an in-flight syncing read without enabling legacy WS', async () => {
+    const {store,lookup,event,submit} = harness(snapshot([]))
+    await store.start()
+    let finish!: () => void
+    lookup.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({route:'syncing'}) }))
+    const old = store.verify(target)
+    event({type:'attention_item_changed',item:baseItem})
+    await Promise.resolve()
+    finish()
+    await old
+    expect(store.decision(target).phase).toBe('actions')
+    expect(store.beginDetail(target)).toBe(false)
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  test('bounded read-only lookup catches delayed projection and still allows manual verification', async () => {
+    vi.useFakeTimers()
+    try {
+      const {store,lookup,submit} = harness(snapshot([]))
+      await store.start()
+      lookup.mockResolvedValue({route:'syncing'})
+      await store.verify(target)
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(lookup).toHaveBeenCalledTimes(6)
+      expect(store.decision(target).phase).toBe('syncing')
+      lookup.mockResolvedValue({route:'actions',item:baseItem})
+      await store.verify(target)
+      expect(store.decision(target).phase).toBe('actions')
+      lookup.mockResolvedValueOnce({route:'syncing'})
+      await store.verify(target)
+      expect(store.decision(target).phase).toBe('actions')
+      expect(submit).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers() }
+  })
+
+  test('a read-only retry exits after projection and never outlives logout', async () => {
+    vi.useFakeTimers()
+    try {
+      const {store,lookup} = harness(snapshot([]))
+      await store.start()
+      lookup.mockResolvedValueOnce({route:'syncing'})
+      await store.verify(target)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(store.decision(target).phase).toBe('actions')
+      lookup.mockResolvedValue({route:'syncing'})
+      await store.verify({...target,requestId:'other'})
+      store.stop()
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(lookup).toHaveBeenCalledTimes(3)
+    } finally { vi.useRealTimers() }
   })
 })

@@ -1362,6 +1362,38 @@ describe('Router - session→daemon routing resilience', () => {
     expect((guardedRouter as any).clients.get(clientWs).subscribedSessions.has('test-sid')).toBe(false)
   })
 
+  test('A04 a stale session list never advertises enhanced control on an older registration', async () => {
+    const client=createMockWs(), daemon=createMockWs()
+    const caps=['targeted_interrupt_v1','input_receipt_v2']
+    const list={type:'session_list',sessions:[{session_id:'test-sid',daemon_id:'daemon-1',capabilities:['history_sync',...caps]}]}
+    router.registerClient(client,1)
+    const register=(ws:any, capabilities:string[])=>router.registerDaemon(ws,{type:'register',daemon_id:'daemon-1',hostname:'test',agents:[],capabilities},1)
+    await register(daemon,caps)
+    ;(router as any).send(client,list)
+    expect(client._sent.at(-1).sessions[0].capabilities).toEqual(['history_sync',...caps])
+    await register(createMockWs(),[])
+    ;(router as any).send(client,list)
+    expect(client._sent.at(-1).sessions[0].capabilities).toEqual(['history_sync'])
+    expect(list.sessions[0].capabilities).toHaveLength(3)
+  })
+
+  test('B09 legacy client never sees unknown, including replay, modern clients opt in per connection', async () => {
+    const old=createMockWs(), modern=createMockWs()
+    router.registerClient(old,1)
+    router.registerClient(modern,1)
+    await router.handleClientMessage(modern,{type:'set_locale',locale:'zh',input_receipt_v2:true})
+    const uncertain={type:'user_message_receipt',request_id:'r',status:'unknown',receipt_version:2,retryable:false}
+    const text={type:'user_text',msg_id:'m'}
+    for(const ws of [old,modern]){
+      ;(router as any).send(ws,uncertain)
+      ;(router as any).send(ws,{type:'replay_batch',events:[uncertain,text],last_seq:8})
+    }
+    expect(old._sent.filter((m:any)=>m.type==='user_message_receipt')).toHaveLength(0)
+    expect(old._sent.at(-1)).toEqual({type:'replay_batch',events:[text],last_seq:8})
+    expect(modern._sent).toContainEqual(uncertain)
+    expect(modern._sent.at(-1).events).toEqual([uncertain,text])
+  })
+
   test('validates stop target before holding and forwards the original turn and request IDs', async () => {
     const daemon = createMockWs(), client = createMockWs()
     await router.registerDaemon(daemon, { type: 'register', daemon_id: 'daemon-1', hostname: 'test',
@@ -1370,8 +1402,12 @@ describe('Router - session→daemon routing resilience', () => {
     const hold = vi.fn().mockResolvedValue(undefined)
     ;(router as any).messageQueue = { hold }
     const request = { type: 'session_interrupt', session_id: 'test-sid', request_id: 'stop-1', expected_turn_id: 'turn-1' }
+    await router.handleClientMessage(client, { ...request, interrupt_version: 1, expected_turn_id: undefined })
+    expect(hold).not.toHaveBeenCalled()
     await router.handleClientMessage(client, { ...request, expected_turn_id: 42 })
-    expect(client._sent.at(-1)).toMatchObject({ code: 'invalid_request', request_id: 'stop-1' })
+    expect(client._sent.filter((m:any)=>m.request_id==='stop-1')).toMatchObject([
+      {code:'invalid_request'}, {code:'invalid_request'},
+    ])
     expect(hold).not.toHaveBeenCalled()
     await router.handleClientMessage(client, request)
     expect(hold).toHaveBeenCalledWith(1, 'test-sid')

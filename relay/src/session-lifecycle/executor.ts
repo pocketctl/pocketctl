@@ -1,3 +1,4 @@
+import { publishEventChunk } from './publish-event-chunk.js'
 import {lockPurgeIngress} from '../ingress/deleted-sessions.js'
 import {assertNoSourceProcessingPins,SourceProcessingPurgeBlocked} from '../shared-source/processing-pins.js'
 import { randomUUID } from 'node:crypto'
@@ -219,19 +220,7 @@ export class SessionLifecycleExecutor {
         for(const chunk of chunks){
           const m=chunk.manifest
           if(chunk.events){
-            // Check every exported logical body and all projected selector/usage
-            // fields before removing any payload. Oversized/unsupported header
-            // shapes fail closed and leave the entire hot transaction intact.
-            const rows=chunk.events.map(e=>({id:e.id,type:e.eventType,payload:e.payload}))
-            const moved=await db.query(`UPDATE events e SET body_storage='cold',payload=NULL,body_session_id=e.session_id,body_manifest_id=$1,body_chunk_ordinal=$2,body_owner_user_id=$3,body_activity_epoch=$4
-              FROM jsonb_to_recordset($5::jsonb) r(id bigint,type text,payload jsonb)
-              WHERE e.id=r.id AND e.session_id=$6 AND e.event_type=r.type AND e.payload=r.payload AND e.body_storage='hot'
-                AND NOT e.owner_retired AND (e.user_id=$3 OR e.user_id IS NULL)
-                AND NOT EXISTS(SELECT 1 FROM jsonb_each(CASE WHEN jsonb_typeof(e.payload)='object' THEN e.payload ELSE '{}' END) p
-                  WHERE p.key=ANY(ARRAY['agent','agent_id','event_id','message_id','part_id','revision','streaming','model','effort','turn_id','usage'])
-                    AND p.value IS DISTINCT FROM session_event_body_header(e.payload)->p.key)
-              RETURNING e.id`,[manifestId,m.ordinal,lease.userId,lease.activityEpoch,JSON.stringify(rows),lease.sessionId])
-            if(moved.rowCount!==rows.length)throw new Error('body changed or header projection incomplete')
+            await publishEventChunk(db,m,chunk.events)
           }else if(chunk.document){
             const d=chunk.document
             const moved=await db.query(`UPDATE session_document_versions v SET body_storage='cold',content_bytes=NULL,body_session_id=session_id,body_manifest_id=$1,body_chunk_ordinal=$2,body_activity_epoch=$3

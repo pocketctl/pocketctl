@@ -7,6 +7,7 @@ export function useCodexFiles(
   sid: Readonly<Ref<string>>,
   codex: Readonly<Ref<boolean>>,
   active: Readonly<Ref<boolean>>,
+  refreshDelay: () => number = () => 0,
 ) {
   const files = shallowRef<SessionFile[]>([])
   const selected = shallowRef<SessionFile>()
@@ -146,7 +147,9 @@ export function useCodexFiles(
     [sid, active, () => user.value?.id, () => !!accessToken.value],
     () => {
       reset()
-      void refresh()
+      const delay = refreshDelay()
+      if (delay) timer = window.setTimeout(refresh, delay)
+      else void refresh()
     },
     { immediate: true, flush: 'sync' },
   )

@@ -348,6 +348,7 @@ export async function main(): Promise<void> {
       everyMs: 60_000,
       runOnce: () => runFeedRetentionOnce(pool, {
         retentionDays: extensionConfig.feedRetentionDays,
+        contentDays: extensionConfig.feedContentDays,
       }),
     },
     onRetentionError: (error) => {

@@ -45,7 +45,7 @@ vi.mock('../../composables/useSessionRename', () => ({
   }),
 }))
 vi.mock('../../composables/useAuth', () => ({ useAuth: () => ({ accessToken: ref('token'), user: ref({id:7}) }) }))
-vi.mock('../../composables/useEnv', () => ({ getRelayOrigin: () => 'https://relay.example' }))
+vi.mock('../../composables/useEnv', () => ({ getRelayOrigin: () => 'https://relay.example', getRelayWs:()=> 'wss://relay.example/ws' }))
 
 const mounted: Array<ReturnType<typeof shallowMount>> = []
 

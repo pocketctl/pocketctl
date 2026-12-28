@@ -15,12 +15,12 @@ function composerDisplayHint(row: any) {
   return hint === 'writable' || hint === 'readonly' ? { composer_hint: hint } : {}
 }
 /** Budget visible text separately from collapsed tools: hundreds of calls must not evict the conversation. */
-export function historyPreview(rows: any[]): any[] {
+export function historyPreview(rows: any[], options: { includeStreaming?: boolean } = {}): any[] {
   const grouping = buildToolCallGrouping(rows)
   const reasoning = groupReasoning(rows)
   const projected: any[] = []
   for (const row of rows) {
-    if (row.__msg_id && !row.__echo_reconciled || row.streaming || grouping.continuations.has(row)) continue
+    if (row.__msg_id && !row.__echo_reconciled || (row.streaming && !options.includeStreaming) || grouping.continuations.has(row)) continue
     if (row.type === 'cached_tool_group') { projected.push(row); continue }
     if (row.type === 'tool_call' && row.tool !== 'AskUserQuestion') {
       const completed = (grouping.groups.get(row) || [row]).filter(item => item.status === 'completed')
@@ -32,7 +32,8 @@ export function historyPreview(rows: any[]): any[] {
           ...pick(row, ['source_turn_id', 'actor_scope', 'flow_scope', 'content_class', 'streamId', 'messageId', 'partId']),
           previewReasoningRun: String(reasoning.continuationHeads.get(String(row.id))?.id ?? row.id),
         } : {}),
-        content: String(row.content || '').slice(0, 16000), streaming: false })
+        content: row.streaming ? String(row.content || '').slice(-768 * 1024) : String(row.content || '').slice(0, 16000),
+        streaming: !!row.streaming })
     }
   }
   const kept: any[] = []
@@ -41,7 +42,14 @@ export function historyPreview(rows: any[]): any[] {
   for (let i = projected.length - 1; i >= 0; i--) {
     const row = projected[i], tool = row.type === 'cached_tool_group'
     if (tool ? tools >= 40 : texts >= 80) continue
-    const size = encoder.encode(JSON.stringify(row)).byteLength
+    let size = encoder.encode(JSON.stringify(row)).byteLength
+    if (row.streaming && bytes + size > 768 * 1024) {
+      // A long in-progress response should keep its newest readable suffix.
+      const room = 768 * 1024 - bytes - encoder.encode(JSON.stringify({ ...row, content: '' })).length
+      if (room < 6) break
+      row.content = row.content.slice(-Math.floor(room / 6)).replace(/^[\uDC00-\uDFFF]/, '')
+      size = encoder.encode(JSON.stringify(row)).byteLength
+    }
     if (bytes + size > 768 * 1024) break
     kept.push(row); bytes += size
     if (tool) tools++; else texts++

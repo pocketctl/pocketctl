@@ -361,7 +361,7 @@ describe('SessionDetail processEvent integration', () => {
     await Promise.resolve()
 
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
+      type: 'replay', session_id: 'ses_1', web_history: true, lazy_tool_results: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
     })
     wrapper.unmount()
     vi.unstubAllGlobals()
@@ -390,7 +390,7 @@ describe('SessionDetail processEvent integration', () => {
 
     await wrapper.get('.chat-messages').trigger('scroll')
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 1_000, limit: 50, req_id: 2,
+      type: 'replay', session_id: 'ses_1', web_history: true, lazy_tool_results: true, direction: 'backward', last_seq: 1_000, limit: 50, req_id: 2,
     })
     websocketMock.send.mockClear()
 
@@ -403,7 +403,7 @@ describe('SessionDetail processEvent integration', () => {
     await Promise.resolve()
 
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 3,
+      type: 'replay', session_id: 'ses_1', web_history: true, lazy_tool_results: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 3,
     })
     wrapper.unmount()
     vi.unstubAllGlobals()
@@ -442,7 +442,7 @@ describe('SessionDetail processEvent integration', () => {
     await vi.advanceTimersByTimeAsync(400)
 
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
+      type: 'replay', session_id: 'ses_1', web_history: true, lazy_tool_results: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
     })
     wrapper.unmount()
     vi.unstubAllGlobals()
@@ -577,7 +577,7 @@ describe('SessionDetail processEvent integration', () => {
     await vi.advanceTimersByTimeAsync(400)
 
     expect(websocketMock.send).toHaveBeenCalledWith({
-      type: 'replay', session_id: 'ses_1', web_history: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
+      type: 'replay', session_id: 'ses_1', web_history: true, lazy_tool_results: true, direction: 'backward', last_seq: 900, limit: 50, req_id: 2,
     })
     wrapper.unmount()
     vi.unstubAllGlobals()
@@ -1853,6 +1853,30 @@ describe('SessionDetail processEvent integration', () => {
     const tools = vm.messages.filter((message: any) => message.type === 'tool_call' && message.call_id === 'call_1')
     expect(tools).toHaveLength(1)
     expect(tools[0]).toMatchObject({ input: { path: 'b' }, output: 'done', status: 'completed' })
+  })
+
+  test('a deferred tool stream stays complete across duplicates, and a correction wins in either order', () => {
+    const wrapper = shallowMount(SessionDetail)
+    try {
+      const vm = wrapper.vm as any
+      for (const id of ['before', 'after']) {
+        const base = { session_id:'ses_1', call_id:id, chunk_seq:0, byte_offset:0, type:'tool_result' }
+        const stream = { ...base, stream_id:'codex:10:stream:tool_result:ses_1:turn-1:'+id }
+        const correction = { ...base, stream_id:'codex:10:stream:tool_result-correction:ses_1:turn-1:'+id+':0123456789abcdef',
+          output:'fixed', final:true, total_bytes:5 }
+        vm.processEvent({type:'tool_call',call_id:id,tool:'Read'})
+        const row = vm.messages.at(-1)
+        if (id === 'before') vm.processEvent(correction)
+        vm.processEvent({...stream,output_ref:{version:'proof'},final:true}, vm.messages, undefined, true)
+        vm.processEvent({...stream,output:'late'})
+        if (id === 'after') {
+          expect(row).toMatchObject({output:null,output_ref:{version:'proof'},status:'completed'})
+          vm.processEvent(correction)
+        }
+        expect(row).toMatchObject({output:'fixed',status:'completed'})
+        expect(row.output_ref).toBeUndefined()
+      }
+    } finally { wrapper.unmount() }
   })
 
   test('renders live replies after repeated Codex tool corrections and ignores original chunks on replay', async () => {

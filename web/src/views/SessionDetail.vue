@@ -312,13 +312,14 @@
       <div class="chat-message-viewport">
       <div v-if="adoptionNotice" class="latest-refresh-feedback" role="status">{{ t('adoption.success') }}</div>
       <div v-else-if="latestNotice" class="latest-refresh-feedback" role="status">{{ t(latestNotice) }}</div>
-      <SessionPromptAnchor :message="latestPrompt" :container="messagesEl" :context="loadKey" @navigate="beginPromptReading" />
+      <SessionPromptAnchor :above-window="promptAboveWindow" :message="latestPrompt" :container="messagesEl" :context="loadKey" @navigate="beginPromptReading" />
       <div
         ref="messagesEl"
         class="chat-messages"
         :style="{ '--composer-float-clearance': `${messageBottomClearance}px` }"
         @scroll="onMessagesScroll"
         @wheel.passive="onHistoryWheel"
+        @pointerdown.self="cachedReadingAnchor = undefined"
         @touchstart.passive="onHistoryTouchStart"
         @touchend.passive="onHistoryTouchEnd"
       >
@@ -345,9 +346,14 @@
 
         <div v-if="Object.keys(recoveredReceipts).length" class="mobile-history-feedback" role="status">
           <span v-for="(count, state) in recoveredReceiptCounts" v-show="count" :key="state">{{ t('session.recovered_' + state, { count }) }}</span>
-          <button v-if="recoveredReceiptCounts.unknown && connected" type="button" @click="recoverSendReceipts">{{ t('session.check_receipt') }}</button>
+          <details v-for="(state,id) in recoveredReceipts" :key="id" class="draft-copies">
+            <summary>{{ t('session.original_request') }} · {{ String(id).slice(-8) }} · {{ t('session.delivery_' + (state==='rejected'?'failed':state)) }}</summary>
+            <pre>{{ pendingDrafts.find(d=>d.request===id)?.text }}</pre>
+            <small v-if="lastChecked[id]">{{ t('session.last_checked',{time:lastChecked[id]}) }}</small>
+          </details>
+          <button v-if="(recoveredReceiptCounts.unknown || recoveredReceiptCounts.conflict) && connected" type="button" @click="recoverSendReceipts">{{ t('session.check_receipt') }}</button>
         </div>
-<div v-if="cachedHistory.length" class="cache-preview-notice" role="status" data-testid="history-cache-preview">{{ t(historyReadFailed || isSlowLoading ? 'session.cache_failed' : 'session.cache_updating') }}</div>
+        <div v-if="cachedHistory.length" v-show="isSlowLoading || historyReadFailed" class="cache-preview-notice" role="status" data-testid="history-cache-preview">{{ t(historyReadFailed || isSlowLoading ? 'session.cache_failed' : 'session.cache_updating') }}</div>
         <!-- Timeline -->
         <div class="timeline" v-if="milestones.length > 0">
           <template v-for="(m, i) in milestones" :key="i">
@@ -399,7 +405,10 @@
         </div>
 
         <!-- Messages -->
-        <component v-for="reply in replyRows" :key="reply.id" :is="reply.kind === 'reply' ? 'article' : 'div'"
+        <div v-if="visibleReplies.before" class="reply-spacer" aria-hidden="true" :style="{height: visibleReplies.before + 'px'}"></div>
+        <component v-for="(reply, index) in visibleReplies.visible" :key="replyNodeKey(reply)"
+          :data-window-row="visibleReplies.active ? visibleReplies.start + index : undefined"
+          :data-window-id="visibleReplies.active ? reply.id : undefined" :is="reply.kind === 'reply' ? 'article' : 'div'"
           :class="reply.kind === 'reply' ? 'unified-reply' : 'reply-message-entry'" :data-reply-id="reply.kind === 'reply' ? reply.id : undefined"
           :aria-label="reply.kind === 'reply' ? replyAgentLabel : undefined">
           <header v-if="reply.kind === 'reply'" class="reply-identity"><span class="reply-mark" aria-hidden="true">{{ replyAgentLabel.slice(0, 1) }}</span>{{ replyAgentLabel }}</header>
@@ -407,7 +416,7 @@
             {{ t('session.reply_history_partial') }} ·
             <button type="button" :disabled="isLoading || isLoadingBackward" @click="loadMoreMobileHistory">{{ t('session.load_earlier') }}</button>
           </p>
-        <div v-for="msg in reply.messages" :key="msg.id" class="session-timeline-entry" :data-history-message-id="msg.id">
+        <div v-for="msg in visibleReplyParts(reply)" :key="messageNodeKey(msg)" class="session-timeline-entry" :data-history-message-id="msg.id">
           <div v-if="turnHeaderFor(msg)" class="turn-group-header" :data-turn-id="msg.turn_id" :data-turn-segment-id="turnHeaderFor(msg)?.id">
 
             <button v-if="turnHeaderFor(msg)?.auxiliary.length" type="button" class="turn-group-aux-toggle" :aria-expanded="isAuxiliaryExpanded(turnHeaderFor(msg)?.id)" :aria-label="t('workspace.turn_auxiliary_stream', {id:msg.turn_id})" @click="toggleAuxiliary(turnHeaderFor(msg)?.id)">{{ t('workspace.auxiliary_streams', {count:turnHeaderFor(msg)?.auxiliary.length || 0}) }}</button>
@@ -419,10 +428,11 @@
             :content="messageDisplayContent(msg)"
             :data-delivery-status="msg.deliveryStatus || undefined"
           />
-          <small v-if="msg.deliveryStatus" class="message-delivery" role="status">
-            {{ t('session.delivery_' + msg.deliveryStatus) }}
-            <button v-if="msg.deliveryStatus === 'unknown' && connected && receiptScope" type="button" class="btn-link" @click="recoverSendReceipts">{{ t('session.check_receipt') }}</button>
-            <span v-if="msg.deliveryDetail">{{ msg.deliveryDetail }}</span>
+          <small v-if="msg.deliveryStatus || msg.deliveryDetail" class="message-delivery" role="status">
+            <span v-if="msg.deliveryStatus">{{ t('session.delivery_' + msg.deliveryStatus) }}</span>
+            <button v-if="['unknown','conflict'].includes(msg.deliveryStatus) && connected && receiptScope" type="button" class="btn-link" @click="recoverSendReceipts">{{ t('session.check_receipt') }}</button>
+            <span v-if="lastChecked[msg.__msg_id] && ['unknown','conflict'].includes(msg.deliveryStatus)">{{ t('session.last_checked',{time:lastChecked[msg.__msg_id]}) }}</span>
+            <span v-if="msg.deliveryDetail" >{{ msg.deliveryDetail }}</span>
             <button v-if="msg.deliveryStatus === 'failed' && msg.__skill_mention && !msg.__draft_restored && isComposerVisible" type="button" class="btn-link" :disabled="!!messageInput.trim()" @click="restoreRejectedSkillMention(msg, true)">{{ t('session.skill_mention_restore') }}</button>
           </small>
 
@@ -480,11 +490,13 @@
           <ToolCallGroup
             v-else-if="toolGroupFor(msg)"
             :messages="toolGroupFor(msg) || [msg]"
+            :session-id="cachedHistory.length ? '' : sessionId"
             :expanded="openToolGroups[msg.call_id]"
             @change-expanded="(value: boolean) => { if (msg.call_id) openToolGroups[msg.call_id] = value }"
           />
           <ToolCallCard
             v-else-if="msg.type === 'tool_call'"
+            :session-id="cachedHistory.length ? '' : sessionId"
             :message="msg"
             @toggleExpand="msg.expanded = !msg.expanded"
             @toggleOutput="msg.outputExpanded = !msg.outputExpanded"
@@ -515,6 +527,7 @@
 
           <!-- Tool-use approval request (non-bypass sessions) -->
           <ApprovalCard
+            :session-id="sessionId" :target-label="daemonName"
             v-else-if="msg.type === 'approval_request'"
             :data-request-id="msg.request_id"
             :data-status="msg.status"
@@ -528,6 +541,7 @@
           />
 
           <OpenCodeQuestionCard
+            :session-id="sessionId" :target-label="daemonName"
             v-else-if="msg.type === 'question_request'"
             :data-request-id="msg.request_id"
             :data-status="msg.status"
@@ -577,6 +591,7 @@
             :usage="isLatestReply(reply) && lastAgentUsage?.output_tokens ? t('session.output_tokens', { n: fmtTokens(lastAgentUsage.output_tokens) }) : undefined"
             :can-retry="isLatestReply(reply) && !!reply.prompt?.turn_id && canInput && !isTurnWorking && !focusedSubAgentId" @retry="retryLastPrompt" />
         </component>
+        <div v-if="visibleReplies.after" class="reply-spacer" aria-hidden="true" :style="{height: visibleReplies.after + 'px'}"></div>
         <!-- Turn status bar: lives inside the message stream (visually part of
              it), below the last message. Live timer while working; on completion
              shows total duration + output tokens + a copy button. -->
@@ -630,7 +645,7 @@
           :key="sessionId" :plan="zcodeTodo" :connected="connected && !isDisconnected"
         />
         <InvocationDialog :value="invocationDialog" @close="invocationDialog=null" @choose="chooseInvocation" />
-        <div v-if="catalogHint && !isDisconnected" class="invocation-hint" role="status">
+        <div v-if="catalogHint && (!isDisconnected || isComposerVisible)" class="invocation-hint" role="status">
           {{ catalogHint }}
           <button :disabled="!!catalogRequestId" @click="requestInvocations">{{ catalogRefreshLabel }}</button>
         </div>
@@ -654,15 +669,49 @@
           {{ t('sync.last',{time:new Date(stoppedAt).toLocaleString()}) }}
         </div>
         <template v-else-if="isComposerVisible">
+          <div v-if="!connected || isDisconnected || waitingForComposer" class="sync-state" role="status">
+            {{ t(!connected ? 'session.relay_offline' : isDisconnected ? 'session.daemon_offline' : 'session.confirm_control') }}
+            · {{ lastSessionSync ? t('session.last_sync',{time:lastSessionSync}) : t('session.not_synced') }}
+            <button v-if="!connected" type="button" @click="retryComposerConnection">{{ t('session.queue.refresh') }}</button>
+          </div>
+          <div v-if="draftStatus" class="sync-state" role="status">
+            {{ t('session.draft_' + draftStatus) }}
+            <button v-if="['local','sensitive'].includes(draftStatus) && messageInput.trim()" type="button" :disabled="draftBusy || !canInput" @click="sendMessage(true)">{{ t('session.send_unsaved') }}</button>
+          </div>
+          <details v-if="draftCopies.length" class="draft-copies">
+            <summary>{{ t('session.unsent_copies',{count:draftCopies.length}) }}</summary>
+            <div v-for="copy in draftCopies" :key="copy.version">
+              {{ t(copy.reason ? 'session.draft_rejected' : 'session.draft_alternative') }}
+              <small v-if="copy.savedAt">{{ new Date(copy.savedAt).toLocaleString() }}</small>
+              <pre>{{ copy.text }}</pre>
+              <button type="button" @click="copyDraft(copy)">{{ t(copiedDraft===copy.version ? 'common.copied' : 'session.draft_copy') }}</button>
+              <button type="button" :disabled="draftBusy" @click="restoreDraftCopy(copy)">{{ t(messageInput ? 'session.replace_copy' : 'session.restore_copy') }}</button>
+            </div>
+          </details>
+          <div v-if="requiredSkill && !skillMentionSelection" class="sync-state">{{ t('session.skill_mention_refresh_needed') }}</div>
           <div v-if="syncBlocked" class="sync-blocked" role="alert">{{ t('sync.resumeLimit') }}
             <SessionSyncControl origin="resume" />
           </div>
-          <div v-if="queueEnabled && (queueItems.length || queueError || queuePending)" class="followup-queue">
+          <div v-if="stopRecord" class="invocation-hint" role="status">
+            <span>{{ stopRecord.target.slice(-8) }} · {{ t(stopRecord.outcome) }}</span>
+            <span v-if="stopRecord.hold"> · {{ t(stopRecord.hold,{count:stopRecord.remaining}) }}</span>
+            <button v-if="stopRecord.pending" type="button" :disabled="!connected" @click="checkStop">{{ t('session.check_receipt') }}</button>
+          </div>
+          <div v-if="queueDraft && steerAdvertised && !supportsSteer" class="invocation-hint" role="status">
+            {{ t(!lookupSupported ? 'session.queue.verify_relay' : !currentSessionCapabilities.includes('input_receipt_v2') ? 'session.queue.verify_host' : 'session.queue.target') }}
+            <button type="button" :disabled="!connected" @click="checkSteer">{{ t('session.queue.refresh') }}</button>
+          </div>
+          <div v-if="queueEnabled && (queueItems.length || queueError || queuePending || missingQueue.length)" class="followup-queue">
             <div v-if="queueError" role="status">{{ t(queueError) }}
               <button type="button" @click="refreshQueue">{{ t('session.queue.refresh') }}</button>
             </div>
             <span v-else-if="queuePending" role="status">{{ t('session.queue.checking') }}</span>
-            <div v-if="queueBlocked && queueItems.length" class="queue-line">
+            <details v-for="d in missingQueue" :key="d.request" class="draft-copies">
+              <summary>{{ t(d.kind==='steer'?'session.queue.now':'session.queue.add') }} · {{ d.item?.slice(-8) }} · {{ t('session.queue.checking') }}</summary>
+              <pre>{{ d.text }}</pre>
+              <button type="button" @click="refreshQueue">{{ t('session.check_receipt') }}</button>
+            </details>
+            <div v-if="queueBlocked && queueItems.length"  class="queue-line">
               <span>{{ t(queueBlocked === 'execution_unresolved' ? 'session.queue.unknown' : 'session.queue.held') }}</span>
               <button type="button" :disabled="!queueCanResume" @click="submitQueue('resume')">{{ t('session.queue.resume') }}</button>
             </div>
@@ -785,24 +834,28 @@
               <div class="input-actions">
                 <button v-if="queueDraft && supportsSteer" type="button" class="steer-btn"
                   :disabled="!canSteerNow" @pointerdown="preserveComposerFocus" @click="submitFollowup(true)">{{ t('session.queue.now') }}</button>
-                <button v-if="!composerState.sendEnabled || !composerTurnActive || queueDraft || (isManagedOpenCode && messageInput.trim())" class="action-btn send-btn"
+                <button v-if="!composerState.sendEnabled || !composerTurnActive || queueDraft || (isManagedOpenCode && messageInput.trim())" class="action-btn send-btn" :class="{'queue-action': queueDraft}"
                   @pointerdown="preserveComposerFocus"
-                  @click="sendMessage"
+                  @click="sendMessage()"
                   :aria-label="t(queueLabel)"
-                  :disabled="!composerState.sendEnabled || isPendingSession || !messageInput.trim() || !!queuePending?.content || (queueDraft && !queueReady)"
+                  :disabled="draftBusy || draftStatus==='sensitive' || !composerState.sendEnabled || isPendingSession || !messageInput.trim() || !!queuePending?.content || (queueDraft && !queueReady)"
                   :title="t(queueLabel)">
-                  <svg v-if="queueDraft" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 5h16M4 11h10M4 17h6M18 14v8M14 18h8"/></svg>
+                  <span v-if="queueDraft">{{ t('session.queue.add') }}</span>
                   <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
                 </button>
 
-                <!-- Codex waits for a native outcome. Only PTY sessions may escalate. -->
-                <button v-else class="action-btn stop-btn" :class="{ escalated: stopEscalated }"
+                <!-- Stopping and ending a process are distinct, separately confirmed actions. -->
+                <button v-if="composerTurnActive && composerState.sendEnabled" class="action-btn stop-btn" :class="{ escalated: stopEscalated }"
                   @pointerdown="preserveComposerFocus"
                   @click="interruptSession"
                   :aria-label="stopLabel"
-                  :disabled="isDisconnected || stopPending"
+                  :disabled="!composerState.sendEnabled || stopPending"
                   :title="isDisconnected ? t('session.daemon_offline') : stopLabel">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                </button>
+                <button v-if="!isCodexStop && stopEscalated && composerTurnActive" type="button"
+                  class="btn-link force-stop" :disabled="!composerState.sendEnabled || stopPending" @click="confirmForceStop">
+                  {{ t('session.force_stop') }}
                 </button>
                 <!-- 停止操作错误提示:relay 返回 daemon_unreachable/session_not_found
                      时显示,3.5s 自动消失,不写入消息流。 -->
@@ -907,6 +960,7 @@ import { personalReadCache } from '../services/personalReadCache'
 import { forgetReceipts, moveReceipts, pendingReceiptIds, rememberReceipt } from '../services/sessionReceiptJournal'
 import { isInProgressStatus, useStableSessionEntries } from '../composables/useStableSessionEntries'
 import { getSessionMessageReceipts, type SessionReceiptStatus } from '../services/sessionOrganization'
+import { useReplyWindow } from '../composables/useReplyWindow'
 import { HistoryPageCapture, extendWarmPages, type HistoryPage, type WarmHistory } from '../utils/warmHistory'
 import { navigationSessions, historyPreview, restoreCodexPreviewRows, cacheReadDenied } from '../services/sessionCacheProjection'
 import ShareLinkDialog from '../components/sharing/ShareLinkDialog.vue'
@@ -1015,6 +1069,10 @@ import SessionDocumentViewer from '../components/session-documents/SessionDocume
 import { sessionDocumentLinkKey } from '../utils/sessionDocumentLinks'
 import { useSessionDocuments } from '../composables/useSessionDocuments'
 import { useAuth } from '../composables/useAuth'
+import { storeStopIntent,readStopIntent } from '../services/sessionReceiptJournal'
+import { draftScope, draftStore } from '../services/sessionDraftStore'
+import { mergeReceipt, type Delivery } from '../services/inputReceipt'
+import { usePersonalDraft } from '../composables/usePersonalDraft'
 import { getRelayOrigin, getRelayWs } from '../composables/useEnv'
 import SessionScopeSwitcher from '../components/session/SessionScopeSwitcher.vue'
 import TeamSessionBrowser from '../components/session/TeamSessionBrowser.vue'
@@ -1073,6 +1131,10 @@ function readPersonalSessionSummary(id: string) {
   pendingSummary = { id, generation: bindingGeneration, promise }
   return promise
 }
+// A current summary is the source of personal-vs-Team ownership. Replayed
+// history and presentation hints alone cannot authorize a new command.
+const confirmedBinding = ref('')
+const bindingFresh = computed(() => !user.value?.id || confirmedBinding.value === sessionId.value)
 async function refreshTeamBinding(): Promise<boolean> {
   const id = sessionId.value
   if (id === 'default' || id.startsWith('pending-')) return false
@@ -1084,9 +1146,13 @@ async function refreshTeamBinding(): Promise<boolean> {
     // Legacy summaries and WebSocket history are not evidence of an unbind.
     if (!Object.prototype.hasOwnProperty.call(summary, 'team_binding')) return false
     personalTeamBinding.value = summary.team_binding
+    confirmedBinding.value = id
     return true
   } catch {
-    if (generation === bindingGeneration) forkRelations.value = []
+    if (generation === bindingGeneration) {
+      confirmedBinding.value = ''
+      forkRelations.value = []
+    }
     if (generation === bindingGeneration && personalTeamBinding.value) personalTeamBinding.value = { state: 'restricted', target: null }
     return false
   }
@@ -1243,7 +1309,7 @@ const explicitlyRoutedLiveEventTypes = new Set<string>([
   'connection_restored', 'session_list', 'session_created', 'daemon_list',
   'daemon_status', 'computer_use_report', 'session_create_failed', 'session_adoption_result', 'invocation_result', 'command_list', 'session_agent_list', 'session_agent_changed',
   'session_meta', 'session_model_changed', 'replay_batch', 'replay_end',
-  'user_message_ack', 'user_message_nack', 'user_message_receipt',
+  'user_message_ack', 'user_message_nack', 'user_message_receipt', 'session_interrupt_receipt',
   'user_text', 'agent_text', 'agent_plan', 'agent_reasoning', 'agent_retry',
   'agent_compaction', 'agent_file_change', ...openCodeStructuredTypes,
   'tool_call', 'tool_result', 'approval_request', 'approval_resolved',
@@ -1293,13 +1359,16 @@ function invalidateConnectionFacts() {
   sidebarSnapshotFresh.value = false
   bindingGeneration++
   pendingControl.value.clear()
+  confirmedBinding.value = ''
   controlGeneration++
   freshSessionIds.value = new Set()
   freshHostIds.value = new Set()
 }
 watch(connected, online => {
   if (!online) {
+    stopUnknown()
     invalidateConnectionFacts()
+    cancelReceiptLookup()
     interruptCatalogRequest()
   }
 }, { flush: 'sync' })
@@ -1316,6 +1385,9 @@ let historyCacheRequest = 0
 let historyPreviewRead: Promise<void> | undefined
 let cachedReadingAnchor: ReadingAnchor | undefined
 let historyLoadStart: number | undefined
+let sidebarNavigation: { id: string; start: number } | undefined
+// Anonymous counters for local DevTools. Never include conversation IDs or text.
+const switchStats = { hot: 0, warm: 0, evicted: 0, reset: 0, superseded: 0, revoked: 0 }
 let previewSource: 'memory' | 'disk' = 'disk'
 let navigationRequest = 0
 let historyCacheTimer: ReturnType<typeof setTimeout> | undefined
@@ -1325,15 +1397,80 @@ const listedSessions = computed(() => navigationFresh.value ? allSessions.value 
 type PreviewTicket = ReturnType<typeof personalReadCache.ticket>
 type ReadingAnchor = { id: string; top: number }
 type HistoryPreview = { version: 2; codexInputsPaired?: boolean; rows: any[]; anchor?: ReadingAnchor; groups: Record<string, boolean> }
-type RecentView = HistoryPreview & { ticket: PreviewTicket; bytes: number; history?: WarmHistory }
+// Reducer state never leaves this mounted, authenticated personal workspace.
+// The display projection is separate: no approval or write state is restored from it.
+interface RetainedTimeline {
+  rows: any[]
+  streams: ContentStreamAssembler
+  pendingTools: typeof pendingToolResults
+  files: ReturnType<typeof createAgentFileChangeReducer>
+}
+type LiveText = { event: Record<string, any>; bytes: number }
+type RecentView = HistoryPreview & { ticket: PreviewTicket; bytes: number; history?: WarmHistory; timeline?: RetainedTimeline; text?: LiveText[] }
+// Standalone chunks can precede durable replay. Keep only display data scoped
+// to the active personal ticket, never controls, grants, local sends or usage.
+const liveText = new Map<string, LiveText>()
+let liveTextBytes = 0
+const textEncoder = new TextEncoder()
+const liveTextFields = ['stream_id', 'chunk_seq', 'byte_offset', 'final', 'total_bytes', 'streaming',
+  'event_id', 'previous_event_id', 'message_id', 'part_id', 'revision', 'replace', 'snapshot',
+  'turn_id', 'source_turn_id', 'actor_scope', 'flow_scope', 'content_class', 'seq']
+function textIdentity(event: any) {
+  const stream = event.stream_id ?? event.payload?.stream_id
+  const seq = event.chunk_seq ?? event.payload?.chunk_seq
+  if (stream && Number.isInteger(seq)) return JSON.stringify([event.type, stream, seq])
+  const part = event.part_id ?? event.payload?.part_id
+  const revision = event.revision ?? event.payload?.revision
+  if (part && revision) return JSON.stringify([event.type, 'part', part, revision])
+  return overlapKey(event)
+}
+function clearLiveText() { liveText.clear(); liveTextBytes = 0 }
+function forgetLiveText(event: any) {
+  if (!liveText.size || event.agent_id || event.payload?.agent_id) return
+  const key = textIdentity(event)
+  const old = key && liveText.get(key)
+  if (key && old) { liveTextBytes -= old.bytes; liveText.delete(key) }
+}
+function rememberLiveText(evt: any, type: string) {
+  if (!previewOwner || !warmPages || previewOwner.session !== sessionId.value ||
+      evt.agent_id || evt.payload?.agent_id || (evt.session_id && evt.session_id !== sessionId.value)) return
+  const text = evt.text ?? evt.content ?? evt.payload?.text ?? evt.payload?.content ?? ''
+  if (typeof text !== 'string') return
+  const event: Record<string, any> = { type, session_id: sessionId.value, text }
+  for (const field of liveTextFields) {
+    const value = evt[field] ?? evt.payload?.[field]
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') event[field] = value
+  }
+  if (!event.stream_id && !event.part_id && !event.streaming && !event.event_id && !event.seq) return
+  const key = textIdentity(event) ?? 'legacy:' + ++legacyTextSequence
+  if (liveText.has(key)) return
+  const bytes = textEncoder.encode(JSON.stringify(event)).length
+  if (bytes > 768 * 1024) return
+  liveText.set(key, { event, bytes })
+  liveTextBytes += bytes
+  while (liveTextBytes > 768 * 1024 || liveText.size > 2048) {
+    const first = liveText.keys().next().value!
+    liveTextBytes -= liveText.get(first)!.bytes
+    liveText.delete(first)
+  }
+}
+let legacyTextSequence = 0
+let timelineDirty = false
+const retainedRowTypes = new Set(['user_text', 'agent_text', 'agent_reasoning', 'tool_call', 'turn_status', 'agent_retry', 'agent_file_change'])
+function retainTimeline(history: WarmHistory | undefined): RetainedTimeline | undefined {
+  if (!history || timelineDirty || history.pages[0].proof.first !== loadedMinId.value ||
+      messages.value.length > 1600 || Object.keys(subagentMessages.value).length ||
+      messages.value.some(row => !retainedRowTypes.has(row.type) || row.__msg_id || row.request_id || row.computerUse)) return
+  return { rows: messages.value, streams: contentStreams, pendingTools: pendingToolResults, files: fileChangeReducer }
+}
 let warmPages: HistoryPage[] | undefined
 let pageCapture: HistoryPageCapture | undefined
 let latestCapture: HistoryPageCapture | undefined
-let pendingResume: { history: WarmHistory; ticket: PreviewTicket; accepted: boolean; live: any[]; overlap: Set<string> } | undefined
+let pendingResume: { timeline?: RetainedTimeline; text?: LiveText[]; history: WarmHistory; ticket: PreviewTicket; accepted: boolean; live: any[]; overlap: Set<string> } | undefined
 const recentViews = new Map<string, RecentView>()
 const openToolGroups = ref<Record<string, boolean>>(Object.create(null))
 let previewOwner: { session: string; ticket: PreviewTicket } | undefined
-function captureHistoryPreview(session: string): HistoryPreview | undefined {
+function captureHistoryPreview(session: string, includeStreaming = false): HistoryPreview | undefined {
   if (accessDenied.value || cachedHistory.value.length || !historyCacheReady.value || cachePrivacyBlocked.value
     || !allSessions.value.some(row => row.session_id === session && !row.team_id && !row.share_id && !row.shared)) return
   const anchor = autoScroll.value ? undefined : historyReadingAnchor()
@@ -1341,7 +1478,7 @@ function captureHistoryPreview(session: string): HistoryPreview | undefined {
   const nearby = index >= 0
     ? messages.value.slice(Math.max(0, index - 18), index + 36)
     : messages.value
-  const rows = historyPreview(nearby)
+  const rows = historyPreview(nearby, { includeStreaming })
   if (!rows.length) return
   if (anchor && rows.some(row => row.id === 'cache-tools-' + anchor.id)) anchor.id = 'cache-tools-' + anchor.id
   const groups = Object.fromEntries(rows.filter(row => row.call_id && Object.prototype.hasOwnProperty.call(openToolGroups.value, row.call_id))
@@ -1353,24 +1490,35 @@ const historyCacheName = (session = sessionId.value) => 'history:' + JSON.string
 function rememberRecentView() {
   if (!previewOwner) return
   const { session } = previewOwner
-  const ticket = personalReadCache.ticket()
-  if (ticket.scope !== previewOwner.ticket.scope || !personalReadCache.canShowMemoryPreview(ticket)) return
-  const snapshot = captureHistoryPreview(session)
+  const ticket = previewOwner.ticket
+  if (!personalReadCache.canShowMemoryPreview(ticket)) return
+  const snapshot = captureHistoryPreview(session, true)
   if (!snapshot) return
   recentViews.delete(session)
   const history = warmPages?.length && warmPages.at(-1)!.proof.last === latestCursor.value
     && !isLoading.value && !isLoadingBackward.value && !pendingResume
-    ? { pages: warmPages, hasMore: hasMore.value } : undefined
+    ? { pages: warmPages, hasMore: hasMore.value || warmPages[0].proof.first !== loadedMinId.value } : undefined
   const bytes = new TextEncoder().encode(JSON.stringify(snapshot)).length + (history?.pages.reduce((n, p) => n + p.bytes, 0) ?? 0)
-  recentViews.set(session, { ...snapshot, ticket, bytes, history })
+  const text = history && liveText.size ? [...liveText.values()] : undefined
+  recentViews.set(session, { ...snapshot, ticket, bytes: bytes + (text ? liveTextBytes : 0), history, text, timeline: retainTimeline(history) })
+  // Keep four live projections. Cooler entries retain only bounded replay pages and preview.
+  let retained = 0
+  for (const entry of [...recentViews.values()].reverse()) {
+    if (entry.timeline && ++retained > 4) entry.timeline = undefined
+  }
   let used = [...recentViews.values()].reduce((n, entry) => n + entry.bytes, 0)
   for (const [id, entry] of recentViews) {
-    if (recentViews.size <= 12 && used <= 8 * 1024 * 1024) break
+    if (recentViews.size <= 20 && used <= 8 * 1024 * 1024) break
     if (id === sessionId.value && id !== session) continue
     recentViews.delete(id)
+    switchStats.evicted++
     used -= entry.bytes
   }
-  void personalReadCache.write(historyCacheName(session), snapshot, ticket)
+  const stableRows = snapshot.rows.filter(row => !row.streaming)
+  if (stableRows.length) {
+    const anchor = stableRows.some(row => row.id === snapshot.anchor?.id) ? snapshot.anchor : undefined
+    void personalReadCache.write(historyCacheName(session), { ...snapshot, rows: stableRows, anchor }, ticket)
+  }
 }
 
 function saveHistoryPreview() {
@@ -1384,7 +1532,7 @@ function scheduleHistoryPreview() {
   historyCacheTimer = setTimeout(saveHistoryPreview, 500)
 }
 function hydrateHistoryPreview(allowPreview: boolean) {
-  const request = ++historyCacheRequest, key = loadKey.value, ticket = personalReadCache.ticket()
+  const request = ++historyCacheRequest, key = loadKey.value, ticket = personalReadCache.ticket(historyCacheName())
   cachedHistory.value = []; historyCacheReady.value = false
   historyPreviewRead = undefined
   cachedReadingAnchor = undefined
@@ -1393,12 +1541,13 @@ function hydrateHistoryPreview(allowPreview: boolean) {
   // Focused agents and Team/shared surfaces need their own offline policy.
   if (focusedSubAgentId.value || returnTeamSessionID.value || returnTeamID.value || browseScope.value.type !== 'personal') return
   previewOwner = { session: sessionId.value, ticket }
-  const showPreview = (snapshot: HistoryPreview) => {
+  const showPreview = (snapshot: HistoryPreview, plain = false) => {
     const rows = snapshot.codexInputsPaired ? snapshot.rows : restoreCodexPreviewRows(snapshot.rows, snapshot.anchor?.id)
     // Older previews may have omitted a tool or approval between two reasoning rows.
-    cachedHistory.value = rows.map(row => row.type === 'agent_reasoning' && row.previewReasoningRun == null
+    cachedHistory.value = plain ? rows : rows.map(row => row.type === 'agent_reasoning' && row.previewReasoningRun == null
       ? { ...row, previewReasoningRun: String(row.id) } : row)
     cachedReadingAnchor = snapshot.anchor
+    replyWindow.reveal(snapshot.anchor?.id)
     openToolGroups.value = Object.assign(Object.create(null), snapshot.groups)
     autoScroll.value = !snapshot.anchor
     nextTick(() => {
@@ -1411,8 +1560,14 @@ function hydrateHistoryPreview(allowPreview: boolean) {
   const recent = recentViews.get(sessionId.value)
   if (recent && personalReadCache.canShowMemoryPreview(recent.ticket)) {
     previewSource = 'memory'
-    if (recent.history) pendingResume = { history: recent.history, ticket: recent.ticket, accepted: false, live: [], overlap: new Set() }
-    showPreview(recent)
+    if (recent.timeline) switchStats.hot++
+    else if (recent.history) switchStats.warm++
+    if (recent.history) pendingResume = { timeline: recent.timeline, text: recent.text, history: recent.history, ticket: recent.ticket, accepted: false, live: [], overlap: new Set() }
+    // Keep stable message keys across the preview hand-off. A plain text timeline
+    // can be displayed as-is. Other content uses the allowlisted display projection.
+    const plain = recent.timeline?.rows
+    const textOnly = plain?.every(row => (row.type === 'user_text' || row.type === 'agent_text') && !row.deliveryStatus)
+    showPreview(textOnly ? { ...recent, rows: plain! } : recent, !!textOnly)
     return recent.history
   }
   historyPreviewRead = personalReadCache.read<any[] | HistoryPreview>(historyCacheName(), ticket).then(snapshot => {
@@ -1427,6 +1582,7 @@ function hydrateHistoryPreview(allowPreview: boolean) {
           openToolGroups.value = Object.assign(Object.create(null), snapshot.groups)
           const anchor = { ...snapshot.anchor, id: String(row.id) }
           autoScroll.value = false
+          replyWindow.reveal(anchor.id)
           nextTick(() => { if (key === loadKey.value) restoreHistoryReadingAnchor(anchor) })
         }
       }
@@ -1460,13 +1616,15 @@ function publishHistoryPreview() {
   const cachedAnchorMessage = cachedHistory.value.find(row => String(row.id) === cacheAnchor?.id)
   const context = loadKey.value
   const cachedScrollTop = messagesEl.value?.scrollTop
+  const match = cacheAnchor && replayMatch(cachedAnchorMessage)
+  const anchorId = String(match?.id ?? cacheAnchor?.id ?? '')
+  if (cacheAnchor) replyWindow.reveal(anchorId)
   cachedHistory.value = []; historyCacheReady.value = true; historyCacheRequest++
   if (cacheAnchor) {
     autoScroll.value = false
     nextTick(() => {
       if (context !== loadKey.value) return
-      const match = replayMatch(cachedAnchorMessage)
-      if (!restoreHistoryReadingAnchor({ ...cacheAnchor, id: String(match?.id || cacheAnchor.id) })
+      if (!restoreHistoryReadingAnchor({ ...cacheAnchor, id: anchorId })
         && messagesEl.value && cachedScrollTop !== undefined) messagesEl.value.scrollTop = cachedScrollTop
       cachedReadingAnchor = undefined
     })
@@ -1490,6 +1648,7 @@ const modelCatalogFresh = ref(false)
 const codexModelPicker = ref<InstanceType<typeof CodexModelPicker>>()
 const skillMentionCatalog = ref<SkillMentionItem[] | null>(null)
 const skillMentionCatalogConfirmed = ref(false)
+const skillMentionComposing = ref(false)
 const skillMentionSelection = ref<SkillMentionItem | null>(null)
 const skillMentionError = ref('')
 const skillMentionRefreshNeeded = ref(false)
@@ -1510,11 +1669,15 @@ let recoveredDuringCatalogRequest = false
 const invocationSelection = ref<CommandItem | null>(null)
 const invocationDialog = ref<any>(null)
 let invocationDraft = '', invocationName = '', invocationRequest = '', invocationCreateRequest = ''
-const nativeCommandMessages = new Map<string, {draft:string;timer:ReturnType<typeof setTimeout>}>()
+let invocationRevision = -1, invocationConnection = -1, invocationSkipSave = false
+function currentInvocation() {
+  return editorRevision.value === invocationRevision && controlGeneration === invocationConnection
+}
+const nativeCommandMessages = new Map<string, {draft:string;revision:number;timer:ReturnType<typeof setTimeout>}>()
 function finishNativeCommand(id: string, error = '') {
   const pending=nativeCommandMessages.get(id);if(!pending)return false
   clearTimeout(pending.timer);nativeCommandMessages.delete(id)
-  if(error){invocationError.value=error;if(!messageInput.value.trim())messageInput.value=pending.draft}
+  if(error){invocationError.value=error;if(!messageInput.value.trim() && editorRevision.value===pending.revision+1)messageInput.value=pending.draft}
   return true
 }
 let invocationTimer: ReturnType<typeof setTimeout> | undefined
@@ -1562,14 +1725,17 @@ function applyCatalogHostStatus(daemonId: string, online: boolean, previousOnlin
     requestInvocations()
   }
 }
-function invokeDraft(text: string, id?: string) {
+function invokeDraft(text: string, id?: string, skipSave=false) {
   if (invocationRequest || !composerState.value.sendEnabled) return
+  invocationRevision = editorRevision.value
+  invocationConnection = controlGeneration
+  invocationSkipSave = skipSave
   invocationDraft = text; invocationName = text.slice(1).split(/\s/)[0]; invocationError.value = ''
   invocationRequest = crypto.randomUUID()
   if (!send({type:'invoke_command',session_id:sessionId.value,request_id:invocationRequest,content:text,invocation_id:id})) { invocationRequest='';invocationError.value='连接不可用，草稿已保留';return }
   invocationTimer = setTimeout(() => { invocationRequest='';invocationError.value='调用超时，请确认状态后重试' },22000)
 }
-function chooseInvocation(args: string) { invocationDialog.value=null;messageInput.value='/'+invocationName+(args?' '+args:'');invokeDraft(messageInput.value, invocationSelection.value?.id) }
+function chooseInvocation(args: string) { invocationDialog.value=null;if(!currentInvocation())return;messageInput.value='/'+invocationName+(args?' '+args:'');invokeDraft(messageInput.value, invocationSelection.value?.id) }
 function handleInvocationResult(msg: any) {
   if (msg.session_id!==sessionId.value) return
   if (codexModelPicker.value?.receive?.(msg)) return
@@ -1620,9 +1786,25 @@ function handleInvocationResult(msg: any) {
     }
     return
   }
-  if (!composerState.value.sendEnabled) return
+  if (!composerState.value.sendEnabled || controlGeneration !== invocationConnection) return
   const result=msg.invocation||{}
-  if(result.kind==='skill'||result.kind==='turn_command') { if(messageInput.value!==invocationDraft){invocationError.value='草稿已修改，请重新发送';return};if(sendPromptText(invocationDraft,result.entry_id)){messageInput.value='';invocationSelection.value=null};return }
+  if (!currentInvocation() && !(invocationName==='model' && result.kind==='text')) {
+    invocationError.value=t('session.draft_changed')
+    return
+  }
+  if (result.kind==='skill' || result.kind==='turn_command') {
+    const revision = invocationRevision, connection = invocationConnection, draft = invocationDraft
+    const request = createClientId()
+    const dispatch = () => revision === editorRevision.value && controlGeneration === connection &&
+      sendPromptText(draft,result.entry_id,undefined,undefined,request)
+    if (personalDraftId.value && result.kind==='skill') {
+      void freezeDraft({kind:'input',request},dispatch,invocationSkipSave)
+    } else if (dispatch() && revision === editorRevision.value) {
+      messageInput.value=''
+    }
+    invocationSelection.value=null
+    return
+  }
   if(result.kind==='skills'){invocationFilter.value='skill';commandsCache.value=result.commands||[];messageInput.value='/'+(result.query||'');popoverDismissed.value=false;invocationSelection.value=null;return}
   if(result.kind==='navigate'){router.push('/session/'+result.session_id);return}
   if(result.kind==='create'){
@@ -1635,12 +1817,12 @@ function handleInvocationResult(msg: any) {
     if(result.model) currentModel.value=result.model
     if(typeof result.effort==='string') currentEffort.value=result.effort
     invocationDialog.value=null
-    if(messageInput.value===invocationDraft) messageInput.value=''
+    if(currentInvocation()) messageInput.value=''
     invocationSelection.value=null
     return
   }
   invocationDialog.value=result
-  if(!['choose','input'].includes(result.kind)&&messageInput.value===invocationDraft) {messageInput.value='';invocationSelection.value=null}
+  if(!['choose','input'].includes(result.kind)&&currentInvocation()) {messageInput.value='';invocationSelection.value=null}
 }
 watch([sessionId, () => user.value?.id], () => {
   finishCatalogRequest()
@@ -1665,8 +1847,10 @@ watch([sessionId, () => user.value?.id], () => {
   invocationError.value = ''
   clearTimeout(invocationTimer)
 })
-const draftOwner = computed(() => String(user.value?.id ?? ''))
-const { draft: messageInput, clearDraft } = useScopedSessionDraft(sessionScope, sessionId, draftOwner)
+const draftOwner = computed(() => user.value?.id ? draftScope(getRelayOrigin() || location.origin, getRelayWs(), user.value.id, '', '') : '')
+const memoryOwner = computed(() => JSON.stringify([draftOwner.value,
+  allSessions.value.find(row=>row.session_id===sessionId.value)?.daemon_id || '']))
+const { draft: messageInput, clearDraft } = useScopedSessionDraft(sessionScope, sessionId, memoryOwner)
 const commandsCache = ref<CommandItem[]>([])
 const currentModel = ref('')            // resolved model name from session_meta event
 const currentEffort = ref('')           // thinking-effort level from session_meta (low/medium/high/xhigh/max/ultracode)
@@ -1753,7 +1937,7 @@ function requestLatestPage() {
   const agent = focusedSubAgentId.value
   if (!send({
     type: agent ? 'replay_subagent' : 'replay', session_id: sessionId.value,
-    ...(agent ? { agent_id: agent } : { web_history: true }), direction: 'forward',
+    ...(agent ? { agent_id: agent } : { web_history: true, lazy_tool_results: true }), direction: 'forward',
     last_seq: latestCursor.value, limit: pageSize.value, req_id: latestRequest.value,
   })) finishLatest('session.history_read_failed')
 }
@@ -1823,6 +2007,10 @@ let historyPageTimer: ReturnType<typeof setTimeout> | undefined
 let mobileHistoryNeedsGesture = false
 const loadedHistoryIDs = new Set<string>()
 
+function readingElement(row: HTMLElement) {
+  return Array.from(row.children).find(child =>
+    !(child.classList.contains('turn-group-header') && !child.childElementCount) && child.getBoundingClientRect().height > 0)
+}
 function historyReadingAnchor(allowed?: Set<string>): { id: string; top: number } | undefined {
   const parent = messagesEl.value
   if (!parent) return
@@ -1830,7 +2018,7 @@ function historyReadingAnchor(allowed?: Set<string>): { id: string; top: number 
   for (const row of parent.querySelectorAll<HTMLElement>('[data-history-message-id]')) {
     const id = row.dataset.historyMessageId!
     if (allowed && !allowed.has(id)) continue
-    const element = Array.from(row.children).find(child => child.getBoundingClientRect().height > 0)
+    const element = readingElement(row)
     if (!element) continue
     const rect = element.getBoundingClientRect()
     if (rect.bottom > top) return { id, top: rect.top - top }
@@ -1841,7 +2029,7 @@ function restoreHistoryReadingAnchor(anchor: typeof olderReadingAnchor, keepVisi
   if (!parent || !anchor) return false
   const id = String(reasoningGroups.value.continuationHeads.get(anchor.id)?.id ?? anchor.id)
   const row = Array.from(parent.querySelectorAll<HTMLElement>('[data-history-message-id]')).find(row => row.dataset.historyMessageId === id)
-  const element = row && Array.from(row.children).find(child => child.getBoundingClientRect().height > 0)
+  const element = row && readingElement(row)
   if (!element) return false
   const rect = element.getBoundingClientRect()
   const top = keepVisible ? Math.max(anchor.top, Math.min(0, 24 - rect.height)) : anchor.top
@@ -1899,7 +2087,7 @@ function armHistoryPageTimeout() {
   const request = replayReqId.value
   historyPageTimer = setTimeout(() => {
     if (request !== replayReqId.value) return
-    if (pendingResume) { loadHistory(false); return }
+    if (pendingResume) { pendingResume = undefined; warmPages = undefined; pageCapture = undefined }
     replayReqId.value++
     resetReplayTrustBuffers()
     historyReadFailed.value = historyViewportFill.mode === 'initial'
@@ -1943,7 +2131,7 @@ watch(sessionId,()=>{syncBlocked.value=false})
 watch(syncUsage,()=>{if (!reachedSyncLimit('concurrent_sessions')) syncBlocked.value=false})
 const isReadOnlyObserverSession = computed(() => !!stoppedAt.value || isReadOnlyObserverAgent(currentSessionAgent.value)
   || currentSession.value?.source === 'observer')
-const interactionCardsDisabled = computed(() => !!cachedHistory.value.length || cachePrivacyBlocked.value || isReadOnlyObserverSession.value || isDisconnected.value || (
+const interactionCardsDisabled = computed(() => !bindingFresh.value || !!personalTeamBinding.value || !!focusedSubAgentId.value || !!accessDenied.value || !!currentSession.value?.archived_at || !!cachedHistory.value.length || cachePrivacyBlocked.value || isReadOnlyObserverSession.value || isDisconnected.value || (
   interactionConnectivity.value !== 'ready' || (
   currentSessionAgent.value === 'opencode'
   && !canControlOpenCodeInteractions(currentSessionAgent.value, currentSession.value?.control_mode, currentSessionCapabilities.value)
@@ -1972,12 +2160,18 @@ const awaitingStart = ref(false)
 const sendError = ref(false)
 const sendFailureKey = ref('')
 const interruptPendingDraft = ref('')
+const interruptPendingHost = ref('')
 // Relay forwarding is acknowledged per prompt. Managed Codex prompts carrying
 // message_acceptance_receipt then wait for a second, app-server acceptance event.
 type LocalSend = { session: string; message: any }
 const localSends = new Map<string, LocalSend>()
-const receiptScope = computed(() => user.value?.id == null ? '' : JSON.stringify([getRelayOrigin() || location.origin, user.value.id]))
-const recoveredReceipts = ref<Record<string, SessionReceiptStatus>>({})
+const receiptScope = computed(() => {
+  const host = currentSession.value?.daemon_id
+  if (!user.value?.id || !host) return ''
+  return draftScope(getRelayOrigin() || location.origin,getRelayWs(),user.value.id,host,'')
+})
+const lastChecked = ref<Record<string,string>>({})
+const recoveredReceipts = ref<Record<string, SessionReceiptStatus | 'conflict'>>({})
 let receiptRequest = 0
 let receiptLookup: { key: string; controller: AbortController } | undefined
 
@@ -1993,11 +2187,19 @@ function forgetStoredReceipt(id: string) {
 
 async function recoverSendReceipts() {
   const scope = receiptScope.value, session = sessionId.value
-  if (!scope || cachePrivacyBlocked.value || focusedSubAgentId.value || returnTeamID.value || returnTeamSessionID.value) return
-  const ids = pendingReceiptIds(scope, session)
+  if (!scope || !bindingFresh.value || accessDenied.value || personalTeamBinding.value || !freshSessionIds.value.has(session) || cachePrivacyBlocked.value || focusedSubAgentId.value || returnTeamID.value || returnTeamSessionID.value) return
+  // Adopt the old host-less index only on the original same-origin WS path
+  // after the authenticated list has provided this session's current host.
+  const ws = new URL(getRelayWs())
+  if (ws.pathname === '/ws' && ws.host === location.host && user.value?.id) {
+    const legacy = JSON.stringify([getRelayOrigin() || location.origin, user.value.id])
+    const moved = pendingReceiptIds(legacy,session).filter(id=>rememberReceipt(scope,session,id))
+    if (moved.length) forgetReceipts(legacy,new Set(moved))
+  }
+  const ids = Array.from(new Set([...pendingReceiptIds(scope, session), ...pendingDrafts.value.filter(d => d.kind === 'input').map(d=>d.request)]))
   if (!ids.length) return
   // Show the unresolved submission even if talking to an older Relay.
-  for (const id of ids) if (!localSends.has(id)) recoveredReceipts.value[id] = 'unknown'
+  for (const id of ids) if (!localSends.has(id) && !recoveredReceipts.value[id]) recoveredReceipts.value[id] = 'unknown'
   if (!connected.value) return
   const key = JSON.stringify([scope, session, ids])
   if (receiptLookup?.key === key) return
@@ -2006,32 +2208,38 @@ async function recoverSendReceipts() {
   receiptLookup = { key, controller }
   const request = receiptRequest
   const current = () => request === receiptRequest && scope === receiptScope.value && session === sessionId.value
-    && !focusedSubAgentId.value && !cachePrivacyBlocked.value
-  const settled = new Set<string>()
+    && !focusedSubAgentId.value && !cachePrivacyBlocked.value && !accessDenied.value
+    && !personalTeamBinding.value && connected.value && bindingFresh.value && freshSessionIds.value.has(session)
+
   try {
     for (let i = 0; i < ids.length; i += 20) {
       const batch = ids.slice(i, i + 20)
-      const result = await getSessionMessageReceipts(session, batch, controller.signal)
+      const result = await getSessionMessageReceipts(session, batch, controller.signal, true)
       if (!current()) return
+      for (const id of batch) lastChecked.value[id] = new Date().toLocaleTimeString()
       for (const receipt of result.receipts || []) {
-        if (!batch.includes(receipt.request_id) || !['accepted', 'rejected'].includes(receipt.status)) continue
-        const local = localSends.get(receipt.request_id)
-        if (local?.session === session) applySendReceipt({
-          session_id: session, msg_id: receipt.request_id, status: receipt.status,
-        }, true)
-        else if (pendingReceiptIds(scope, session).includes(receipt.request_id)) {
-          recoveredReceipts.value[receipt.request_id] = receipt.status
-        }
-        settled.add(receipt.request_id)
+        if (!batch.includes(receipt.request_id)) continue
+        applySendReceipt({ session_id:session, ...receipt },true)
       }
     }
-  } catch { /* A read failure keeps the result unconfirmed. */ }
+  } catch (error:any) {
+    if (current() && [403,404].includes(error?.status)) {
+      // The endpoint may be absent on a legacy Relay. Only the authorized
+      // summary check can establish that the session itself is gone.
+      try { await readPersonalSessionSummary(session) }
+      catch (summaryError:any) { if (current() && [403,404].includes(summaryError?.status)) denySessionAccess() }
+    }
+  }
   finally { if (receiptLookup?.controller === controller) receiptLookup = undefined }
-  if (current() && settled.size) forgetReceipts(scope, settled)
+
 }
 
+watch([receiptScope, sessionId, bindingFresh, () => freshSessionIds.value.has(sessionId.value)], () => {
+  cancelReceiptLookup()
+  void recoverSendReceipts()
+})
 const recoveredReceiptCounts = computed(() => {
-  const counts = { accepted: 0, rejected: 0, unknown: 0 }
+  const counts = { accepted: 0, rejected: 0, unknown: 0, conflict: 0 }
   for (const state of Object.values(recoveredReceipts.value)) counts[state]++
   return counts
 })
@@ -2057,7 +2265,15 @@ const unreadApproval = computed(() => unreadApprovalId.value && renderMessages.v
 function visitNewContent() {
   const request = unreadApproval.value
   unreadApprovalId.value = ''
-  if (request && messagesEl.value && scrollToRequest(messagesEl.value, request.request_id)) return
+  if (request && messagesEl.value) {
+    if (scrollToRequest(messagesEl.value, request.request_id)) return
+    const key = loadKey.value
+    replyWindow.reveal(String(request.id))
+    void nextTick(() => {
+      if (messagesEl.value && key === loadKey.value) scrollToRequest(messagesEl.value, request.request_id)
+    })
+    return
+  }
   scrollToBottom()
 }
 const { copiedId, copyId } = useSessionIdCopy(sessionId)
@@ -2206,9 +2422,22 @@ const ungroupedCount = ref(0)
 const archivedView = ref(route.query.view === 'archived')
 const archivedSessions = ref<any[]>([])
 const isFileSession=computed(()=>['codex','codex-desktop'].includes(currentSessionAgent.value))
+// Paint on every navigation. Only coalesce work for intermediate sidebar
+// clicks, keeping the first click, retries and direct links immediate.
+let lastSidebarClick = -Infinity
+let deferredSession = ''
+let deferredUntil = 0
+let switchTimer: ReturnType<typeof setTimeout> | undefined
+function switchDelay() {
+  return deferredSession === sessionId.value ? Math.max(0, deferredUntil - performance.now()) : 0
+}
+function cancelSwitchRequest() {
+  if (switchTimer !== undefined) { clearTimeout(switchTimer); switchStats.superseded++ }
+  switchTimer = undefined
+}
 const sessionFiles=useCodexFiles(sessionId,computed(()=>isFileSession.value||!currentSessionAgent.value),
   computed(()=>isFileSession.value&&!returnTeamID.value&&!personalTeamBinding.value&&!cachePrivacyBlocked.value&&
-    !accessDenied.value&&!archivedView.value&&!currentSession.value?.archived_at&&connected.value))
+    !accessDenied.value&&!archivedView.value&&!currentSession.value?.archived_at&&connected.value), switchDelay)
 const selectedFile=sessionFiles.selected
 const archivedCursor = ref<string | null>(null)
 const sidebarBuckets = ref<Record<string, any[]>>({})
@@ -2379,6 +2608,18 @@ function canUseSidebarActions(id: string) {
 function openSidebarSession(row: any, agentId?: string) {
   const current = currentSidebarRow(row.session_id)
   if (!current || (agentId && !current.children?.some((child: any) => child.agentId === agentId))) return
+  if (current.session_id !== sessionId.value) {
+    const now = performance.now()
+    // On a busy device, rendering the previous cold sidebar click can itself
+    // take longer than the ordinary burst interval. Keep that burst together
+    // while its empty history view is still awaiting the first response.
+    const elapsed = now - lastSidebarClick
+    const burst = elapsed < 230 || (elapsed < 500 && isLoading.value && !cachedHistory.value.length)
+    deferredSession = !agentId && burst ? current.session_id : ''
+    deferredUntil = now + 145
+    lastSidebarClick = now
+    sidebarNavigation = { id: current.session_id, start: now }
+  }
   const path = `/session/${encodeURIComponent(current.session_id)}`
   if (agentId) void router.push({ path, query: { subagent: agentId } })
   else if (archivedView.value) void router.push({ path, query: { ...route.query, view: 'archived' } })
@@ -2548,7 +2789,7 @@ const isDisconnected = computed(() => {
 const interactionConnectivity = computed<InteractionConnectivity>(() => {
   if (isDisconnected.value) return 'offline'
   if (!connected.value) return reconnecting.value ? 'connecting' : 'offline'
-  if (isLoading.value) return 'syncing'
+  if (isLoading.value || (currentSession.value && !freshSessionIds.value.has(sessionId.value))) return 'syncing'
   return 'ready'
 })
 function interactionDisabledReason(message: any): string {
@@ -2639,11 +2880,45 @@ const focusedSubAgentTokenTotal = computed(() => {
 const sourceMessages = computed<any[]>(() =>
   associateReplyRetries(focusedSubAgentId.value ? (subagentMessages.value[focusedSubAgentId.value] || []) : messages.value),
 )
-const timelineBeforeToolFilter = computed(() => cachedHistory.value.length ? [...cachedHistory.value, ...messages.value.filter(row => row.__msg_id && !row.__echo_reconciled)] : sourceMessages.value)
+const timelineBeforeToolFilter = computed(() => {
+  if (!cachedHistory.value.length) return sourceMessages.value
+  const local = messages.value.filter(row => row.__msg_id && !row.__echo_reconciled)
+  return local.length ? [...cachedHistory.value, ...local] : cachedHistory.value
+})
 const reasoningGroups = computed(() => groupReasoning(timelineBeforeToolFilter.value))
 const reasoningState = reasoningDisclosure()
 const renderMessages = computed(() => timelineBeforeToolFilter.value.filter(message => showsMobileMessage(message, showToolCalls.value)))
 const replyRows = computed(() => projectReplies(renderMessages.value))
+const replyWindow = useReplyWindow(replyRows, messagesEl, sessionId)
+const visibleReplies = replyWindow.layout
+// Cooler windows rebuild reducers. Preserve only the Vue keys for verified
+// text identities, leaving the new reducer IDs and control state untouched.
+const restoredNodeKeys = new WeakMap<object, string>()
+function messageNodeKey(row: any) {
+  return restoredNodeKeys.get(row) ?? row.id
+}
+function replyNodeKey(reply: ReplyGroup<any>) {
+  const restored = restoredNodeKeys.get(reply.messages[0])
+  return restored ? reply.kind + ':' + restored : reply.id
+}
+function restoreTextNodeKeys() {
+  const keys = new Map<string, string | null>()
+  for (const row of cachedHistory.value) {
+    if (!row.reading_event_id || (row.type !== 'agent_text' && row.type !== 'user_text')) continue
+    const key = row.type + ':' + row.reading_event_id
+    keys.set(key, keys.has(key) ? null : messageNodeKey(row))
+  }
+  if (!keys.size) return
+  for (const row of messages.value) {
+    if (row.__msg_id || !row.reading_event_id) continue
+    const key = row.type + ':' + row.reading_event_id
+    const saved = keys.get(key)
+    if (saved) {
+      restoredNodeKeys.set(row, saved)
+      keys.delete(key)
+    }
+  }
+}
 const lastQuestionForReply = computed(() => [...sourceMessages.value].reverse().find(m => m.role === 'user' && !m.retry_of_turn_id && (!m.deliveryStatus || m.deliveryStatus === 'accepted')))
 const replyAgentLabel = computed(() => agentReplyLabel(focusedSubAgentId.value ? focusedSubAgentInfo.value?.agentType : currentSessionAgent.value || listedSessions.value.find(s => s.session_id === sessionId.value)?.agent_type))
 // Resolve once per relevant message change, not once per footer field. Scanning
@@ -2681,8 +2956,28 @@ function replyDisplayContent(reply: ReplyGroup): string {
   return content.value
 }
 
+// An appended prompt can split one logical turn into multiple reply groups.
+// A status-only row may be elided by projectReplies. Preserve terminal truth
+// by exact turn within the already routed main-session bucket.
+const terminalByTurn = computed(() => {
+  const result = new Map<string,string>()
+  for (const row of sourceMessages.value) {
+    if (row.type !== 'turn_status' || !row.turn_id || row.agent_id || row.actor_scope === 'subagent') continue
+    if (['interrupted','failed','completed','abandoned'].includes(row.turn_status)) result.set(row.turn_id,row.turn_status)
+  }
+  return result
+})
 function statusForReply(reply: ReplyGroup): string {
   const projected = replyStatus(reply)
+  if (!focusedSubAgentId.value) {
+    // The next turn's running marker can arrive just before its user_text.
+    // Prefer the reply's own content and prompt over adjacent status markers.
+    const reversed = [...reply.messages].reverse()
+    const turn = reversed.find(m=>m.type !== 'turn_status' && m.turn_id)?.turn_id ||
+      reply.prompt?.turn_id || reversed.find(m=>m.turn_id)?.turn_id
+    const terminal = turn && terminalByTurn.value.get(turn)
+    if (terminal) return terminal
+  }
   if (projected === 'waiting' || projected === 'failed') return projected
   if (isLatestReply(reply) && !focusedSubAgentId.value) {
     if (isTurnWorking.value) return 'streaming'
@@ -2702,11 +2997,26 @@ watch(autoScroll, value => {
 })
 const latestPrompt = computed(() => focusedSubAgentId.value ? null : latestSentPrompt(sourceMessages.value, cleanContent))
 const promptReading = ref(false)
-function beginPromptReading() { promptReading.value = true; autoScroll.value = false }
+function beginPromptReading() {
+  promptReading.value = true
+  autoScroll.value = false
+  replyWindow.reveal(latestPrompt.value?.id)
+}
+const promptAboveWindow = computed(() => {
+  const id = latestPrompt.value?.id
+  return !!id && visibleReplies.value.start > 0 && replyRows.value.slice(0, visibleReplies.value.start)
+    .some(reply => reply.messages.some(row => String(row.id) === id))
+})
 
 const toolGrouping = computed(() => buildToolCallGrouping(renderMessages.value))
 function toolGroupFor(message: any): any[] | undefined {
   return toolGrouping.value.groups.get(message)
+}
+// A single long reply can contain hundreds of collapsed tool steps. The
+// group head owns those steps. Do not mount empty wrappers for each one.
+function visibleReplyParts(reply: ReplyGroup<any>) {
+  if (reply.messages.length < 32) return reply.messages
+  return reply.messages.filter(row => !isToolGroupContinuation(row) || turnHeaderFor(row))
 }
 function isToolGroupContinuation(message: any): boolean {
   return toolGrouping.value.continuations.has(message)
@@ -2770,13 +3080,15 @@ watch(
   ],
   async ([requestId]) => {
     if (!requestId) return
+    const target = renderMessages.value.find(row => row.request_id === requestId)
+    if (target) replyWindow.reveal(String(target.id))
     await nextTick()
     if (messagesEl.value) scrollToRequest(messagesEl.value, requestId)
   },
   { immediate: true },
 )
 const composerAccess = computed(() => {
-  if (stoppedAt.value || personalTeamBinding.value || accessDenied.value || cachePrivacyBlocked.value || focusedSubAgentId.value) return 'readonly'
+  if (currentSession.value?.team_binding || currentSession.value?.archived_at || archivedView.value || isSubagent.value || stoppedAt.value || personalTeamBinding.value || accessDenied.value || cachePrivacyBlocked.value || focusedSubAgentId.value) return 'readonly'
   const access = sessionComposerAccess(currentSession.value)
   if (access !== 'pending') return access
   const early = pendingControl.value.get(sessionId.value)
@@ -2794,7 +3106,7 @@ const confirmedHostOnline = computed(() => {
 })
 const composerState = computed(() => ({
   editable: canWriteWhenConnected.value && !adoptionBlocksComposer.value,
-  sendEnabled: canWriteWhenConnected.value && !adoptionBlocksComposer.value && connected.value && confirmedHostOnline.value
+  sendEnabled: bindingFresh.value && canWriteWhenConnected.value && !adoptionBlocksComposer.value && connected.value && confirmedHostOnline.value
     && freshSessionIds.value.has(sessionId.value) && sessionComposerAccess(currentSession.value) === 'writable'
     && !isDisconnected.value && !isPendingSession.value,
 }))
@@ -2820,7 +3132,51 @@ function focusAdoptedHistory() {
   messagesEl.value.tabIndex = -1
   messagesEl.value.focus({preventScroll:true})
 }
-const isComposerVisible = computed(() => !adoptionBlocksComposer.value && (!adoptionScope.value || sessionComposerAccess(currentSession.value) === 'writable') && composerAccess.value !== 'readonly' && !isDisconnected.value)
+const isComposerVisible = computed(() => !adoptionBlocksComposer.value && (!adoptionScope.value || sessionComposerAccess(currentSession.value) === 'writable') && composerAccess.value !== 'readonly' && (!isDisconnected.value || canWriteWhenConnected.value))
+const lastSessionSync = ref('')
+const protectedScope = (sid:string, host:string) => user.value?.id && host && sid
+  ? draftScope(getRelayOrigin() || location.origin,getRelayWs(),user.value.id,host,sid) : ''
+const verifiedDraftId = ref('')
+watch([sessionId,draftOwner,currentHostId],()=>{
+  verifiedDraftId.value = ''
+  lastSessionSync.value = ''
+},{flush:'sync'})
+watch([bindingFresh, currentSession, currentHostId, () => freshSessionIds.value.has(sessionId.value), isComposerVisible], () => {
+  if (bindingFresh.value && freshSessionIds.value.has(sessionId.value) && isComposerVisible.value &&
+      sessionComposerAccess(currentSession.value) === 'writable' && !isPendingSession.value)
+    verifiedDraftId.value = protectedScope(sessionId.value,currentHostId.value)
+}, {immediate:true})
+const personalDraftId = computed(() => !returnTeamID.value && !returnTeamSessionID.value && !isSubagent.value &&
+  !focusedSubAgentId.value && sessionComposerAccess(currentSession.value) === 'writable' && isComposerVisible.value
+  ? verifiedDraftId.value : '')
+const { revision:editorRevision,saved:draftStatus,busy:draftBusy,alternatives:draftCopies,pending:pendingDrafts,settle:settleDraft,
+  submit:freezeDraft,requiredSkill,replaceDraft,reloadDraft } = usePersonalDraft(personalDraftId,messageInput,()=>skillMentionSelection.value?.id,skillMentionComposing)
+watch(pendingDrafts,(items,old) => {
+  if (items.some(item=>item.kind==='input' && !localSends.has(item.request) && !old.some(d=>d.request===item.request))) void recoverSendReceipts()
+})
+watch(sessionId,()=>{lastSessionSync.value=''})
+function removeSessionDraft(sid:string) {
+  const id = protectedScope(sid,allSessions.value.find(row=>row.session_id===sid)?.daemon_id)
+  if (id) { storeStopIntent(id); void draftStore.remove(id).catch(()=>{}) }
+}
+const copiedDraft = ref('')
+async function copyDraft(copy:{version:string;text:string}) {
+  copiedDraft.value = ''
+  try {
+    await navigator.clipboard.writeText(copy.text)
+    copiedDraft.value = copy.version
+  } catch {
+    // The text remains selectable over plain HTTP where Clipboard is absent.
+    const element = document.activeElement?.previousElementSibling
+    if (element?.tagName === 'PRE' && element.textContent === copy.text) window.getSelection()?.selectAllChildren(element)
+  }
+}
+function restoreDraftCopy(copy: {text:string;skill?:string}) {
+  skillMentionSelection.value = null
+  requiredSkill.value = copy.skill || ''
+  replaceDraft(copy)
+}
+
 const isUnmanagedReadOnlySession = computed(() => (adoptionBlocksComposer.value || composerAccess.value === 'readonly') && !accessDenied.value
   && !isSubagent.value && !focusedSubAgentId.value)
 const unmanagedReadOnlyAgent = computed(() => agentDisplayName(currentSessionAgent.value || selectedComposerHint.value?.agent || cachedComposerRow.value?.agent_type || ''))
@@ -2837,6 +3193,7 @@ watch([waitingForComposer, sessionId, composerAttempt], ([waiting], _, cleanup) 
 function retryComposerConnection() {
   composerAttempt.value++
   if (!connected.value) void connect()
+  void refreshTeamBinding()
   send({ type: 'list_sessions' })
   send({ type: 'list_daemons' })
   requestSessionMeta()
@@ -3231,6 +3588,7 @@ function exitReasonLabel(reason: string): string {
 function emitNewSession() { showNewSession.value = true }
 
 function scrollToBottom() {
+  replyWindow.reveal()
   cachedReadingAnchor = undefined
   promptReading.value = false
   if (messagesEl.value) { messagesEl.value.scrollTop = messagesEl.value.scrollHeight; autoScroll.value = true }
@@ -3350,16 +3708,19 @@ watch(showNewSession, open => { if (!open && sessionId.value === 'default') reso
 // Local sends remain receipt-addressable while the authoritative page rebuilds.
 const replayLocalMessages = new Set<any>()
 function settleReplayLocalMessage(message: any, target: any[], canonicalEcho = true) {
-  if (canonicalEcho) acceptLocalSend(message)
+  if (canonicalEcho && !message.__expects_receipt && currentSessionAgent.value !== 'opencode') acceptLocalSend(message)
   if (!replayLocalMessages.delete(message)) return
   const index = target.indexOf(message)
   if (index >= 0) target.push(...target.splice(index, 1))
 }
 
-function loadHistory(allowPreview = true) {
+function loadHistory(allowPreview = true, switching = false) {
+  cancelSwitchRequest()
   pendingResume = undefined
   warmPages = []
-  historyLoadStart = performance.now()
+  clearLiveText()
+  historyLoadStart = switching && sidebarNavigation?.id === sessionId.value ? sidebarNavigation.start : performance.now()
+  sidebarNavigation = undefined
   resetLatest()
   const savedHistory = hydrateHistoryPreview(allowPreview)
   pageCapture = previewOwner ? new HistoryPageCapture() : undefined
@@ -3379,8 +3740,10 @@ function loadHistory(allowPreview = true) {
     return
   }
   clearAllToolTimeouts()
-  pendingToolResults.clear()
-  contentStreams.reset()
+  pendingToolResults = new Map()
+  contentStreams = new ContentStreamAssembler()
+  fileChangeReducer = createAgentFileChangeReducer()
+  timelineDirty = false
   liveContentBatcher.reset(loadKey.value)
   replayLocalMessages.clear()
   for (const row of messages.value) {
@@ -3403,25 +3766,38 @@ function loadHistory(allowPreview = true) {
   hasMore.value = false
   resetReplayTrustBuffers()
   beginHistoryFill({ mode: 'initial', baselineContentHeight: 0 })
-  armHistoryPageTimeout()
-  if (focusedSubAgentId.value) {
-    send({ type: 'replay_subagent', session_id: sessionId.value, agent_id: focusedSubAgentId.value, limit: pageSize.value, req_id: replayReqId.value })
-  } else {
-    taskSnapshotReqId = replayReqId.value
-    send({ type: 'replay', session_id: sessionId.value, req_id: replayReqId.value, task_snapshot: true, web_history: true,
-      ...(savedHistory ? { direction: 'forward', last_seq: savedHistory.pages.at(-1)!.proof.last,
-        resume_from: savedHistory.pages.map(page => page.proof), limit: pageSize.value }
-        : { direction: 'backward', limit: initialPageSize.value }) })
-    try {
-      if (!stoppedAt.value) {
-        send({ type: 'list_commands', session_id: sessionId.value })
-        requestInvocations()
-      }
-    } catch (error) {
-      console.warn('[session-history] auxiliary request failed', { operation: 'list_commands', error })
+  const request = replayReqId.value
+  const key = loadKey.value
+  const issue = () => {
+    switchTimer = undefined
+    if (request !== replayReqId.value || key !== loadKey.value || accessDenied.value) return
+    if (switching) {
+      if (!focusedSubAgentId.value) send({ type: 'list_sessions' })
+      if (!isFileSession.value) void refreshSessionDocuments()
     }
-    requestSessionMeta()
+    armHistoryPageTimeout()
+    if (focusedSubAgentId.value) {
+      send({ type: 'replay_subagent', session_id: sessionId.value, agent_id: focusedSubAgentId.value, limit: pageSize.value, req_id: replayReqId.value })
+    } else {
+      taskSnapshotReqId = replayReqId.value
+      send({ type: 'replay', session_id: sessionId.value, req_id: replayReqId.value, task_snapshot: true, web_history: true, lazy_tool_results: true,
+        ...(savedHistory ? { direction: 'forward', last_seq: savedHistory.pages.at(-1)!.proof.last,
+          resume_from: savedHistory.pages.map(page => page.proof), limit: pageSize.value }
+          : { direction: 'backward', limit: initialPageSize.value }) })
+      try {
+        if (!stoppedAt.value) {
+          send({ type: 'list_commands', session_id: sessionId.value })
+          requestInvocations()
+        }
+      } catch (error) {
+        console.warn('[session-history] auxiliary request failed', { operation: 'list_commands', error })
+      }
+      requestSessionMeta()
+    }
   }
+  const delay = switching ? switchDelay() : 0
+  if (delay) switchTimer = setTimeout(issue, delay)
+  else issue()
 }
 
 function clearHistorySlowTimer() {
@@ -3430,7 +3806,7 @@ function clearHistorySlowTimer() {
 }
 
 function retryHistory() {
-  loadHistory(false)
+  loadHistory(!!cachedHistory.value.length && historyReadFailed.value)
 }
 
 function finishHistoryViewportFill(mode = historyViewportFill.mode, publishAcceptedPage = isLoadingBackward.value): void {
@@ -3452,6 +3828,7 @@ function finishHistoryViewportFill(mode = historyViewportFill.mode, publishAccep
 function requestOlderHistoryPage(cursor: number, limit = pageSize.value): boolean {
   const element = messagesEl.value
   olderReadingAnchor = historyReadingAnchor()
+  if (!autoScroll.value && olderReadingAnchor) replyWindow.reveal(olderReadingAnchor.id)
   if (element) {
     olderReplayScrollHeight = element.scrollHeight
     olderReplayScrollTop = element.scrollTop
@@ -3465,7 +3842,7 @@ function requestOlderHistoryPage(cursor: number, limit = pageSize.value): boolea
         last_seq: cursor, limit, req_id: replayReqId.value,
       })
     : send({
-        type: 'replay', session_id: sessionId.value, direction: 'backward', web_history: true,
+        type: 'replay', session_id: sessionId.value, direction: 'backward', web_history: true, lazy_tool_results: true,
         last_seq: cursor, limit, req_id: replayReqId.value,
       })
   if (!sent) {
@@ -3549,6 +3926,7 @@ watch(messagesEl, (element) => {
   if (!element || typeof ResizeObserver === 'undefined') return
 
   historyViewportResizeObserver = new ResizeObserver((entries) => {
+    replyWindow.resize()
     const width = element.clientWidth
     const widthChanged = historyViewportWidth !== width
     historyViewportWidth = width
@@ -3630,6 +4008,12 @@ function onMessagesScroll() {
   if (!messagesEl.value || cachedReadingAnchor) return
   // A resize can clamp scrollTop before its observer restores the reading position.
   if (historyViewportResizeObserver && sessionFullscreen.value && messagesEl.value.clientWidth !== historyViewportWidth) return
+  if (replyWindow.onScroll()) {
+    // A scrollbar jump can land in the top spacer. Mount that range before
+    // taking the reading anchor for any backward request.
+    void nextTick(onMessagesScroll)
+    return
+  }
   const { scrollTop, scrollHeight, clientHeight } = messagesEl.value
   autoScroll.value = !promptReading.value && scrollHeight - scrollTop - clientHeight < 60
   rememberFullscreenReadingPosition()
@@ -3675,9 +4059,47 @@ function requestPermission(value: string) {
 const stopEscalated = ref(false)
 const stopRequestId = ref('')
 const isCodexStop = computed(() => currentSessionAgent.value === 'codex')
-const stopPending = computed(() => isCodexStop.value && !!stopRequestId.value)
+const managedCodex = computed(() => isCodexStop.value && currentSession.value?.control_mode === 'managed')
+const targetTurn = computed<string>(() => {
+  if (!composerState.value.sendEnabled || !managedCodex.value) return ''
+  const latest = [...messages.value].reverse().find(m => m.type === 'turn_status' && !m.agent_id)
+  return latest?.turn_status === 'running' ? latest.turn_id || '' : ''
+})
+const stopRecord = ref<{request:string;target:string;outcome:string;hold:string;remaining:number;pending:boolean;generation:number}>()
+watch([sessionId, draftOwner,currentHostId, accessDenied],()=>{
+  stopRecord.value = undefined
+  clearStopRequest()
+},{flush:'sync'})
+watch(personalDraftId, scope=>{
+  if (!scope || stopRecord.value || !managedCodex.value) return
+  const prior = readStopIntent(scope)
+  if (!prior) return
+  stopRecord.value = {...prior,generation:controlGeneration,pending:true,outcome:'session.stop_unknown',
+    hold:'session.stop_hold_unknown',remaining:0}
+  const terminal = messages.value.find(m=>m.type==='turn_status' && m.turn_id===prior.target && !m.agent_id &&
+    ['completed','interrupted','failed'].includes(m.turn_status))
+  if (terminal) stopResult('session.stop_'+terminal.turn_status)
+})
+function checkStop() {
+  if (!connected.value || accessDenied.value) return
+  requestSessionMeta()
+  refreshLatestMessages()
+  refreshQueue()
+}
+function stopResult(key:string) {
+  if (!stopRecord.value?.pending) return
+  stopRecord.value.outcome = key
+  stopRecord.value.pending = false
+  storeStopIntent(personalDraftId.value)
+  clearStopRequest()
+}
+function stopUnknown() {
+  if (stopRecord.value?.pending) stopRecord.value.outcome = 'session.stop_unknown'
+}
+const stopPending = computed(() => !!stopRequestId.value || !!stopRecord.value?.pending)
 const stopLabel = computed(() => stopPending.value ? t('session.stopping')
-  : stopEscalated.value && !isCodexStop.value ? t('session.force_stop') : t('session.stop_gen'))
+  : managedCodex.value && queueItems.value.length ? t('session.stop_and_pause')
+  : t('session.stop_gen'))
 const stopError = ref('')
 let stopErrorTimer: ReturnType<typeof setTimeout> | null = null
 let stopResetTimer: ReturnType<typeof setTimeout> | null = null
@@ -3703,34 +4125,49 @@ function stopUnconfirmed(key = 'session.stop_unavailable') {
 }
 watch([composerTurnActive, isDisconnected], ([active, offline]) => {
   if (!active || offline) {
+    if (stopRecord.value?.pending) return stopUnknown()
     clearStopRequest()
     stopError.value = ''
   }
 })
+function confirmForceStop() {
+  if (isCodexStop.value || !stopEscalated.value || !composerTurnActive.value || stopPending.value ||
+      !composerState.value.sendEnabled || !window.confirm(t('session.force_stop_confirm'))) return
+  clearStopRequest()
+  if (!send({type:'session_kill',session_id:sessionId.value,request_id:createClientId()}))
+    stopUnconfirmed('session.stop_daemon_unreachable')
+}
 function interruptSession() {
   if (!composerState.value.sendEnabled || isDisconnected.value || stopPending.value) return
-  if (!isCodexStop.value && stopEscalated.value) {
-    clearStopRequest()
-    send({ type: 'session_kill', session_id: sessionId.value, request_id: createClientId() })
+  stopError.value = ''
+  if (managedCodex.value && (!targetTurn.value || !currentSession.value?.capabilities?.includes('targeted_interrupt_v1'))) {
+    stopUnconfirmed('session.stop_no_target')
+    checkStop()
     return
   }
-  stopError.value = ''
   const requestId = createClientId()
   stopRequestId.value = requestId
-  const latest = isCodexStop.value && currentSession.value?.control_mode === 'managed'
-    ? [...messages.value].reverse().find(m => m.type === 'turn_status') : undefined
-  const target = latest && ['running', 'interrupt_requested'].includes(latest.turn_status || '') && latest.turn_id
+  const target = targetTurn.value
+  if (target) stopRecord.value = {request:requestId,target,outcome:'session.stopping',
+    hold:'session.stop_hold_unknown',remaining:0,pending:true,generation:controlGeneration}
+  if (target) storeStopIntent(personalDraftId.value,{request:requestId,target})
   if (stopResetTimer) clearTimeout(stopResetTimer)
   if (isCodexStop.value) {
     stopResetTimer = setTimeout(() => {
-      if (stopRequestId.value === requestId) stopUnconfirmed()
+      if (stopRequestId.value === requestId) target ? stopUnknown() : stopUnconfirmed()
     }, 10000)
   } else {
-    stopEscalated.value = true
-    stopResetTimer = setTimeout(() => { stopEscalated.value = false }, 2500)
+    stopResetTimer = setTimeout(() => {
+      if (stopRequestId.value !== requestId) return
+      stopRequestId.value = ''
+      stopEscalated.value = true
+    }, 2500)
   }
   if (!send({ type: 'session_interrupt', session_id: sessionId.value, request_id: requestId,
-    ...(target ? { expected_turn_id: target } : {}) })) stopUnconfirmed('session.stop_daemon_unreachable')
+    ...(target ? { expected_turn_id: target, interrupt_version:1,daemon_id:currentHostId.value } : {}) })) {
+    if (target) { storeStopIntent(personalDraftId.value); stopRecord.value = undefined }
+    stopUnconfirmed('session.stop_daemon_unreachable')
+  }
 }
 
 // Tool-call timeout guard (B2): a tool_call that never receives a matching
@@ -3745,9 +4182,9 @@ const toolTimeouts = new Map<string, ReturnType<typeof setTimeout>>()
 // land before its tool_call. On replay (ordered by id) the result then arrives
 // first and finds no tool_call to attach to. Buffer orphan results here and
 // apply them when the matching tool_call is created.
-const pendingToolResults = new Map<string, { output: string | null; status: string; metadata: Record<string, unknown> }>()
-const contentStreams = new ContentStreamAssembler()
-const fileChangeReducer = createAgentFileChangeReducer()
+let pendingToolResults = new Map<string, { output: string | null; output_ref?: unknown; status: string; metadata: Record<string, unknown> }>()
+let contentStreams = new ContentStreamAssembler()
+let fileChangeReducer = createAgentFileChangeReducer()
 function armToolTimeout(callId: string) {
   if (toolTimeouts.has(callId)) clearTimeout(toolTimeouts.get(callId)!)
   const timer = setTimeout(() => {
@@ -3899,7 +4336,7 @@ function interactionResultResolution(evt: any): { type: InteractionCardType; res
   }
 }
 function markInteractionSubmitting(msg: any, operation: string): boolean {
-  if (isReadOnlyObserverSession.value) return false
+  if (interactionCardsDisabled.value || personalTeamBinding.value || accessDenied.value || focusedSubAgentId.value) return false
   const readiness = resolveInteractionReadiness({
     connectivity: interactionConnectivity.value,
     requestStatus: msg.status,
@@ -3945,8 +4382,10 @@ function onApprovalRespond(msg: any, action: 'once' | 'always' | 'reject' | 'can
   const trustedPolicy = currentSessionCapabilities.value.includes('trusted_action_policy_v1')
   if (!trustedApprovalActions(msg, supportsActions, trustedPolicy).includes(action)) return
   if (!markInteractionSubmitting(msg, 'Approval')) return
+  msg.interaction_attempt_id = createClientId()
   const sent = send({
     type: 'approval_response',
+    interaction_attempt_id: msg.interaction_attempt_id,
     session_id: sessionId.value,
     request_id: msg.request_id,
     ...(supportsActions ? { action } : { approved: action !== 'reject' && action !== 'cancel' }),
@@ -3960,7 +4399,8 @@ function onApprovalRespond(msg: any, action: 'once' | 'always' | 'reject' | 'can
 
 function onQuestionSubmit(msg: any, answers: string[][]) {
   if (!markInteractionSubmitting(msg, 'Question response')) return
-  const sent = send({ type: 'question_response', session_id: sessionId.value, request_id: msg.request_id, answers })
+  msg.interaction_attempt_id = createClientId()
+  const sent = send({ type: 'question_response', session_id: sessionId.value, interaction_attempt_id:msg.interaction_attempt_id, request_id: msg.request_id, answers })
   if (!sent) {
     clearInteractionSubmitting(msg.request_id)
     msg.submitting = false
@@ -3970,7 +4410,8 @@ function onQuestionSubmit(msg: any, answers: string[][]) {
 
 function onQuestionReject(msg: any) {
   if (!markInteractionSubmitting(msg, 'Question rejection')) return
-  const sent = send({ type: 'question_reject', session_id: sessionId.value, request_id: msg.request_id })
+  msg.interaction_attempt_id = createClientId()
+  const sent = send({ type: 'question_reject', session_id: sessionId.value, interaction_attempt_id:msg.interaction_attempt_id, request_id: msg.request_id })
   if (!sent) {
     clearInteractionSubmitting(msg.request_id)
     msg.submitting = false
@@ -4033,25 +4474,61 @@ const queueEnabled = computed(() => isComposerVisible.value && !personalTeamBind
   && !isSubagent.value && !isReadOnlyObserverSession.value && !archivedView.value
   && ['claude-code', 'codex', 'opencode', 'dsh'].includes(currentSessionAgent.value)
   && currentSessionCapabilities.value.includes('message_queue_v1'))
-const { visible: queueItems, blocked: queueBlocked, ready: queueReady, canResume: queueCanResume,
+const { lookupSupported, unresolved:missingQueue, visible: queueItems, blocked: queueBlocked, ready: queueReady, canResume: queueCanResume,
   canSteer: queueCanSteer, error: queueError, pending: queuePending, receive: receiveQueue,
-  submit: submitQueue, move: moveQueuedItem, refresh: refreshQueue } = useSessionMessageQueue(
-  sessionId, receiptScope, queueEnabled, computed(() => composerState.value.sendEnabled), messageInput, send)
+  submit: submitQueue, move: moveQueuedItem, refresh: refreshQueue, observeStopVersion } = useSessionMessageQueue(
+  sessionId, receiptScope, queueEnabled,
+  computed(() => composerState.value.sendEnabled), messageInput, send, {
+    pending:pendingDrafts,settle:settleDraft,host:()=>currentHostId.value,
+    target:()=>supportsSteer.value ? targetTurn.value : '',
+    dispatch(request) {
+      if (receiptScope.value) {
+        rememberReceipt(receiptScope.value,sessionId.value,request)
+        void recoverSendReceipts()
+      }
+    },
+  })
+watch([queueBlocked,queueReady,queueItems],()=>{
+  const record = stopRecord.value
+  if (!record || !queueReady.value) return
+  if (queueBlocked.value === 'stopped') {
+    record.hold = 'session.stop_held'
+    record.remaining = queueItems.value.length
+  } else if (!queueBlocked.value && record.hold === 'session.stop_held') record.hold = ''
+})
 const queueWorking = computed(() => queueEnabled.value && (composerTurnActive.value || awaitingStart.value))
 const queueDraft = computed(() => queueWorking.value && !!messageInput.value.trim() && !messageInput.value.trimStart().startsWith('/'))
-const supportsSteer = computed(() => queueEnabled.value && currentSessionAgent.value === 'codex'
+const steerAdvertised = computed(() => queueEnabled.value && currentSessionAgent.value === 'codex'
   && currentSession.value?.control_mode === 'managed' && ['running', 'busy'].includes(status.value)
   && currentSessionCapabilities.value.includes('message_steer_v1'))
-const canSteerNow = computed(() => supportsSteer.value && queueCanSteer.value)
+const supportsSteer = computed(() => steerAdvertised.value && lookupSupported.value && !!targetTurn.value
+  && currentSession.value?.capabilities?.includes('input_receipt_v2'))
+const canSteerNow = computed(() => supportsSteer.value && queueCanSteer.value && !draftBusy.value)
 const queueLabel = computed(() => queueDraft.value ? 'session.queue.add' : isMobile.value ? 'session.send_mobile' : 'session.send_enter')
 
-function submitFollowup(immediate = false) {
+function checkSteer() {
+  if (!connected.value || !composerState.value.sendEnabled) return
+  send({type:'list_sessions'})
+  checkStop()
+}
+function submitFollowup(immediate = false, skip = false) {
   if (!queueDraft.value || isPendingSession.value || skillMentionComposing.value) return
   if (immediate && (!canSteerNow.value || resolveDraftSkillMention() !== undefined)) return
-  submitQueue(immediate ? 'steer' : 'enqueue', {content: messageInput.value})
+  if (!queueReady.value || draftBusy.value || requiredSkill.value || (draftStatus.value==='sensitive' && !skip)) return
+  const kind = immediate ? 'steer' : 'enqueue'
+  const content = messageInput.value, request = createClientId(), item = createClientId()
+  const turn = immediate ? targetTurn.value : undefined
+  const connection = controlGeneration
+  const dispatch = () => connection === controlGeneration && !!queueWorking.value &&
+    submitQueue(kind,{content,item_id:item,expected_turn_id:turn},request)
+  if (personalDraftId.value) {
+    if (skip && !window.confirm(t('session.send_page_only'))) return
+    void freezeDraft({kind,request,item,turn},dispatch,skip)
+  } else if (dispatch()) messageInput.value = ''
 }
 
-function sendMessage() {
+function sendMessage(skipSave=false) {
+  if (draftBusy.value || (draftStatus.value==='sensitive' && !skipSave)) return
   if (isReadOnlyObserverSession.value || skillMentionComposing.value) return
   const text = messageInput.value.trim()
   if (!text || !composerState.value.sendEnabled) return
@@ -4072,7 +4549,7 @@ function sendMessage() {
   }
   // Local command interception: /cost /status /help /model are answered from
   // in-memory/relay data rather than the claude PTY (where they're unavailable).
-  if (invocationEnabled.value && text.startsWith('/') && (invocationSelection.value?.id || !['help','cost'].includes(text.slice(1).split(/\s/)[0]))) {invokeDraft(text,invocationSelection.value?.id);return}
+  if (invocationEnabled.value && text.startsWith('/') && (invocationSelection.value?.id || !['help','cost'].includes(text.slice(1).split(/\s/)[0]))) {invokeDraft(text,invocationSelection.value?.id,skipSave);return}
   if (text.startsWith('/')) {
     const cmdName = text.slice(1).split(/\s/)[0]
     if (LOCAL_COMMANDS.includes(cmdName)) {
@@ -4087,9 +4564,25 @@ function sendMessage() {
     if (resolved === false) return
     skill = resolved
   }
+  if (requiredSkill.value && skill?.id !== requiredSkill.value) {
+    skillMentionError.value = t('session.skill_mention_refresh_needed')
+    requestInvocations()
+    return
+  }
   if (queuePending.value?.content) return
   if (queueDraft.value && !skill) {
-    submitFollowup()
+    submitFollowup(false,skipSave)
+    return
+  }
+  if (personalDraftId.value) {
+    const request = createClientId(), raw = messageInput.value, connection = controlGeneration
+    const host = currentHostId.value
+    const active = composerTurnActive.value
+    if (skipSave && !rememberReceipt(receiptScope.value,sessionId.value,request) && !window.confirm(t('session.send_page_only'))) return
+    void freezeDraft({kind:'input',request}, () => connection === controlGeneration &&
+      host === currentHostId.value && active === composerTurnActive.value &&
+      (!skill || (skillMentionReady.value && !!skillMentionCatalog.value?.some(s=>s.id===skill.id && !s.unavailable))) &&
+      sendPromptText(skill ? raw : text, skill?.id, undefined, skill,request),skipSave)
     return
   }
   if (sendPromptText(skill ? messageInput.value : text, skill?.id, undefined, skill)) {
@@ -4098,15 +4591,15 @@ function sendMessage() {
   }
 }
 
-function sendPromptText(text: string, invocationID?: string, retryOfTurnID?: string, skillMention?: SkillMentionItem): boolean {
+function sendPromptText(text: string, invocationID?: string, retryOfTurnID?: string, skillMention?: SkillMentionItem, frozenID?:string): boolean {
   if (!composerState.value.sendEnabled) return false
   if (isTerminalStatus.value && reachedSyncLimit('concurrent_sessions')) {syncBlocked.value=true;return false}
   syncBlocked.value=false
   if (invocationID?.startsWith('command:')) {
     const msgId=crypto.randomUUID()
-    const sent=sendUserMessage({session_id:sessionId.value,content:text,msg_id:msgId,invocation_id:invocationID})
+    const sent=sendUserMessage({session_id:sessionId.value,daemon_id:currentHostId.value,content:text,msg_id:msgId,request_id:msgId,invocation_id:invocationID})
     if(!sent){invocationError.value='连接不可用，草稿已保留';return false}
-    nativeCommandMessages.set(msgId,{draft:text,timer:setTimeout(()=>finishNativeCommand(msgId,'尚未收到执行回执，请确认状态后重试'),22000)})
+    nativeCommandMessages.set(msgId,{draft:text,revision:editorRevision.value,timer:setTimeout(()=>finishNativeCommand(msgId,'尚未收到执行回执，请确认状态后重试'),22000)})
     return true
   }
 
@@ -4117,13 +4610,15 @@ function sendPromptText(text: string, invocationID?: string, retryOfTurnID?: str
   const bubbleId = nextId('u')
   // Transport identity must survive component/session counter reuse. Relay
   // admissions are keyed by this value across every session owned by a user.
-  const msgId = createClientId()
+  const msgId = frozenID || createClientId()
   messages.value.push({
     id: bubbleId,
     type: 'user_text',
     role: 'user',
     content: text,
     __msg_id: msgId,
+    __daemon_id: currentHostId.value,
+    ...(currentSessionCapabilities.value.includes('input_receipt_v2') ? { __request_id: msgId } : {}),
     ...(retryOfTurnID ? { retry_of_turn_id: retryOfTurnID } : {}),
     ...(skillMention ? { __skill_mention: skillMention } : {}),
     __expects_receipt: supportsMessageAcceptanceReceipt.value,
@@ -4132,7 +4627,7 @@ function sendPromptText(text: string, invocationID?: string, retryOfTurnID?: str
   localSends.set(msgId, { session: sessionId.value, message: messages.value.at(-1)! })
   if (receiptScope.value && !returnTeamID.value && !returnTeamSessionID.value) rememberReceipt(receiptScope.value, sessionId.value, msgId)
   nextTick(scrollToBottom)
-  const sent = sendUserMessage({ session_id: sessionId.value, content: text, msg_id: msgId, input_mode: retryOfTurnID || skillMention ? 'new_turn' : 'auto', ...(retryOfTurnID ? {retry_of_turn_id: retryOfTurnID} : {}), ...(invocationID?{invocation_id:invocationID}:{}) })
+  const sent = sendUserMessage({ session_id: sessionId.value, content: text, msg_id: msgId, request_id: msgId, daemon_id:currentHostId.value, input_mode: retryOfTurnID || skillMention ? 'new_turn' : 'auto', ...(retryOfTurnID ? {retry_of_turn_id: retryOfTurnID} : {}), ...(invocationID?{invocation_id:invocationID}:{}) })
   if (!sent) {
     rollbackOptimistic(msgId)  // Transport refused synchronously; the composer keeps its draft
     return false
@@ -4165,7 +4660,7 @@ function userMessageFailureKey(reason: string) {
   return ''
 }
 function restoreInterruptPendingDraft() {
-  if (!interruptPendingDraft.value) return
+  if (!interruptPendingDraft.value || interruptPendingHost.value !== currentHostId.value) return
   if (!composerState.value.sendEnabled || isPendingSession.value) return
   const retryText = interruptPendingDraft.value
   if (sendPromptText(retryText)) interruptPendingDraft.value = ''
@@ -4181,7 +4676,7 @@ function rollbackOptimistic(msgId?: string) {
 function markSendUnconfirmed(msgId: string) {
   clearAckTimeout(msgId)
   const local = localSends.get(msgId)
-  if (!local || !['pending', 'forwarded'].includes(local.message.deliveryStatus)) return
+  if (!local || !['pending', 'registered', 'forwarded'].includes(local.message.deliveryStatus)) return
   local.message.deliveryStatus = 'unknown'
   if (local.session === sessionId.value) awaitingStart.value = false
 }
@@ -4208,6 +4703,7 @@ function acceptLocalSend(message: any) {
   clearAckTimeout(message.__msg_id)
   localSends.delete(message.__msg_id)
   forgetStoredReceipt(message.__msg_id)
+  settleDraft(message.__msg_id,'accepted')
   message.deliveryStatus = 'accepted'
   message.deliveryReason = ''
 }
@@ -4217,6 +4713,7 @@ function rejectLocalSend(local: LocalSend, reason: string, showFeedback: boolean
   if (message.deliveryStatus === 'accepted' || message.deliveryStatus === 'failed') return
   clearAckTimeout(message.__msg_id)
   forgetStoredReceipt(message.__msg_id)
+  settleDraft(message.__msg_id,'failed',reason)
   message.deliveryStatus = 'failed'
   message.deliveryReason = reason
   if (message.__skill_mention) {
@@ -4247,6 +4744,7 @@ function restoreRejectedSkillMention(message: any, focus = false) {
   if (!message.__skill_mention || message.__draft_restored || messageInput.value.trim() || !isComposerVisible.value) return
   messageInput.value = message.content
   skillMentionSelection.value = message.__skill_mention
+  requiredSkill.value = message.__skill_mention.id
   if (message.deliveryReason === 'skill_mention_unavailable') {
     skillMentionRefreshNeeded.value = true
     skillMentionError.value = t('session.skill_mention_refresh_needed')
@@ -4255,31 +4753,50 @@ function restoreRejectedSkillMention(message: any, focus = false) {
   if (focus) nextTick(() => inputEl.value?.focus())
 }
 
+const receiptEvidence = new Map<string,Delivery>()
 function applySendReceipt(event: any, historical = false) {
-  if (event.agent_id || !['accepted', 'rejected'].includes(event.status)) return
+  if (event.agent_id || event.actor_scope === 'subagent' || event.is_subagent || (event.daemon_id && event.daemon_id !== currentHostId.value) || !['accepted', 'rejected','unknown'].includes(event.status)) return
   const local = localSendForEvent(event)
-  if (!local) {
-    const { msgId, requestId } = eventCorrelation(event)
-    const id = msgId || requestId
-    if (event.session_id === sessionId.value && !focusedSubAgentId.value && id && receiptScope.value
-      && pendingReceiptIds(receiptScope.value, sessionId.value).includes(id)) {
-      recoveredReceipts.value[id] = event.status
-      forgetStoredReceipt(id)
+  const { msgId,requestId } = eventCorrelation(event)
+  if (!local && event.session_id === sessionId.value && !focusedSubAgentId.value && !accessDenied.value) {
+    const canonical = findMessageByCorrelation({msgId,requestId})
+    if (canonical?.type === 'user_text' && !localSends.has(canonical.__msg_id)) {
+      canonical.deliveryStatus = mergeReceipt(canonical.deliveryStatus,event)
+      if (event.turn_id && canonical.deliveryStatus === 'accepted') canonical.turn_id = event.turn_id
     }
+  }
+  if (!local && (localSends.has(msgId) || localSends.has(requestId) || (msgId && requestId && msgId !== requestId))) return
+  const id = local?.message.__msg_id || msgId || requestId
+  if (!id || (!local && (event.session_id !== sessionId.value || focusedSubAgentId.value || !receiptScope.value ||
+    (!pendingReceiptIds(receiptScope.value,sessionId.value).includes(id) && !receiptEvidence.has(id) && !pendingDrafts.value.some(item=>item.request===id))))) return
+  let state = mergeReceipt(receiptEvidence.get(id) || local?.message.deliveryStatus,event)
+  if (state === 'accepted' && event.turn_id && local?.message.deliveryStatus === 'accepted' &&
+    local.message.turn_id && local.message.turn_id !== event.turn_id) state = 'conflict'
+  receiptEvidence.set(id,state)
+  clearAckTimeout(id)
+  if (state==='accepted'||state==='failed') {
+    if (state === 'accepted' || !local) settleDraft(id,state,event.reason)
+    forgetStoredReceipt(id)
+  } else if (receiptScope.value && event.session_id === sessionId.value) rememberReceipt(receiptScope.value,sessionId.value,id)
+  if (!local) {
+    recoveredReceipts.value[id] = state==='failed' ? 'rejected' : state==='accepted' || state==='conflict' ? state : 'unknown'
     return
   }
   const message = local.message
-  if (event.status === 'accepted') {
-    // Keep the accepted bubble until its authoritative text arrives.
-    clearAckTimeout(message.__msg_id)
-    forgetStoredReceipt(message.__msg_id)
-    if (message.deliveryStatus !== 'failed') message.deliveryStatus = 'accepted'
+  if (state !== 'failed') {
+    message.deliveryStatus = state
+    if (event.turn_id && state === 'accepted') message.turn_id = event.turn_id
+    if (state !== 'accepted' && local.session === sessionId.value) awaitingStart.value = false
     return
   }
   if (message.deliveryStatus === 'failed') return
   if (!message.__skill_mention && !historical && local.session === sessionId.value && !focusedSubAgentId.value && event.retryable === true
     && ['turn_interrupt_pending', 'session_busy'].includes(event.reason)) {
-    if (messageInput.value.trim()) interruptPendingDraft.value = message.content
+    settleDraft(id,state,event.reason)
+    if (messageInput.value.trim()) {
+      interruptPendingHost.value = message.__daemon_id
+      interruptPendingDraft.value = message.content
+    }
     else messageInput.value = message.content
     localSends.delete(message.__msg_id)
     forgetStoredReceipt(message.__msg_id)
@@ -4407,7 +4924,6 @@ const availableCommands = computed(() => invocationEnabled.value ? [...commandsC
 const showPopover = computed(() => !popoverDismissed.value && (filteredCommands.value.length > 0 || (invocationEnabled.value && messageInput.value.startsWith('/'))))
 
 const skillCaret = ref<number | null>(null)
-const skillMentionComposing = ref(false)
 const skillMentionDismissed = ref(false)
 const skillMentionIndex = ref(-1)
 const skillCatalogNames = computed(() => [...new Set(skillMentionCatalog.value?.map(item => item.name))])
@@ -4430,7 +4946,9 @@ watch(enabledSkillMentionIndexes, indexes => { skillMentionIndex.value = indexes
 watch(messageInput, draft => {
   if (skillMentionSelection.value && !matchDraftSkills(draft).has(skillMentionSelection.value.name)) {
     skillMentionSelection.value = null
+    requiredSkill.value = ''
   }
+  if (!matchDraftSkills(draft).size) requiredSkill.value = ''
   if (!skillMentionSelection.value) skillMentionRefreshNeeded.value = false
   if (!skillMentionRefreshNeeded.value) skillMentionError.value = ''
   skillMentionDismissed.value = false
@@ -4467,8 +4985,9 @@ function applySkillMention(item: CommandItem) {
   const draft = messageInput.value
   const mention = '$' + selected.name + (token.end === draft.length ? ' ' : '')
   const replacement = draft.slice(0, token.start) + mention + draft.slice(token.end)
-  messageInput.value = replacement
+  requiredSkill.value = selected.id
   skillMentionSelection.value = selected
+  messageInput.value = replacement
   skillMentionRefreshNeeded.value = false
   skillMentionError.value = ''
   skillMentionDismissed.value = true
@@ -4868,6 +5387,13 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     return
   }
   if (isKnownNonTimelineControlEvent(type)) return
+  // Standalone live events have not yet been covered by a server window proof.
+  // Preserve their display, but rebuild the next authoritative state from the verified pages.
+  if (!historical && target === messages.value && type !== 'session_status') timelineDirty = true
+  if (type === 'agent_text' || type === 'agent_reasoning') {
+    if (historical) forgetLiveText(evt)
+    else if (target === messages.value) rememberLiveText(evt, type)
+  }
   if (type === 'agent_todo' && !evt.agent_id && !evt.payload?.agent_id) acceptAgentPlan(evt)
   if (type === 'agent_plan') {
     if (!evt.agent_id && !evt.payload?.agent_id) acceptAgentPlan(evt)
@@ -4907,7 +5433,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     const text = evt.text || evt.content || evt.payload?.text || evt.payload?.content || ''
     if (!text) return
     const eventID = eventCorrelation(evt).msgId || eventCorrelation(evt).requestId
-    if (!evt.agent_id && !evt.payload?.agent_id && evt.session_id === sessionId.value
+    if (!supportsMessageAcceptanceReceipt.value && currentSessionAgent.value !== 'opencode' && !evt.agent_id && !evt.payload?.agent_id && evt.session_id === sessionId.value
       && eventID && receiptScope.value && pendingReceiptIds(receiptScope.value, sessionId.value).includes(eventID)) {
       delete recoveredReceipts.value[eventID]
       forgetStoredReceipt(eventID)
@@ -4922,14 +5448,14 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       preserveUserIdentity(retryEcho, identity)
       preserveTurnMetadata(retryEcho, evt)
       applyCanonicalCorrelation(retryEcho, eventCorrelation(evt))
-      settleReplayLocalMessage(retryEcho, target)
+      settleReplayLocalMessage(retryEcho, target, !!eventID)
       return
     }
     const correlation = eventCorrelation(evt)
     const existingByIdentity = target.find((message: any) => message.type === 'user_text' && sameUserMessage(message, identity))
       || findCodexInputEcho(target, identity, text, correlation)
     if (existingByIdentity) {
-      settleReplayLocalMessage(existingByIdentity, target)
+      settleReplayLocalMessage(existingByIdentity, target, !!eventID && !correlationsConflict(correlation,messageCorrelation(existingByIdentity)))
       existingByIdentity.__echo_reconciled = true
       preserveTurnMetadata(existingByIdentity, evt)
       preserveUserIdentity(existingByIdentity, identity)
@@ -4959,7 +5485,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       && (messageCorrelation(latestUser).msgId || messageCorrelation(latestUser).requestId)
       && latestUser.deliveryStatus !== 'failed'
       && latestUser.turn_id === nativeTurn && latestUser.content === text) {
-      settleReplayLocalMessage(latestUser, target)
+      settleReplayLocalMessage(latestUser, target, false)
       preserveUserIdentity(latestUser, identity)
       preserveTurnMetadata(latestUser, evt)
       latestUser.__echo_reconciled = true
@@ -4970,7 +5496,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       && latestUser.content === text
       && !userIdentitiesConflict(latestUser, identity)
       && !correlationsConflict(correlation, messageCorrelation(latestUser))) {
-      settleReplayLocalMessage(latestUser, target)
+      settleReplayLocalMessage(latestUser, target, false)
       preserveUserIdentity(latestUser, identity)
       preserveTurnMetadata(latestUser, evt)
       applyCanonicalCorrelation(latestUser, correlation)
@@ -5026,7 +5552,8 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     if (!content) {
       if (streamId && streamCompleted) {
         const last = findStreamMessage(target, 'agent_text', displayId)
-        if (last) {
+        const completedTurn = evt.turn_id || evt.payload?.turn_id
+        if (last && (!completedTurn || !last.turn_id || last.turn_id === completedTurn)) {
           last.streaming = false
           if (usage) last.usage = usage
           preserveTurnMetadata(last, evt)
@@ -5034,12 +5561,15 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
         return
       }
       if (usage) {
+        // Usage-only frames describe accounting, not authorship. A denied
+        // turn can have usage but no text. Never reassign its predecessor.
+        const usageTurn = evt.turn_id || evt.payload?.turn_id
         for (let i = target.length - 1; i >= 0; i--) {
-          if ((target[i] as any).type === 'agent_text') {
-            ;(target[i] as any).usage = usage
-            preserveTurnMetadata(target[i], evt)
-            break
-          }
+          const row = target[i]
+          if (row.type !== 'agent_text') continue
+          if (usageTurn && row.turn_id !== usageTurn) continue
+          row.usage = usage
+          break
         }
       }
       return
@@ -5190,6 +5720,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       preserveTurnMetadata(existing, evt)
       if (pending) {
         existing.output = pending.output
+        existing.output_ref = pending.output_ref
         existing.status = pending.status
         preserveTurnMetadataRecord(existing, pending.metadata)
       }
@@ -5197,7 +5728,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       target.push({
         id: nextId('t'), type: 'tool_call', call_id: callId,
         tool, input, inputDesc,
-        output: pending?.output ?? null, status: pending?.status ?? 'running',
+        output: pending?.output ?? null, output_ref: pending?.output_ref, status: pending?.status ?? 'running',
         expanded: false, outputExpanded: false,
         ...eventWithTurnMetadata(evt),
         ...(pending?.metadata ?? {}),
@@ -5209,8 +5740,12 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     let output = evt.output ?? evt.payload?.output ?? evt.result ?? evt.payload?.result
     if (!callId) return
     const streamId = evt.stream_id || evt.payload?.stream_id
+    const outputRef = historical ? evt.output_ref : undefined
+    if (outputRef && streamId) {
+      if (!(evt.final ?? evt.payload?.final) || !contentStreams.completeDeferredStream(streamId)) return
+    }
     let resultStatus = 'completed'
-    if (streamId) {
+    if (streamId && !outputRef) {
       const update = contentStreams.accept({
         streamId,
         replacesStreamId: replacedCodexToolStreamId(streamId, callId),
@@ -5237,7 +5772,10 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       }
     }
     if (idx >= 0) {
-      if (output !== undefined && output !== null) target[idx].output = output
+      if (outputRef || output != null) {
+        target[idx].output_ref = outputRef
+        target[idx].output = outputRef ? null : output
+      }
       if (computerUse) target[idx].computerUse = computerUse
       target[idx].status = resultStatus
       preserveTurnMetadata(target[idx], evt)
@@ -5248,7 +5786,7 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     } else {
       // tool_call hasn't been created yet (out-of-order replay) — buffer the
       // result so it's applied when the matching tool_call arrives.
-      pendingToolResults.set(callId, { output: output ?? null, status: resultStatus, metadata: eventWithTurnMetadata(evt) })
+      pendingToolResults.set(callId, { output: outputRef ? null : output ?? null, output_ref: outputRef, status: resultStatus, metadata: eventWithTurnMetadata(evt) })
     }
   } else if (type === 'error') {
     // Durable OpenCode errors can arrive both as live events and replay_batch.
@@ -5274,6 +5812,12 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
     const turnId = evt.turn_id || evt.payload?.turn_id
     const turnStatus = evt.turn_status || evt.payload?.turn_status
     if (!turnId || !turnStatus) return
+    if (stopRecord.value?.pending && !evt.is_subagent && !evt.payload?.is_subagent && turnId === stopRecord.value.target && !evt.agent_id && !evt.payload?.agent_id
+        && (!evt.session_id || evt.session_id === sessionId.value)) {
+      if (turnStatus === 'completed') stopResult('session.stop_completed')
+      if (turnStatus === 'interrupted') stopResult('session.stop_interrupted')
+      if (turnStatus === 'failed') stopResult('session.stop_failed')
+    }
     if (['completed', 'failed', 'interrupted', 'abandoned'].includes(turnStatus)) {
       for (const message of target) {
         if (message.turn_id === turnId) message.streaming = false
@@ -5513,7 +6057,7 @@ defineExpose({ processEvent, messages, status, currentOpenCodeAgent })
 const loadKey = computed(() => sessionId.value + '::' + (route.query.subagent as string || ''))
 watch(loadKey, () => {
   freshSessionIds.value.delete(sessionId.value)
-  if (sessionId.value !== 'default' && !focusedSubAgentId.value) send({ type: 'list_sessions' })
+  cancelSwitchRequest()
 }, { flush: 'sync' })
 
 // Local DevTools timing from navigation to Vue committing the first visible rows.
@@ -5522,7 +6066,7 @@ watch([loadKey, () => renderMessages.value.length > 0, () => isLoading.value], (
   const source = cachedHistory.value.length ? previewSource : 'replay'
   const name = 'pocketctl.session.first-content.' + source
   performance.clearMeasures?.(name)
-  performance.measure?.(name, { start: historyLoadStart, detail: { evictions: { ...personalReadCache.evictions } } })
+  performance.measure?.(name, { start: historyLoadStart, detail: { evictions: { ...personalReadCache.evictions }, switches: { ...switchStats } } })
   historyLoadStart = undefined
 }, { flush: 'post' })
 
@@ -5532,6 +6076,8 @@ watch(loadKey, (newKey, oldKey) => {
   rememberRecentView()
   cancelReceiptLookup()
   recoveredReceipts.value = {}
+  lastChecked.value = {}
+  receiptEvidence.clear()
   unreadApprovalId.value = ''
   openToolGroups.value = Object.create(null)
   autoScroll.value = true
@@ -5545,10 +6091,7 @@ watch(loadKey, (newKey, oldKey) => {
     interactionSubmitTimers.clear()
     interactionResolutions.clear()
     interruptPendingDraft.value = ''
-    pendingToolResults.clear() // discard buffered out-of-order results
-    contentStreams.reset()
     liveContentBatcher.reset(newKey) // drop live chunks still bound to the old context
-    fileChangeReducer.resetTransientStreams()
     fileChangePanelOpen.value = false
     mobileFileChange.value = null
     fileChangeOpener.value = null
@@ -5588,8 +6131,7 @@ watch(loadKey, (newKey, oldKey) => {
     sessionAgentSubmitting.value = false
     if (sessionAgentListTimer) { clearTimeout(sessionAgentListTimer); sessionAgentListTimer = null }
     if (sessionAgentSwitchTimer) { clearTimeout(sessionAgentSwitchTimer); sessionAgentSwitchTimer = null }
-    loadHistory()
-    if(!isFileSession.value)void refreshSessionDocuments()
+    loadHistory(true, true)
   }
 })
 
@@ -5601,18 +6143,30 @@ onMounted(() => {
   void hydrateNavigationPreview()
   window.addEventListener('focus', refreshTeamBinding)
   cleanups.push(() => window.removeEventListener('focus', refreshTeamBinding))
+  const onVisible = () => {
+    if (!document.hidden && connected.value) {
+      confirmedBinding.value = ''
+      freshSessionIds.value.delete(sessionId.value)
+      send({type:'list_sessions'})
+      requestSessionMeta()
+    }
+  }
+  document.addEventListener('visibilitychange', onVisible)
+  cleanups.push(() => document.removeEventListener('visibilitychange', onVisible))
   document.addEventListener('visibilitychange', saveReadingPositionOnHide)
   cleanups.push(() => document.removeEventListener('visibilitychange', saveReadingPositionOnHide))
   cleanups.push(personalReadCache.onInvalidate(() => {
     const wasResuming = !!pendingResume
-    pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined
+    pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined; clearLiveText()
     recentViews.clear(); openToolGroups.value = Object.create(null); previewOwner = undefined; cachedReadingAnchor = undefined
     cachedSessions.value = []; cachedHosts.value = {}; cachedOrganization.value = null; cachedHistory.value = []
     historyCacheRequest++
     if (!personalReadCache.ticket().scope) {
+      cancelSwitchRequest()
       invalidateConnectionFacts()
       cancelReceiptLookup()
       recoveredReceipts.value = {}
+      receiptEvidence.clear()
       for (const id of localSends.keys()) clearAckTimeout(id)
       localSends.clear()
       resetLatest()
@@ -5654,6 +6208,7 @@ onMounted(() => {
       // Keep the visible historical DOM and load only the gap since its newest
       // cursor. A fresh session_list supplies the current lifecycle and access.
       refreshLatestMessages()
+      void recoverSendReceipts()
       requestSessionMeta()
       retryTaskSnapshot()
       if (!stoppedAt.value) {
@@ -5686,6 +6241,7 @@ onMounted(() => {
     navigationFresh.value = true; cachedSessions.value = []
     allSessions.value = (msg.sessions || []).filter((row: any) => !deniedSessions.value.has(row.session_id)).map(mergePendingControl)
     freshSessionIds.value = new Set(allSessions.value.map(row => row.session_id))
+    if (freshSessionIds.value.has(sessionId.value)) lastSessionSync.value = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})
     void personalReadCache.write('sessions', navigationSessions(allSessions.value))
     if (!accessDenied.value && sessionId.value !== 'default' && !allSessions.value.some((s:any) => s.session_id === sessionId.value)) {
       const requested = sessionId.value, generation = controlGeneration, context = loadKey.value
@@ -5857,11 +6413,28 @@ onMounted(() => {
         accessDenied.value || cachePrivacyBlocked.value || !personalReadCache.canShowMemoryPreview(resume.ticket)) return
     resume.accepted = true
     warmPages = resume.history.pages.slice()
-    const context = replaySessionTrustContext()
-    for (const page of warmPages) progressiveReplayEvents.append(context, page.events)
-    for (const event of progressiveReplayEvents.takeFinal(context)) processEvent(event, messages.value, undefined, true)
+    const timeline = resume.timeline
+    const transfer = timeline && !messages.value.length && !timelineDirty
+    if (transfer) {
+      // Ownership moves back to the active session only after server verification.
+      // Clear the saved pointer before applying any deltas to these mutable reducers.
+      const saved = recentViews.get(msg.session_id)
+      if (saved) saved.timeline = undefined
+      contentStreams = timeline.streams
+      pendingToolResults = timeline.pendingTools
+      fileChangeReducer = timeline.files
+      messages.value = timeline.rows
+    } else {
+      const context = replaySessionTrustContext()
+      for (const page of warmPages) progressiveReplayEvents.append(context, page.events)
+      for (const event of progressiveReplayEvents.takeFinal(context)) processEvent(event, messages.value, undefined, true)
+    }
     for (const row of sourceMessages.value) loadedHistoryIDs.add(String(row.id))
     loadedMinId.value = warmPages[0].proof.first
+    // Stage only. Forward history may contain the prompt for a retained
+    // fragment. Applying the fragment now could put the reply before its prompt.
+    for (const { event } of resume.text ?? []) rememberLiveText(event, event.type)
+    if (!transfer) resume.timeline = undefined
   }))
   cleanups.push(onEvent('replay_batch', (msg: any) => {
     if (msg.session_id !== sessionId.value || accessDenied.value) return
@@ -5922,7 +6495,7 @@ onMounted(() => {
       flushLiveContent()
       for (const event of latestEvents.takeFinal(replaySessionTrustContext())) {
         const key = overlapKey(event)
-        if (key && liveOverlap.delete(key)) continue
+        if (key && liveOverlap.delete(key)) { forgetLiveText(event); continue }
         if (key) replayOverlap.add(key)
         latestHadUpdates = true
         processEvent(event, messages.value, undefined, true)
@@ -5946,9 +6519,9 @@ onMounted(() => {
     if (historyPageTimer) clearTimeout(historyPageTimer)
     const resume = pendingResume
     if (msg.error && applySessionAccessError(msg)) return
-    if (resume && (msg.history_reset_required || !resume.accepted || !personalReadCache.canShowMemoryPreview(resume.ticket))) {
+    if (resume && (msg.history_reset_required || (!msg.error && !resume.accepted) || !personalReadCache.canShowMemoryPreview(resume.ticket))) {
       recentViews.delete(sessionId.value)
-      if (msg.history_reset_required) void personalReadCache.remove(historyCacheName())
+      if (msg.history_reset_required) { switchStats.reset++; void personalReadCache.discardHistory(historyCacheName()) }
       loadHistory(false)
       return
     }
@@ -5957,7 +6530,10 @@ onMounted(() => {
       msg = { ...msg, last_seq: resume.history.pages[0].proof.first, has_more: resume.history.hasMore }
     }
     if (!msg.error && (!resume || msg.history_window || msg.count !== 0)) {
-      warmPages = extendWarmPages(warmPages, pageCapture?.finish(msg.history_window), isLoadingBackward.value)
+      const older = isLoadingBackward.value
+      if (!older || warmPages?.[0]?.proof.first === loadedMinId.value) {
+        warmPages = extendWarmPages(warmPages, pageCapture?.finish(msg.history_window), older)
+      }
     }
     pageCapture = undefined
     if (msg.req_id === taskSnapshotReqId) {
@@ -5998,6 +6574,10 @@ onMounted(() => {
     if (resume) {
       liveContentBatcher.flushNow()
       pendingResume = undefined
+      // Historical events retire matched fragments as they are reduced. Feed
+      // only the remaining pieces through the same ordered stream assembler.
+      for (const { event } of [...liveText.values()]) processEvent(event)
+      if (!resume.timeline) restoreTextNodeKeys()
       for (const event of resume.live) {
         const key = overlapKey(event)
         if (!key || !resume.overlap.delete(key)) processEvent(event)
@@ -6014,7 +6594,9 @@ onMounted(() => {
     }
     // At the live edge the newest readable page can replace the preview now.
     // A saved reading anchor may still need an older page before handover.
-    if (cachedHistory.value.length && !cachedReadingAnchor && autoScroll.value &&
+    if (resume?.timeline && cachedHistory.value.length) {
+      publishHistoryPreview()
+    } else if (cachedHistory.value.length && !cachedReadingAnchor && autoScroll.value &&
         sourceMessages.value.some(row => loadedHistoryIDs.has(String(row.id)) &&
           (row.type === 'agent_text' || row.type === 'user_text') && row.content)) {
       publishHistoryPreview()
@@ -6060,7 +6642,7 @@ onMounted(() => {
       runtimeSnapshotReady.value = true
     }
     reconcileVisibleUnresolvedTools(status.value)
-    saveHistoryPreview()
+    if (!resume || msg.count !== 0 || resume.live.length) saveHistoryPreview()
     if (hasMore.value) void settleHistoryReplayPage(msg)
     else finishHistoryViewportFill(historyViewportFill.mode, true)
     if (moreNewer) refreshLatestMessages()
@@ -6069,7 +6651,7 @@ onMounted(() => {
   cleanups.push(onEvent('user_message_ack', (msg: any) => {
     const local = localSendForEvent(msg)
     if (!local || local.message.deliveryStatus !== 'pending') return
-    local.message.deliveryStatus = 'forwarded'
+    local.message.deliveryStatus = mergeReceipt(local.message.deliveryStatus,{...msg,type:'user_message_ack'})
     // Keep waiting for the native receipt or a correlated history echo.
   }))
   cleanups.push(onEvent('user_message_nack', (msg: any) => {
@@ -6077,8 +6659,8 @@ onMounted(() => {
     if (id && finishNativeCommand(id, msg.reason || '调用被拒绝')) return
     const local = localSendForEvent(msg)
     if (!local) return
-    if (msg.reason === 'timeout' || (!msg.msg_id && msg.reason !== 'collaboration_session_requires_team_dispatch')) markSendUnconfirmed(local.message.__msg_id)
-    else rejectLocalSend(local, msg.reason || '', true, msg.error)
+    if (['timeout','dispatch_failed'].includes(msg.reason) || (!msg.msg_id && msg.reason !== 'collaboration_session_requires_team_dispatch')) markSendUnconfirmed(local.message.__msg_id)
+    else applySendReceipt({...msg,status:'rejected'})
   }))
   cleanups.push(onEvent('user_message_receipt', (msg: any) => {
     if (msg.session_id === sessionId.value && finishNativeCommand(msg.msg_id, msg.status === 'accepted' ? '' : (msg.reason || '调用失败'))) return
@@ -6161,6 +6743,8 @@ onMounted(() => {
   }))
   cleanups.push(onEvent('interaction_result', (msg: any) => {
     if (msg.session_id !== sessionId.value || !msg.request_id) return
+    const card = messages.value.find(m=>m.request_id===msg.request_id && m.interaction_attempt_id)
+    if (msg.interaction_attempt_id && card && msg.interaction_attempt_id !== card.interaction_attempt_id) return
     processImmediateLiveEvent(msg)
   }))
   cleanups.push(onEvent('interactive_resolved', (msg: any) => {
@@ -6171,6 +6755,19 @@ onMounted(() => {
     processImmediateLiveEvent(msg, { scroll: true })
   }))
 
+  cleanups.push(onEvent('session_interrupt_receipt', (msg:any) => {
+    const record = stopRecord.value
+    if (!record || record.generation !== controlGeneration || msg.session_id !== sessionId.value ||
+      msg.request_id !== record.request || msg.expected_turn_id !== record.target || msg.status !== 'forwarded') return
+    if (record.pending) record.outcome = 'session.stop_waiting'
+    if (!observeStopVersion(msg.queue_version)) return
+    if (msg.queue_hold === 'empty') record.hold = 'session.stop_empty'
+    if (['held','already_held'].includes(msg.queue_hold) && Number.isSafeInteger(msg.remaining)) {
+      record.hold = 'session.stop_held'
+      record.remaining = msg.remaining
+    }
+    refreshQueue()
+  }))
   cleanups.push(onEvent('turn_status', (msg: any) => {
     if (msg.session_id !== sessionId.value) return
     processImmediateLiveEvent(msg, { scroll: true })
@@ -6270,21 +6867,35 @@ onMounted(() => {
 
   // 兜底：URL 仍是 pending 时，session_id_changed 到达则替换为真实 ID 并重新 replay
   cleanups.push(onEvent('session_id_changed', (msg: any) => {
+    if (msg.resync || msg.payload?.resync || !connected.value || !msg.session_id) return
     if (msg.old_session_id && msg.session_id) {
-      if (receiptScope.value) moveReceipts(receiptScope.value, msg.old_session_id, msg.session_id)
+      const host = allSessions.value.find(row=>row.session_id===msg.old_session_id)?.daemon_id
+      if ((host && msg.daemon_id && msg.daemon_id !== host)
+          || (host && allSessions.value.some(row=>row.session_id===msg.session_id && row.daemon_id!==host))) return
+      if (host && user.value?.id) {
+        const targetScope = protectedScope(msg.session_id,host)
+        void draftStore.move(protectedScope(msg.old_session_id,host),targetScope)
+          .then(()=>{ if (targetScope===personalDraftId.value) reloadDraft() })
+          .catch(()=>{ if (targetScope===personalDraftId.value) draftStatus.value='local' })
+      }
+      if (host && user.value?.id) moveReceipts(draftScope(getRelayOrigin() || location.origin,getRelayWs(),user.value.id,host,''),msg.old_session_id,msg.session_id)
       for (const local of localSends.values()) {
         if (local.session === msg.old_session_id) local.session = msg.session_id
       }
     }
+    if (msg.old_session_id && msg.session_id && msg.old_session_id !== msg.session_id) {
+      for (const id of [msg.old_session_id, msg.session_id]) {
+        recentViews.delete(id)
+        void personalReadCache.discardHistory(historyCacheName(id))
+      }
+      if (previewOwner?.session === msg.old_session_id) previewOwner = undefined
+    }
     if (msg.old_session_id && msg.old_session_id === sessionId.value) {
       router.replace(`/session/${msg.session_id}`)
-      // 清空旧消息，重新拉取真实 ID 的历史
+      // The route watcher owns the sole replay for the new id.
       messages.value = []
       resetReplayTrustBuffers()
       replayReqId.value++
-      isLoading.value = true
-      taskSnapshotReqId = replayReqId.value
-      send({ type: 'replay', session_id: msg.session_id, direction: 'backward', limit: initialPageSize.value, req_id: replayReqId.value, task_snapshot: true, web_history: true })
     }
   }))
 
@@ -6299,6 +6910,7 @@ onMounted(() => {
     if (['replay','replay_subagent'].includes(msg.operation) && msg.req_id != null
       && msg.req_id !== replayReqId.value && msg.req_id !== latestRequest.value) return
     if (msg.session_id === sessionId.value && applySessionAccessError(msg)) return
+    if (msg.operation === 'get_tool_output') return // The open card owns retry and feedback.
     // 带可区分 code 的错误(来自 relay 路由层):停止操作的失败显示为按钮旁的
     // 临时提示,而非消息气泡 —— 避免把"daemon 重连中"这类可恢复状态写进消息流。
     const code = msg.code || msg.error
@@ -6312,7 +6924,17 @@ onMounted(() => {
         daemon_unreachable: 'session.stop_daemon_unreachable',
         session_not_found: 'session.stop_session_not_found',
       }
-      stopUnconfirmed(keys[code])
+      if (stopRecord.value) {
+        if (!stopRecord.value.pending || msg.request_id !== stopRecord.value.request) return
+        if (code === 'queue_hold_failed') stopRecord.value.hold = ''
+        if (['held','already_held'].includes(msg.queue_hold)) {
+          stopRecord.value.hold = 'session.stop_held'
+          stopRecord.value.remaining = queueItems.value.length
+        }
+        if (keys[code]) stopResult(keys[code])
+        else stopUnknown()
+        refreshQueue()
+      } else stopUnconfirmed(keys[code])
       return
     }
     if (msg.operation === 'set_session_model' && msg.request_id === dshSettingsPending.value) { dshSettingsPending.value = ''; dshSettingsError.value = msg.error || t('session.dsh.failed'); requestSessionMeta(); return }
@@ -6320,23 +6942,25 @@ onMounted(() => {
       const local = localSendForEvent(msg)
       const message = local?.message ?? findMessageByCorrelation(eventCorrelation(msg))
       if (message) {
-        if (msg.reason === 'timeout' || (msg.reason !== 'execution_failed' && !msg.msg_id)) markSendUnconfirmed(message.__msg_id)
-        else if (local?.message.__skill_mention) rejectLocalSend(local, msg.reason || '', true, msg.error)
-        else {
-          clearAckTimeout(message.__msg_id)
-          forgetStoredReceipt(message.__msg_id)
-          message.deliveryStatus = 'failed'
-          message.deliveryReason = msg.reason || ''
-          showSendFailure(userMessageFailureKey(msg.reason || ''))
-        }
+        if (msg.reason === 'execution_failed') {
+          message.deliveryDetail = t('session.prompt_execution_failed')
+          showSendFailure('session.prompt_execution_failed')
+        } else if (local && msg.msg_id && msg.reason && !['timeout','dispatch_failed'].includes(msg.reason)) {
+          applySendReceipt({...msg,status:'rejected'})
+        } else markSendUnconfirmed(message.__msg_id)
         return
       }
     }
     if (['approval_response', 'question_response', 'question_reject', 'mcp_elicitation_response'].includes(msg.operation) && msg.request_id) {
-      clearInteractionSubmitting(msg.request_id)
       const type = msg.operation === 'approval_response' ? 'approval_request' : msg.operation === 'mcp_elicitation_response' ? 'mcp_elicitation_request' : 'question_request'
       const card = messages.value.find((item: any) => item.type === type && item.request_id === msg.request_id)
-      if (card) {
+      if (card && card.status === 'pending') {
+        if (type !== 'mcp_elicitation_request' && (!msg.interaction_attempt_id || msg.interaction_attempt_id !== card.interaction_attempt_id)) {
+          card.resultUnknown = true
+          card.error = t('interaction.check_result')
+          return
+        }
+        clearInteractionSubmitting(msg.request_id)
         card.submitting = false
         card.error = msg.error || 'Request failed'
       }
@@ -6378,6 +7002,7 @@ onMounted(() => {
 
   cleanups.push(onEvent('session_access_revoked', (msg: any) => {
     if (!msg.session_id) return
+    if (msg.session_id !== sessionId.value) removeSessionDraft(msg.session_id)
     if (msg.session_id === sessionId.value) denySessionAccess()
     else {
       deniedSessions.value.add(msg.session_id)
@@ -6393,7 +7018,7 @@ onMounted(() => {
     deletedSessions.add(msg.session_id)
     deniedSessions.value.add(msg.session_id)
     if (msg.session_id === sessionId.value) denySessionAccess()
-    else clearDraft(msg.session_id)
+    else { removeSessionDraft(msg.session_id); clearDraft(msg.session_id) }
     recentViews.delete(msg.session_id)
     if (receiptScope.value) forgetReceipts(receiptScope.value, new Set(pendingReceiptIds(receiptScope.value, msg.session_id)))
     for (const [id, local] of localSends) {
@@ -6446,17 +7071,26 @@ onMounted(() => {
   if(!isFileSession.value)void refreshSessionDocuments()
 })
 
-watch([sessionId, () => user.value?.id], ([id]) => {
+watch([sessionId, () => user.value?.id], ([id], _, cleanup) => {
   bindingGeneration++
+  confirmedBinding.value = ''
   personalTeamBinding.value = null
   forkRelations.value = []
   if (id && id !== 'default' && !id.startsWith('pending-')) {
     if (accessDenied.value) verifySessionAccess()
     void refreshTeamBinding()
-    void markSessionSeen(id).then(() => {
-      const session = allSessions.value.find((s:any) => s.session_id === id)
-      if (session) session.new_badge_pending = false
-    }).catch(() => {})
+    const markSeen = () => {
+      if (accessDenied.value || cachePrivacyBlocked.value || id !== sessionId.value) return
+      void markSessionSeen(id).then(() => {
+        const session = allSessions.value.find((s:any) => s.session_id === id)
+        if (session) session.new_badge_pending = false
+      }).catch(() => {})
+    }
+    const delay = switchDelay()
+    if (delay) {
+      const timer = setTimeout(markSeen, delay)
+      cleanup(() => clearTimeout(timer))
+    } else markSeen()
   }
 }, { immediate: true })
 
@@ -6507,8 +7141,21 @@ function verifySessionAccess() {
 }
 
 function denySessionAccess() {
-  pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined
+  switchStats.revoked++
+  cancelSwitchRequest()
+  removeSessionDraft(sessionId.value)
+  cancelReceiptLookup()
+  recoveredReceipts.value = {}
+  receiptEvidence.clear()
+  lastChecked.value = {}
+  if (receiptScope.value) forgetReceipts(receiptScope.value,new Set(pendingReceiptIds(receiptScope.value,sessionId.value)))
+  for (const [id,local] of localSends) if (local.session === sessionId.value) {
+    clearAckTimeout(id)
+    localSends.delete(id)
+  }
+  pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined; clearLiveText()
   bindingGeneration++
+  confirmedBinding.value = ''
   personalTeamBinding.value = null
   forkRelations.value = []
   deniedSessions.value.add(sessionId.value)
@@ -6533,7 +7180,7 @@ function saveReadingPositionOnHide() {
   if (document.visibilityState === 'hidden') saveHistoryPreview()
   else void refreshTeamBinding()
 }
-onBeforeUnmount(() => { bindingGeneration++; rememberRecentView() })
+onBeforeUnmount(() => { cancelSwitchRequest(); bindingGeneration++; rememberRecentView() })
 onUnmounted(() => {
   finishCatalogRequest()
   cancelReceiptLookup()
@@ -7275,6 +7922,12 @@ onMounted(() => {
 .followup-queue .queue-cancel { font-size:18px; color:var(--fg-secondary) }
 
 .team-bound-notice { pointer-events: auto; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border: 1px solid var(--border); border-radius: 12px; color: var(--fg); background: var(--surface); }
+.input-actions .send-btn.queue-action { width:auto; min-width:unset; padding:0 10px; border-radius:16px; white-space:nowrap; font-weight:600; font-size:12px }
+.sync-state, .draft-copies { pointer-events:auto; max-width:100%; background:var(--surface); color:var(--fg-secondary); border-radius:10px; padding:6px 12px; font-size:12px; overflow-wrap:anywhere }
+.sync-state button, .draft-copies button { cursor:pointer; border:0; background:none; color:var(--accent); font:inherit }
+.draft-copies summary { cursor:pointer }
+.draft-copies { max-height: 10rem; overflow: auto; font-size: 13px; padding: 6px 12px }
+.draft-copies pre { white-space: pre-wrap; overflow-wrap: anywhere }
 .message-delivery { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; text-align: end; }
 
 .session-timeline-entry { display: contents; }
@@ -7338,6 +7991,8 @@ onMounted(() => {
 .fork-links span { color: var(--fg-secondary); }
 .session-forks p { margin: 3px 0; color: var(--warning, #b46a13); }
 .reply-partial button:disabled { opacity: .55; cursor: wait; }
+.reply-spacer, .chat-messages > [data-window-row] { flex-shrink:0 }
+.chat-messages > .reply-message-entry[data-window-row] { display:flex; flex-direction:column; align-items:stretch; gap:inherit; max-width:none }
 .reply-message-entry{display:contents}.unified-reply{width:100%;min-width:0;align-self:stretch;display:flex;flex-direction:column;gap:14px;font-size:15px;line-height:1.75}.reply-identity{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:2px}.reply-mark{display:grid;place-items:center;width:23px;height:23px;border-radius:7px;background:var(--accent-muted);color:var(--accent);font-size:12px}.reply-partial{font-size:12px;color:var(--fg-tertiary);margin:0}.unified-reply .message-body{width:100%}.unified-reply :deep(.agent-body),.unified-reply :deep(.markdown-content){font-size:15px;line-height:1.75}.unified-reply :deep(.agent-block){animation:none}.unified-reply :deep(.md-prose p){margin:0 0 14px}.unified-reply :deep(.md-prose p:last-child){margin-bottom:0}.unified-reply .turn-group-header{margin:0}.unified-reply .turn-group-header:empty{display:none}.unified-reply :deep(.reply-footer){margin-top:8px}.unified-reply + .reply-message-entry{margin-top:12px}@media(max-width:768px){.unified-reply{line-height:1.65}.unified-reply :deep(.agent-body),.unified-reply :deep(.markdown-content){font-size:15px;line-height:1.65}}
 </style>
 

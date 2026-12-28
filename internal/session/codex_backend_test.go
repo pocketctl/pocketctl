@@ -256,6 +256,7 @@ func TestCodexContextReceiptTracksNativeDeliveryWhenTurnBecomesActive(t *testing
 				t.Fatalf("prepare: %+v", outcome)
 			}
 			if active {
+				rpc.results["turn/steer"] = json.RawMessage(`{"turnId":"earlier-turn"}`)
 				b.coord.setActiveTurn("thread", "earlier-turn")
 			}
 			if err := b.sm.SendMessageWithInput(ctx, UserMessageInput{SessionID: "thread", Content: "user", HiddenContext: pack}); err != nil {
@@ -353,6 +354,7 @@ func TestCodexHiddenContextNilEmptyAndSteerNeverInject(t *testing.T) {
 	for _, hidden := range []*memorycontext.PreparedContext{nil, {PackID: "empty"}, {StableText: "hidden"}} {
 		b, rpc := nativeMemoryCodexBackend(t)
 		if hidden != nil && hidden.StableText != "" {
+			rpc.results["turn/steer"] = json.RawMessage(`{"turnId":"active"}`)
 			b.coord.setActiveTurn("thread", "active")
 		}
 		if err := b.SendWithContext(context.Background(), "thread", "user", hidden); err != nil {
@@ -502,6 +504,7 @@ func TestCodexAppServerBackendStartSendSteerInterruptAndResume(t *testing.T) {
 		t.Fatalf("initial turn=%v", initialTurn)
 	}
 
+	rpc.results["turn/steer"] = json.RawMessage(`{"turnId":"turn_1"}`)
 	coord.setActiveTurn("thr_1", "turn_1")
 	if err := backend.Send(context.Background(), "thr_1", "more"); err != nil {
 		t.Fatal(err)
@@ -1084,5 +1087,152 @@ func TestExplicitSteerNeverStartsNewTurn(t *testing.T) {
 		if !errors.Is(err, ErrQueuedSessionBusy) || len(rpc.calls) != 0 {
 			t.Fatalf("explicit steer fell through to start: %v calls=%v", err, rpc.calls)
 		}
+	}
+}
+
+func TestBatchInputLostReply(t *testing.T) {
+	for _, tc := range []struct {
+		method, response string
+		rpcErr           error
+	}{
+		{"turn/start", "", context.DeadlineExceeded}, {"turn/start", "{}", nil},
+		{"turn/steer", "", context.DeadlineExceeded}, {"turn/steer", "{}", nil}, {"turn/steer", `{"turnId":"other"}`, nil},
+	} {
+		t.Run(tc.method+tc.response, func(t *testing.T) {
+			b, rpc := nativeMemoryCodexBackend(t)
+			if tc.method == "turn/steer" {
+				b.coord.setActiveTurn("thread", "original")
+			}
+			rpc.errs[tc.method] = tc.rpcErr
+			rpc.results[tc.method] = json.RawMessage(tc.response)
+			ctx := withUserMessageCorrelation(context.Background(), userMessageCorrelation{RequestID: "b02", MsgID: "m02"})
+			err := b.Send(ctx, "thread", "safe test marker")
+			t.Logf("native calls=%d method=%s uncertain=%t err=%v", len(rpc.calls), tc.method, IsNativeSessionCreateUncertain(err), err)
+			if len(rpc.calls) != 1 || rpc.calls[0].method != tc.method || !IsNativeSessionCreateUncertain(err) {
+				t.Fatal("missing uncertain result or repeated input")
+			}
+		})
+	}
+}
+
+func TestBatchInputOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		queue, terminal, steer bool
+		rpcErr                 error
+		reply                  string
+		evidence               string
+	}{
+		{"lost ordinary", false, false, false, context.DeadlineExceeded, "", "write_unconfirmed"},
+		{"lost queue", true, false, false, context.DeadlineExceeded, "", "write_unconfirmed"},
+		{"lost terminal", false, true, false, context.DeadlineExceeded, "", "write_unconfirmed"},
+		{"no write", true, false, false, codexapp.ErrRequestNotWritten, "", "not_written"},
+		{"native refusal", true, false, false, &codexapp.RPCError{Code: -32602}, "", "native_rejected"},
+		{"server failure", true, false, false, &codexapp.RPCError{Code: -32603}, "", "write_unconfirmed"},
+		{"wrong steer", true, false, true, nil, `{"turnId":"other"}`, "write_unconfirmed"},
+		{"matching steer", true, false, true, nil, `{"turnId":"first"}`, "native_ack"},
+		{"matching start", true, false, false, nil, `{"turn":{"id":"first"}}`, "native_ack"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, rpc := nativeMemoryCodexBackend(t)
+			src := "daemon"
+			if tc.terminal {
+				src = "terminal"
+			}
+			b.sm.sessions["thread"] = &ProcessState{SessionID: "thread", Agent: adapter.AgentCodex, Source: src, Backend: b, ControlMode: protocol.ControlManaged, Status: protocol.StatusIdle}
+			in := UserMessageInput{SessionID: "thread", QueueDispatch: tc.queue, TerminalSubmit: tc.terminal, RequestID: "r1", MsgID: "m1", Content: "test marker"}
+			target := logicalCodexTurnID("thread", "first")
+			if tc.steer {
+				b.coord.setActiveTurn("thread", "first")
+				b.reserveNativeTurn("thread", "first")
+				in.InputMode = protocol.InputModeSteer
+				in.QueueTurnID = target
+			}
+			for _, method := range []string{"turn/start", "turn/startIfIdle", "turn/steer"} {
+				rpc.results[method] = json.RawMessage(tc.reply)
+				rpc.errs[method] = tc.rpcErr
+			}
+			out, err := b.sm.SendMessageWithOutcome(context.Background(), in)
+			b.coord.setActiveTurn("thread", "second")
+			t.Logf("request=r1 msg=m1 evidence=%s turn=%s native_calls=%d err=%v", out.Evidence, out.TurnID, len(rpc.calls), err)
+			if out.Evidence != tc.evidence || len(rpc.calls) != 1 || (err == nil) != (tc.evidence == "native_ack") || (out.TurnID == target) != (tc.evidence == "native_ack") {
+				t.Fatalf("out=%+v, err=%v, calls=%v", out, err, rpc.calls)
+			}
+			for _, e := range drainEvents(b.sm.outputCh) {
+				if e.Type == "error" || e.Type == "user_message_receipt" || e.Type == "user_text" && tc.evidence != "native_ack" {
+					t.Fatalf("unexpected extra %s", e.Type)
+				}
+			}
+		})
+	}
+}
+
+type batchRPC struct {
+	*fakeCodexRuntimeClient
+	after func()
+}
+
+func (r *batchRPC) Call(ctx context.Context, method string, params, result any) error {
+	err := r.fakeCodexRuntimeClient.Call(ctx, method, params, result)
+	if method == "turn/start" || method == "review/start" || method == "turn/steer" {
+		r.after()
+	}
+	return err
+}
+
+func TestBatchLateInputReply(t *testing.T) {
+	for _, tc := range []string{"completed", "next", "replaced", "steer_replaced", "review_completed", "review_next"} {
+		t.Run(tc, func(t *testing.T) {
+			sm := NewSessionManager(make(chan protocol.DaemonEvent, 32))
+			coord := newVerifiedTestCodexCoordinator(sm)
+			rpc := &batchRPC{fakeCodexRuntimeClient: newFakeCodexRuntimeClient()}
+			b := newCodexAppServerBackend(sm, coord, rpc, 1)
+			coord.runtime, coord.generation = &codexAppServerRuntime{Client: rpc}, 1
+			sm.sessions["thread"] = &ProcessState{SessionID: "thread", Source: "daemon", Agent: adapter.AgentCodex, Backend: b, ControlMode: protocol.ControlManaged, Status: protocol.StatusIdle}
+			rpc.results["turn/start"] = json.RawMessage(`{"turn":{"id":"one"}}`)
+			rpc.results["review/start"] = rpc.results["turn/start"]
+			rpc.results["turn/steer"] = json.RawMessage(`{"turnId":"one"}`)
+			if tc == "steer_replaced" {
+				coord.setActiveTurn("thread", "one")
+			}
+			rpc.after = func() {
+				switch tc {
+				case "replaced", "steer_replaced":
+					coord.mu.Lock()
+					coord.generation++
+					coord.mu.Unlock()
+				case "completed", "next", "review_completed", "review_next":
+					coord.observeTurnNotification(codexNotification("turn/completed", `{"threadId":"thread","turn":{"id":"one","status":"completed"}}`))
+					if strings.HasSuffix(tc, "next") {
+						coord.observeTurnNotification(codexNotification("turn/started", `{"threadId":"thread","turn":{"id":"two"}}`))
+					}
+				}
+			}
+			in := UserMessageInput{SessionID: "thread", RequestID: "r", MsgID: "m", Content: "test marker"}
+			if strings.HasPrefix(tc, "review_") {
+				coord.projectCwd = t.TempDir()
+				rpc.results["skills/list"] = json.RawMessage(`{"data":[{"skills":[]}]}`)
+				in.InvocationID, in.Content = "command:review", "/review uncommitted"
+			}
+			out, err := sm.SendMessageWithOutcome(context.Background(), in)
+			submitted := 0
+			for _, call := range rpc.calls {
+				if call.method == "turn/start" || call.method == "review/start" || call.method == "turn/steer" {
+					submitted++
+				}
+			}
+			if submitted != 1 {
+				t.Fatalf("submission count=%d calls=%v err=%v", submitted, rpc.calls, err)
+			}
+			if strings.HasSuffix(tc, "replaced") {
+				if !IsNativeSessionCreateUncertain(err) || out.Evidence != "write_unconfirmed" {
+					t.Fatalf("out=%v err=%v", out, err)
+				}
+			} else if err != nil || out.TurnID != logicalCodexTurnID("thread", "one") || coord.currentTurn("thread") == "one" {
+				t.Fatalf("late ACK reopened completed turn: out=%v err=%v", out, err)
+			} else if strings.HasSuffix(tc, "next") && coord.currentTurn("thread") != "two" {
+				t.Fatal("next native turn must retain control")
+			}
+		})
 	}
 }

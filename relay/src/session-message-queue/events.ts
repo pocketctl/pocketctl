@@ -5,6 +5,6 @@ export const QUEUE_EVENT_FILTER = `event_type IN ('${QUEUE_EVENTS.join("','")}')
 
 // Never move past an unrelated event's id. An earlier receipt may still be
 // committing. The partial index skips text tails even on repeated empty reads.
-export const QUEUE_EVENT_PAGE = `SELECT id::text AS id,event_type,payload FROM events
+export const QUEUE_EVENT_PAGE = `SELECT id::text AS id,event_type,payload,user_id FROM events
   WHERE session_id=$1 AND id>$2 AND ${QUEUE_EVENT_FILTER}
   ORDER BY events.id LIMIT 500`

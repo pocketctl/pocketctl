@@ -477,8 +477,9 @@ describe('Codex catalog connection recovery', () => {
     const { wrapper } = await interrupted()
     emit('daemon_status', { daemon_id: 'd1', status: 'offline' })
     await nextTick()
-    expect(wrapper.find('.chat-textarea').exists()).toBe(false)
-    await wrapper.get('.host-offline-notice button').trigger('click')
+    expect(wrapper.find('.chat-textarea').exists()).toBe(true)
+    expect(wrapper.get('.send-btn').attributes('disabled')).toBeDefined()
+    await wrapper.get('.invocation-hint button').trigger('click')
     reply(latest('list_invocations').request_id, 'invocations_unsupported')
     await nextTick()
     expect(wrapper.find('.host-offline-notice').exists()).toBe(false)
@@ -680,4 +681,22 @@ describe('Codex composer model settings', () => {
     expect(w.get('.model-switch-notice').text()).toContain('full · session.effort.low → Ultra')
     expect(w.findAll('.model-switch-notice')).toHaveLength(1)
   })
+})
+
+test.each(['skill','turn_command','text'])('D02 a late %s cannot clear or submit a same-text replacement',async kind=>{
+  const wrapper=await ready()
+  const input=wrapper.get('.chat-textarea')
+  const value=kind==='skill'?'/review-code draft':kind==='text'?'/model new-model high':'/compact'
+  await input.setValue(value)
+  await wrapper.get('.send-btn').trigger('click')
+  const request=latest('invoke_command')
+  await input.setValue('replacement')
+  await input.setValue(value)
+  websocketMock.handlers.get('invocation_result')?.({
+    session_id:'thr_1',request_id:request.request_id,
+    invocation:{kind,entry_id:kind==='skill'?'skill:b':'command:compact',model:'new-model'},
+  })
+  await nextTick()
+  expect((input.element as HTMLTextAreaElement).value).toBe(value)
+  expect(latest('user_message')).toBeUndefined()
 })

@@ -1,3 +1,4 @@
+import 'fake-indexeddb/auto'
 import { enableAutoUnmount, flushPromises, shallowMount } from '@vue/test-utils'
 import { reactive, ref } from 'vue'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -203,4 +204,63 @@ test('does not apply a previous account’s late deletion page even if the test 
   await flushPromises()
   expect(wrapper.find('[data-session-row="d-000"]').exists()).toBe(true)
   expect(counts).toEqual({ projects: 1, groups: 1 })
+})
+
+test('D04 list-only deletion purges drafts from all hosts, stops late writers and keeps other sessions', async () => {
+  const { personalReadCache } = await import('../../services/personalReadCache')
+  const { draftStore, draftScope, DraftStore } = await import('../../services/sessionDraftStore')
+  const { pendingReceiptIds, rememberReceipt, readStopIntent, storeStopIntent } = await import('../../services/sessionReceiptJournal')
+  const http = 'http://example.invalid', ws = 'ws://example.invalid/ws'
+  const scope = (host: string, session: string) => draftScope(http,ws,7,host,session)
+  const id = scope('host',ids[0]), other = scope('old-host',ids[0]), kept = scope('host','kept')
+  const receipts = scope('host','')
+  const grant = () => personalReadCache.activate({origin:http+'|'+ws,user:7},async () => ({
+    key:btoa('1'.repeat(32)), key_id:'test', expires_at:Date.now()+900000, user_id:7,
+  }))
+  grant()
+  try {
+    const wrapper = await mountList()
+    expect(wrapper.find('[data-session-row="d-000"]').exists()).toBe(true)
+    const edit = {version:'v1',text:'task'}
+    for (const key of [id,other,kept]) await draftStore.edit(key,'',edit)
+    await draftStore.freeze(id,{...edit,kind:'input',request:'r1'})
+    await draftStore.edit(id,'v1',{version:'v2',text:'follow up'})
+    await draftStore.edit(id,'v1',{version:'copy',text:'parallel edit'})
+    expect(await draftStore.read(id)).toMatchObject({edit:{version:'v2'},pending:[{request:'r1'}],copies:[{version:'copy'}]})
+    rememberReceipt(receipts,ids[0],'r1')
+    rememberReceipt(receipts,'kept','r2')
+    storeStopIntent(id,{request:'stop',target:'T1'})
+    const secondTab = new DraftStore()
+    const decrypt = crypto.subtle.decrypt.bind(crypto.subtle)
+    let release!: () => void, started!: () => void
+    const paused = new Promise<void>(resolve => { started = resolve })
+    const resume = new Promise<void>(resolve => { release = resolve })
+    const spy = vi.spyOn(crypto.subtle,'decrypt').mockImplementationOnce(async (...args) => {
+      started()
+      await resume
+      return decrypt(...args)
+    })
+    const lateRead = secondTab.read(id)
+    try {
+      await paused
+      deletions = [ids[0]]
+      await reconcileSessionDeletions()
+    } finally {
+      spy.mockRestore()
+      release()
+    }
+    await expect(lateRead).rejects.toThrow('session removed')
+    await flushPromises()
+    expect(wrapper.find('[data-session-row="d-000"]').exists()).toBe(false)
+    await expect(secondTab.read(id)).rejects.toThrow('session removed')
+    await expect(secondTab.edit(id,'v2',{version:'late',text:'late write'})).rejects.toThrow('session removed')
+    expect(pendingReceiptIds(receipts,ids[0])).toEqual([])
+    expect(readStopIntent(id)).toBeUndefined()
+    expect(pendingReceiptIds(receipts,'kept')).toEqual(['r2'])
+    grant()
+    await expect(new DraftStore().read(other)).rejects.toThrow('session removed')
+    expect((await draftStore.read(kept)).edit).toEqual(expect.objectContaining(edit))
+  } finally {
+    personalReadCache.invalidate()
+  }
 })

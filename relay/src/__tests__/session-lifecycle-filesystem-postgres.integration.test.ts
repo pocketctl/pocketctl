@@ -1,3 +1,4 @@
+import { runSessionSegment } from '../session-lifecycle/segment.js'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -57,6 +58,77 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     await createSessionLifecycleWorker(pool, config, storage, 'disk-test-secret', { workerId: 'disk-production-fixture', onReport: value => { report = value } }).runOnce()
     return report
   }
+  async function segmentFixture() {
+    await pool.query("UPDATE sessions SET last_activity_at=now(),last_business_activity_at=now() WHERE session_id='root'")
+    await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at) VALUES
+      ($1,'root','agent_text','{"turn_id":"done","actor_scope":"root","text":"分段","usage":{"input_tokens":123}}','completed',now()-interval '8 days'),
+      ($1,'root','tool_result','{"turn_id":"done","actor_scope":"root","result":"ok"}','completed',now()-interval '8 days'),
+      ($1,'root','turn_status','{"turn_id":"done","actor_scope":"root","turn_status":"completed"}','completed',now()-interval '8 days'),
+      ($1,'root','agent_text','{"turn_id":"open","actor_scope":"root","text":"unfinished"}','completed',now()-interval '8 days'),
+      ($1,'root','agent_text','{"turn_id":"new","actor_scope":"root","text":"recent"}','completed',now()),
+      ($1,'root','turn_status','{"turn_id":"new","actor_scope":"root","turn_status":"completed"}','completed',now())`,[userId])
+    await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT max(id) FROM events)')
+    return {config:releasedConfig(storage.namespace!,{},env),target:{userId,sessionId:'root'}}
+  }
+
+  test('segment preview does not write, publication preserves usage, hot controls, cold history and archive clock',async()=>{
+    const {config,target}=await segmentFixture()
+    const history=async()=>(await withSessionHistoryScope({userId},()=>getSessionAllEvents(pool,'root')))
+      .map(({id,event_type,payload,created_at})=>({id,event_type,payload,created_at}))
+    const before=await history()
+    const fields=async()=>(await pool.query('SELECT id,body_header,event_hash,logical_source_session_id FROM events ORDER BY id')).rows
+    const original=await fields()
+    expect(await runSessionSegment(pool,config,target)).toMatchObject({events:2,published:false})
+    expect((await pool.query('SELECT 1 FROM session_archive_manifests')).rowCount).toBe(0)
+    expect(await runSessionSegment(pool,config,target,storage)).toMatchObject({events:2,published:true})
+    expect((await pool.query('SELECT content_state,archived_at FROM sessions')).rows).toEqual([{content_state:'mixed',archived_at:null}])
+    expect((await pool.query("SELECT event_type FROM events WHERE payload IS NULL ORDER BY id")).rows.map(r=>r.event_type)).toEqual(['agent_text','tool_result'])
+    expect(await fields()).toEqual(original)
+    installConfiguredHistoryReader(pool,config,env)
+    expect(await history()).toEqual(before)
+    expect(await runSessionSegment(pool,config,target,storage)).toMatchObject({events:0,published:false})
+  })
+
+  test('segment pages after 100 records and never cools reopened or recent turns',async()=>{
+    const {config,target}=await segmentFixture()
+    await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at)
+      SELECT $1,'root','agent_text',jsonb_build_object('turn_id','bulk','actor_scope','root','seq',n),'completed',now()-interval '7 days'
+      FROM generate_series(1,104) n`,[userId])
+    await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at) VALUES
+      ($1,'root','turn_status','{"turn_id":"bulk","actor_scope":"root","turn_status":"completed"}','completed',now()-interval '7 days'),
+      ($1,'root','agent_text','{"turn_id":"done","actor_scope":"root","text":"reopened"}','completed',now())`,[userId])
+    await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT max(id) FROM events)')
+    const first=await runSessionSegment(pool,config,target,storage)
+    expect(first.nextAfterId).toBeTruthy()
+    const second=await runSessionSegment(pool,config,{...target,afterId:first.nextAfterId!},storage)
+    expect(second.nextAfterId).toBeNull()
+    expect(first.events+second.events).toBe(104)
+    expect((await pool.query("SELECT 1 FROM events WHERE body_storage='cold' AND body_header->>'turn_id'<>'bulk'")).rowCount).toBe(0)
+  })
+
+  test.each(['late','outage','epoch','corrupt'])('segment fails closed on %s during transfer',async fault=>{
+    const {config,target}=await segmentFixture()
+    const adapter:ArchiveStorage={namespace:storage.namespace,read:key=>storage.read(key),delete:key=>storage.delete(key),
+      put:async(key,bytes)=>{
+        if(fault==='outage') throw Error('fixture outage')
+        await storage.put(key,fault==='corrupt'?Buffer.from('bad bytes'):bytes)
+        if(fault==='late') await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status)
+          VALUES($1,'root','agent_text','{"turn_id":"done","actor_scope":"root","text":"late"}','completed')`,[userId])
+        if(fault==='epoch') await pool.query("UPDATE sessions SET activity_epoch=activity_epoch+1 WHERE session_id='root'")
+      }}
+    await expect(runSessionSegment(pool,config,target,adapter)).rejects.toThrow()
+    expect((await pool.query("SELECT 1 FROM session_archive_manifests WHERE state='uploading' AND upload_deadline IS NOT NULL")).rowCount).toBe(1)
+    expect((await pool.query("SELECT 1 FROM events WHERE payload IS NULL")).rowCount).toBe(0)
+    expect((await pool.query("SELECT content_state FROM sessions")).rows[0].content_state).toBe('hot')
+  })
+
+  test('segment refuses a running session, unverified owner and observation mode',async()=>{
+    const {config,target}=await segmentFixture()
+    await expect(runSessionSegment(pool,{...config,mode:'observe'},target,storage)).rejects.toThrow('not_ready')
+    await expect(runSessionSegment(pool,config,{...target,userId:userId+1},storage)).rejects.toThrow('ineligible')
+    await pool.query("UPDATE sessions SET status='running'")
+    await expect(runSessionSegment(pool,config,target,storage)).rejects.toThrow('ineligible')
+  })
   test.each([[70,false],[70,true],[100,true]])('worker reports demo exclusion at %s days (verified=%s) without scheduling', async (days, verified) => {
     await pool.query("UPDATE sessions SET source='app_review_demo',activity_verified=$1,last_activity_at=NOW()-($2::int*interval '1 day')", [verified, days])
     const before = (await pool.query('SELECT * FROM sessions')).rows

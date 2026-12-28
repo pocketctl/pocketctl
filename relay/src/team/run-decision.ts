@@ -94,3 +94,12 @@ export function coordinatorPrompt(input: {
     input.observation ? `New observation:\n${input.observation}` : 'Choose the next safe action from the shared Context and event history.',
   ].join('\n')
 }
+
+// Sent directly to workers only in Runs pinned to progress v2.
+export const workerProgressPrompt = [
+  'Return one JSON object with artifacts and conclusions arrays. Use stable target and target_version IDs.',
+  'For checks provide check_id, the complete checks array of stable IDs, failed (a subset), result ("pass" or "fail") and optional error_code.',
+  'Reuse the same check_id for the same check across rounds. Never include an attempt number, timestamp or call ID. Identify distinct checks in the checks array.',
+  'For other findings provide artifact_id or diagnosis_id and evidence_ref (sha256:<64 hex> or git:<40 hex>).',
+  'IDs use letters, digits, _, ., :, @, + or - (max 128 characters). Never invent evidence. Use empty arrays if none.',
+].join(' ')

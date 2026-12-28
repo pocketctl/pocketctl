@@ -427,6 +427,7 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 		}
 		defer release()
 		client = current.client
+		b = current
 	}
 	if executeTurn {
 		config := b.followupConfig(id)
@@ -576,7 +577,13 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 			return map[string]any{"kind": "turn_command", "entry_id": "command:compact"}, nil
 		}
 		err = client.Call(ctx, "thread/compact/start", map[string]any{"threadId": id}, nil)
-		return textResult("已请求压缩上下文，请等待原生执行完成"), err
+		if err == nil && !b.inputRuntimeCurrent() {
+			return nil, errNativeSessionCreateUncertain
+		}
+		if err == nil {
+			setInputOutcome(ctx, InputOutcome{Evidence: "native_ack"})
+		}
+		return textResult("已请求压缩上下文，请等待原生执行完成"), codexInputError(err)
 	case "review":
 		if args == "" {
 			return choices("选择审查范围", []map[string]any{choice("当前未提交修改", "uncommitted"), choice("自定义审查范围…", "custom:")}), nil
@@ -600,12 +607,16 @@ func (sm *SessionManager) invokeCodexCommand(ctx context.Context, id, text, entr
 				ID string `json:"id"`
 			} `json:"turn"`
 		}
+		_, revision := b.coord.turnSnapshot(id)
 		err = client.Call(ctx, "review/start", map[string]any{"threadId": id, "target": target, "delivery": "inline"}, &response)
-		if err == nil && response.Turn.ID != "" {
-			b.coord.setActiveTurn(id, response.Turn.ID)
-			b.reserveNativeTurn(id, response.Turn.ID)
+		if err == nil && (!b.inputRuntimeCurrent() || strings.TrimSpace(response.Turn.ID) == "") {
+			return nil, errNativeSessionCreateUncertain
 		}
-		return textResult("已请求代码审查"), err
+		if err == nil && response.Turn.ID != "" {
+			b.projectAcknowledgedTurn(id, response.Turn.ID, revision)
+			setInputOutcome(ctx, InputOutcome{TurnID: logicalCodexTurnID(id, response.Turn.ID), Evidence: "native_ack"})
+		}
+		return textResult("已请求代码审查"), codexInputError(err)
 	case "new", "fork":
 		if args != "confirm" {
 			if name == "fork" {

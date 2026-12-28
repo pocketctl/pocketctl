@@ -38,7 +38,12 @@
         <div class="tool-code tool-input"><ToolCommandText :tool="message.tool" :text="inputText" /></div>
 
         <!-- Output -->
-        <template v-if="fullOutput">
+        <div v-if="outputState === 'loading'" role="status" class="tool-running"><span class="spinner"></span>{{ t('session.tool_output_loading') }}</div>
+        <div v-else-if="outputState !== 'idle'" role="status" class="tool-running">
+          {{ t('session.tool_output_unavailable') }}
+          <button v-if="outputState === 'error'" class="btn-link" type="button" data-output-retry @click="retry">{{ t('common.retry') }}</button>
+        </div>
+        <template v-else-if="fullOutput">
           <div class="tool-section">
             <div class="tool-label">{{ t('session.tool_output') }}</div>
           </div>
@@ -81,6 +86,7 @@
 <script setup lang="ts">
 import ToolCommandText from './ToolCommandText.vue'
 import { computed } from 'vue'
+import { useToolOutput } from '../../composables/useToolOutput'
 import { useLocale } from '../../composables/useLocale'
 import MarkdownRenderer from '../MarkdownRenderer.vue'
 import ToolIcon from './ToolIcon.vue'
@@ -90,6 +96,7 @@ const { t } = useLocale()
 
 const props = defineProps<{
   message: any
+  sessionId?: string
   tokenUsage?: { tokenIn: number; tokenOut: number; tokenCache: number; tokenCacheCreate: number }
 }>()
 const emit = defineEmits<{ (e: 'toggleExpand'): void; (e: 'toggleOutput'): void }>()
@@ -99,7 +106,8 @@ const inputText = computed(() => toolInputText(props.message))
 
 const outputLang = computed(() => inferOutputLanguage(props.message.tool, props.message.inputDesc || ''))
 
-const fullOutput = computed(() => props.message.output || '')
+const { output, state: outputState, retry } = useToolOutput(() => props.sessionId, () => props.message.expanded ? props.message : undefined)
+const fullOutput = computed(() => props.message.output || output.value)
 
 const COLLAPSED_OUTPUT_LINES = 25
 const outputLineCount = computed(() => fullOutput.value.split('\n').length)

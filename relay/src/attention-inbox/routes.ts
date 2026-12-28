@@ -11,6 +11,8 @@ import type { AttentionInboxConfig, AttentionItemState } from './types.js'
 import type { AttentionNotificationRepository } from './notification-repository.js'
 import { serializeSystemNotification } from './notification-dto.js'
 
+import { lookupInteraction } from './interaction-routing.js'
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const ITEM_STATES = new Set<AttentionItemState>([
   'open', 'snoozed', 'submitting', 'result_unknown', 'resolved', 'expired',
@@ -102,6 +104,19 @@ export function registerAttentionInboxRoutes(
   app: FastifyInstance,
   dependencies: AttentionInboxRouteDependencies,
 ): void {
+  app.get('/api/attention-inbox/v1/items/lookup', async (req, reply) => {
+    const access = await authenticate(req, reply, dependencies)
+    if (!access) return fail(reply, 401, 'unauthorized', 'Unauthorized')
+    const { session_id, kind, request_id } = req.query as Record<string, unknown>
+    if (typeof session_id !== 'string' || !session_id || session_id.length > 128
+      || typeof request_id !== 'string' || !request_id || request_id.length > 4096
+      || (kind !== 'approval' && kind !== 'question')) return fail(reply, 400, 'invalid_request', 'Invalid target')
+    const match = await lookupInteraction(dependencies.pool, dependencies.config.mode, access.userId,
+      { sessionId: session_id, kind, requestId: request_id })
+    if (!match) return fail(reply, 404, 'item_not_found', 'Item not found')
+    return match.route === 'actions' ? { route: match.route, item: serializeAttentionItem(match.item) } : match
+  })
+
   app.get('/api/attention-inbox/v1/items', async (req, reply) => {
     const access = await authenticate(req, reply, dependencies)
     if (!access) return fail(reply, 401, 'unauthorized', 'Unauthorized')
@@ -291,7 +306,7 @@ export function registerAttentionInboxRoutes(
       return fail(reply, 400, 'invalid_request', 'Invalid request')
     }
     const result = await dependencies.service.submitAction({
-      userId: access.userId, itemId, idempotencyKey: key,
+      userId: access.userId, itemId, idempotencyKey: key, personal: true,
       request: {
         expectedRevision: body.expected_revision,
         actionId: body.action_id,

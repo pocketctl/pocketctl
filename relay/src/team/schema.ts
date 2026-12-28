@@ -497,6 +497,7 @@ export async function initTeamSchema(db: Pick<pg.Pool, 'query'>): Promise<void> 
       ADD COLUMN IF NOT EXISTS rounds_used INT NOT NULL DEFAULT 0 CHECK (rounds_used >= 0),
       ADD COLUMN IF NOT EXISTS no_progress_count INT NOT NULL DEFAULT 0 CHECK (no_progress_count >= 0),
       ADD COLUMN IF NOT EXISTS progress_hash CHAR(64),
+      ADD COLUMN IF NOT EXISTS progress_snapshot JSONB,
       ADD COLUMN IF NOT EXISTS structured_result JSONB;
     CREATE TABLE IF NOT EXISTS team_event_journal (
       journal_seq BIGSERIAL PRIMARY KEY,

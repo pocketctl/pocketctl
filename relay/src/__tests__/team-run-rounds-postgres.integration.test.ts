@@ -1,5 +1,9 @@
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
+import {fileURLToPath} from 'node:url'
+import {upsertSession} from '../db.js'
 import type pg from 'pg'
-import {beforeAll,beforeEach,afterAll,describe,test,expect} from 'vitest'
+import {beforeAll,beforeEach,afterEach,afterAll,describe,test,expect,vi} from 'vitest'
 import {TeamRunWorker} from '../team/run-worker.js'
 import {TeamContextDeliveryService} from '../team/context-delivery.js'
 import {TeamRunRepository} from '../team/run-repository.js'
@@ -9,6 +13,8 @@ import {teamV2DatabaseEnabled,teamV2Pool,humanTeamFixture} from './fixtures/team
 ;(teamV2DatabaseEnabled?describe:describe.skip)('Team v2 frozen run participants and rounds (PostgreSQL)',()=>{
  let pool:pg.Pool
  beforeAll(async()=>{pool=await teamV2Pool()});afterAll(async()=>{if(pool){await pool.query('TRUNCATE users,daemons RESTART IDENTITY CASCADE');await pool.end()}})
+ beforeEach(()=>{vi.stubEnv('TEAM_RUN_PROGRESS_V2','on')})
+ afterEach(()=>{vi.unstubAllEnvs()})
  beforeEach(async()=>{await pool.query('TRUNCATE users,daemons RESTART IDENTITY CASCADE')})
  async function fixture(){
   const f=await humanTeamFixture(pool),offers:string[]=[]
@@ -153,4 +159,156 @@ import {teamV2DatabaseEnabled,teamV2Pool,humanTeamFixture} from './fixtures/team
   expect(Number((await pool.query('SELECT COUNT(*) FROM collaboration_calls WHERE run_id=$1',[run.id])).rows[0].count)).toBe(1)
  })
 
+ const state = async (id:string) => (await pool.query(
+  'SELECT progress_snapshot, progress_hash, calls_used, rounds_used, processed_call_step, deadline_at FROM collaboration_runs WHERE run_id=$1',[id],
+ )).rows[0]
+ function decision(f:Awaited<ReturnType<typeof fixture>>, instruction='Run tests') {
+  return {action:'call_agent',context_version:1,target_offer_id:f.offers[1],instruction}
+ }
+ test('G01 pins the rule at creation and preserves legacy hash semantics when the flag changes',async()=>{
+  for(const enabled of [false,true]){
+   vi.stubEnv('TEAM_RUN_PROGRESS_V2',enabled?'on':'off')
+   const f=await fixture(),run=await f.create(f.offers,{maxRounds:5}),d=await driver(f,run.id)
+   vi.stubEnv('TEAM_RUN_PROGRESS_V2',enabled?'off':'on')
+   await d.worker.runOnce()
+   await d.advance(decision(f));await d.advance('failed in 1s Mon')
+   expect((await f.repository.get(run.id,f.users[0])).no_progress_count).toBe(1)
+   await d.advance(decision(f,'Try again'));await d.advance('failed in 2s Tue')
+   const observed=await f.repository.get(run.id,f.users[0])
+   expect(observed).toMatchObject(enabled?
+    {state:'blocked',terminal_reason:'no_progress',calls_used:4,no_progress_count:2}:
+    {state:'running',calls_used:5,no_progress_count:1})
+   expect(observed).not.toHaveProperty('progress_snapshot')
+   const row=await state(run.id)
+   if(enabled){
+    expect(row.progress_snapshot).toMatchObject({version:2,shadow:{count:1}})
+    expect(row.progress_hash).toBeNull()
+   }else{
+    expect(row.progress_snapshot).toBeNull()
+    expect(row.progress_hash).toHaveLength(64)
+    // Keep this Run out of the next fixture's claim queue.
+    await pool.query("UPDATE collaboration_runs SET state='paused' WHERE run_id=$1",[run.id])
+   }
+  }
+ })
+ test('G01 check label drift cannot reserve another coordinator after two unchanged failures',async()=>{
+  const f=await fixture(),run=await f.create(f.offers,{maxRounds:8}),d=await driver(f,run.id)
+  await d.worker.runOnce()
+  const counts:number[]=[]
+  for(const n of [1,2,3]){
+   await d.advance(decision(f))
+   await d.advance({artifacts:[{target:'relay',target_version:'v1',check_id:'unit-'+n,checks:['a','b'],failed:['a'],result:'fail'}]})
+   counts.push((await f.repository.get(run.id,f.users[0])).no_progress_count!)
+  }
+  expect(counts).toEqual([0,1,2])
+  expect(await f.repository.get(run.id,f.users[0])).toMatchObject({
+   state:'blocked',terminal_reason:'no_progress',rounds_used:3,calls_used:6,
+  })
+  expect(await d.worker.runOnce()).toBe(false)
+ })
+
+ test('G02–G03 tracks comparable checks and sourced conclusions, then blocks repeated evidence',async()=>{
+  const f=await fixture(),run=await f.create(f.offers,{maxRounds:8}),d=await driver(f,run.id)
+  const target={target:'relay',target_version:'v1'}
+  const check={...target,check_id:'tests',checks:['a','b','c'],result:'fail',failed:['a','b','c']}
+  const diag={...target,diagnosis_id:'fixture',evidence_ref:'sha256:'+'a'.repeat(64)}
+  await d.worker.runOnce()
+  for(const [index,report] of [
+   {artifacts:[check]}, {artifacts:[{...check,checks:['a'],failed:['a']}]},
+   {artifacts:[{...check,failed:['a']}]}, {conclusions:[diag]},
+   {artifacts:[diag, {...check,failed:['a'],seconds:5}]},
+   {artifacts:[{...check,failed:['a'],seconds:6,log:'/private/log'},diag]},
+  ].entries()){
+   await d.advance(decision(f))
+   const call=await d.latest()
+   const event=(await pool.query('SELECT content FROM collaboration_events WHERE event_id=$1',[call.event_id])).rows[0]
+   expect(event.content).toContain('diagnosis_id')
+   await d.advance(report)
+   expect((await f.repository.get(run.id,f.users[0])).no_progress_count).toBe([0,1,0,0,1,2][index])
+  }
+  expect(await state(run.id)).toMatchObject({calls_used:12,rounds_used:6,processed_call_step:12,
+   progress_snapshot:{checks:[{step:6}],sources:[{step:8}]}})
+  expect(await f.repository.get(run.id,f.users[0])).toMatchObject({state:'blocked',terminal_reason:'no_progress'})
+  expect(await d.worker.runOnce()).toBe(false)
+ })
+ test('G04 concurrent settlement, stale lease, process exit and replay after a second block',async()=>{
+  for(let iteration=0;iteration<10;iteration++){
+   const f=await fixture(),run=await f.create(f.offers,{maxRounds:6}),d=await driver(f,run.id)
+   await d.worker.runOnce();await d.advance(decision(f));await d.advance('no evidence');await d.advance(decision(f))
+   const c=await d.finish('no change')
+   const lease=(await f.repository.claimNext('old-owner',30000))!
+   expect(lease.run.id).toBe(run.id)
+   await expect(f.repository.settleRound(run.id,lease.leaseToken-1,4)).rejects.toThrow('lease lost')
+   if(iteration===0){
+    // Commit in a separate Node process and exit before any transition or schedule.
+    const child=await promisify(execFile)(process.execPath,['--import','tsx','--input-type=module','-e',`
+      import pg from 'pg'
+      import {TeamRunRepository} from './src/team/run-repository.ts'
+      const repository=new TeamRunRepository(new pg.Pool({connectionString:process.env.TEST_DATABASE_URL}))
+      const settle=()=>repository.settleRound(process.argv[1],Number(process.argv[2]),4)
+      const results=await Promise.all([settle(),settle()])
+      process.exit(results.every(r=>r.rounds_used===2 && r.no_progress_count===2) ? 0 : 1)
+    `,run.id,String(lease.leaseToken)],{cwd:fileURLToPath(new URL('../..',import.meta.url))})
+    expect(child.stderr).not.toContain('Error:')
+   }else{
+    const settle=()=>f.repository.settleRound(run.id,lease.leaseToken,Number(c.run_step))
+    for(const settled of await Promise.all([settle(),settle()])) expect(settled).toMatchObject({rounds_used:2,no_progress_count:2})
+   }
+   const settled=await state(run.id)
+   expect(settled).toMatchObject({calls_used:4,rounds_used:2,processed_call_step:4})
+   await pool.query("UPDATE collaboration_runs SET lease_expires_at=NOW()-INTERVAL '1 second',next_wake_at=NOW() WHERE run_id=$1",[run.id])
+   await new TeamRunWorker({repository:new TeamRunRepository(pool),workerId:'next-owner'}).runOnce()
+   const blocked=await f.repository.get(run.id,f.users[0])
+   expect(blocked).toMatchObject({state:'blocked',terminal_reason:'no_progress',calls_used:4,rounds_used:2})
+   const input={runId:run.id,actorUserId:f.users[0],content:'Check a new fixture',expectedRevision:blocked.revision,requestId:'fix'}
+   await expect(f.repository.supplement({...input,content:'  '})).rejects.toMatchObject({code:'invalid_request'})
+   const supplements=await Promise.all([f.repository.supplement(input),f.repository.supplement(input)])
+   expect(supplements.filter(item=>item.replayed)).toHaveLength(1)
+   const reset=await state(run.id)
+   expect(reset).toMatchObject({calls_used:4,rounds_used:2,deadline_at:settled.deadline_at,progress_snapshot:{checks:[],sources:[]}})
+   expect(reset.progress_snapshot.inputSeq).toBeGreaterThan(settled.progress_snapshot.inputSeq)
+   await d.worker.runOnce()
+   expect((await pool.query('SELECT content FROM collaboration_events WHERE event_id=$1',[(await d.latest()).event_id])).rows[0].content).toContain(input.content)
+   for(let n=0;n<2;n++){await d.advance(decision(f));await d.advance('no evidence')}
+   expect((await f.repository.supplement(input)).replayed).toBe(true)
+   expect(await f.repository.get(run.id,f.users[0])).toMatchObject({state:'blocked',calls_used:8,rounds_used:4,no_progress_count:2})
+   expect(await d.worker.runOnce()).toBe(false)
+  }
+ },120000)
+ test('G05 hard call budget wins over no-progress on the same round',async()=>{
+  const f=await fixture(),run=await f.create(f.offers,{maxRounds:5,budget:{max_calls:4,max_duration_seconds:1800,max_concurrent_calls:2}}),d=await driver(f,run.id)
+  await d.worker.runOnce()
+  for(let n=0;n<2;n++){await d.advance(decision(f));await d.advance('same')}
+  expect(await f.repository.get(run.id,f.users[0])).toMatchObject({state:'failed',terminal_reason:'budget_exhausted',calls_used:4,no_progress_count:2})
+ })
+ test('G05 uncertain worker must be reconciled before counting or dispatching',async()=>{
+  const f=await fixture(),run=await f.create(),d=await driver(f,run.id)
+  await d.worker.runOnce();await d.advance(decision(f))
+  const call=await d.latest()
+  await pool.query("UPDATE collaboration_calls SET state='uncertain' WHERE call_id=$1",[call.call_id])
+  await d.wake();await d.worker.runOnce()
+  expect(await f.repository.get(run.id,f.users[0])).toMatchObject({state:'blocked',terminal_reason:'dispatch_uncertain',calls_used:2,rounds_used:0,no_progress_count:0})
+  const blocked=await f.repository.get(run.id,f.users[0])
+  const resume={runId:run.id,actorUserId:f.users[0],action:'resume' as const,expectedRevision:blocked.revision,requestId:'resume'}
+  await expect(f.repository.control(resume)).rejects.toMatchObject({code:'dispatch_uncertain'})
+  await d.finish('no evidence')
+  await f.repository.control(resume)
+  await d.worker.runOnce()
+  expect(await f.repository.get(run.id,f.users[0])).toMatchObject({calls_used:3,rounds_used:1,no_progress_count:1})
+ })
+ test('G05 peer review keeps its five steps; a long-running personal session is untouched',async()=>{
+  const f=await fixture()
+  await pool.query("UPDATE team_agent_offers SET role_name=offer_id WHERE offer_id=ANY($1::text[])",[f.offers])
+  await upsertSession(pool,'personal-build','round-d-'+f.key+'-0','codex','/build','running','Long compilation','terminal',undefined,f.users[0],undefined,'managed')
+  await pool.query("UPDATE sessions SET turn_started_at=NOW()-INTERVAL '2 hours' WHERE session_id='personal-build'")
+  const run=await f.create(f.offers,{strategy:'peer_review_v1',topic:'independent review'})
+  const d=await driver(f,run.id)
+  expect((await state(run.id)).progress_snapshot).toBeNull()
+  await d.worker.runOnce()
+  for(let step=0;step<5;step++) await d.advance('same')
+  expect(await f.repository.get(run.id,f.users[0])).toMatchObject({state:'completed',calls_used:5,rounds_used:3,no_progress_count:0})
+  expect(await d.worker.runOnce()).toBe(false)
+  expect((await pool.query("SELECT status,turn_started_at<NOW()-INTERVAL '1 hour' AS active FROM sessions WHERE session_id='personal-build'")).rows[0])
+   .toMatchObject({status:'running',active:true})
+ })
 })

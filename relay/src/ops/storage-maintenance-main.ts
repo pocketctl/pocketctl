@@ -4,7 +4,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {compactRetiredPublications,inspectRetiredPublications} from './compact-retired-publications.js'
 import {runMaintenance,type Job,type Health,type MaintenancePool} from './storage-maintenance.js'
-import {reconcileDaily} from '../usage-analytics/daily-reconcile.js'
+import {reconcileDaily, pickContinuousDaily} from '../usage-analytics/daily-reconcile.js'
 
 export function options(args:string[],names:string[]){
  const fields=new Map<string,string>()
@@ -93,7 +93,7 @@ export async function maintenanceMain([command,...args]:string[]){
    return runMaintenance(pool,sample,kind==='usage'?reconcileDaily:async(db,job)=>{
     const step=await compactRetiredPublications(db,job.page_size)
     return {count:step.removed,phase:step.phase,cursor:{scanned:step.scanned,invalid:step.invalid},done:step.done}
-   },kind as Job['job_kind'],generation(o.get('--generation')))
+   },kind as Job['job_kind'],generation(o.get('--generation')),kind==='usage'?pickContinuousDaily:undefined)
   }
   return transaction(pool,!read,async c=>{
    if(command==='status'){
