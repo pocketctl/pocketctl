@@ -1,3 +1,4 @@
+import { runScheduledSegment } from './segment-scheduler.js'
 import {publishMaintenanceSummaries} from './maintenance-summary.js'
 import type pg from 'pg'
 import { randomUUID } from 'node:crypto'
@@ -238,7 +239,11 @@ export function createSessionLifecycleWorker(pool:pg.Pool,config:SessionLifecycl
     },config.purgeLimits)
     if(progressed)recoverDelayMs=progressDelayMs(pageStart)
   },()=>recoverDelayMs,failure('purge_continuation'))
-  const loops=[daily,collect,receipts,summaries,notifications,recover]
+  const segments=maintenanceLoop(async()=>{
+    if(!stopped && storage && pressure.allows(performance.now()) && pool.waitingCount===0)
+      await runScheduledSegment(pool,config,storage)
+  },()=>Math.max(5000,continuationDelayMs),failure('session_segment'))
+  const loops=[daily,collect,receipts,summaries,notifications,recover,segments]
   return {
     start(){
       if(cpuTimer)return

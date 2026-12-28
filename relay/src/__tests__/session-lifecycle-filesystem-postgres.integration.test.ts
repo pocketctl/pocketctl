@@ -1,3 +1,4 @@
+import { runScheduledSegment } from '../session-lifecycle/segment-scheduler.js'
 import { runSessionSegment } from '../session-lifecycle/segment.js'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -70,6 +71,48 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT max(id) FROM events)')
     return {config:releasedConfig(storage.namespace!,{},env),target:{userId,sessionId:'root'}}
   }
+
+  test('segment scheduler is opt-in, resumes sparse pages and retries failed uploads',async()=>{
+    const {config}=await segmentFixture()
+    await pool.query("UPDATE sessions SET created_at=now()-interval '10 days'")
+    await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at)
+      SELECT $1,'root','user_text','{}','completed',now()-interval '8 days' FROM generate_series(1,1020)`,[userId])
+    await pool.query(`INSERT INTO events(user_id,session_id,event_type,payload,effect_status,created_at) VALUES
+      ($1,'root','agent_text','{"turn_id":"last","actor_scope":"root","text":"tail"}','completed',now()-interval '8 days'),
+      ($1,'root','turn_status','{"turn_id":"last","actor_scope":"root","turn_status":"completed"}','completed',now()-interval '8 days')`,[userId])
+    await pool.query('UPDATE attention_projection_cursor SET last_event_id=(SELECT max(id) FROM events)')
+    await pool.query('INSERT INTO session_segment_schedule(user_id) VALUES($1)',[userId])
+    const tick=async(adapter=storage)=>{
+      await pool.query("UPDATE session_lifecycle_purge_control SET next_page_at='-infinity'")
+      await pool.query("UPDATE session_segment_schedule SET next_at='-infinity'")
+      await runScheduledSegment(pool,config,adapter)
+    }
+    const checkpoint=async()=> (await pool.query('SELECT after_id::text,last_result FROM session_segment_schedule')).rows[0]
+    await tick()
+    expect((await checkpoint()).last_result).toBeNull()
+    await pool.query('UPDATE session_segment_schedule SET paused=false')
+    await tick()
+    const saved=await checkpoint()
+    expect(saved.last_result).toBe('published')
+    expect(Number(saved.after_id)).toBeGreaterThan(0)
+    await pool.query('UPDATE session_segment_schedule SET paused=true')
+    await tick()
+    expect(await checkpoint()).toEqual(saved)
+    await pool.query('UPDATE session_segment_schedule SET paused=false')
+    await tick()
+    const emptyPage=await checkpoint()
+    expect(emptyPage.last_result).toBe('scanned')
+    expect(BigInt(emptyPage.after_id)).toBeGreaterThan(BigInt(saved.after_id))
+    const failure=Object.create(storage)
+    failure.put=async()=>{throw Error('simulated_upload_failure')}
+    await expect(tick(failure)).rejects.toThrow('simulated_upload_failure')
+    expect(await checkpoint()).toEqual({...emptyPage,last_result:'retry'})
+    await tick()
+    expect(await checkpoint()).toEqual({after_id:'0',last_result:'published'})
+    expect((await pool.query("SELECT id FROM events WHERE body_storage='cold'")).rowCount).toBe(3)
+    await tick()
+    expect((await checkpoint()).last_result).toBe('sweep_complete')
+  })
 
   test('segment preview does not write, publication preserves usage, hot controls, cold history and archive clock',async()=>{
     const {config,target}=await segmentFixture()

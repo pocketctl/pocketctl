@@ -52,9 +52,16 @@ async function inspect(db: pg.PoolClient, config: SessionLifecycleConfig, target
       state.sdkChildIds.length || state.prediction.action || state.prediction.blockedReasons.length)
     throw Error('segment_session_ineligible')
 
-  const rows = (await db.query(`WITH page AS MATERIALIZED (
-    SELECT e.id,e.body_header->>'turn_id' AS turn FROM events e
-    WHERE e.session_id=$1 AND e.user_id=$2 AND e.id>$3 AND e.body_storage='hot'
+  // Bound sparse scans too. A boundary row advances an empty page, while
+  // the lateral aggregate checks the entire turn, including later fragments.
+  const rows = (await db.query(`WITH window_ids AS MATERIALIZED (
+    SELECT id FROM events
+    WHERE session_id=$1 AND id>$3 AND body_storage='hot'
+    ORDER BY id LIMIT 501
+  ), page AS MATERIALIZED (
+    SELECT e.id,e.body_header->>'turn_id' AS turn FROM (SELECT id FROM window_ids ORDER BY id LIMIT 500) w
+    JOIN events e ON e.id=w.id
+    WHERE e.session_id=$1 AND e.user_id=$2 AND e.body_storage='hot'
       AND NOT e.owner_retired AND e.logical_source_session_id=e.session_id
       AND e.created_at < now()-$4::int*interval '24 hours'
       AND e.event_type IN ('agent_text','tool_result') AND e.effect_status IN ('completed','none')
@@ -63,22 +70,29 @@ async function inspect(db: pg.PoolClient, config: SessionLifecycleConfig, target
       AND e.payload->>'resync' IS DISTINCT FROM 'true'
     ORDER BY e.id LIMIT 101
   ), closed AS MATERIALIZED (
-    SELECT e.body_header->>'turn_id' AS turn FROM events e
-    WHERE e.session_id=$1 AND e.body_header->>'turn_id' IN (SELECT turn FROM page)
-    GROUP BY e.body_header->>'turn_id'
-    HAVING bool_and(e.user_id IS NOT DISTINCT FROM $2 AND NOT e.owner_retired
+    SELECT candidate.turn FROM (SELECT DISTINCT turn FROM page) candidate
+    CROSS JOIN LATERAL (
+      SELECT 1 FROM events e
+      WHERE e.session_id=$1 AND e.body_header->>'turn_id' IS NOT NULL
+        AND hashtext(e.body_header->>'turn_id')=hashtext(candidate.turn)
+        AND e.body_header->>'turn_id'=candidate.turn
+      HAVING bool_and(e.user_id IS NOT DISTINCT FROM $2 AND NOT e.owner_retired
       AND e.logical_source_session_id=$1 AND e.effect_status IN ('completed','none'))
       AND max(e.created_at) < now()-$4::int*interval '24 hours'
       AND max(e.id)=max(e.id) FILTER (WHERE e.event_type='turn_status' AND e.body_storage='hot'
         AND e.body_header->>'actor_scope'='root' AND e.body_header->>'agent_id' IS NULL
         AND e.payload->>'is_subagent' IS DISTINCT FROM 'true' AND e.payload->>'resync' IS DISTINCT FROM 'true'
         AND e.body_header->>'turn_status'='completed')
+    ) verified
   )
-  SELECT p.id::text,e.event_type,CASE WHEN c.turn IS NOT NULL
+  SELECT p.id::text, p.id AS sort_id, false AS boundary,CASE WHEN c.turn IS NOT NULL
     AND public.native_event_authority(e.id,$2)->>'state'='current'
     AND e.body_header=session_event_body_header(e.payload)
     THEN octet_length(e.payload::text) END AS bytes
-  FROM page p JOIN events e USING(id) LEFT JOIN closed c USING(turn) ORDER BY p.id`,
+  FROM page p JOIN events e USING(id) LEFT JOIN closed c USING(turn)
+  UNION ALL
+  SELECT id::text,id,true,NULL FROM (SELECT id FROM window_ids ORDER BY id OFFSET 499 LIMIT 1) boundary
+    WHERE (SELECT count(*) FROM window_ids)>500 AND (SELECT count(*) FROM page)<=100 ORDER BY sort_id,boundary`,
   [sessionId,userId,afterId,config.archiveDays])).rows
   const ids: string[] = []
   let budget = Math.min(config.batchBytes, config.maxChunkBytes) - 2048
@@ -99,7 +113,7 @@ async function inspect(db: pg.PoolClient, config: SessionLifecycleConfig, target
     WHERE e.id=ANY($1::bigint[]) AND e.session_id=$2 AND e.user_id=$3
       AND NOT e.owner_retired AND e.body_storage='hot' ORDER BY e.id`, [ids,sessionId,userId])).rows : []
   if (records.length !== ids.length) throw Error('segment_changed')
-  return {epoch:r.epoch,daemon:r.daemon_id,records,next:next === rows.at(-1)?.id ? null : next}
+  return {epoch:r.epoch,daemon:r.daemon_id,records,next:next !== rows.at(-1)?.id || rows.at(-1)?.boundary ? next : null}
 }
 
 /** One explicit target, one immutable chunk. No lifecycle job, archive clock,

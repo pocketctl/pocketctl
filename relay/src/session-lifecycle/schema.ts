@@ -7,6 +7,15 @@ export async function initSessionLifecycleSchema(
 ): Promise<void> {
   await db.query(`
     ${initialPurgeControlSchema}
+    CREATE TABLE IF NOT EXISTS session_segment_schedule (
+      user_id INT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      paused BOOLEAN NOT NULL DEFAULT true,
+      row_id BIGINT NOT NULL DEFAULT 0,
+      after_id BIGINT NOT NULL DEFAULT 0,
+      next_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      lease UUID,
+      last_result TEXT
+    );
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity_epoch BIGINT NOT NULL DEFAULT 0;
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_business_activity_at TIMESTAMPTZ;
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity_verified BOOLEAN NOT NULL DEFAULT false;
