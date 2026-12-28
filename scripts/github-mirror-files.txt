@@ -13,6 +13,7 @@ scripts/build-session-source.mjs
 web
 testdata/contracts
 testdata/turn_projection_golden.json
+testdata/stage1-input-receipts.json
 testdata/session-documents
 tests/fixtures/usage-analytics
 .github
