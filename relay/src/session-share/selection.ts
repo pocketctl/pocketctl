@@ -143,7 +143,9 @@ export async function selectedPage(pool: Pool, link: ShareRecord, cursor?: Posit
     if (rows.some((r,i)=>r.ordinal!==completed+i+1)) throw new ShareConflict()
     const page = await contentPage(pool,link.session_id,rows,offset,!!link.redacted)
     const events = page.parts.flatMap(p=>p.events)
-    if (!events.length) throw new ShareConflict()
+    // A verified block may consist entirely of message metadata. Its
+    // position still advances. Missing blocks and digest failures must fail.
+    if (!page.parts.length) throw new ShareConflict()
     return {position,events,next:advance(position,page)}
   }
   // Earlier configured links have a single digest over the entire projection.

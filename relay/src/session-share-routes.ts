@@ -2,7 +2,7 @@ import { publicEvents, publicText } from './session-share/public.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 import { fingerprint, inspectTurns, turnIndex, validRefs, parseSettings, prepareShare, redact, selectedPage, turnCatalog, type Match } from './session-share/selection.js';
-import { readSharePage } from './session-share/page.js';
+import { readSharePage, type SharePage } from './session-share/page.js';
 import { readerScript, readerIntegrity } from './session-share/reader.js';
 import { ownerPage, retryPage, shareDetail, shareFragment, shareViewerPage, unavailablePage } from './session-share/render.js';
 import { withSessionHistoryScope } from './session-history/postgres-reader.js';
@@ -18,6 +18,9 @@ import {
 
 import { postgresShareStore, ShareConflict, ShareLimit, type ShareStore, type ShareRecord } from './session-share/store.js';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Each page can hydrate a large stream or an archive chunk. Never scan a
+// whole tool-heavy session in one public request.
+const PUBLIC_SCAN_PAGES = 4;
 const SHARE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 interface SessionShareRouteDependencies {
   pool: Pool;
@@ -214,20 +217,32 @@ export function registerSessionShareRoutes(
         return ownerPage();
       }
       if (!await allowed()) return unavailable();
-      stage = 'history';
-      const result = await withSessionHistoryScope({ userId: share.userId }, () =>
-        record.access ? selectedPage(dependencies.pool,record,cursor) : readPage(dependencies.pool, share.sessionId, cursor));
-      stage = 'recheck';
-      if (!await check() || !await allowed() ||
-          (record.access && !await isSessionOwnedByUser(dependencies.pool,share.userId,share.sessionId))) return unavailable();
-
-      stage = 'render';
       const publicView = record.access !== 'self';
       if (publicView && detail !== undefined) return unavailable();
-      const events = publicView ? publicEvents(result.events,result.position.after !== '0') : result.events;
+
+      // Echo the opening position even when the visible page lies ahead.
+      // The reader replays this exact signed cursor on backward navigation.
+      let position = cursor;
+      let seek = cursor;
+      let result: SharePage;
+      let events: SharePage['events'];
+      for (let scanned = 1; ; scanned++) {
+        stage = 'history';
+        result = await withSessionHistoryScope({ userId: share.userId }, () =>
+          record.access ? selectedPage(dependencies.pool, record, seek) : readPage(dependencies.pool, share.sessionId, seek));
+        position ??= result.position;
+        stage = 'recheck';
+        if (!await check() || !await allowed() ||
+            !await isSessionOwnedByUser(dependencies.pool, share.userId, share.sessionId)) return unavailable();
+
+        stage = 'render';
+        events = publicView ? publicEvents(result.events, result.position.after !== '0') : result.events;
+        if (!publicView || events.length || !result.next || scanned === PUBLIC_SCAN_PAGES) break;
+        seek = result.next;
+      }
       const options = {
         publicView,
-        cursor: signShareCursor(share.shareId, result.position),
+        cursor: signShareCursor(share.shareId, position),
         next: result.next && signShareCursor(share.shareId, result.next),
         continuation: result.position.after !== '0',
         expiresAt: record.expires_at,

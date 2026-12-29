@@ -28,18 +28,28 @@ export const readerScript = String.raw`
   const older = document.querySelector('#older')
   const more = document.querySelector('#more')
   const status = document.querySelector('#progress')
-  const pages = [feed.firstElementChild.dataset.cursor]
-  let first = 0
+  const windowSize = 6
+  const maxRequests = 8
+  // A scan can return only a continuation. Never count it as a visible
+  // page, including when the opening HTML has no visible records yet.
+  const previous = []
+  let next = feed.firstElementChild.dataset.next
+  if (!feed.firstElementChild.childElementCount) feed.replaceChildren()
   let busy = false
   let stopped = false
   let automatic = true
   let scrollY = window.scrollY
 
+  function needsContent() {
+    return !feed.childElementCount || document.scrollingElement.scrollHeight <= innerHeight
+  }
   function update() {
-    older.hidden = first === 0
-    more.hidden = !feed.lastElementChild.dataset.next
+    older.hidden = !previous.length
+    more.hidden = !next
     more.disabled = older.disabled = busy
-    if (!busy) status.textContent = more.hidden ? '已读至本次记录末尾' : '向下滚动继续阅读'
+    if (busy) return
+    if (!next) status.textContent = feed.childElementCount ? '已读至本次记录末尾' : '暂无可显示的会话内容'
+    else status.textContent = needsContent() ? '点击「加载更多」继续阅读' : '向下滚动继续阅读'
   }
   async function request(cursor, detail) {
     const url = new URL(location.pathname, location.origin)
@@ -58,37 +68,54 @@ export const readerScript = String.raw`
     template.innerHTML = html
     return template.content
   }
+  function insert(page, back) {
+    const anchor = back ? feed.firstElementChild : feed.lastElementChild
+    const before = anchor?.getBoundingClientRect().top
+    if (back) {
+      previous.pop()
+      feed.prepend(page)
+      // Restore forward navigation to the exact page being evicted.
+      next = feed.lastElementChild.dataset.cursor
+      feed.lastElementChild.remove()
+    } else {
+      feed.append(page)
+      if (feed.childElementCount > windowSize) {
+        previous.push(feed.firstElementChild.dataset.cursor)
+        feed.firstElementChild.remove()
+      }
+    }
+    update()
+    if (anchor) window.scrollBy({top:anchor.getBoundingClientRect().top - before, behavior:'instant'})
+    scrollY = window.scrollY
+  }
   async function load(back) {
-    if (busy || stopped) return
-    const path = back ? pages[first - 1] : feed.lastElementChild.dataset.next
-    if (!path) return
+    if (busy || stopped || !(back ? previous.length : next)) return
     busy = true
     update()
     status.textContent = '正在加载会话内容…'
     try {
-      const content = await request(path)
-      const page = content.firstElementChild
-      if (!page || page.dataset.cursor !== path) throw Error()
-      // Keep a small DOM window. Only signed positions survive eviction.
-      const anchor = back ? feed.firstElementChild : feed.lastElementChild
-      const before = anchor.getBoundingClientRect().top
-      if (back) {
-        first--
-        feed.prepend(page)
-        if (feed.childElementCount > 6) feed.lastElementChild.remove()
-      } else {
-        pages[first + feed.childElementCount] = path
-        feed.append(page)
-        if (feed.childElementCount > 6) {
-          feed.firstElementChild.remove()
-          first++
+      // Bound each burst even for a wholly private session. Only a user
+      // action or downward scroll may displace a full window of messages.
+      for (let i = 0; i < maxRequests; i++) {
+        const path = back ? previous[previous.length - 1] : next
+        const content = await request(path)
+        const page = content.firstElementChild
+        if (!page || page.dataset.cursor !== path || page.dataset.next === path) throw Error()
+        if (back) {
+          if (!page.childElementCount) throw Error()
+          insert(page, true)
+          break
         }
+        next = page.dataset.next
+        if (page.childElementCount) {
+          insert(page, false)
+          if (feed.childElementCount >= windowSize || !needsContent()) break
+        }
+        if (!next) break
       }
       busy = false
-      update()
-      window.scrollBy({top:anchor.getBoundingClientRect().top - before, behavior:'instant'})
-      scrollY = window.scrollY
       automatic = true
+      update()
     } catch {
       busy = false
       automatic = false
@@ -133,6 +160,7 @@ export const readerScript = String.raw`
     else box.querySelector('.lazy').textContent = '分享链接已不可用。'
   }, true)
   update()
+  if (next && needsContent()) load(false)
 })()
 `
 export const readerIntegrity = 'sha256-' + createHash('sha256').update(readerScript).digest('base64')
