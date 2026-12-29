@@ -122,7 +122,6 @@ export function shareViewerPage(events: ShareEvent[], options: FeedOptions = {})
     return document(intro + '<section class="empty-state"><h2>暂无可显示的会话内容</h2><p>本次打开时没有可供阅读的消息。</p></section>');
   }
   return document(intro + `<nav class="reading-nav" aria-label="阅读导航"><span>会话内容</span><span class="subtle">${options.publicView ? '仅显示对话正文' : '执行过程按需展开'}</span></nav>
-    <button id="older" hidden>加载更早的内容</button>
     <div id="feed">${fragment}</div>
     <footer class="end"><span id="progress" role="status">${options.next ? '向下滚动继续阅读' : '已读至本次记录末尾'}</span>
       <button id="more"${options.next ? '' : ' hidden'}>加载更多</button><a href="#top">回到顶部 ↑</a></footer>

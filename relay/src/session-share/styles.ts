@@ -162,12 +162,12 @@ body.app:has(#theme-dark:checked){--red:#ff9aa8;--red-soft:#39262e}
 `;
 
 export const feedStyles = `
-#feed{overflow-anchor:none}
+/* Keep the visible footer from pulling the viewport down as pages append. */
+html{overflow-anchor:none}
 .feed-page+.feed-page{border-top:1px solid var(--line)}
 .feed-page:empty{display:none}
-#older{margin:20px auto 0;display:block}
-#older[hidden],#more[hidden]{display:none}
-#older,#more,.lazy button{min-height:44px;color:var(--brand);padding:8px 16px}
+#more[hidden]{display:none}
+#more,.lazy button{min-height:44px;color:var(--brand);padding:8px 16px}
 .end{align-items:center;gap:12px;flex-wrap:wrap}
 .lazy{overflow-wrap:anywhere}
 .lazy button{margin-left:8px}
