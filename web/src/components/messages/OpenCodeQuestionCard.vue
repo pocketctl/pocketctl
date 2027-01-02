@@ -56,7 +56,7 @@
       <button v-if="permits('answer')" class="question-submit" type="button" :disabled="controlsDisabled || !valid" @click="submit">{{ t('question.submit') }}</button>
       <button v-if="permits('reject')" class="question-reject" type="button" :disabled="controlsDisabled" @click="dispatch('reject', () => emit('reject', message))">{{ t('question.reject') }}</button>
     </div>
-    <div v-else-if="!isPending" class="question-result">{{ message.reason === 'resolved_elsewhere' ? t('question.resolved_elsewhere') : (message.rejected ? t('question.rejected') : t('question.answered')) }}</div>
+    <div v-else-if="!isPending" class="question-result">{{ message.reason === 'user_requested' ? t('continuity.prior') : message.reason === 'resolved_elsewhere' ? t('question.resolved_elsewhere') : (message.rejected ? t('question.rejected') : t('question.answered')) }}</div>
   </div>
 </template>
 

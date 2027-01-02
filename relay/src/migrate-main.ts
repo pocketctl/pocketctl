@@ -2,14 +2,14 @@ import {installUsageSyncSchema} from './ingress/usage-sync.js'
 import {installDailySchema} from './usage-analytics/daily-schema.js'
 import {installMaintenance} from './ops/storage-maintenance-schema.js'
 import {installRetiredEventBits} from './shared-source/retired-event-bits.js'
-import {upgradeEventCapture} from './shared-source/upgrade-event-capture.js'
+import {assertAppendDirtyPrepared,upgradeEventCapture} from './shared-source/upgrade-event-capture.js'
 import {ensurePlatformStatisticsSchema} from './platform-statistics/schema.js'
 import pg from 'pg'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {initDB} from './db.js'
 import {migrateQueueEventIndex} from './session-message-queue/schema.js'
-import {assertUsageCallWriterSchema} from './usage-analytics/schema.js'
+import {assertUsageCallWriterSchema,projectTokenSQL} from './usage-analytics/schema.js'
 import {repairCodexUsageComponents} from './usage-analytics/codex-components.js'
 import {assertRelaySharedContract,relaySharedTarget} from './schema-runtime.js'
 import {applyRelaySourceCapture,assertRelayCaptureMigrationCompatible} from './shared-source/capture.js'
@@ -25,10 +25,23 @@ export async function migrateRelay(args=process.argv.slice(2)):Promise<number>{
    await upgradeEventCapture(pool);console.log('relay_event_capture_upgraded');return 0
   }
   await assertRelaySharedContract(pool)
-  if(await relaySharedTarget(pool))await assertRelayCaptureMigrationCompatible(pool)
+  if(await relaySharedTarget(pool)){
+   await assertRelayCaptureMigrationCompatible(pool)
+   // Logical backups omit cluster roles. Check the capture owner's actual
+   // access before initDB commits DDL, then check again under the capture lock.
+   try{await assertAppendDirtyPrepared(pool)}
+   catch(e){
+    if(!(e instanceof Error) || e.message!=='prepare_memory_event_capture_required')throw e
+    console.error('prepare_memory_event_capture_required')
+    return 2
+   }
+  }
   await initDB(pool)
   await migrateQueueEventIndex(pool)
   await assertUsageCallWriterSchema(pool)
+  const {rows:[usageStorage]}=await pool.query(
+    "SELECT relkind='v' AS records FROM pg_class WHERE oid=to_regclass('public.token_usage_facts')")
+  if(usageStorage?.records)await pool.query(projectTokenSQL(true))
   await repairCodexUsageComponents(pool)
   await ensurePlatformStatisticsSchema(pool,process.env,{migrate:true})
   if(await relaySharedTarget(pool)){

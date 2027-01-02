@@ -52,11 +52,13 @@ export function publicEvents(source: ShareEvent[], continuation = false): ShareE
       const row = item.records[0]
       if (!row || item.incomplete || item.continuation) continue
       if (item.kind === 'user' || item.kind === 'agent') {
+        const text = publicText(item.text)
+        if (!text.trim()) continue
         safe.push({
           id: String(row.id),
           created_at: row.created_at,
           event_type: item.kind === 'user' ? 'user_text' : 'agent_text',
-          payload: { text: publicText(item.text), turn_id: String(index), streaming: !!item.incomplete },
+          payload: { text, turn_id: String(index), streaming: !!item.incomplete },
         })
       }
     }

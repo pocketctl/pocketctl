@@ -25,21 +25,27 @@ export const readerScript = String.raw`
   }
   const feed = document.querySelector('#feed')
   if (!feed) return
-  const older = document.querySelector('#older')
   const more = document.querySelector('#more')
   const status = document.querySelector('#progress')
-  const pages = [feed.firstElementChild.dataset.cursor]
-  let first = 0
+  const maxRequests = 8
+  // A scan can return only a continuation. Never count it as a visible
+  // page, including when the opening HTML has no visible records yet.
+  let next = feed.firstElementChild.dataset.next
+  if (!feed.firstElementChild.childElementCount) feed.replaceChildren()
   let busy = false
   let stopped = false
   let automatic = true
   let scrollY = window.scrollY
 
+  function needsContent() {
+    return !feed.childElementCount || document.scrollingElement.scrollHeight <= innerHeight
+  }
   function update() {
-    older.hidden = first === 0
-    more.hidden = !feed.lastElementChild.dataset.next
-    more.disabled = older.disabled = busy
-    if (!busy) status.textContent = more.hidden ? '已读至本次记录末尾' : '向下滚动继续阅读'
+    more.hidden = !next
+    more.disabled = busy
+    if (busy) return
+    if (!next) status.textContent = feed.childElementCount ? '已读至本次记录末尾' : '暂无可显示的会话内容'
+    else status.textContent = needsContent() ? '点击「加载更多」继续阅读' : '向下滚动继续阅读'
   }
   async function request(cursor, detail) {
     const url = new URL(location.pathname, location.origin)
@@ -49,7 +55,7 @@ export const readerScript = String.raw`
     if (response.status === 404) {
       stopped = true
       status.textContent = '分享链接已不可用，无法继续读取。'
-      more.hidden = older.hidden = true
+      more.hidden = true
     }
     if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw Error()
     const {html} = await response.json()
@@ -58,37 +64,26 @@ export const readerScript = String.raw`
     template.innerHTML = html
     return template.content
   }
-  async function load(back) {
-    if (busy || stopped) return
-    const path = back ? pages[first - 1] : feed.lastElementChild.dataset.next
-    if (!path) return
+  async function load() {
+    if (busy || stopped || !next) return
     busy = true
     update()
     status.textContent = '正在加载会话内容…'
     try {
-      const content = await request(path)
-      const page = content.firstElementChild
-      if (!page || page.dataset.cursor !== path) throw Error()
-      // Keep a small DOM window. Only signed positions survive eviction.
-      const anchor = back ? feed.firstElementChild : feed.lastElementChild
-      const before = anchor.getBoundingClientRect().top
-      if (back) {
-        first--
-        feed.prepend(page)
-        if (feed.childElementCount > 6) feed.lastElementChild.remove()
-      } else {
-        pages[first + feed.childElementCount] = path
+      // Bound each burst even when all remaining records are private.
+      for (let i = 0; next && i < maxRequests; i++) {
+        const content = await request(next)
+        const page = content.firstElementChild
+        if (!page || page.dataset.cursor !== next || page.dataset.next === next) throw Error()
+        next = page.dataset.next
+        if (!page.childElementCount) continue
+        // Keep earlier pages in this document so scrolling back needs no request.
         feed.append(page)
-        if (feed.childElementCount > 6) {
-          feed.firstElementChild.remove()
-          first++
-        }
+        if (!needsContent()) break
       }
       busy = false
-      update()
-      window.scrollBy({top:anchor.getBoundingClientRect().top - before, behavior:'instant'})
-      scrollY = window.scrollY
       automatic = true
+      update()
     } catch {
       busy = false
       automatic = false
@@ -97,12 +92,11 @@ export const readerScript = String.raw`
       status.textContent = '暂时无法加载，请重试。'
     }
   }
-  more.onclick = () => load(false)
-  older.onclick = () => load(true)
+  more.onclick = load
   window.addEventListener('scroll', () => {
     const down = window.scrollY > scrollY
     scrollY = window.scrollY
-    if (automatic && down && !more.hidden && more.getBoundingClientRect().top < innerHeight + 320) load(false)
+    if (automatic && down && !more.hidden && more.getBoundingClientRect().top < innerHeight + 320) load()
   }, {passive:true})
 
   async function expand(box) {
@@ -133,6 +127,7 @@ export const readerScript = String.raw`
     else box.querySelector('.lazy').textContent = '分享链接已不可用。'
   }, true)
   update()
+  if (next && needsContent()) load()
 })()
 `
 export const readerIntegrity = 'sha256-' + createHash('sha256').update(readerScript).digest('base64')

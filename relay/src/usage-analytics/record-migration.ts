@@ -206,6 +206,7 @@ export async function switchRecords(db:pg.PoolClient) {
     CREATE SCHEMA usage_retired;
     REVOKE ALL ON SCHEMA usage_retired FROM PUBLIC;
     DROP FUNCTION public.usage_project_token_fact(public.token_usage_facts);
+    DROP FUNCTION IF EXISTS public.usage_codex_delta_turn_v1(public.token_usage_facts,jsonb,text);
     DROP FUNCTION public.usage_codex_fact_shape_v1(public.token_usage_facts,jsonb);
     ALTER TABLE public.usage_dirty_days SET SCHEMA usage_retired;
     INSERT INTO usage_records.progress(relation,phase) VALUES('usage_dirty_days','ready');

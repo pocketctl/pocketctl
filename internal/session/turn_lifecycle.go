@@ -75,8 +75,8 @@ type UserMessageInput struct {
 	// titles, Relay events and turn identity.
 	HiddenContext          *memorycontext.PreparedContext
 	SuppressContextReceipt bool
-	// SkipMemoryContext is internal fail-open state for an initial prompt whose
-	// Relay session-registration ACK timed out. The prompt still dispatches.
+	// SkipMemoryContext also isolates signed review turns. For initial prompts it
+	// allows dispatch if the Relay session-registration ACK timed out.
 	SkipMemoryContext bool
 }
 
@@ -364,6 +364,15 @@ func (sm *SessionManager) deferTurnReserveToBackend(sessionID string) bool {
 // input binds as an addendum (steer); after a terminal turn it opens a new
 // turn linked to the interrupted predecessor.
 func (sm *SessionManager) SendMessageWithInput(ctx context.Context, in UserMessageInput) error {
+	// Only the confirmed preview is authorized for remote review. Do not
+	// request a memory grant or allow a caller-supplied hidden pack.
+	if _, review := ctx.Value(reviewWriteKey{}).(reviewWrite); review {
+		if in.HiddenContext != nil || in.MemoryContextHint != nil {
+			return fmt.Errorf("unexpected review context")
+		}
+		in.SkipMemoryContext = true
+	}
+
 	ctx, release, err := sm.acquireObserverDrive(ctx, in.SessionID)
 	if err != nil {
 		return err

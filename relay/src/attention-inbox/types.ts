@@ -130,6 +130,12 @@ export type AttentionInteractionRouteResult =
     }
 
 export interface AttentionItemRecord {
+  sourceEventId?: string
+  sourceEventKey?: string
+  requestTurnId?: string
+  requestCurrent?: boolean
+  requestVerified?: boolean
+  verifiedForTurn?: string
   teamPrivate?: boolean
   itemId: string
   userId: number

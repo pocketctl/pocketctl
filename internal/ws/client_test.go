@@ -1776,6 +1776,7 @@ func TestOversizedFlowBarrierCannotBeClearedWithinClient(t *testing.T) {
 
 func TestEventAckRestoresConnectedWithoutNormalFlowReason(t *testing.T) {
 	c := newTestClient("ws://example")
+	c.seqCtr = 1 // ACKs must refer to events already numbered in this generation.
 	c.maxOutCount = 8
 	c.onRegisterAck(protocol.RegisterAckMessage{
 		SupportsEventAck: true, Capabilities: []string{"flow_control"}, EventWindow: 4,
@@ -1796,6 +1797,7 @@ func TestEventAckRestoresConnectedWithoutNormalFlowReason(t *testing.T) {
 
 func TestTransmitPermitBlocksNthPlusOneUntilAckAndExitsOnDisconnect(t *testing.T) {
 	c := newTestClient("ws://example")
+	c.seqCtr = 4 // ACKs must refer to events already numbered in this generation.
 	c.maxOutCount = 8
 	c.onRegisterAck(protocol.RegisterAckMessage{
 		SupportsEventAck: true, Capabilities: []string{"flow_control"}, EventWindow: 2,
@@ -2582,5 +2584,20 @@ func TestTeamInventoryRetriesTimedOutProviderOnSameConnection(t *testing.T) {
 	}
 	if err := peer.ReadJSON(&recovered); err != nil || recovered.TeamAgentConfigs["codex"] == nil || recovered.TeamAgentConfigs["claude-code"] == nil {
 		t.Fatalf("recovered inventory: %+v, err=%v", recovered, err)
+	}
+}
+
+func TestPilotACKGenerationAndRange(t *testing.T) {
+	c := newTestClient("ws://example")
+	c.startedAt = 5
+	for _, kind := range []string{"first", "second", "third"} {
+		c.appendOutbound(&protocol.DaemonEvent{Type: kind})
+	}
+	for _, tc := range []struct{ generation, seq, want int64 }{{4, 2, 0}, {5, 4, 0}, {5, 1, 1}, {5, 1, 1}, {5, 3, 3}, {5, 2, 3}} {
+		c.handleEventAck(protocol.EventAckMessage{DaemonGeneration: tc.generation, UpToSeq: tc.seq})
+		if c.ackedSeq != tc.want || int64(len(c.outBuf)) != 3-tc.want {
+			t.Fatal(tc, c.ackedSeq, len(c.outBuf))
+		}
+		t.Log("generation", tc.generation, "received", tc.seq, "ack", c.ackedSeq, "pending", len(c.outBuf))
 	}
 }

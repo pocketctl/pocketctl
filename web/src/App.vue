@@ -122,6 +122,8 @@ import { ref, computed, provide, watch, onMounted, onBeforeUnmount, nextTick } f
 import { usePlatformStatisticsAccess } from './composables/usePlatformStatisticsAccess'
 import { useRoute, useRouter } from 'vue-router'
 import { useTeamDeliveryInbox } from './composables/useTeamDeliveryInbox'
+import { provide as providePilot } from 'vue'
+import { installPilot, pilotKey } from './composables/usePilot'
 import { useAuth } from './composables/useAuth'
 import { useTeamAccess } from './composables/useTeamAccess'
 import { useLocale } from './composables/useLocale'
@@ -186,6 +188,8 @@ onMounted(()=>{
 })
 onBeforeUnmount(()=>{window.removeEventListener('focus',refreshPreferences);disposeNotifications?.()})
 const { connected, reconnecting, onEvent, send, daemons: sidebarDaemons } = useWebSocket()
+const pilot = installPilot(connected)
+providePilot(pilotKey,pilot)
 const sidebarOnlineHosts = computed(() => [...(sidebarDaemons?.value?.values() ?? [])].filter(host => host.online).length)
 watch([connected, () => user.value?.id], cancelDeletionReconciliation, { flush: 'sync' })
 watch([connected, isLoggedIn], ([online, authenticated]) => {
@@ -226,6 +230,8 @@ const navigationItems = computed(() => {
     { id: 'dashboard', to: '/', label: 'nav.overview', icon: 'dashboard', section: 'workspace.work_area' },
     { id: 'sessions', to: '/sessions', label: 'nav.sessions', icon: 'sessions' },
     { id: 'inbox', to: '/inbox', label: 'attention.title', icon: 'inbox' },
+    ...(pilot.has('board.read') ? [{id:'board',to:'/board',label:'nav.board',icon:'dashboard'}] : []),
+    ...(pilot.has('workspace.read') ? [{id:'workspace',to:'/workspace',label:'nav.workspace_lite',icon:'hosts'}] : []),
     { id: 'memory', to: '/memory', label: 'nav.memory', icon: 'memory' },
     { id: 'tokens', to: '/tokens', label: 'replica.token_usage', icon: 'tokens' },
     { id: 'teams', to: '/teams', label: 'team.title', icon: 'teams', section: 'nav.manage' },
@@ -240,7 +246,7 @@ const navigationItems = computed(() => {
     { id: 'hosts', to: '/hosts', label: 'mobile.my_hosts', icon: 'hosts' },
     { id: 'inbox', to: '/inbox', label: 'attention.title', icon: 'inbox' },
     { id: 'agents', to: '/hosts?view=agents', label: 'mobile.host_agent_manage', icon: 'agent' },
-    ...items.filter(item => ['memory', 'teams'].includes(item.id)).map(item => ({ ...item, section: undefined })),
+    ...items.filter(item => ['board','workspace','memory', 'teams'].includes(item.id)).map(item => ({ ...item, section: undefined })),
     { id: 'tokens', to: '/tokens', label: 'mobile.host_token_usage', icon: 'tokens', section: 'nav.manage' },
     ...items.filter(item => item.id === 'statistics'),
     { id: 'archive', to: '/sessions?view=archived', label: 'workspace.archived', icon: 'archive' },
@@ -254,7 +260,7 @@ function navigationActive(id: string) {
   if (id === 'hosts') return route.path === '/hosts' && route.query.view !== 'agents'
   if (id === 'archive') return route.path === '/sessions' && route.query.view === 'archived'
   if (id === 'sessions') return isSessionRoute.value && (!showMobileShell.value || route.query.view !== 'archived')
-  return route.path === ({dashboard:'/',inbox:'/inbox',memory:'/memory',tokens:'/tokens',teams:'/teams',settings:'/settings'} as Record<string,string>)[id]
+  return route.path === ({dashboard:'/',board:'/board',workspace:'/workspace',inbox:'/inbox',memory:'/memory',tokens:'/tokens',teams:'/teams',settings:'/settings'} as Record<string,string>)[id]
 }
 async function createFromDrawer() { closeMobileNav(); await router.push('/sessions'); await nextTick(); triggerNewSession.value++ }
 function registerFromDrawer() { closeMobileNav(); registerOpen.value = true }
@@ -312,6 +318,8 @@ const pageTitle = computed(() => {
     '/hosts': t('nav.hosts'),
     '/tokens': t('replica.token_usage'),
     '/inbox': t('attention.title'),
+    '/board': t('nav.board'),
+    '/workspace': t('nav.workspace_lite'),
     '/memory': t('nav.memory'),
     '/admin/statistics': t('stats.title'),
     '/teams': t('team.title'),

@@ -208,3 +208,22 @@ test('a stop receipt prevents older queue snapshots from re-enabling mutations',
     expect(queue.ready.value).toBe(true)
   } finally { scope.stop() }
 })
+
+test('P1-10 recovery requires a correlated queue read on this connection',async()=>{
+  const {scope,queue,online,last,receive}=setup()
+  try {
+    await nextTick()
+    const request=last().request_id
+    receive({version:1,items:[]})
+    expect(queue.recoveryVerified?.value).toBe(false)
+    receive({version:1,items:[],request_id:request,queue_lookup_v1:true})
+    expect(queue.recoveryVerified?.value).toBe(true)
+    receive({version:2,items:[],blocked:'execution_unresolved'})
+    expect(queue.recoveryVerified?.value).toBe(false)
+    online.value=false
+    online.value=true
+    await nextTick()
+    receive({version:3,items:[],request_id:request,queue_lookup_v1:true})
+    expect(queue.recoveryVerified?.value).toBe(false)
+  } finally {scope.stop()}
+})

@@ -10,6 +10,7 @@ const websocketMock = vi.hoisted(() => ({
 const routeMock = vi.hoisted(() => ({ current: null as any }))
 
 vi.mock('vue-router', () => ({
+  onBeforeRouteLeave: vi.fn(),
   useRoute: () => routeMock.current,
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }))

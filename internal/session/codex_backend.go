@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pocketctl/pocketctl/internal/adapter"
@@ -20,10 +21,12 @@ import (
 // CodexAppServerBackend drives daemon-owned Codex threads through the same
 // long-running app-server used by official remote TUI clients.
 type CodexAppServerBackend struct {
-	sm         *SessionManager
-	coord      *codexCoordinator
-	client     codexRuntimeClient
-	generation uint64
+	// Operation copies share the original thread's single-use witness.
+	freshReviewer *atomic.Bool
+	sm            *SessionManager
+	coord         *codexCoordinator
+	client        codexRuntimeClient
+	generation    uint64
 }
 
 const codexEmptySessionInitializer = "Pocketctl initialized this session."
@@ -76,7 +79,10 @@ func (b *CodexAppServerBackend) cleanupFailedStart(id string, newlyCreated bool)
 }
 
 func newCodexAppServerBackend(sm *SessionManager, coord *codexCoordinator, client codexRuntimeClient, generation uint64) *CodexAppServerBackend {
-	return &CodexAppServerBackend{sm: sm, coord: coord, client: client, generation: generation}
+	return &CodexAppServerBackend{
+		sm: sm, coord: coord, client: client, generation: generation,
+		freshReviewer: new(atomic.Bool),
+	}
 }
 
 func (b *CodexAppServerBackend) memoryContextNativeSupported(ctx context.Context) bool {
@@ -97,7 +103,7 @@ func (b *CodexAppServerBackend) memoryContextNativeSupported(ctx context.Context
 // fresh capability probe. Returning handled=false is the compatibility gate:
 // CreateSession then executes the unchanged codex exec --json backend.
 func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, config protocol.SessionConfig, cliPath, cwd, model, worktreePath, worktreeBranch string) (id string, handled bool, createErr error) {
-	if _, required := ctx.Value(codexTeamFirstTurnKey{}).(*codexTeamFirstTurn); required {
+	if _, required := ctx.Value(codexTeamFirstTurnKey{}).(*codexTeamFirstTurn); required || PilotEnabled() {
 		defer func() {
 			if !handled {
 				handled = true
@@ -182,6 +188,9 @@ func (sm *SessionManager) tryCreateManagedCodexSession(ctx context.Context, conf
 	}
 	sm.mu.Lock()
 	sm.RememberCodexFork(coord.codexHomeID, sessionID, config.ForkFrom)
+	if pm, ok := ctx.Value(pilotKey{}).(pilotPermit); ok && pm.root.Role == "review" && ps.Permission != nil {
+		ps.Permission.ApprovalPolicy = "never"
+	}
 	sm.sessions[sessionID] = ps
 	sm.mu.Unlock()
 	sm.registerCwd(sessionID, cwd)
@@ -222,6 +231,15 @@ func (b *CodexAppServerBackend) Start(ctx context.Context, config protocol.Sessi
 		params["config"] = map[string]any{"model_reasoning_effort": config.Effort}
 	}
 	applyCodexPermissionParams(params, config.Permission)
+	pm, hasPermit := ctx.Value(pilotKey{}).(pilotPermit)
+	reviewer := hasPermit && pm.root.Role == "review"
+	if reviewer {
+		if !PilotEnabled() || config.Prompt != "" || config.DeferInitialPrompt || config.ForkFrom != "" || config.Permission == nil || config.Permission.SandboxMode != "read-only" || config.Permission.DangerousBypass {
+			return "", ErrPilotDenied
+		}
+		// Local-only private reviewer. No approval channel is delegated.
+		params["approvalPolicy"] = "never"
+	}
 	var response struct {
 		codexNativeConfigFields
 		Thread struct {
@@ -236,7 +254,7 @@ func (b *CodexAppServerBackend) Start(ctx context.Context, config protocol.Sessi
 		method = "thread/fork"
 		params["threadId"] = config.ForkFrom
 	}
-	if method == "thread/start" && b.sm != nil && b.sm.getSessionHistoryReader() != nil {
+	if !PilotEnabled() && method == "thread/start" && b.sm != nil && b.sm.getSessionHistoryReader() != nil {
 		params["dynamicTools"] = []any{map[string]any{
 			"type":        "function",
 			"name":        protocol.SessionHistoryToolName,
@@ -262,7 +280,18 @@ func (b *CodexAppServerBackend) Start(ctx context.Context, config protocol.Sessi
 		return "", err
 	}
 	defer releaseGeneration()
-	if err := b.client.Call(ctx, method, params, &response); err != nil {
+	if !b.pilotWrite(ctx, config.Cwd) {
+		return "", ErrPilotDenied
+	}
+	// The writer can queue behind another RPC. Recheck the live grant after
+	// acquiring the native write slot, including for the empty initializer.
+	writeCtx := ctx
+	if reviewer {
+		writeCtx = codexapp.WithWriteFence(ctx, func() bool {
+			return PilotEnabled() && b.pilotWrite(ctx, config.Cwd)
+		})
+	}
+	if err := b.client.Call(writeCtx, method, params, &response); err != nil {
 		createErr := fmt.Errorf("Codex thread/start: %w", err)
 		if !codexCreateRejected(err) {
 			createErr = errors.Join(createErr, errNativeSessionCreateUncertain)
@@ -283,6 +312,10 @@ func (b *CodexAppServerBackend) Start(ctx context.Context, config protocol.Sessi
 		b.sm.mu.RLock()
 		newlyCreated = newlyCreated && b.sm.sessions[response.Thread.ID] == nil
 		b.sm.mu.RUnlock()
+	}
+	if reviewer && (!newlyCreated || b.sm == nil) {
+		// An existing identity is not ours to initialize, detach, or retry.
+		return response.Thread.ID, errors.Join(ErrPilotDenied, errNativeSessionCreateUncertain)
 	}
 	failKnownCreate := func(createErr error) (string, error) {
 		if cleanupErr := b.cleanupFailedStart(response.Thread.ID, newlyCreated); cleanupErr != nil {
@@ -306,7 +339,7 @@ func (b *CodexAppServerBackend) Start(ctx context.Context, config protocol.Sessi
 			"type": "message", "role": "developer",
 			"content": []any{map[string]any{"type": "input_text", "text": codexEmptySessionInitializer}},
 		}}
-		if err := b.client.Call(ctx, "thread/inject_items", map[string]any{"threadId": response.Thread.ID, "items": items}, nil); err != nil {
+		if err := b.client.Call(writeCtx, "thread/inject_items", map[string]any{"threadId": response.Thread.ID, "items": items}, nil); err != nil {
 			createErr := fmt.Errorf("persist empty Codex thread: %w", err)
 			if !codexCreateRejected(err) {
 				// A lost response can hide a persisted rollout. Preserve the
@@ -321,6 +354,10 @@ func (b *CodexAppServerBackend) Start(ctx context.Context, config protocol.Sessi
 		}
 	}
 	b.coord.markSubscribed(response.Thread.ID)
+	if reviewer {
+		// Never grant first-turn eligibility on a lost initializer response.
+		b.freshReviewer.Store(true)
+	}
 	if config.Prompt != "" {
 		if err := b.startTurn(ctx, response.Thread.ID, config.Prompt, config); err != nil {
 			if codexCreateRejected(err) {
@@ -384,6 +421,9 @@ func (b *CodexAppServerBackend) sendWithContextResult(ctx context.Context, sessi
 		}
 	}
 	if turnID := current.coord.currentTurn(sessionID); turnID != "" {
+		if PilotEnabled() {
+			return false, ErrQueuedSessionBusy
+		}
 		if correlation.InputMode == protocol.InputModeNewTurn || correlation.RequireContext {
 			return false, ErrQueuedSessionBusy
 		}
@@ -656,12 +696,41 @@ func (b *CodexAppServerBackend) startTurnWithContextResult(ctx context.Context, 
 	writer, unwatch := b.watchTUIOverlap(threadID)
 	defer unwatch()
 	_, revision := b.coord.turnSnapshot(threadID)
-	err = call(ctx, turnMethod, params, &response)
+	if !b.pilotWrite(ctx, config.Cwd) {
+		return false, ErrPilotDenied
+	}
+	if PilotEnabled() {
+		active, latest := b.coord.turnSnapshot(threadID)
+		if active != "" || latest != revision {
+			return false, ErrQueuedSessionBusy
+		}
+	}
+	if remote, ok := ctx.Value(reviewWriteKey{}).(reviewWrite); ok {
+		writer, ok := b.client.(interface {
+			CallWithWriteContext(context.Context, context.Context, string, any, any) error
+		})
+		if !ok || !PilotEnabled() || revision != 0 || evidenceSent {
+			return false, ErrPilotDenied
+		}
+		limit, cancel := context.WithDeadline(ctx, remote.until)
+		defer cancel()
+		write := codexapp.WithWriteFence(limit, func() bool {
+			if !remote.consume(limit) || !b.pilotWrite(ctx, config.Cwd) || limit.Err() != nil {
+				return false
+			}
+			active, latest := b.coord.turnSnapshot(threadID)
+			return active == "" && latest == revision && b.freshReviewer.CompareAndSwap(true, false)
+		})
+		err = writer.CallWithWriteContext(ctx, write, turnMethod, params, &response)
+	} else {
+		b.freshReviewer.Store(false)
+		err = call(ctx, turnMethod, params, &response)
+	}
 	busy := turnMethod == idleTurnMethod && codexIdleTurnRejected(err)
 	if busy && (correlation.InputMode == protocol.InputModeNewTurn || correlation.RequireContext) {
 		return false, ErrQueuedSessionBusy
 	}
-	if err != nil && evidenceSent && (busy || errors.Is(err, codexapp.ErrRequestNotWritten)) && ctx.Err() == nil && !correlation.RequireContext {
+	if !PilotEnabled() && err != nil && evidenceSent && (busy || errors.Is(err, codexapp.ErrRequestNotWritten)) && ctx.Err() == nil && !correlation.RequireContext {
 		// The write queue declined the request before transmission, or Core
 		// explicitly rejected it without retaining input. Only send user text.
 		delete(params, "additionalContext")
@@ -689,6 +758,9 @@ func (b *CodexAppServerBackend) projectAcknowledgedTurn(threadID, turnID string,
 	b.coord.projectionMu.Lock()
 	defer b.coord.projectionMu.Unlock()
 	if active, latest := b.coord.turnSnapshot(threadID); latest == revision || active == turnID {
+		if broker := b.coord.interactionBroker(); broker != nil {
+			broker.observeDecisionTurn(protocol.DaemonEvent{Type: protocol.EventTypeTurnStatus, SessionID: threadID, TurnID: logicalCodexTurnID(threadID, turnID), TurnStatus: protocol.TurnStateRunning})
+		}
 		b.coord.setActiveTurn(threadID, turnID)
 		b.reserveNativeTurn(threadID, turnID)
 	}
@@ -704,7 +776,6 @@ func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, thre
 	}
 	input := UserMessageInput{SessionID: threadID, RequestID: correlation.RequestID, MsgID: correlation.MsgID, InvocationID: codexInvocationFrom(ctx)}
 	turnID := logicalCodexTurnID(threadID, nativeTurn)
-	setInputOutcome(ctx, InputOutcome{TurnID: turnID, Evidence: "native_ack"})
 	causalRoot := ""
 	b.coord.mu.Lock()
 	runtime := b.coord.runtime
@@ -742,11 +813,28 @@ func (b *CodexAppServerBackend) emitAcceptedCodexInput(ctx context.Context, thre
 		b.fenceSteeredOutput(threadID, nativeTurn)
 	}
 	b.sm.acceptMemoryInput(proof)
-	b.sm.outputCh <- protocol.DaemonEvent{
+	b.sm.publishAcceptedCodexInput(ctx, protocol.DaemonEvent{
 		Type: "user_text", SessionID: threadID, MsgID: input.MsgID, RequestID: input.RequestID, Text: content,
 		MemorySource: proof, TurnID: turnID, SourceTurnID: nativeTurn,
 		RetryOfTurnID: correlation.RetryOfTurnID, EventID: "native-input:" + correlation.MsgID,
+	})
+}
+
+// A remote review has no resume reservation. Its receipt is validated against
+// the persisted native input. Sending directly from the command handler can
+// overtake the buffered echo, even on a healthy connection. Keep both on the
+// same ordered WS output path, including when the socket is reconnecting.
+func (sm *SessionManager) publishAcceptedCodexInput(ctx context.Context, echo protocol.DaemonEvent) {
+	sm.outputCh <- echo
+	_, review := ctx.Value(reviewWriteKey{}).(reviewWrite)
+	if review {
+		retryable := false
+		receipt := protocol.DaemonEvent{Type: "user_message_receipt", SessionID: echo.SessionID,
+			RequestID: echo.RequestID, MsgID: echo.MsgID, Status: "accepted", Retryable: &retryable}
+		StampInputEvent(&receipt, "native_ack", echo.TurnID)
+		sm.outputCh <- receipt
 	}
+	setInputOutcome(ctx, InputOutcome{TurnID: echo.TurnID, Evidence: "native_ack", Deferred: review})
 }
 
 // The native client can accept a steer and lose the RPC reply. Fence the
@@ -937,4 +1025,14 @@ func applyCodexPermissionParams(params map[string]any, permission *protocol.Perm
 	if permission.SandboxMode != "" {
 		params["sandbox"] = permission.SandboxMode
 	}
+}
+
+type reviewWriteKey struct{}
+type reviewWrite struct {
+	until   time.Time
+	consume func(context.Context) bool
+}
+
+func PilotReviewContext(ctx context.Context, root PilotRoot, until time.Time, consume func(context.Context) bool) context.Context {
+	return context.WithValue(PilotContext(ctx, root, func() bool { return time.Now().Before(until) }), reviewWriteKey{}, reviewWrite{until, consume})
 }

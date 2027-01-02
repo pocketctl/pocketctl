@@ -20,7 +20,7 @@ export type AcceptResult = EnqueueResult | { kind: 'ephemeral' };
 
 export interface IngressControllerDependencies {
   repository: Pick<InboxRepository, 'persistBatch'>;
-  sendAck(daemonId: string, checkpoint: AckCheckpoint, window: number): void;
+  sendAck(daemonId: string, checkpoint: AckCheckpoint, window: number, target: IngressTarget): void;
   sendFlowControl?(target: IngressTarget, state: FlowControlState): void;
   disconnectRetryable(target: IngressTarget, reason: string, retryAfterMs: number): void;
   queue?: FairIngressQueue;
@@ -193,9 +193,20 @@ export class IngressController {
       }
       this.dependencies.onAckDelay?.(maxDelayMs)
       if (this.ackEnabled) {
+        // A batch can straddle reconnects. A checkpoint belongs to the
+        // stream, but only registrations contributing to this commit may send.
+        const recipients = new Map<string, IngressTarget[]>()
+        for (const target of this.batchTargets(batch).values()) {
+          const key = checkpointKey(target.daemonId, target.daemonGeneration)
+          if (!recipients.has(key)) recipients.set(key, [])
+          recipients.get(key)!.push(target)
+        }
         for (const checkpoint of checkpoints.values()) {
           try {
-            this.dependencies.sendAck(checkpoint.daemonId, checkpoint, 128);
+            const key = checkpointKey(checkpoint.daemonId, checkpoint.daemonGeneration)
+            for (const target of recipients.get(key) ?? []) {
+              this.dependencies.sendAck(checkpoint.daemonId, checkpoint, 128, target)
+            }
           } catch (error) {
             console.error('durable ingress ack callback failed', {
               daemonId: checkpoint.daemonId,

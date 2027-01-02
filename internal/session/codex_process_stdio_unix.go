@@ -40,6 +40,10 @@ func startCodexStdioProcess(ctx context.Context, cmd *exec.Cmd, dir string, gene
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = time.Second
+	bound, err := pilotConstrain(cmd, "")
+	if err != nil {
+		return nil, err
+	}
 	stderr := &codexStartupStderr{}
 	cmd.Stderr = stderr
 	phase := "start"
@@ -111,5 +115,5 @@ func startCodexStdioProcess(ctx context.Context, cmd *exec.Cmd, dir string, gene
 		return nil, errors.Join(fmt.Errorf("initialize Codex stdio app-server: %w", err), stop())
 	}
 	phase = ""
-	return &codexAppServerRuntime{launch: computerUseLaunchFromEnv(cmd.Env), PID: pid, ProcessStartIdentity: identity, PrivateStdio: true, Client: client, Stop: stop}, nil
+	return &codexAppServerRuntime{pilot: bound, launch: computerUseLaunchFromEnv(cmd.Env), PID: pid, ProcessStartIdentity: identity, PrivateStdio: true, Client: client, Stop: stop}, nil
 }

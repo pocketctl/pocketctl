@@ -1,0 +1,32 @@
+{
+  "request_id": "3ef1e410-44da-44ef-858c-efaca55bd042",
+  "operation": "deliver",
+  "mode": "review",
+  "phase": "accepted",
+  "evidence": "native_echo",
+  "daemon_id": "host-a",
+  "confirmed_at": "2026-12-30T04:00:00Z",
+  "preview_sha256": "a554f16cb92ef40b2b487b9c86dd0b7276cf854530083a9a73311ee73cbfc11b",
+  "received_turn_id": "T4",
+  "source": {
+    "daemon_id": "host-a",
+    "session_id": "main-a",
+    "row": "41",
+    "revision": "s1"
+  },
+  "target": {
+    "daemon_id": "host-a",
+    "session_id": "review-b",
+    "row": "42",
+    "revision": "t1"
+  },
+  "refs": [
+    {
+      "origin": "event",
+      "section": "goal",
+      "event_id": "9007199254741011",
+      "turn_id": "T3",
+      "request_id": "A7"
+    }
+  ]
+}

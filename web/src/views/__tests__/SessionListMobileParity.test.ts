@@ -452,6 +452,28 @@ describe('iOS host grouping interactions', () => {
     expect(wrapper.find('input[type=search]').exists()).toBe(false)
     expect(wrapper.get('.mobile-active-filter').attributes('aria-pressed')).toBe('false')
   })
+  test('V62103 a host ID filter survives repeated locale changes and an empty match',async()=>{
+    const w=await setup()
+    await w.get('.mobile-host-picker-trigger').trigger('click')
+    const input=document.querySelector<HTMLInputElement>('.mobile-host-filter')!
+    const choices=()=>Array.from(document.querySelectorAll('[data-host-filter]'),b=>b.getAttribute('data-host-filter'))
+    try {
+      input.value='MON-2'
+      input.dispatchEvent(new Event('input'))
+      for(const lang of ['zh','en','zh'] as const){
+        useLocale().setLocale(lang);await nextTick()
+        expect(input.value).toBe('MON-2')
+        expect(choices()).toEqual(['daemon-2'])
+      }
+      input.value='missing';input.dispatchEvent(new Event('input'));await nextTick()
+      useLocale().setLocale('en');await nextTick()
+      expect(choices()).toEqual([])
+      expect(document.body.textContent).toContain('No matching hosts')
+      input.value='';input.dispatchEvent(new Event('input'));await nextTick()
+      expect(choices()).toEqual(['daemon-1','daemon-2'])
+      expect(push).not.toHaveBeenCalled()
+    }finally{ w.unmount(); useLocale().setLocale('zh') }
+  })
   test('host picker uses action rows, offers offline history and preserves route query', async () => {
     const wrapper = await setup()
     await wrapper.get('.mobile-host-picker-trigger').trigger('click')

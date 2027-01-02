@@ -87,12 +87,13 @@ const resolvedAction = computed<ApprovalAction>(() => {
 const resultClass = computed(() => `result-${isPending.value ? 'pending' : resolvedAction.value}`)
 const resolvedElsewhere = computed(() => props.message.reason === 'resolved_elsewhere')
 const neutralReasons = new Set([
-  'timed_out', 'daemon_restarted', 'hook_disconnected', 'session_drained', 'server_shutdown',
+  'user_requested', 'timed_out', 'daemon_restarted', 'hook_disconnected', 'session_drained', 'server_shutdown',
   'claude_result_unconfirmed', 'result_unknown', 'channel_disconnected', 'channel_write_failed',
 ])
 const neutralResolution = computed(() => neutralReasons.has(props.message.reason))
 const resolvedResultClass = computed(() => resolvedElsewhere.value || neutralResolution.value ? 'elsewhere' : resolvedAction.value)
 const resolvedLabel = computed(() => {
+  if (props.message.reason === 'user_requested') return t('continuity.prior')
   if (resolvedElsewhere.value) return t('approval.resolved_elsewhere')
   if (props.message.reason === 'claude_result_unconfirmed') return t('approval.submitted_unconfirmed')
   if (props.message.reason === 'result_unknown' || props.message.reason === 'channel_write_failed') return t('approval.result_unknown')

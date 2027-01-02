@@ -48,6 +48,32 @@ const enabled = process.env.RUN_POSTGRES_INTEGRATION === '1' && process.env.TEST
     } finally { await client.query('ROLLBACK'); client.release() }
   })
 
+  test.each([
+    ['idx_team_interaction_live_calls', 'dispatched'],
+    ['idx_team_interaction_request_hash', 'approval_resolved'],
+  ])('accepts the pg_dump round trip but rejects predicate drift for %s', async (name, value) => {
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const definition = async (): Promise<string> =>
+        (await client.query('SELECT pg_get_indexdef($1::regclass) AS ddl', [name])).rows[0].ddl
+      const ready = async () => (await client.query(`SELECT ${approvalIndexesReady} AS ready`)).rows[0].ready
+      const original = await definition()
+      await client.query(`DROP INDEX public.${name}`)
+      await client.query(original)
+      const restored = await definition()
+      expect(await ready()).toBe(true)
+      await prepareApprovalIndexes(client, true)
+      expect(await definition()).toBe(restored)
+
+      expect(restored).toContain(`'${value}'`)
+      await client.query(`DROP INDEX public.${name}`)
+      await client.query(restored.replace(`'${value}'`, "'unexpected'"))
+      expect(await ready()).toBe(false)
+      await expect(prepareApprovalIndexes(client)).rejects.toThrow('Incompatible or unfinished')
+    } finally { await client.query('ROLLBACK'); client.release() }
+  })
+
   test('rejects missing and mismatched private receipt indexes before a populated migration', async () => {
     const client = await pool.connect()
     try {

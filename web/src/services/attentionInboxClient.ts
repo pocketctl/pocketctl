@@ -90,7 +90,7 @@ async function request<T>(path: string, init: RequestInit, allowRefresh = true):
       error: { code: 'network_error', message: 'Network request failed', retryable: true },
     })
   }
-  if (response.status === 401 && allowRefresh && await doRefreshToken()) {
+  if (response.status === 401 && allowRefresh && (init.method === 'GET' || path.startsWith('/api/attention/notifications/')) && await doRefreshToken()) {
     return request<T>(path, init, false)
   }
   let body: unknown = {}
@@ -125,7 +125,7 @@ export interface MutateAttentionRecoveryInput {
 
 export function mutateAttentionRecovery(input: MutateAttentionRecoveryInput): Promise<AttentionRecoveryResponse> {
   return request(`/api/attention-inbox/v2/recovery-items/${encodeURIComponent(input.recoveryId)}`, {
-    method: 'PATCH',
+    method: 'PATCH', signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       expected_revision: input.expectedRevision,
       operation: input.operation,
@@ -143,7 +143,7 @@ export interface MutateAttentionItemInput {
 
 export function mutateAttentionItem(input: MutateAttentionItemInput): Promise<AttentionInboxItemResponse> {
   return request(`/api/attention-inbox/v1/items/${encodeURIComponent(input.itemId)}`, {
-    method: 'PATCH',
+    method: 'PATCH', signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       expected_revision: input.expectedRevision,
       operation: input.operation,
@@ -173,18 +173,25 @@ export function submitAttentionAction(input: SubmitAttentionActionInput): Promis
 }
 
 export interface InteractionTarget {
+  host?: string
+  turn?: string
+  eventKey?: string
   sessionId: string
   kind: 'approval' | 'question'
   requestId: string
 }
 export type InteractionLookup =
   | { route: 'actions'; item: AttentionInboxItem }
-  | { route: 'detail' | 'syncing' }
+  | { route: 'detail' | 'syncing'; request_verified?: boolean; verified_for_turn?: string;
+      source_event_id?: string; source_event_key?: string; request_turn_id?: string }
 
 export function lookupInteraction(target: InteractionTarget): Promise<InteractionLookup> {
   const query = new URLSearchParams({
     session_id: target.sessionId, kind: target.kind, request_id: target.requestId,
   })
+  if (target.host) query.set('daemon_id', target.host)
+  if (target.turn) query.set('request_turn_id', target.turn)
+  if (target.eventKey) query.set('request_event_key', target.eventKey)
   return request(`/api/attention-inbox/v1/items/lookup?${query}`, {
     method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(15000),
   })

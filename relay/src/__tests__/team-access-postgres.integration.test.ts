@@ -1,9 +1,12 @@
+import { Router } from '../router.js'
+import { tmpdir } from 'node:os'
+import { writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import pg from 'pg'
 import Fastify from 'fastify'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { initDB } from '../db.js'
 import { TeamRepository } from '../team/repository.js'
 import { isTeamEnabled, registerTeamAccessGuard, setTeamAccess } from '../team/access.js'
@@ -68,6 +71,57 @@ databaseTests('Team account rollout (isolated PostgreSQL)', () => {
     const message = () => sessions.appendMessage({ sessionId: session.id, actorUserId: initiator, requestId: randomUUID(), content: 'Work', targetMode: 'all', targetOfferIds: [], referenceEventId: null })
     return { initiator, owner, teams, sessions, team, session, offer, daemon, message }
   }
+
+  test.each(['authorized','wrongTeam','wrongOwnerTeam','revoke','off','source','host'] as const)('D2 registered pilot transport %s',async scenario=>{
+    const f=await fixture()
+    const id=(await f.message()).call_ids[0]
+    const file=tmpdir()+'/pilot-'+randomUUID()+'.json'
+    const valid={expires:Date.now()+60000,revision:'1',teams:[f.team.id],hosts:[f.daemon],allow:['automatic'],sources:['daemon']}
+    const scope={[f.owner]:valid,[f.initiator]:valid}
+    const write=()=>writeFileSync(file,JSON.stringify(scope),{mode:0o600})
+    write()
+    vi.stubEnv('POCKETCTL_PILOT_FILE',file)
+    vi.stubEnv('POCKETCTL_PILOT_USERS',[f.owner,f.initiator].join(','))
+    const frames:any[]=[]
+    const ws={readyState:1,send:(s:string)=>frames.push(JSON.parse(s))}
+    const router=new Router(pool)
+    ;(router as any).daemons.set(f.daemon,{ws,userId:f.owner,daemonId:f.daemon,
+      collaborationCapabilities:['team_collaboration_dispatch_v1']})
+    let prepared=0
+    const dispatch=new TeamDispatchService(pool,{
+      send:input=>router.sendTeamCommand(input.daemonId,input.ownerUserId,input.capability,input.command)
+    },{},{
+      memoryContextBridge:{prepareDispatch:async()=>{
+        prepared++
+        if (scenario==='wrongTeam')scope[f.initiator]={...valid,teams:[f.session.id]}
+        if (scenario==='wrongOwnerTeam')scope[f.owner]={...valid,teams:['another']}
+        if (scenario==='revoke')delete scope[f.initiator]
+        if (scenario==='off')scope[f.owner]={...valid,allow:[]}
+        if (scenario==='source')scope[f.initiator]={...valid,sources:['observer']}
+        if (scenario==='host')scope[f.owner]={...valid,hosts:['other']}
+        write()
+      }} as any,
+    })
+    try {
+      await Promise.all([dispatch.dispatch(id),dispatch.dispatch(id)])
+      await dispatch.dispatch(id)
+      expect(prepared).toBe(1)
+      expect(frames.length).toBe(scenario==='authorized'?1:0)
+      if (scenario==='authorized') {
+        expect(frames[0].team_id).toBeUndefined()
+        expect(frames[0].collaboration.team_session_id).toBe(f.session.id)
+        expect(frames[0].collaboration.call_id).toBe(id)
+      } else {
+        expect((await pool.query('SELECT state,outcome FROM collaboration_calls WHERE call_id=$1',[id])).rows[0])
+          .toEqual({state:'blocked',outcome:'team_access_revoked'})
+      }
+     } finally {
+      vi.unstubAllEnvs()
+      await dispatch.stop()
+      ;(router as any).daemons.delete(f.daemon)
+      router.stop()
+    }
+  })
 
   test('grants dynamically, audits changes, and refuses invitations and cached receipts after withdrawal', async () => {
     const actor = await account(true), recipient = await account()

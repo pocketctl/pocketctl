@@ -134,15 +134,15 @@ test.skipIf(!connectionString)('a 5149-event turn uses a compact index, lazy red
       const more=await app.inject(giantPath+'?page='+token)
       expect(more.statusCode).toBe(200)
       fragment=more.json().html
-      expect(fragment).not.toMatch(/sk-12|34567/)
+      expect(fragment).not.toMatch(/sk-12|34567|output-|data-detail=/)
       if (++pages===2) expect(fragment).toContain('密钥已隐藏')
       expect(pages).toBeLessThan(20)
     }
     expect(pages).toBeGreaterThan(2)
     const lastCursor=fragment.match(/data-cursor="([^"]+)"/)![1]
-    expect((await app.inject(giantPath+'?page='+lastCursor+'&detail=item-5148')).json().html).toContain('output-5148')
-    await db.query(`UPDATE events SET payload=payload||'{"output":"unexpected edit"}' WHERE id=5148`)
     expect((await app.inject(giantPath+'?page='+lastCursor+'&detail=item-5148')).statusCode).toBe(404)
+    await db.query(`UPDATE events SET payload=payload||'{"output":"unexpected edit"}' WHERE id=5148`)
+    expect((await app.inject(giantPath+'?page='+lastCursor)).statusCode).toBe(404)
     await db.query('DELETE FROM events WHERE id<=5149')
     expect((await app.inject(giantPath)).statusCode).toBe(404)
   } finally {
@@ -150,6 +150,60 @@ test.skipIf(!connectionString)('a 5149-event turn uses a compact index, lazy red
     await db.query('DELETE FROM session_share_links')
   }
 },60000)
+
+test.skipIf(!connectionString)('configured public share crosses tool-only and metadata-only blocks without losing a turn',async()=>{
+  const {app,db,send}=await shareFixture()
+  try {
+    // Isolate each of the six hidden blocks by byte size. One has no projected items.
+    await db.query(`
+      INSERT INTO events(id,event_type,payload)
+      SELECT n, CASE WHEN n=1 THEN 'user_text' WHEN n IN (4,8) THEN 'agent_text'
+        WHEN n=9 THEN 'turn_status' ELSE 'tool_result' END,
+        jsonb_build_object('turn_id','sparse','turn_status','completed','noise',repeat('z',70000)) ||
+        CASE WHEN n=1 THEN '{"text":"Opening"}'::jsonb
+          WHEN n=4 THEN '{"message_id":"metadata"}'::jsonb
+          WHEN n=8 THEN '{"text":"Closing"}'::jsonb
+          ELSE jsonb_build_object('call_id',n::text,'output','SECRET') END
+      FROM generate_series(1,9) n
+    `)
+    const turns=(await send('turns',{mode:'index'})).json().refs.slice(0,2)
+    const link=(await send('options',{request_id:randomUUID(),title:'Sparse',access:'public',
+      redact:true,ttl_seconds:900,turns})).json()
+    const path=new URL(link.url).pathname
+    const first=await app.inject(path)
+    expect(first.body).toContain('Opening')
+    const page=async (html:string)=>{
+      const cursor=html.match(/data-next="([^"]+)"/)![1]
+      const response=await app.inject(path+'?page='+cursor)
+      expect(response.statusCode).toBe(200)
+      const body=response.json().html
+      expect(body).toContain('data-cursor="'+cursor+'"')
+      expect(body).not.toMatch(/SECRET|metadata|data-detail=|Opening/)
+      return body as string
+    }
+    const pending=await page(first.body)
+    expect(pending).not.toContain('<section')
+    const visible=await page(pending)
+    expect(visible).toContain('Closing')
+    expect(visible).toContain('user_text #1 ')
+    expect(visible).toContain('data-next=""')
+    expect(await page(pending)).toBe(visible)
+    // The same tool detail remains available only to an authenticated owner.
+    const self=(await send('options',{request_id:randomUUID(),title:'Private',access:'self',
+      redact:true,ttl_seconds:900,turns})).json()
+    const readOwner=(page?:string,detail?:string)=>app.inject({method:'POST',url:'/api/auth/share-view',
+      headers:{cookie:'account=owner'},payload:{token:new URL(self.url).pathname.split('/').pop(),page,detail}})
+    const selfCursor=(await readOwner()).body.match(/data-next="([^"]+)"/)![1]
+    expect((await readOwner(selfCursor)).json().html).toContain('data-detail="item-2"')
+    expect((await readOwner(selfCursor,'item-2')).json().html).toContain('SECRET')
+    await db.query(`UPDATE events SET payload=payload||'{"text":"edited"}' WHERE id=4`)
+    const cursor=first.body.match(/data-next="([^"]+)"/)![1]
+    expect((await app.inject(path+'?page='+cursor)).statusCode).toBe(404)
+  } finally {
+    await app.close()
+    await db.query('DELETE FROM session_share_links')
+  }
+})
 
 test.skipIf(!connectionString)('configured links freeze all 100 turns, enforce owner access and reject stale content',async()=>{
   const {app,db,send}=await shareFixture()
@@ -193,7 +247,10 @@ test.skipIf(!connectionString)('configured links freeze all 100 turns, enforce o
     expect((await send('options',raw)).statusCode).toBe(400)
     const original = (await send('options',{...raw,confirmed:true})).json()
     const originalPath = new URL(original.url).pathname
-    expect((await app.inject(originalPath)).body).toContain('Title x@example.com')
+    const unmasked = (await app.inject(originalPath)).body
+    expect(unmasked).toContain('未脱敏')
+    expect(unmasked).toContain('Title')
+    expect(unmasked).not.toMatch(/example\.com|邮箱已隐藏/)
     await db.query(`INSERT INTO events(id,event_type,payload) VALUES(9007199254742995,'agent_text','{"turn_id":"2","text":"future content"}')`)
     expect((await app.inject(originalPath)).body).not.toContain('future content')
     await db.query(`UPDATE session_share_links SET created_at=created_at-interval '2 days',expires_at=expires_at-interval '2 days' WHERE id=$1`,[original.id])

@@ -1,3 +1,4 @@
+import {retryAdmission} from './ingress/transient.js'
 import { receiptIdentity } from './ingress/event-policy.js'
 import { initQuotaPolicy } from './quota-policy.js';
 import { LEGACY_LOCAL_SESSION } from './legacy-session.js';
@@ -24,6 +25,8 @@ import { createHash } from 'crypto';
 import type { SupportedLanguage } from './config/language.js';
 import { sanitizeJSONBPayload } from './jsonb-payload.js';
 import { initDurableIngressSchema } from './schema/durable-ingress.js';
+import { reviewNoteSchema } from './agent-integration/review-notes.js';
+import { personalIMSchema } from './agent-integration/im-repository.js';
 import { initAttentionInboxSchema } from './attention-inbox/schema.js';
 import { initApprovalLifecycleSchema } from './attention-inbox/approval-lifecycle.js';
 import { initExtensionSchema } from './extensions/schema.js';
@@ -87,6 +90,7 @@ export interface DBConfig {
 export interface PoolOptions {
   name?: string;
   max?: number;
+  min?: number;
   connectionTimeoutMillis?: number;
   statementTimeoutMillis?: number;
 }
@@ -100,6 +104,7 @@ export function createPool(config: DBConfig, options: PoolOptions = {}): pg.Pool
   return new Pool({
     ...config,
     connectionTimeoutMillis,
+    ...(options.min === undefined ? {} : { min: options.min }),
     ...(options.max === undefined ? {} : { max: options.max }),
     ...(options.name === undefined ? {} : { application_name: `pocketctl-relay-${options.name}` }),
     ...(options.statementTimeoutMillis === undefined ? {} : { statement_timeout: options.statementTimeoutMillis }),
@@ -846,6 +851,8 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
 
   await initDurableIngressSchema(pool);
   await initAttentionInboxSchema(pool);
+  await pool.query(personalIMSchema);
+  await pool.query(reviewNoteSchema);
   await initSessionDocumentSchema(pool);
   await initSessionShareSchema(pool);
   await initSessionOrganizationSchema(pool);
@@ -869,6 +876,23 @@ async function initDBUnlocked(pool: pg.Pool): Promise<void> {
   await initTeamSchema(pool);
   await initQuotaPolicy(pool);
   await initSessionWatchSchema(pool);
+  await pool.query(`
+CREATE TABLE IF NOT EXISTS session_handoffs (
+  seq bigserial PRIMARY KEY,
+  user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  source_row text NOT NULL,
+  request_id text NOT NULL,
+  record jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(user_id,request_id)
+);
+ALTER TABLE session_handoffs ADD COLUMN IF NOT EXISTS runtime_binding jsonb;
+ALTER TABLE session_handoffs ADD COLUMN IF NOT EXISTS workspace_pin jsonb;
+ALTER TABLE session_handoffs ADD COLUMN IF NOT EXISTS file_pin jsonb;
+CREATE UNIQUE INDEX IF NOT EXISTS session_handoffs_pending ON session_handoffs(user_id,source_row)
+  WHERE record->>'phase' IN ('waiting','result_unknown');
+CREATE INDEX IF NOT EXISTS session_handoffs_history ON session_handoffs(user_id,source_row,seq DESC);
+`);
   if (records) {
     await assertUsageCallWriterSchema(pool);
   } else {
@@ -1328,8 +1352,9 @@ export async function withSessionMaterializationFence<T>(
 ): Promise<T> {
   // Lightweight unit fakes intentionally expose query only.
   if (typeof pool.connect !== 'function') return work(pool as unknown as pg.PoolClient)
-  const prepared = await nativeSessionFenceSet(pool, [sessionId, ...additionalSessionIds])
-  const client = await pool.connect()
+  // No lock or transaction is held while waiting for another admission.
+  const prepared = await retryAdmission(()=>nativeSessionFenceSet(pool, [sessionId, ...additionalSessionIds]))
+  const client = await retryAdmission(()=>pool.connect())
   try {
     await client.query('BEGIN')
     if (lockTimeoutMs) await client.query("SELECT set_config('lock_timeout',$1,true)", [String(lockTimeoutMs)])
@@ -2780,7 +2805,7 @@ export interface SessionRuntimePolicy {
  * later derive policy from a different tenant's row.
  */
 export async function getSessionRuntimePolicy(
-  pool: pg.Pool,
+  pool: Pick<pg.Pool,'query'>,
   sessionId: string,
   userId: number,
 ): Promise<SessionRuntimePolicy | null> {
@@ -3179,7 +3204,10 @@ export async function reclassifyCodexDesktopTokenUsageFacts(
 
 export async function updateSessionControl(pool: pg.Pool, sessionId: string, controlMode: string, capabilities: string[]): Promise<void> {
   await pool.query(
-    `UPDATE sessions SET control_mode = $1, capabilities = $2::jsonb, updated_at = NOW() WHERE session_id = $3`,
+    // Opening a session refreshes its control claim. A no-op must not
+    // advance the revision used by concurrent handoff history checks.
+    `UPDATE sessions SET control_mode = $1, capabilities = $2::jsonb, updated_at = NOW()
+     WHERE session_id = $3 AND (control_mode IS DISTINCT FROM $1 OR capabilities IS DISTINCT FROM $2::jsonb)`,
     [controlMode, JSON.stringify(capabilities), sessionId],
   );
 }
@@ -3599,7 +3627,7 @@ export async function reconcileDaemonSessions(
   syncCapable = false,
   emptyDesktopIds: string[] = [],
 ): Promise<string[]> {
-  const client = await pool.connect();
+  const client = await retryAdmission(()=>pool.connect());
   try {
     await client.query('BEGIN');
     const claim = await client.query(

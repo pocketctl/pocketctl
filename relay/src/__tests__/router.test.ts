@@ -3111,6 +3111,26 @@ describe('Router - event delivery dedup + ack', () => {
     expect(clientWs._sent.filter((m: any) => m.type === 'agent_text').length).toBe(1)
   })
 
+  test('an explicit zero watermark never skips a missing first event',async()=>{
+    const ws=createMockWs()
+    await router.registerDaemon(ws,{type:'register',daemon_id:'daemon-1',hostname:'h',agents:[],started_at:100,acked_seq:0},1)
+    const send=(seq:number)=>router.handleDaemonMessage('daemon-1',{type:'agent_text',session_id:'sess-1',text:String(seq),seq})
+    const poll=async()=>{
+      await tick()
+      ws._sent.length=0
+      router.handleDaemonMessage('daemon-1',{type:'ping'})
+      return ws._sent.find((m:any)=>m.type==='event_ack')?.up_to_seq??0
+    }
+    send(2);send(2)
+    expect(await poll()).toBe(0)
+    send(1)
+    expect(await poll()).toBe(2)
+    send(4)
+    expect(await poll()).toBe(2)
+    send(3)
+    expect(await poll()).toBe(4)
+  })
+
   test('register acked_seq seeds the mark so a replayed tail acks without a phantom gap', async () => {
     const daemonWs = createMockWs()
     // Daemon reconnected after the grace window (our entry was dropped) reporting
@@ -4423,4 +4443,58 @@ test('heartbeat expiry never terminates a replacement registration or lets its o
     expect(newWs.terminate).not.toHaveBeenCalled()
     expect((await router.buildDaemonForUser('wake-host', 1)).daemon_online).toBe(true)
   } finally { router.stop(); vi.useRealTimers() }
+})
+
+test('durable heartbeat repeats the committed 80 after lost ACK, never the legacy 74 or uncommitted 82', async () => {
+  const daemonId = 'heartbeat-owner'
+  const cp = { daemonId, daemonGeneration: 17, ackSeq: 80 }
+  const repository = {
+    seedCheckpoint: vi.fn(async () => ({ ...cp, ackSeq: 74 })),
+    persistBatch: vi.fn(async () => new Map([['owner', cp]])),
+  }
+  const router = new Router(createMockPool(), { durableIngress: { mode: 'on', repository } })
+  const ws = createMockWs()
+  await router.registerDaemon(ws, { type:'register', daemon_id:daemonId, hostname:'h', agents:[], started_at:17, acked_seq:74 }, 1)
+  ws._sent.length = 0
+  for (const seq of [82, 77, 75, 76, 78, 79, 80]) {
+    router.handleDaemonMessage(daemonId, {type:'agent_text',session_id:'s',seq,text:'a'}, ws, 17)
+  }
+  await (router as any).durableIngress.flushNow()
+  router.handleDaemonMessage(daemonId, {type:'ping'}, ws, 17)
+  const acks = ws._sent.filter((x:any) => x.type === 'event_ack')
+  expect(acks.map((x:any) => x.up_to_seq)).toEqual([80,80])
+  expect(acks[1]).toEqual(acks[0])
+  expect(acks[1].daemon_generation).toBe(17)
+  router.stop()
+})
+
+test('late durable commit cannot acknowledge a replacement socket, even within the generation', async () => {
+  const daemonId = 'replace-ack'
+  const pending = deferred<Map<string,{daemonId:string,daemonGeneration:number,ackSeq:number}>>()
+  const repository = {
+    seedCheckpoint: vi.fn(async (_id:string, daemonGeneration:number) => ({
+      daemonId, daemonGeneration, ackSeq: daemonGeneration === 17 ? 3 : 0,
+    })),
+    persistBatch: vi.fn(() => pending.promise),
+  }
+  const router = new Router(createMockPool(), { durableIngress: { mode:'on',repository } })
+  async function connect(generation:number){
+    const ws = createMockWs()
+    await router.registerDaemon(ws, {type:'register',daemon_id:daemonId,hostname:'h',agents:[],started_at:generation,acked_seq:0}, 1)
+    return ws
+  }
+  const first = await connect(17)
+  router.handleDaemonMessage(daemonId, {type:'agent_text',session_id:'s',seq:4,text:'a'}, first, 17)
+  const flushing = (router as any).durableIngress.flushNow()
+  const next = await connect(17)
+  pending.resolve(new Map([['stream',{daemonId,daemonGeneration:17,ackSeq:4}]]))
+  await flushing
+  router.handleDaemonMessage(daemonId, {type:'ping'}, first, 17)
+  expect(next._sent.some((x:any) => x.type === 'event_ack')).toBe(false)
+  router.handleDaemonMessage(daemonId, {type:'ping'}, next, 17)
+  expect(next._sent.at(-1)).toMatchObject({type:'event_ack',up_to_seq:3,daemon_generation:17})
+  const fresh = await connect(18)
+  router.handleDaemonMessage(daemonId, {type:'ping'}, fresh, 18)
+  expect(fresh._sent.some((x:any) => x.type === 'event_ack')).toBe(false)
+  router.stop()
 })

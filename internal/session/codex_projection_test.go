@@ -387,7 +387,7 @@ func TestCodexProjectionUserCommandFileAndUsage(t *testing.T) {
 	if len(commandDone) != 1 || commandDone[0].Type != "tool_result" ||
 		commandDone[0].Output != "ok\n" || commandDone[0].Status != "completed" ||
 		!commandDone[0].Streaming || !commandDone[0].Final ||
-		commandDone[0].StreamID != commandStreamID ||
+		commandDone[0].StreamID != commandStreamID || output[0].PartID != "cmd_1" || commandDone[0].PartID != output[0].PartID ||
 		commandDone[0].TotalBytes != len("ok\n") || commandDone[0].ContentHash == "" {
 		t.Fatalf("command completed=%+v", commandDone)
 	}
@@ -495,5 +495,55 @@ func TestCodexForkDiscoverySurvivesResync(t *testing.T) {
 	check()
 	if rows := sm.ListSessions(); len(rows) != 1 || rows[0].ForkedFromID != "original" || sm.CodexForkOrigin("codex", "other", "child") != "" {
 		t.Fatalf("fork scope: %+v", rows)
+	}
+}
+
+func TestPilotManagedLastUsage(t *testing.T) {
+	t.Setenv("POCKETCTL_PILOT_RUNTIME", "isolated")
+	sample := func(gen uint64, raw string) *protocol.UsageMetadata {
+		return newCodexProjection(gen).Project(codexNotification("thread/tokenUsage/updated", raw))[0].UsageMeta
+	}
+	const raw = `{"threadId":"s","turnId":"t","tokenUsage":{"last":{"inputTokens":20,"cachedInputTokens":3,"outputTokens":4,"totalTokens":24},"total":{"totalTokens":70}}}`
+	for _, missing := range []string{
+		strings.Replace(raw, `"cachedInputTokens":3,`, "", 1),
+		strings.Replace(raw, `"cachedInputTokens":3`, `"cachedInputTokens":null`, 1),
+		`{"threadId":"s","turnId":"t","tokenUsage":{"last":{"outputTokens":20,"cachedInputTokens":0,"totalTokens":20},"total":{"totalTokens":20}}}`,
+		`{"threadId":"s","turnId":"t","tokenUsage":{"last":{"inputTokens":20,"cachedInputTokens":0,"totalTokens":20},"total":{"totalTokens":20}}}`,
+	} {
+		if sample(1, missing).SourceUsageID != "" {
+			t.Fatal("absent counter attributed as zero")
+		}
+	}
+	first := sample(1, raw)
+	if first.Mode != "delta" || first.SourceUsageID == "" || first.RequestID != "" || sample(2, raw).SourceUsageID != first.SourceUsageID {
+		t.Fatal(first)
+	}
+	if sample(1, strings.Replace(raw, "70", "94", 1)).SourceUsageID == first.SourceUsageID {
+		t.Fatal("distinct last samples collapsed")
+	}
+	for _, bad := range []string{strings.Replace(raw, "70", "0", 1), strings.Replace(raw, "24", "25", 1), strings.Replace(raw, ":3,", ":21,", 1)} {
+		if sample(1, bad).SourceUsageID != "" {
+			t.Fatal("unproven counter")
+		}
+	}
+}
+
+func TestCodexProjectionLiveFinalThenSnapshotDoesNotSelfReference(t *testing.T) {
+	p := newCodexProjection(1)
+	live := codexNotification("item/completed", `{"threadId":"s","turnId":"n","completedAtMs":123,"item":{"id":"p","type":"agentMessage","text":"answer"}}`)
+	events := p.Project(live)
+	original := events[len(events)-1]
+	if !original.Final || original.Revision != 1 {
+		t.Fatal("missing final")
+	}
+	history := func(text string) []protocol.DaemonEvent {
+		return p.ProjectHistorical(codexNotification("item/completed", fmt.Sprintf(`{"threadId":"s","turnId":"n","item":{"type":"agentMessage","text":%q,"id":"p"}}`, text)))
+	}
+	if got := history("answer"); len(got) != 0 {
+		t.Fatalf("duplicate generated %d event(s)", len(got))
+	}
+	update := history("corrected")
+	if len(update) != 1 || update[0].Revision != 2 || update[0].PreviousEventID != original.EventID || update[0].EventID == original.EventID {
+		t.Fatal("correction lost")
 	}
 }

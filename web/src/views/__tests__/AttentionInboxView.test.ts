@@ -1,3 +1,4 @@
+import View from '../AttentionInboxView.vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { ref } from 'vue'
@@ -110,7 +111,7 @@ async function render(mode: 'off' | 'observe' | 'on' = 'on', notices: SystemNoti
     item: input.operation === 'restore'
       ? { ...snoozed, revision: 4, state: 'open' as const, snoozed_until: null }
       : input.operation === 'snooze'
-        ? { ...approval, revision: 5, state: 'snoozed' as const, snoozed_until: input.snoozedUntil }
+        ? { ...approval, revision: input.expectedRevision + 1, state: 'snoozed' as const, snoozed_until: input.snoozedUntil }
         : { ...(input.itemId === question.item_id ? question : approval), revision: input.itemId === question.item_id ? 3 : 5, seen_at: '2026-08-12T02:01:00.000Z' },
   }))
   const submit = vi.fn(async (input: any) => ({
@@ -140,7 +141,6 @@ async function render(mode: 'off' | 'observe' | 'on' = 'on', notices: SystemNoti
   })
   await router.push('/inbox')
   await router.isReady()
-  const View = (await import('../AttentionInboxView.vue')).default
   const notificationStore = createSystemNotificationStore({ list: vi.fn(async () => {
     if (mode === 'off' && !notices.length) throw new AttentionInboxApiError(503, { error: { code: 'feature_disabled' } })
     return { notifications: notices, next_cursor: null, notification_counts: { unread: notices.filter(item => !item.read_at).length } }
@@ -346,4 +346,49 @@ describe('AttentionInboxView', () => {
     }))
     expect(submit).not.toHaveBeenCalled()
   })
+})
+
+test('one enabled Later click survives an in-flight seen request', async () => {
+  const { wrapper, mutate, submit } = await render()
+  let release!: () => void
+  mutate.mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve({ item: { ...approval, revision: 5, seen_at: '2026-12-29T02:00:00Z' } })
+  }))
+  await wrapper.get('[data-item-id="approval-1"]').trigger('click')
+  const later = wrapper.get('[data-testid="attention-snooze"]')
+  expect(later.attributes('disabled')).toBeUndefined()
+  await later.trigger('click')
+  expect(mutate).toHaveBeenCalledTimes(1)
+  release()
+  await flushPromises()
+  expect(mutate).toHaveBeenCalledTimes(2)
+  expect(mutate).toHaveBeenLastCalledWith(expect.objectContaining({ operation: 'snooze', expectedRevision: 5 }))
+  expect(submit).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+test.each(['unmount','switch','failure'])('pending Later on %s', async mode => {
+  const { wrapper, mutate, submit } = await render()
+  let finish!: () => void
+  mutate.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    finish = () => mode === 'failure' ? reject(new Error('network error')) :
+      resolve({item:{...approval,revision:5,seen_at:'2026-12-29T02:00:00Z'}})
+  }))
+  await wrapper.get('[data-item-id="approval-1"]').trigger('click')
+  expect(wrapper.get('[data-action-id]').attributes('disabled')).toBeDefined()
+  const later = wrapper.get('[data-testid="attention-snooze"]')
+  await later.trigger('click')
+  expect(later.attributes('disabled')).toBeDefined()
+  expect(wrapper.get('[data-testid=attention-feedback]').text()).toBeTruthy()
+  if (mode === 'unmount') wrapper.unmount()
+  if (mode === 'switch') await wrapper.get('[data-item-id="question-1"]').trigger('click')
+  finish()
+  await flushPromises()
+  expect(mutate.mock.calls.filter(([call])=>call.operation==='snooze')).toHaveLength(0)
+  expect(submit).not.toHaveBeenCalled()
+  if (mode === 'failure') {
+    expect(wrapper.get('[data-testid=attention-feedback]').text()).toBeTruthy()
+    expect(later.attributes('disabled')).toBeUndefined()
+  }
+  if (mode !== 'unmount') wrapper.unmount()
 })

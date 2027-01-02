@@ -94,8 +94,8 @@ describeWithDatabase('extension session deletion tombstone (PostgreSQL)', () => 
     expect(Number(tombstone.rows[0].owner_user_id)).toBe(userId)
 
     // Repeated deletes cannot duplicate the tombstone.
-    await pool.query(`INSERT INTO sessions (session_id, daemon_id, agent_type, cwd, status, user_id)
-      VALUES ('delete-session', 'delete-daemon', 'codex', '/repo', 'running', $1)`, [userId])
+    await expect(pool.query(`INSERT INTO sessions (session_id, daemon_id, agent_type, cwd, status, user_id)
+      VALUES ('delete-session', 'delete-daemon', 'codex', '/repo', 'running', $1)`, [userId])).rejects.toMatchObject({code:'23514', message:'retired native session'})
     await deleteSession(pool, 'delete-session', { extensionMode: 'enabled' })
     expect((await pool.query(`
       SELECT COUNT(*)::int AS c FROM extension_source_outbox
@@ -117,7 +117,7 @@ describeWithDatabase('extension session deletion tombstone (PostgreSQL)', () => 
     expect(tombstoneFeed.rows[0].topic).toBe('session.deleted.v1')
   })
 
-  test('a durable tombstone rejects late daemon events even if session metadata reappears', async () => {
+  test('a durable tombstone rejects late daemon events and prevents retired metadata from reappearing', async () => {
     await journal('before')
 
     // Outcome 1: the event commits first, then the delete removes it and
@@ -131,8 +131,8 @@ describeWithDatabase('extension session deletion tombstone (PostgreSQL)', () => 
 
     // Outcome 2: the delete committed first; the daemon fence now rejects
     // later events for the deleted session.
-    await pool.query(`INSERT INTO sessions (session_id, daemon_id, agent_type, cwd, status, user_id)
-      VALUES ('delete-session', 'delete-daemon', 'codex', '/repo', 'running', $1)`, [userId])
+    await expect(pool.query(`INSERT INTO sessions (session_id, daemon_id, agent_type, cwd, status, user_id)
+      VALUES ('delete-session', 'delete-daemon', 'codex', '/repo', 'running', $1)`, [userId])).rejects.toMatchObject({code:'23514', message:'retired native session'})
     const { EventMaterializer } = await import('../materialization/event-materializer.js')
     const materializer = new EventMaterializer({
       pool,

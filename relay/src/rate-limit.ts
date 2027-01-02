@@ -49,6 +49,7 @@ interface AuthFailEntry {
 export interface CheckResult {
   allowed: boolean;
   reason?: string;
+  retryAfterMs?: number;
 }
 
 /**
@@ -91,7 +92,8 @@ export class ConnectionRateLimiter {
     b.count++;
     this.burst.set(ip, b);
     if (b.count > this.config.burstMax) {
-      return { allowed: false, reason: 'burst rate limit exceeded' };
+      // The existing window is inclusive. A refused attempt never moves resetAt.
+      return { allowed: false, reason: 'burst rate limit exceeded', retryAfterMs: b.resetAt - t + 1 };
     }
 
     // Long window (sustained rate).

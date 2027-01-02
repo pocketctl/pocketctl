@@ -211,6 +211,10 @@ const liveInboxJoin = `JOIN LATERAL (
            ) i ON true`
 
 export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
+  // Repair a lost LISTEN only after a successful poll. There is no second
+  // retry timer, no client held during backoff and no payload in a hint.
+  private readonly repair = new Set<() => void>()
+
   // Share the existing listener connection. No payload or authorization
   // decision travels through these hints.
   constructor(private readonly pool: pg.Pool, private readonly team?: {
@@ -233,6 +237,7 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
       } finally {
         client.release()
       }
+      if (action === 'COMMIT') for (const retry of this.repair) retry()
     }
     try {
       await client.query('BEGIN')
@@ -314,6 +319,42 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
   }
 
   async subscribe(wake: () => void): Promise<() => Promise<void>> {
+    let closed = false
+    let retryAt = 0
+    let repairing: Promise<void> | undefined
+    let dispose: (() => Promise<void>) | undefined
+    const retry = () => {
+      if (closed || repairing || Date.now() < retryAt) return
+      retryAt = Date.now() + 5_000
+      repairing = attach().catch(error => {
+        console.error('[realtime-outbox] listener recovery failed', {errorName: error.name})
+      }).finally(() => { repairing = undefined })
+    }
+    const attach = async () => {
+      let lost = false
+      const stop = await this.listen(wake, () => {
+        lost = true
+        if (!closed) this.repair.add(retry)
+      })
+      if (closed || lost) return stop()
+      dispose = stop
+      this.repair.delete(retry)
+    }
+    try { await attach() }
+    catch (error) {
+      closed = true
+      this.repair.delete(retry)
+      throw error
+    }
+    return async () => {
+      closed = true
+      this.repair.delete(retry)
+      await repairing
+      await dispose?.()
+    }
+  }
+
+  private async listen(wake: () => void, lost: () => void): Promise<() => Promise<void>> {
     const client = await this.pool.connect()
     const onNotification = (notification: { channel: string; payload?: string }) => {
       if (notification.channel === 'pocketctl_realtime') wake()
@@ -324,7 +365,17 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
         if (Number.isSafeInteger(userId) && userId > 0) this.team?.quotaChanged?.(userId)
       }
     }
+    let released = false
+    const release = (destroy: boolean) => {
+      if (released) return
+      released = true
+      client.off('notification', onNotification)
+      client.off('error', onError)
+      client.release(destroy)
+    }
     const onError = (error: Error) => {
+      release(true)
+      lost()
       console.error('[realtime-outbox] listener unavailable', { errorName: error.name })
     }
     client.on('notification', onNotification)
@@ -333,22 +384,19 @@ export class RealtimeOutboxRepository implements RealtimeOutboxRepositoryLike {
       await client.query('LISTEN pocketctl_realtime')
       if (this.team) await client.query('LISTEN team_events; LISTEN team_private_commands; LISTEN team_quota_changed')
     } catch (error) {
-      client.off('notification', onNotification)
-      client.off('error', onError)
-      client.release(true)
+      release(true)
       throw error
     }
     return async () => {
-      client.off('notification', onNotification)
-      client.off('error', onError)
+      if (released) return
       try {
         if (this.team) await client.query('UNLISTEN team_events; UNLISTEN team_private_commands; UNLISTEN team_quota_changed')
         await client.query('UNLISTEN pocketctl_realtime')
       } catch (error) {
-        client.release(true)
+        release(true)
         throw error
       }
-      client.release()
+      release(false)
     }
   }
 }
@@ -370,6 +418,7 @@ export class RealtimeOutboxConsumer {
   private readonly pollIntervalMs: number
   private readonly setTimer: NonNullable<RealtimeOutboxConsumerOptions['setTimer']>
   private readonly clearTimer: NonNullable<RealtimeOutboxConsumerOptions['clearTimer']>
+  private stage: 'claim' | 'prepare' | 'deliver' | 'mark' | 'commit' = 'claim'
   private activeRun?: Promise<boolean>
   private polling = false
   private wakePending = false
@@ -419,7 +468,8 @@ export class RealtimeOutboxConsumer {
         }
       }
     } catch (error) {
-      console.error('[realtime-outbox] delivery failed', {
+      console.error('[realtime-outbox] poll failed', {
+        stage: this.stage,
         errorName: error instanceof Error ? error.name : typeof error,
       })
     } finally {
@@ -472,11 +522,14 @@ export class RealtimeOutboxConsumer {
     for (const [owner, retry] of this.retryAfter) {
       if (retry.until > now) deferredOwners.push(owner)
     }
+    this.stage = 'claim'
     const claim = await this.options.repository.claimUndelivered(this.batchSize, deferredOwners)
     const unavailable = new Map<number | null, 'offline' | 'locked'>()
     const delivered: number[] = []
     try {
+      this.stage = 'prepare'
       if (claim.rows.length && this.options.prepareBatch) await this.options.prepareBatch(claim.rows)
+      this.stage = 'deliver'
       for (const delivery of claim.rows) {
         const receipt = delivery.audience === 'interaction-origin'
           && delivery.payload.operation !== 'mcp_elicitation_response'
@@ -486,7 +539,9 @@ export class RealtimeOutboxConsumer {
         if (await this.options.deliver(delivery) !== false) delivered.push(delivery.outboxId)
         else if (receipt) unavailable.set(delivery.userId, 'offline')
       }
+      this.stage = 'mark'
       if (delivered.length) await claim.markDelivered(delivered)
+      this.stage = 'commit'
       await claim.commit()
     } catch (error) {
       await claim.rollback()

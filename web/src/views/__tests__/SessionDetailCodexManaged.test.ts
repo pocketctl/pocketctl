@@ -24,6 +24,7 @@ vi.mock('../../services/sessionOrganization', async (importOriginal) => ({
 }))
 
 vi.mock('vue-router', () => ({
+  onBeforeRouteLeave: vi.fn(),
   useRoute: () => routeMock.current,
   useRouter: () => ({ push: routeMock.push, replace: vi.fn(), resolve: (route: {params:{teamId:string;id:string}}) => ({ href: '/app/team/' + route.params.teamId + '/session/' + route.params.id }) }),
 }))
@@ -382,6 +383,10 @@ describe('SessionDetail managed Codex terminal control', () => {
     await nextTick()
 
     expect(wrapper.get('.chat-messages').attributes('style')).toContain('--composer-float-clearance: 236px')
+
+    onResize!([{ contentRect: { height: 220 }, borderBoxSize: [{ blockSize: 228 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver)
+    await nextTick()
+    expect(wrapper.get('.chat-messages').attributes('style')).toContain('--composer-float-clearance: 244px')
   })
 
   test('shows the persisted session-list model before daemon metadata arrives', async () => {
@@ -504,6 +509,24 @@ describe('SessionDetail managed Codex terminal control', () => {
     expect(wrapper.get('.send-btn').attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('session.daemon_offline')
     expect(wrapper.find('.ended-text').exists()).toBe(false)
+  })
+
+  test('unregistration invalidates only the original host even if a late online arrives', async () => {
+    const wrapper = mountSession()
+    setTerminalSession({control_mode: 'managed', capabilities: ['message_acceptance_receipt']})
+    await nextTick()
+    await wrapper.get('.chat-textarea').setValue('original host')
+    const status = async (daemon_id: string, state: string) => {
+      websocketMock.handlers.get('daemon_status')?.({ type:'daemon_status', daemon_id, status:state })
+      await nextTick()
+    }
+    await status('other','unregistered')
+    expect(wrapper.get<HTMLTextAreaElement>('.chat-textarea').element.value).toBe('original host')
+    await status('d1','unregistered')
+    expect(wrapper.find('.chat-textarea').exists()).toBe(false)
+    await status('d1','online')
+    expect(wrapper.find('.chat-textarea').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   test('daemon_status offline preserves the managed Codex composer without ending the session', async () => {

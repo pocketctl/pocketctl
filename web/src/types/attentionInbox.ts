@@ -67,6 +67,11 @@ export interface AttentionInboxContext {
 }
 
 export interface AttentionInboxItem {
+  source_event_id?: string
+  source_event_key?: string
+  request_turn_id?: string
+  request_verified?: boolean
+  verified_for_turn?: string
   item_id: string
   revision: number
   provider: AttentionInboxProvider

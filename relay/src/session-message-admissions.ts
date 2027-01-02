@@ -15,6 +15,8 @@ export type MessageAdmissionDecision =
   | { kind: 'conflict' }
   | { kind: 'forbidden'; reason?: string }
 
+import type { ClaimedDispatch } from './team/dispatch-repository.js'
+import { dispatchCommand, lockNativeContinuation } from './team/native-continuation.js'
 import { isCollaborationManagedSession } from './team/personal-session-binding.js'
 export { isCollaborationManagedSession }
 export function personalControlDenied(policy: NonNullable<Awaited<ReturnType<typeof getSessionRuntimePolicy>>>) {
@@ -58,6 +60,20 @@ export async function admitSessionMessage(pool: pg.Pool, input: MessageAdmission
 }
 
 export async function admitSessionMessageInTransaction(client:pg.PoolClient,input:MessageAdmissionInput):Promise<MessageAdmissionDecision> {
+  return admitLocked(client, input)
+}
+
+// Only reserveTeamCall supplies this internal object. The personal entry point
+// cannot opt in through command fields, even with a complete copied envelope.
+export async function admitTeamContinuation(client: pg.PoolClient, call: ClaimedDispatch, limit: number | null): Promise<MessageAdmissionDecision> {
+  if (!call.nativeSessionId) return {kind:'forbidden'}
+  return admitLocked(client, {
+    userId: call.authorization.owner_user_id, daemonId: call.authorization.daemon_id,
+    sessionId: call.nativeSessionId, requestId: call.providerRequestId, limit, command: dispatchCommand(call),
+  }, call)
+}
+
+async function admitLocked(client: pg.PoolClient, input: MessageAdmissionInput, team?: ClaimedDispatch): Promise<MessageAdmissionDecision> {
   // Quota -> account/daemon rows -> session fence/row -> grants. Account
   // deletion locks the account first; machine migration locks daemon first.
   await client.query('SELECT pg_advisory_xact_lock($1)', [input.userId])
@@ -69,7 +85,9 @@ export async function admitSessionMessageInTransaction(client:pg.PoolClient,inpu
   const policy = await getSessionRuntimePolicy(scoped, input.sessionId, input.userId)
   if (!policy || policy.syncStoppedAt || policy.daemonId !== input.daemonId || !owner.rows[0]
     || isObserverAgentType(policy.agentType) || await isSessionDeleted(scoped, input.sessionId)
-    || personalControlDenied(policy) || await isCollaborationManagedSession(client,input.userId,input.sessionId)) {
+    || personalControlDenied(policy) || (team
+      ? !await lockNativeContinuation(client, team)
+      : await isCollaborationManagedSession(client,input.userId,input.sessionId))) {
     return { kind: 'forbidden', reason: policy && isObserverAgentType(policy.agentType) ? 'observer_read_only' : 'session_not_found' }
   }
   const hash = messageCommandHash(input.command)

@@ -664,6 +664,38 @@ describe('Router - replay pagination (session-history-pagination 6.3)', () => {
     expect((await total()) - before).toBe(expected.reduce((sum, item) => sum + bytes(item), 0))
   })
 
+  test.each(['drain','detach'])('4105-fragment replay under transport pressure: %s', async outcome => {
+    const ws = createMockWs()
+    router.registerClient(ws, 1)
+    ws.bufferedAmount = 0
+    const ids = Array.from({ length: 4105 }, (_, i) => i + 1)
+    pool._setReplayRows(ids.map(id => ({id, payload: {type:'agent_text', id, text:'x'.repeat(1300)}})))
+    let drained = 0
+    ws.send.mockImplementation((data: string, written?: (error?: Error) => void) => {
+      const msg = JSON.parse(data)
+      ws._sent.push(msg)
+      if (msg.type !== 'replay_batch') return
+      ws.bufferedAmount += Buffer.byteLength(data)
+      setImmediate(() => {
+        if (outcome === 'detach') (router as any).clients.delete(ws)
+        drained++
+        ws.bufferedAmount -= Buffer.byteLength(data)
+        written?.()
+      })
+    })
+    await router.handleClientMessage(ws, {type:'replay', session_id:'sess-1', last_seq:0})
+    await vi.waitFor(() => expect(drained).toBeGreaterThan(0))
+    expect(ws.close).not.toHaveBeenCalled()
+    const finished = () => ws._sent.some((m: any) => m.type === 'replay_end')
+    if (outcome === 'drain') {
+      await vi.waitFor(() => expect(finished()).toBe(true))
+      expect(ws._sent.flatMap((m: any) => m.events?.map((e: any) => e.id) ?? [])).toEqual(ids)
+    } else {
+      expect(finished()).toBe(false)
+      expect(ws._sent.filter((m: any) => m.type === 'replay_batch').length).toBeLessThan(83)
+    }
+  })
+
   test('session replay preserves the configured event-count ceiling', async () => {
     const countLimitedRouter = new Router(pool, {
       transport: {

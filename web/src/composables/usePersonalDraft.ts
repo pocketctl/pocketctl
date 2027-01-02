@@ -3,7 +3,9 @@ import { draftStore, type Drafts, type Edit, type Submission } from '../services
 import { containsDraftCredential } from '../utils/sensitiveDraft'
 import { createClientId } from '../utils/clientId'
 
-export function usePersonalDraft(scope: Ref<string>, text: Ref<string>, selectedSkill: () => string | undefined, composing: Ref<boolean>) {
+import type { DraftBase } from './useScopedSessionState'
+
+export function usePersonalDraft(scope: Ref<string>, text: Ref<string>, selectedSkill: () => string | undefined, composing: Ref<boolean>, draftBase: Ref<DraftBase | undefined> = ref<DraftBase>()) {
   const saved = ref(''), busy = ref(false), version = ref(''), copies = ref<Edit[]>([]), pending = ref<Submission[]>([])
   const requiredSkill = ref('')
   // Independent of IDB availability and never inferred by comparing text.
@@ -37,6 +39,7 @@ export function usePersonalDraft(scope: Ref<string>, text: Ref<string>, selected
     const base = version.value, current = generation, editRevision = revision.value
     const draft = {version:createClientId(), text:value, skill:(selectedSkill() || requiredSkill.value) || undefined}
     version.value = value ? draft.version : ''
+    draftBase.value = value ? { id, version: draft.version } : undefined
     saved.value = 'saving'
     enqueue(async () => {
       const state = await draftStore.edit(id,base,draft,preserve)
@@ -56,13 +59,17 @@ export function usePersonalDraft(scope: Ref<string>, text: Ref<string>, selected
       apply(state)
       if (!version.value && !text.value && state.edit) {
         version.value = state.edit.version
+        draftBase.value = { id, version: state.edit.version }
         requiredSkill.value = state.edit.skill || ''
         assign(state.edit.text)
         saved.value = 'saved'
       }
     })
   }
+  // In-memory text survives an inbox round trip. Preserve its exact base,
+  // never infer ownership from equal text or adopt another tab's latest edit.
   watch(scope, id => {
+    const resumeBase = draftBase.value?.id === id ? draftBase.value.version : ''
     activeId = id
     generation++
     saved.value = version.value = requiredSkill.value = ''
@@ -71,7 +78,10 @@ export function usePersonalDraft(scope: Ref<string>, text: Ref<string>, selected
     pending.value = []
     if (!id) return
     reloadDraft()
-    if (text.value) save(text.value)
+    if (text.value) {
+      version.value = resumeBase
+      save(text.value)
+    }
   },{immediate:true})
   function replaceDraft(copy: Pick<Edit,'text'|'skill'>) {
     assign(copy.text)
@@ -123,6 +133,7 @@ export function usePersonalDraft(scope: Ref<string>, text: Ref<string>, selected
       }
       if (revision.value === frozenRevision && version.value === submission.version) {
         if (skip && !containsDraftCredential(submission.text)) save('')
+        draftBase.value = undefined
         assign('')
         requiredSkill.value = version.value = ''
         if (!skip || containsDraftCredential(submission.text)) saved.value = ''

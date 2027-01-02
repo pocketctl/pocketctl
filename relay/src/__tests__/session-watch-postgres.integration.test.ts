@@ -60,6 +60,99 @@ describe.runIf(databaseUrl && process.env.RUN_POSTGRES_INTEGRATION === '1')('ses
   },30000)
   afterAll(async () => { await app.close();await pool?.end();vi.unstubAllEnvs() })
 
+  test.each(['direct','call'])('P1-04 %s binding protects watches, results and unsent alerts',async mode=>{
+    const {recentResults}=await import('../session-progress/results.js')
+    const {getWatchSnapshot}=await import('../session-watch/progress.js')
+    const uid=owner,host='daemon1',id='s1'
+    expect((await watch()).statusCode).toBe(200)
+    await turn('running');await turn('completed')
+    const ref=(await recentResults(pool,owner,{})).results[0].return_ref
+    const key=randomUUID()
+    await pool.query("INSERT INTO collaboration_teams(team_id,name,creator_user_id) VALUES($1,'fixture',$2)",[key,uid])
+    await pool.query("INSERT INTO team_agent_offers(offer_id,team_id,owner_user_id,daemon_id,provider) VALUES($1,$1,$2,$3,'codex')",[key,uid,host])
+    await pool.query("INSERT INTO collaboration_sessions(team_session_id,team_id,creator_user_id,title,latest_event_seq) VALUES($1,$1,$2,'fixture',1)",[key,uid])
+    await pool.query("INSERT INTO collaboration_session_agent_bindings(binding_id,team_session_id,offer_id,owner_user_id) VALUES($1,$1,$1,$2)",[key,uid])
+    await pool.query("INSERT INTO collaboration_events(event_id,team_session_id,event_seq,kind,content) VALUES($1,$1,1,'member_message','fixture')",[key])
+    if(mode==="call")await pool.query("INSERT INTO collaboration_calls(call_id,team_session_id,event_id,offer_id,binding_id,native_session_id,state,operation,code_workspace) VALUES($1,$1,$1,$1,$1,$2,'dispatched','create','{}')",[key,id])
+    else await pool.query("UPDATE collaboration_session_agent_bindings SET native_session_id=$1 WHERE binding_id=$2",[id,key])
+    for(const state of ['active','paused']){
+      if(state==='paused')await pool.query("UPDATE collaboration_sessions SET state='paused' WHERE team_session_id=$1",[key])
+      expect((await getWatchSnapshot(pool,owner)).session_ids).toEqual([])
+      expect((await watch()).statusCode).toBe(404)
+      expect((await recentResults(pool,owner,{})).results).toEqual([])
+      expect(await recentResults(pool,owner,{},ref)).toBeUndefined()
+      await turn('running',state);await turn('completed',state)
+      await emit('session_status',{status:'waiting_question'})
+      expect(send.alert).not.toHaveBeenCalled()
+    }
+    await pool.query("DELETE FROM collaboration_calls WHERE binding_id=$1",[key])
+    await pool.query("DELETE FROM collaboration_session_agent_bindings WHERE binding_id=$1",[key])
+    expect(await getWatchSnapshot(pool,owner)).toEqual({session_ids:[],activity:null})
+    await drain()
+    expect(send.alert).not.toHaveBeenCalled()
+    expect((await watch()).statusCode).toBe(200)
+    expect((await getWatchSnapshot(pool,owner)).activity).toBeNull()
+    expect((await recentResults(pool,owner,{})).results.map((r:{return_ref:string})=>r.return_ref)).toEqual([ref])
+  })
+
+  test.each(['completed','failed'])('P1-03 retains a late %s without changing the active turn',async state=>{
+    const {recentResults}=await import('../session-progress/results.js')
+    const {getWatchSnapshot}=await import('../session-watch/progress.js')
+    expect((await watch()).statusCode).toBe(200)
+    const events=[['running','t1'],['running','t2'],[state,'t1'],['completed','t2']]
+    const counts=[]
+    for(const [status,id] of events){
+      await turn(status,id)
+      counts.push((await recentResults(pool,owner,{})).results.length)
+      if(counts.length<4)expect((await getWatchSnapshot(pool,owner)).activity?.running).toBe(1)
+    }
+    expect(counts).toEqual([0,0,1,2])
+    const initial=(await recentResults(pool,owner,{})).results
+    expect(initial.map((r:{failure:boolean})=>r.failure)).toEqual([false,state==='failed'])
+    await turn(state,'t1')
+    await drain()
+    expect((await recentResults(pool,owner,{})).results).toEqual(initial)
+    for(const r of initial)expect(await recentResults(pool,owner,{},r.return_ref)).toEqual(r)
+  })
+
+  test('P1-03 K01 K02 terminal replay never requires an APNs token or a successful transport',async()=>{
+    const {recentResults}=await import('../session-progress/results.js')
+    const {isBatchableLiveEvent}=await import('../ingress/live-continuation.js')
+    const ids=async()=> (await recentResults(pool,owner,{})).results.map((r:{event_id:string})=>r.event_id)
+    await watch()
+    // Terminal statuses are always materialized individually, even when
+    // sandwiched between batched tool observations or text continuations.
+    expect(isBatchableLiveEvent({eventType:'turn_status',payload:{type:'turn_status',turn_status:'completed'}} as any)).toBe(false)
+    await turn('running','T1'); await turn('running','T2')
+    const resultKey=randomUUID()
+    await turn('completed','T1','s1',{event_id:resultKey})
+    expect(await ids()).toHaveLength(1)
+    send.alert.mockRejectedValueOnce(new Error('transport unavailable'))
+    await drain().catch(()=>{})
+    expect(send.alert).toHaveBeenCalledTimes(1)
+    await drain()
+    expect(send.alert).toHaveBeenCalledTimes(1)
+    await turn('completed','T1','s1',{event_id:resultKey})
+    expect(await ids()).toHaveLength(1)
+    await post('/device',{...device,completion_enabled:false})
+    await turn('completed','T2');await drain()
+    expect(await ids()).toHaveLength(2)
+    await pool.query('DELETE FROM devices WHERE user_id=$1',[owner])
+    await turn('running','T3');await turn('completed','T3');await drain()
+    expect(new Set(await ids()).size).toBe(3)
+    expect(send.alert).toHaveBeenCalledTimes(1)
+    await watch('s1',false)
+    await turn('running','T4');await turn('completed','T4')
+    expect(await ids()).toHaveLength(3)
+    const first=(await ids())[0]
+    // Only the session ownership guard may retire event authority.
+    await pool.query("INSERT INTO daemons(daemon_id,hostname,status,user_id) VALUES('next-owner','test','online',$1)",[other])
+    await pool.query("UPDATE sessions SET user_id=$1,daemon_id='next-owner' WHERE session_id='s1'",[other])
+    expect((await pool.query('SELECT owner_retired FROM events WHERE id=$1',[first])).rows[0].owner_retired).toBe(true)
+    await pool.query("UPDATE sessions SET user_id=$1,daemon_id='daemon1' WHERE session_id='s1'",[owner])
+    expect(await ids()).not.toContain(first)
+  })
+
   test('requires a valid account, validates ownership and restricts the locked-device capability',async () => {
     expect((await app.inject({method:'GET',url:base})).statusCode).toBe(401)
     expect((await post('',{session_id:'s1',watched:true},'revoked')).statusCode).toBe(401)
@@ -129,6 +222,69 @@ describe.runIf(databaseUrl && process.env.RUN_POSTGRES_INTEGRATION === '1')('ses
     expect((await get()).json().activity).toBeNull()
   })
 
+  test('pool admission timeout keeps the live state dirty until one local delivery', async()=>{
+    await watch()
+    await turn('running','live-recovery')
+    const pending=async()=> (await pool.query(
+      'SELECT installation_id FROM session_watch_installations WHERE live_enabled AND dirty')).rows
+    const db=new pg.Pool({connectionString:databaseUrl,max:1,connectionTimeoutMillis:150})
+    const held=await db.connect()
+    try {
+      await expect(drainSessionWatch(db,send)).rejects.toThrow(/timeout/)
+      expect(await pending()).toEqual([{installation_id:device.installation_id}])
+      expect(send.live).not.toHaveBeenCalled()
+    } finally {
+      held.release(true)
+      await db.end()
+    }
+    await drainSessionWatch(pool,send)
+    await drainSessionWatch(pool,send)
+    expect(send.live).toHaveBeenCalledOnce()
+    expect(await pending()).toEqual([])
+    console.info('[watch-live]',device.installation_id,'dirty 1 -> 0, sent 1')
+  })
+
+  test('revoking the watch after the hint prevents the pending send', async()=>{
+    await watch()
+    await turn('completed','watch-revoke')
+    let revoked=false
+    const interleave={query:async(sql:string,args:unknown[])=>{
+      if(sql.includes('JOIN session_watch_state w') && !revoked){
+        revoked=true
+        expect((await watch('s1',false)).statusCode).toBe(200)
+      }
+      return pool.query(sql,args)
+    }} as unknown as pg.Pool
+    await drainSessionWatch(interleave,send)
+    expect(revoked).toBe(true)
+    await drainSessionWatch(pool,send)
+    expect(send.alert).not.toHaveBeenCalled()
+  })
+
+  test.each([false,true])('a pending alert survives a final query outage, revoked=%s',async revoke=>{
+    await watch()
+    await turn('completed','retry')
+    const identity = async () => (await pool.query(`SELECT session_row,encode(turn_hash,'hex') AS turn
+      FROM session_watch_terminals WHERE device_ids IS NOT NULL`)).rows
+    const before = await identity()
+    expect(before).toHaveLength(1)
+    // Break the final permission check, after the candidate read, before any transport.
+    const faulty = {query:(sql:string,args:unknown[])=>{
+      if (sql.includes('JOIN session_watch_state w') && args?.length)
+        return pool.query('SELECT 1/0')
+      return pool.query(sql,args)
+    }} as unknown as pg.Pool
+    await expect(drainSessionWatch(faulty,send)).rejects.toMatchObject({code:'22012'})
+    expect(send.alert).not.toHaveBeenCalled()
+    expect(await identity()).toEqual(before)
+    if (revoke) expect((await watch('s1',false)).statusCode).toBe(200)
+    await Promise.all([drainSessionWatch(pool,send),drainSessionWatch(pool,send)])
+    await drain()
+    expect(await identity()).toEqual([])
+    expect(send.alert).toHaveBeenCalledTimes(revoke?0:1)
+    console.info('[watch-recovery]',before[0],{revoke, sent:send.alert.mock.calls.length, pending:0})
+  })
+
   test('a database error during the delivery check rolls back every alert in the claim',async () => {
     await watch()
     await turn('completed','a')
@@ -156,7 +312,7 @@ describe.runIf(databaseUrl && process.env.RUN_POSTGRES_INTEGRATION === '1')('ses
     await emit('session_status',{status:'idle'})
     await drain()
     expect(send.alert).toHaveBeenCalledExactlyOnceWith(pool,device.device_token,'ios',expect.objectContaining({
-      data:{type:'session_status',status:'error',session_id:'s1'},
+      data:{type:'session_status',status:'error',session_id:'s1',return_ref:expect.stringMatching(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/)},
     }))
     await turn('failed',id,'s1',terminal)
     await turn('failed',id)
@@ -211,7 +367,7 @@ describe.runIf(databaseUrl && process.env.RUN_POSTGRES_INTEGRATION === '1')('ses
     await emit('session_status',{status:'completed'})
     await drain()
     expect(send.alert).toHaveBeenCalledExactlyOnceWith(pool,device.device_token,'ios',expect.objectContaining({
-      data:{type:'session_completion',session_id:'s1'},
+      data:{type:'session_completion',session_id:'s1',return_ref:expect.stringMatching(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/)},
     }))
     expect((await get()).json().activity).toBeNull()
     await watch('s1',false)

@@ -1,3 +1,6 @@
+import { allowed, enrolled, grant } from '../pilot/policy.js'
+import { lockNativeContinuation, dispatchCommand } from './native-continuation.js'
+import { messageCommandHash } from '../session-message-admissions.js'
 import {deferCall,reserveTeamCall,settleRejectedTeamDispatch} from './quota.js'
 import type {QuotaDecision} from '../quota.js'
 import { sessionAgentConfigFlag } from './config.js'
@@ -41,6 +44,9 @@ export interface DispatchAuthorization {
 }
 
 export interface ClaimedDispatch {
+  // Server-only snapshot. Never read from or serialized into the command.
+  teamId: string
+  initiatorUserId: number
   callId: string
   runId: string | null
   content: string
@@ -171,7 +177,10 @@ export class TeamDispatchRepository {
                 offer.revision AS current_offer_revision, offer.state AS offer_state, offer.provider,
                 offer.daemon_id, offer.owner_user_id, member.state AS membership_state,
                 daemon.status AS daemon_status,daemon.agents, daemon.collaboration_capabilities, frozen.task_id AS delivery_task_id,frozen.spec_revision AS delivery_spec_revision,
-                attempt.attempt_id AS delivery_attempt_id,session.team_id AS dispatch_team_id
+                attempt.attempt_id AS delivery_attempt_id,session.team_id AS dispatch_team_id,
+                (offer.team_id=session.team_id AND binding.team_session_id=session.team_session_id
+                  AND binding.offer_id=call.offer_id AND event.team_session_id=session.team_session_id
+                  AND (call.run_id IS NULL OR run.team_session_id=session.team_session_id)) AS same_dispatch_scope
          FROM collaboration_calls call
          LEFT JOIN team_call_delivery_specs frozen ON frozen.call_id=call.call_id
          LEFT JOIN team_task_step_attempts attempt ON attempt.call_id=call.call_id
@@ -187,6 +196,10 @@ export class TeamDispatchRepository {
       )
       const row = result.rows[0]
       if (!row || row.state !== 'pending') return null
+      if (row.same_dispatch_scope !== true) {
+        await client.query("UPDATE collaboration_calls SET state='blocked',outcome='team_access_revoked',finished_at=now(),updated_at=now() WHERE call_id=$1",[callId])
+        return null
+      }
       // A mixed-version deployment must not treat a reserved step as legacy
       // delivery. Keep the intent pending while the explicit step gate is off.
       if (row.delivery_attempt_id && !this.stepsEnabledForTeam(row.dispatch_team_id)) return null
@@ -260,6 +273,8 @@ export class TeamDispatchRepository {
       const operation: 'create' | 'message' = row.binding_native_session_id ? 'message' : 'create'
       const providerRequestId = `team-${callId}`
       const call:ClaimedDispatch={
+        teamId: row.dispatch_team_id,
+        initiatorUserId: Number(row.initiator_user_id),
         callId,
         runId: row.run_id ?? null,
         content: String(row.content),
@@ -300,24 +315,58 @@ export class TeamDispatchRepository {
   // The synchronous transport handoff is the admission boundary. Hold the
   // account locks until it returns, so a committed revocation cannot race a
   // context/quota preparation that started earlier. Receipts never use this gate.
-  async sendIfEnabled(callId: string, send: () => boolean): Promise<'sent' | 'unavailable' | 'access_denied'> {
+  async sendIfEnabled(callId: string, send: () => boolean, claimed?: ClaimedDispatch): Promise<'sent' | 'unavailable' | 'access_denied'> {
     return this.transaction(async client => {
-      const row = (await client.query(`SELECT call.state, s.state AS session_state, offer.state AS offer_state, b.state AS binding_state, run.deadline_at, offer.owner_user_id, offer.team_id, offer.provider,
+      const row = (await client.query(`SELECT call.state, call.operation, s.state AS session_state, offer.state AS offer_state, b.state AS binding_state, run.deadline_at, offer.owner_user_id, offer.team_id, offer.daemon_id, offer.provider,
           COALESCE(run.initiator_user_id, event.author_user_id) AS initiator_user_id
         FROM collaboration_calls call
         JOIN collaboration_sessions s ON s.team_session_id=call.team_session_id
+        JOIN collaboration_teams team ON team.team_id=s.team_id AND team.state='active'
         JOIN collaboration_session_agent_bindings b ON b.binding_id=call.binding_id
-        JOIN team_agent_offers offer ON offer.offer_id = call.offer_id
-        JOIN collaboration_events event ON event.event_id = call.event_id
-        LEFT JOIN collaboration_runs run ON run.run_id = call.run_id
-        WHERE call.call_id = $1 FOR UPDATE OF call FOR SHARE OF s,b,offer`, [callId])).rows[0]
+          AND b.team_session_id=s.team_session_id AND b.offer_id=call.offer_id
+        JOIN team_agent_offers offer ON offer.offer_id=call.offer_id AND offer.team_id=s.team_id
+          AND offer.owner_user_id=b.owner_user_id AND offer.revision=call.offer_revision
+        JOIN collaboration_events event ON event.event_id=call.event_id AND event.team_session_id=s.team_session_id
+        LEFT JOIN collaboration_runs run ON run.run_id=call.run_id
+        JOIN collaboration_session_participants participant ON participant.team_session_id=s.team_session_id
+          AND participant.user_id=COALESCE(run.initiator_user_id,event.author_user_id) AND participant.state='active'
+        WHERE call.call_id=$1 AND b.revision=call.binding_revision
+          AND (call.run_id IS NULL OR run.team_session_id=s.team_session_id)
+          AND ($2::text IS NULL OR (offer.daemon_id=$2 AND call.binding_id=$3 AND call.offer_id=$4
+            AND call.team_session_id=$5 AND call.provider_request_id=$6))
+        FOR UPDATE OF call FOR SHARE OF s,b,offer,team,event,participant`,
+        [callId,claimed?.authorization.daemon_id,claimed?.authorization.binding_id,claimed?.authorization.offer_id,
+          claimed?.authorization.team_session_id,claimed?.providerRequestId])).rows[0]
+      if (!row && claimed) return 'access_denied'
       if (!row || row.state !== 'dispatched') return 'unavailable'
+      // The room and offer now agree under lock. Also pin the identities that
+      // were authorized before asynchronous context preparation began.
+      if (claimed && (claimed.callId!==callId || claimed.teamId!==row.team_id ||
+          claimed.initiatorUserId!==Number(row.initiator_user_id) ||
+          claimed.authorization.owner_user_id!==Number(row.owner_user_id) ||
+          claimed.authorization.operation!==row.operation || claimed.provider!==row.provider)) return 'access_denied'
       if(row.session_state!=='active'||row.offer_state!=='active'||row.binding_state!=='active'
         || row.deadline_at&&new Date(row.deadline_at).getTime()<=Date.now())return 'unavailable'
       if (row.provider === 'agentteams' && !this.externalEnabledForTeam(row.team_id)) return 'unavailable'
       if (!await teamAccountsEnabled(client, [Number(row.initiator_user_id), Number(row.owner_user_id)], true)) return 'access_denied'
       const members = await client.query(`SELECT user_id, role FROM collaboration_team_memberships WHERE team_id = $1 AND user_id = ANY($2::int[]) AND state = 'active' ORDER BY user_id FOR SHARE`, [row.team_id, [...new Set([Number(row.initiator_user_id), Number(row.owner_user_id)])]])
       if (members.rows.length !== new Set([Number(row.initiator_user_id), Number(row.owner_user_id)]).size || members.rows.some(member => member.role === 'viewer')) return 'access_denied'
+      if (row.operation === 'message' || claimed?.nativeSessionId) {
+        if (!claimed || claimed.callId !== callId || !await lockNativeContinuation(client,claimed,messageCommandHash(dispatchCommand(claimed)))) return 'access_denied'
+        if (claimed.authorization.config_hash) {
+          try {
+            const config = await new TeamAgentConfigService(this.pool).freeze(client,claimed.authorization.team_session_id,
+              claimed.authorization.offer_id,Number(row.initiator_user_id),claimed.authorization.execution_mode)
+            if (!config || config.config_hash !== claimed.authorization.config_hash ||
+                config.capability_revision !== claimed.authorization.capability_revision) return 'access_denied'
+          } catch { return 'access_denied' }
+        }
+      }
+      // Final local dispatch is synchronous under the room and membership locks.
+      for (const id of [Number(row.initiator_user_id), Number(row.owner_user_id)]) {
+        if (enrolled(id) && (!grant(id).teams.includes(row.team_id) ||
+            !allowed(id, 'automatic', row.daemon_id, 'daemon'))) return 'access_denied'
+      }
       const sent=send()
       if(sent)await client.query(`UPDATE sessions SET team_sync_paused_at=NULL WHERE team_sync_paused_at IS NOT NULL
         AND session_id=(SELECT native_session_id FROM collaboration_calls WHERE call_id=$1)`,[callId])

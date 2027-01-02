@@ -40,6 +40,17 @@ describe('ConnectionRateLimiter', () => {
     expect(r.reason).toMatch(/burst/);
   });
 
+  it('reports remaining time through the inclusive reset instant without moving the window', () => {
+    const { limiter, advance } = make();
+    for (let i = 0; i < cfg.burstMax; i++) limiter.check('a');
+    advance(316);
+    expect(limiter.check('a')).toMatchObject({ allowed: false, retryAfterMs: 9685 });
+    advance(9684);
+    expect(limiter.check('a')).toMatchObject({ allowed: false, retryAfterMs: 1 });
+    advance(1);
+    expect(limiter.check('a')).toEqual({ allowed: true });
+  });
+
   it('resets the burst budget after the burst window', () => {
     const { limiter, advance } = make();
     for (let i = 0; i < 5; i++) limiter.check('1.2.3.4');

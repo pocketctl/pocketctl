@@ -36,6 +36,14 @@ describe('relay PostgreSQL workload pools', () => {
     await closeRelayPools(pools)
   })
 
+  test.each([[8, 5], [3, 3]])('retains a bounded local query reserve under a %i-slot cap', async (max, reserve) => {
+    const pools = createRelayPools(config, { POCKETCTL_PILOT_LOCAL: '1', DB_QUERY_POOL_MAX: String(max) })
+    expect(pools.query.options.min).toBe(reserve)
+    expect(pools.query.options.max).toBe(max)
+    expect(pools.query.options.connectionTimeoutMillis).toBe(1000)
+    await closeRelayPools(pools)
+  })
+
   test('closes every workload pool', async () => {
     const pools = createRelayPools(config, {})
     await closeRelayPools(pools)

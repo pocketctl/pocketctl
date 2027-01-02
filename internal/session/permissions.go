@@ -196,6 +196,9 @@ func (sm *SessionManager) SetPermissionConfig(sessionID string, cfg *protocol.Pe
 }
 
 func (sm *SessionManager) setPermissionConfig(ctx context.Context, sessionID string, cfg *protocol.PermissionConfig) error {
+	if PilotEnabled() {
+		return ErrPilotDenied
+	}
 	releaseAdmission, gateErr := sm.admitUpdateSensitiveOperation()
 	if gateErr != nil {
 		return gateErr
@@ -292,6 +295,9 @@ func (sm *SessionManager) GetPermissionMeta(sessionID string) (*protocol.Permiss
 	current := ps.Permission
 	if current == nil && ps.Agent == adapter.AgentCodex {
 		current = ps.CodexNativePermission
+	}
+	if PilotEnabled() && ps.Agent == adapter.AgentCodex {
+		return clonePermission(current), false, nil, true
 	}
 	idle := ps.Status != protocol.StatusRunning && ps.Status != protocol.StatusWaitingApproval
 	if !idle {

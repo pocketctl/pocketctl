@@ -6,6 +6,7 @@ import SessionDetail from '../SessionDetail.vue'
 const websocketMock = vi.hoisted(() => ({ handlers: new Map<string, (message: any) => void>(), send: vi.fn((_message:Record<string,unknown>) => true) }))
 
 vi.mock('vue-router', () => ({
+  onBeforeRouteLeave: vi.fn(),
   useRoute: () => ({ params: { id: 'claude-session' }, query: {} }),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }))

@@ -2,13 +2,13 @@
   <section class="attention-detail" data-testid="attention-detail" aria-live="polite">
     <header class="detail-head">
       <div>
-        <span :class="['risk-tag', `risk-${item.risk.level}`]">{{ item.risk.level }} · {{ item.kind }}</span>
+        <span :class="['risk-tag', `risk-${item.risk.level}`]">{{ t('attention.risk_level.' + item.risk.level) }} · {{ t('attention.type.' + item.kind) }}</span>
         <span v-if="item.expires_at" class="expiry">{{ t('attention.expires') }} {{ formatExpiry(item.expires_at) }}</span>
       </div>
       <button v-if="mobile" type="button" class="detail-close" :aria-label="t('common.back')" @click="$emit('close')">×</button>
     </header>
 
-    <h2>{{ item.title }}</h2>
+    <h2>{{ attentionTitle(item, t) }}</h2>
     <p class="detail-meta">{{ providerLabel }} · {{ item.daemon.display_name }} · {{ item.session.title }}</p>
     <p v-if="item.summary" class="detail-summary">{{ item.summary }}</p>
 
@@ -57,12 +57,13 @@
       <span>{{ t('attention.classification_incomplete') }}</span>
     </div>
     <div v-if="readOnly" class="read-only-note">{{ t('attention.observe_read_only') }}</div>
-    <div v-else-if="item.state === 'result_unknown'" class="unknown-note">{{ t('attention.result_unknown_help') }}</div>
+    <div v-else-if="item.state === 'result_unknown' && !unverifiedRequest" class="unknown-note">{{ t('attention.result_unknown_help') }}</div>
 
     <small v-if="item.kind === 'approval' && actions.length">{{ t('interaction.scope') }}</small>
+    <div v-if="!waiting && (feedback || marking)" role="status" class="unknown-note" data-testid="attention-feedback">{{ t(feedback || 'attention.updating') }}</div>
     <div v-if="waiting" class="unknown-note" role="status">
-      {{ t('interaction.check_result') }}
-      <button class="action-button quiet" @click="$emit('verify')">{{ t('interaction.verify_result') }}</button>
+      {{ t(unverifiedRequest ? 'attention.request_unverified' : 'interaction.check_result') }}
+      <button class="action-button quiet" @click="$emit('verify')">{{ t(unverifiedRequest ? 'attention.recheck_request' : 'interaction.verify_result') }}</button>
       <button class="action-button quiet" @click="$emit('open-session')">{{ t('interaction.original') }}</button>
     </div>
     <div v-else-if="item.state === 'resolved'">{{ t(resolutionLabel) }}</div>
@@ -73,7 +74,7 @@
         type="button"
         :class="['action-button', action.style, { destructive: action.destructive }]"
         :data-action-id="action.id"
-        :disabled="busy || (action.id === 'answer' && !answersComplete)"
+        :disabled="busy || marking || (action.id === 'answer' && !answersComplete)"
         @click="submit(action.id)"
       >{{ actionLabel(action.id) }}</button>
       <button
@@ -95,7 +96,7 @@
     </div>
 
     <footer>
-      <span>{{ t(footerLabel) }}</span>
+      <span v-if="footerLabel">{{ t(footerLabel) }}</span>
       <button type="button" data-testid="attention-open-session" @click="$emit('open-session')">{{ t('attention.open_session') }} →</button>
     </footer>
   </section>
@@ -103,6 +104,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { attentionTitle } from '../../utils/attentionTitle'
 import { useLocale } from '../../composables/useLocale'
 import { teamProviderLabel } from '../../utils/teamProvider'
 import type { AttentionActionID, AttentionInboxAction, AttentionInboxItem, AttentionQuestion, AttentionQuestionOption } from '../../types/attentionInbox'
@@ -114,6 +116,8 @@ const props = defineProps<{
   mobile?: boolean
   pending?: boolean
   busy?: boolean
+  feedback?: string
+  marking?: boolean
 }>()
 const emit = defineEmits<{
   (event: 'submit', actionID: AttentionActionID, answers?: string[][]): void
@@ -128,6 +132,7 @@ const selectedAnswers = ref<string[][]>([])
 const customAnswers = ref<string[]>([])
 const resolutionLabel = computed(() => {
   const resolution = props.item.resolution
+  if (resolution?.reason === 'user_requested') return 'continuity.prior'
   if (resolution?.reason === 'resolved_elsewhere') return 'approval.resolved_elsewhere'
   if (!resolution || resolution.reason || resolution.source !== 'daemon') return 'interaction.handled'
   if (props.item.kind === 'question') {
@@ -138,14 +143,31 @@ const resolutionLabel = computed(() => {
   if (resolution.action === 'reject' || resolution.action === 'cancel') return 'approval.denied'
   return 'interaction.handled'
 })
+// A turn fence can make an unsubmitted request unverifiable.
+const unverifiedRequest = computed(() => props.item.state === 'result_unknown' && !props.item.submitted_at)
 const waiting = computed(() => props.pending || ['submitting','result_unknown'].includes(props.item.state))
 const questions = computed(() => props.item.context.questions ?? [])
 const providerLabel = computed(() => teamProviderLabel(props.item.provider))
 const footerLabel = computed(() => {
-  if (props.item.state === 'expired' && props.item.resolution?.source === 'session_lifecycle') {
-    return props.item.resolution.reason === 'session_archived' ? 'attention.expired_archived' : 'attention.expired_exited'
+  const { state, kind, resolution } = props.item
+  const question = kind === 'question'
+  if (state === 'resolved') return null
+  if (state === 'expired') {
+    if (resolution?.source !== 'session_lifecycle') return 'continuity.expired'
+    if (resolution.reason === 'session_archived') return question ? 'attention.question_expired_archived' : 'attention.expired_archived'
+    if (resolution.reason === 'session_exited') return question ? 'attention.question_expired_exited' : 'attention.expired_exited'
+    return 'continuity.expired'
   }
-  return 'attention.terminal_available'
+  if (state === 'snoozed') return 'attention.reminded_later'
+  if (unverifiedRequest.value) return 'attention.check_validity'
+  if (waiting.value) return question ? 'attention.question_review' : 'attention.approval_review'
+  if (props.readOnly || !props.actions.length) return question ? 'attention.question_view_only' : 'attention.approval_view_only'
+  if (!question) return 'attention.approval_decision'
+  const answer = props.actions.some(action => action.id === 'answer')
+  const decline = props.actions.some(action => action.id === 'reject')
+  if (answer && decline) return 'attention.question_decision'
+  if (answer) return 'attention.answer_only'
+  return decline ? 'attention.decline_only' : 'attention.question_view_only'
 })
 function nonEmptyText(value: unknown): string {
   return typeof value === 'string' && value.trim() ? value : ''
@@ -220,6 +242,7 @@ function submit(actionID: AttentionActionID): void {
 }
 
 function actionLabel(actionID: AttentionActionID): string {
+  if (actionID === 'reject' && props.item.kind === 'question') return t('question.reject')
   return t(`attention.action.${actionID}`)
 }
 

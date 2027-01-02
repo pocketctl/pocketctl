@@ -41,3 +41,13 @@ test('local delivery logs no device prefix, text, or route', async () => {
     vi.resetModules()
   }
 })
+
+test('ordinary prompts keep only a positive original event pointer, never authority or context',()=>{
+  for(const type of ['approval','question','interactive','high_risk']){
+    const send=(source_event_id:string)=>apnsEnvelope({title:'secret',body:'secret',data:{
+      type,session_id:'s',request_id:'A7',source_event_id,daemon_id:'secret',request_event_key:'secret',request_turn_id:'secret',answers:'secret'}})
+    expect(send('246')).toMatchObject({source_event_id:'246',request_id:'A7'})
+    expect(JSON.stringify(send('246'))).not.toContain('secret')
+    for(const bad of ['0','-1','1.2','9223372036854775808','private'])expect(send(bad)).not.toHaveProperty('source_event_id')
+  }
+})

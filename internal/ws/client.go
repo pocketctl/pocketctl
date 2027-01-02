@@ -2,6 +2,7 @@ package ws
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -228,6 +229,9 @@ type Client struct {
 	// the message was consumed, keeping synchronous request/reply flows from
 	// deadlocking behind the ordinary serial CommandCh consumer.
 	OnControlMessage func(protocol.ClientMessage) bool
+	// A probe can only return on its originating authenticated socket, never the spool.
+	PilotProbe func(context.Context, protocol.ClientMessage) any
+	probeBusy  atomic.Int32
 	// OnConnectionStatus receives asynchronously dispatched connection states.
 	// Configure it before Run; replacing callback fields during Run is unsafe.
 	OnConnectionStatus func(ConnectionStatus, string)
@@ -315,6 +319,7 @@ type Client struct {
 	outBuf                   []bufferedEvent
 	outBytes                 int
 	seqCtr                   int64 // monotonic, assigned at enqueue; never reset across reconnects
+	pilotACKSamples          int
 	ackedSeq                 int64 // highest seq the relay has acknowledged
 	lastACKAt                time.Time
 	draining                 bool // ctx cancelled — stop blocking producers
@@ -487,6 +492,17 @@ func (c *Client) SetRelayPin(pin string) { c.relayPin = pin }
 // that verifies the peer certificate chain AND pins a public key — so a MITM
 // with a valid-but-malicious cert (rogue CA, TLS-terminating proxy) is rejected.
 // For ws:// (plain) or when no pin is set, it falls back to DefaultDialer.
+func (c *Client) pilotTLS() *tls.Config {
+	config := &tls.Config{VerifyPeerCertificate: c.verifyPinnedCert}
+	// Explicit per-process loopback CA, never installed in the system store.
+	if file := os.Getenv("POCKETCTL_PILOT_LOOPBACK_CA"); file != "" && os.Getenv("POCKETCTL_PILOT_REMOTE_READ") == "1" && strings.HasPrefix(c.relayURL, "wss://127.0.0.1:") && c.relayPin != "" {
+		config.RootCAs = x509.NewCertPool()
+		if raw, err := os.ReadFile(file); err == nil {
+			config.RootCAs.AppendCertsFromPEM(raw)
+		}
+	}
+	return config
+}
 func (c *Client) dialer() *websocket.Dialer {
 	if c.relayPin == "" || !strings.HasPrefix(c.relayURL, "wss://") {
 		return websocket.DefaultDialer
@@ -494,7 +510,7 @@ func (c *Client) dialer() *websocket.Dialer {
 	return &websocket.Dialer{
 		NetDialContext:   websocket.DefaultDialer.NetDialContext,
 		HandshakeTimeout: websocket.DefaultDialer.HandshakeTimeout,
-		TLSClientConfig:  &tls.Config{VerifyPeerCertificate: c.verifyPinnedCert},
+		TLSClientConfig:  c.pilotTLS(),
 		// Force the standard chain validation too: VerifyPeerCertificate runs
 		// AFTER the normal chain build, so we get both the system-CA check and
 		// our pin check. gorilla sets the intermediates/root from the handshake.
@@ -522,6 +538,9 @@ func (c *Client) verifyPinnedCert(rawCerts [][]byte, _ [][]*x509.Certificate) er
 	roots, err := x509.SystemCertPool()
 	if err != nil {
 		roots = x509.NewCertPool()
+	}
+	if local := c.pilotTLS().RootCAs; local != nil {
+		roots = local
 	}
 	if _, err := certs[0].Verify(x509.VerifyOptions{Roots: roots}); err != nil {
 		return fmt.Errorf("relay cert chain invalid: %w", err)
@@ -869,6 +888,14 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 
 func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<- error) {
 	defer close(done)
+	var permits sync.Map // scoped to this authenticated read pump
+	link := ""
+	if strings.HasPrefix(c.relayURL, "wss://") && c.relayPin != "" && os.Getenv("POCKETCTL_PILOT_REMOTE_DISPATCH") == "1" && c.PilotProbe != nil {
+		var nonce [32]byte
+		if _, err := rand.Read(nonce[:]); err == nil {
+			link = base64.RawURLEncoding.EncodeToString(nonce[:])
+		}
+	}
 	if c.CodexFiles != nil {
 		defer c.CodexFiles.SetToken("")
 	}
@@ -1074,6 +1101,72 @@ func (c *Client) readPump(ctx context.Context, done chan struct{}, readErr chan<
 				}
 			}
 		}
+		if cmdMsg.Type == "session_create" && link != "" {
+			cmdMsg.PilotConnection = link
+			cmdMsg.PilotDisconnect = done
+		}
+		if cmdMsg.Type == "pilot_review_delivery_v1" {
+			continue
+		}
+		if cmdMsg.Type == protocol.PilotReviewPermit {
+			if v, ok := permits.Load(cmdMsg.RequestID); ok {
+				select {
+				case v.(chan protocol.ClientMessage) <- cmdMsg:
+				default:
+				}
+			}
+			continue
+		}
+		if cmdMsg.Type == protocol.PilotReviewDelivery {
+			if link == "" {
+				continue
+			}
+			// Never inherit queue, approval, resume, attachment or invocation fields.
+			cmdMsg = protocol.ClientMessage{Type: "user_message", SessionID: cmdMsg.SessionID, RequestID: cmdMsg.RequestID, MsgID: cmdMsg.RequestID, Content: cmdMsg.Content, PilotConnection: link, PilotDisconnect: done, PilotProbe: cmdMsg.PilotProbe, PilotMAC: cmdMsg.PilotMAC}
+			id := cmdMsg.RequestID
+			cmdMsg.PilotAuthorize = func(limit context.Context, nonce, mac string) string {
+				ch := make(chan protocol.ClientMessage, 1)
+				if _, loaded := permits.LoadOrStore(id, ch); loaded {
+					return ""
+				}
+				defer permits.Delete(id)
+				data, err := json.Marshal(map[string]string{"type": protocol.PilotReviewChallenge, "request_id": id, "pilot_probe": nonce, "pilot_mac": mac})
+				if err != nil || limit.Err() != nil || c.writeMessageTo(limit, conn, data) != nil {
+					return ""
+				}
+				select {
+				case <-done:
+					return ""
+				case <-limit.Done():
+					return ""
+				case permit := <-ch:
+					if permit.PilotProbe != nonce {
+						return ""
+					}
+					return permit.PilotMAC
+				}
+			}
+		}
+		if cmdMsg.Type == protocol.PilotHostCheck {
+			cmdMsg.PilotConnection = link
+			if c.PilotProbe != nil {
+				if c.probeBusy.Add(1) > 2 {
+					c.probeBusy.Add(-1)
+					continue
+				}
+				go func(cmd protocol.ClientMessage) {
+					defer c.probeBusy.Add(-1)
+					if reply := c.PilotProbe(ctx, cmd); reply != nil {
+						if data, err := json.Marshal(reply); err == nil {
+							deadline, cancel := context.WithTimeout(ctx, time.Second)
+							defer cancel()
+							_ = c.writeMessageTo(deadline, conn, data, cmd.SessionID)
+						}
+					}
+				}(cmdMsg)
+			}
+			continue
+		}
 		if c.OnControlMessage != nil && c.OnControlMessage(cmdMsg) {
 			continue
 		}
@@ -1166,14 +1259,18 @@ func (c *Client) SendDurableEvent(event protocol.DaemonEvent) {
 }
 
 func (c *Client) SendMsg(v any) {
-	if e, ok := v.(protocol.DaemonEvent); ok && !c.syncEvent(context.Background(), e) {
-		return
-	}
-	// Collaboration lifecycle and receipts must share the durable ordering of
-	// session output: Relay cannot materialize a receipt before session_created.
-	if event, ok := v.(protocol.DaemonEvent); ok && event.Collaboration != nil {
-		c.sendEvent(event)
-		return
+	if e, ok := v.(protocol.DaemonEvent); ok {
+		// A quota-bound outcome is an observation, never a command to create.
+		// Keep its original bytes and sequence until the Relay owns the receipt.
+		// Older, unbound control messages keep their existing transport.
+		if e.Collaboration != nil || (e.RequestID != "" && e.ReservationID != "" &&
+			(e.Type == "session_created" || e.Type == "session_create_failed")) {
+			c.sendEvent(e)
+			return
+		}
+		if !c.syncEvent(context.Background(), e) {
+			return
+		}
 	}
 	if err := c.sendMsg(v); err != nil {
 		c.logger.Error("send msg failed", "error", err)
@@ -1727,6 +1824,16 @@ func (c *Client) handleEventAck(msg protocol.EventAckMessage) {
 		c.outMu.Unlock()
 		return
 	}
+	// Never discard future records for an ACK outside the local stream.
+	high := c.seqCtr
+	if n := len(c.outBuf); n > 0 && c.outBuf[n-1].seq > high {
+		high = c.outBuf[n-1].seq
+	}
+	if msg.UpToSeq < 0 || msg.UpToSeq > high {
+		c.outMu.Unlock()
+		return
+	}
+	before := c.ackedSeq
 	previousWindow := c.eventWindow
 	if msg.UpToSeq > c.ackedSeq {
 		c.lastACKAt = time.Now().UTC()
@@ -1753,7 +1860,15 @@ func (c *Client) handleEventAck(msg protocol.EventAckMessage) {
 		}
 		c.outCond.Broadcast()
 	}
+	trace := c.pilotACKSamples < 4096 && os.Getenv("POCKETCTL_PILOT_TRACE") == "1" && os.Getenv("POCKETCTL_PILOT_RUNTIME") != ""
+	if trace {
+		c.pilotACKSamples++
+	}
+	generation, pending, acked := c.startedAt, len(c.outBuf), c.ackedSeq
 	c.outMu.Unlock()
+	if trace {
+		c.logger.Info("pilot_ack", "generation", generation, "previous", before, "received", msg.UpToSeq, "acked", acked, "queuedHigh", high, "remaining", pending)
+	}
 	if len(eventIDs) > 0 && c.OnEventsAcknowledged != nil {
 		c.OnEventsAcknowledged(eventIDs)
 	}

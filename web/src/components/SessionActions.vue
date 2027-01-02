@@ -5,6 +5,7 @@
     </button>
 
     <ActionList v-if="panelOpen" :anchor="trigger" :title="panelTitle" :back="!menuOpen" @back="backToMenu" @close="closeAll"><template v-if="menuOpen">
+      <PilotAlerts v-if="!archivedView && origin.daemon_id && origin.session_id" :origin="origin" />
       <button class="ss-menu-item action-item" @click="copyId">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
         <span>{{ copied ? t('common.copied') : t('session.actions.copy_id') }}</span>
@@ -19,6 +20,10 @@
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
         <span>{{ t('session.actions.rename') }}</span>
       </button>
+      <button v-if="showHandoff" type="button" class="ss-menu-item action-item" @click.stop="openHandoff()">
+        <span aria-hidden="true">↗</span>{{ copy[locale].title }}
+      </button>
+      <small v-else-if="pilot && personal" class="handoff-status" role="status">{{ copy[locale].access[access] }}</small>
       <button class="ss-menu-item action-item" @click="openExport">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
         <span>{{ t('session.actions.export') }}</span>
@@ -59,6 +64,7 @@
     </template>
     </ActionList>
 
+    <SessionHandoff v-if="handingOff && handoff && showHandoff" :client="handoff" :origin="origin" @close="closeHandoff" />
     <!-- Toast (undo) -->
     <Teleport to="body">
     <div v-if="toast.show" class="ss-toast" @click.stop>
@@ -70,7 +76,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, onUnmounted } from 'vue'
+import SessionHandoff from './SessionHandoff.vue'
+import PilotAlerts from './PilotAlerts.vue'
+import {pilotKey} from '../composables/usePilot'
+import { copy, handoffKey, handoffStatus, personalHandoffRow } from '../services/sessionHandoff'
+import { nextTick, inject, computed, ref, watch, onUnmounted } from 'vue'
 import ActionList from './ActionList.vue'
 import WorkspaceIcon from './WorkspaceIcon.vue'
 import { useWebSocket } from '../composables/useWebSocket'
@@ -93,7 +103,14 @@ const emit = defineEmits<{
 
 const { send, onEvent } = useWebSocket()
 const { accessToken } = useAuth()
-const { t } = useLocale()
+const { t, locale } = useLocale()
+const handoff = inject(handoffKey, null)
+const handingOff = ref(false)
+const origin = computed(() => ({ daemon_id: props.session.daemon_id, session_id: props.session.session_id }))
+const pilot=inject(pilotKey,null)
+const personal=computed(()=>!props.archivedView && permitted() && personalHandoffRow(props.session))
+const access=computed(()=>handoffStatus(pilot,handoff,origin.value))
+const showHandoff=computed(()=>personal.value && (access.value==='enabled'||access.value==='history'))
 
 const trigger = ref<HTMLButtonElement | null>(null)
 const exporting = ref(false)
@@ -117,7 +134,19 @@ const resumeCommand = computed(() => buildResumeCommand(props.session))
 
 const panelOpen = computed(() => menuOpen.value || moveOpen.value || archiveOpen.value || exportOpen.value || deleteOpen.value)
 const permitted = () => props.canAct?.(props.session.session_id) !== false
-watch(panelOpen, open => emit('menu-state', open ? props.session.session_id : null))
+watch([() => handoff?.scope, () => origin.value.daemon_id, () => origin.value.session_id,
+  () => props.session.row ?? props.session.id, () => props.session.cwd, () => props.session.revision, showHandoff],
+  () => { handingOff.value = false }, {flush:'sync'})
+function openHandoff(){
+  if(!showHandoff.value || document.querySelector('dialog[open]')) return
+  closeAll()
+  handingOff.value=true
+}
+function closeHandoff(){
+  handingOff.value=false
+  void nextTick(()=>trigger.value?.focus({preventScroll:true}))
+}
+watch(() => panelOpen.value || handingOff.value, open => emit('menu-state', open ? props.session.session_id : null))
 watch(() => panelOpen.value && !permitted(), denied => { if (denied) closeAll() })
 
 function toggleMenu(e: MouseEvent) {
@@ -132,7 +161,7 @@ const panelTitle = computed(() => moveOpen.value ? t('workspace.move_to_project'
 function closeAll() { menuOpen.value=false; exportOpen.value=false; deleteOpen.value=false; moveOpen.value=false; archiveOpen.value=false }
 function backToMenu() { closeAll(); menuOpen.value=true }
 onUnmounted(() => {
-  if (panelOpen.value) emit('menu-state', null)
+  if (panelOpen.value || handingOff.value) emit('menu-state', null)
   mounted = false
   if (toastTimer) clearTimeout(toastTimer)
 })
@@ -257,6 +286,7 @@ function showToast(msg: string, undo?: () => void, undoLabel?: string) {
 </script>
 
 <style scoped>
+.handoff-status{display:block;white-space:normal;padding:8px 12px;color:var(--fg-secondary,#64748b)}
 .ss-wrap { display: inline-flex; align-items: center; position: relative; }
 .ss-more-btn { width: 28px; height: 28px; border: none; background: none; color: var(--fg-tertiary); cursor: pointer; border-radius: 6px; display: flex; align-items: center; justify-content: center; opacity: 1; transition: opacity 0.15s, background 0.15s, color 0.15s; flex-shrink: 0; }
 .ss-more-btn:hover, .ss-wrap:hover .ss-more-btn { opacity: 1; background: var(--surface-active); color: var(--fg); }

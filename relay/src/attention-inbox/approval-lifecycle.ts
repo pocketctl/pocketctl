@@ -72,6 +72,106 @@ export async function initApprovalLifecycleSchema(db: Pick<pg.Pool, 'query'>): P
     CREATE TRIGGER remove_deleted_session_attention AFTER DELETE ON sessions
       FOR EACH ROW EXECUTE FUNCTION remove_deleted_session_attention();
 
+    -- Optional native revalidation is a separate, typed event. A repeated
+    -- request, an active session or a tool result is never a grant. Codex's
+    -- public request ID includes an unguessable per-broker instance salt.
+    CREATE OR REPLACE FUNCTION attention_codex_request_status(
+      sid text, source_id bigint, request_type text, src jsonb
+    ) RETURNS text LANGUAGE plpgsql STABLE AS $$
+    DECLARE
+      origin text := NULLIF(src->>'turn_id','');
+      request_key text := NULLIF(src->>'event_id','');
+      rid text := NULLIF(src->>'request_id','');
+      latest text;
+      started bigint;
+      ended bigint;
+      blocked boolean;
+    BEGIN
+      IF rid IS NULL OR request_type NOT IN ('approval_request','question_request')
+        OR COALESCE(src->>'agent_id','')<>'' OR src->>'actor_scope'='subagent'
+        OR (src ? 'session_id' AND src->>'session_id' IS DISTINCT FROM sid)
+      THEN RETURN 'unknown'; END IF;
+
+      -- Never reinterpret an old deep link or a bare WS response as the
+      -- newest request with the same public ID, even during projector lag.
+      IF EXISTS (SELECT FROM events r WHERE r.session_id=sid AND r.id<>source_id
+        AND r.event_type IN ('approval_request','question_request','approval_resolved','question_resolved')
+        AND NOT r.owner_retired AND r.payload->>'request_id'=rid)
+      THEN RETURN 'unknown'; END IF;
+
+      -- A reattached Codex broker publishes a different public request ID.
+      -- Correlation can revoke authority, never transfer a decision or create
+      -- authority. Refuse the previous binding even before inbox projection.
+      IF request_type='approval_request' AND rid LIKE 'codex:%' AND src ? 'approval_ref' THEN
+        IF origin IS NULL OR COALESCE(src->>'approval_ref','') !~ '^[0-9a-f]{64}$'
+          OR EXISTS (
+            SELECT FROM events other
+            WHERE other.session_id=sid AND NOT other.owner_retired
+              AND other.id<>source_id AND other.event_type='approval_request'
+              AND other.payload->>'turn_id'=origin
+              AND other.payload->>'approval_ref'=src->>'approval_ref'
+              AND (other.id>source_id OR EXISTS (
+                SELECT FROM attention_items prior
+                WHERE prior.session_id=sid AND prior.source_event_id=other.id
+                  AND (prior.state IN ('submitting','result_unknown','resolved')
+                    OR EXISTS (SELECT FROM attention_action_receipts receipt WHERE receipt.item_id=prior.item_id))
+              ) OR EXISTS (
+                SELECT FROM events outcome WHERE outcome.session_id=sid AND NOT outcome.owner_retired
+                  AND outcome.event_type='approval_resolved'
+                  AND outcome.payload->>'request_id'=other.payload->>'request_id'
+                  AND outcome.payload->>'turn_id'=origin
+              ))
+          ) THEN RETURN 'unknown'; END IF;
+      END IF;
+
+      IF origin IS NULL THEN
+        -- Compatibility for pre-turn providers only, with a single source
+        -- and no conflicting lifecycle. Never strip a managed turn binding.
+        IF request_key IS NOT NULL OR rid LIKE 'codex:%' OR EXISTS (
+          SELECT FROM events t WHERE t.session_id=sid AND t.event_type='turn_status'
+            AND NOT t.owner_retired AND COALESCE(t.payload->>'agent_id','')=''
+            AND COALESCE(t.payload->>'actor_scope','')<>'subagent')
+        THEN RETURN 'unknown'; END IF;
+        RETURN 'current';
+      END IF;
+      IF request_key IS NULL THEN RETURN 'unknown'; END IF;
+
+      SELECT max(t.id), bool_or(t.payload->>'turn_status' IN ('interrupted','abandoned','interrupt_requested'))
+        INTO ended,blocked FROM events t
+        WHERE t.session_id=sid AND t.event_type='turn_status' AND NOT t.owner_retired
+          AND left(t.payload->>'turn_id',512)=left(origin,512) AND t.payload->>'turn_id'=origin
+          AND t.payload->>'turn_status' IS DISTINCT FROM 'running'
+          AND COALESCE(t.payload->>'actor_scope','')<>'subagent' AND COALESCE(t.payload->>'agent_id','')='';
+      IF blocked THEN RETURN 'unknown'; END IF;
+
+      SELECT t.id,t.payload->>'turn_id' INTO started,latest FROM events t
+        WHERE t.session_id=sid AND t.event_type='turn_status' AND NOT t.owner_retired
+          AND t.payload->>'turn_status'='running' AND t.payload->>'resync' IS DISTINCT FROM 'true'
+          AND COALESCE(t.payload->>'agent_id','')='' AND COALESCE(t.payload->>'actor_scope','')<>'subagent'
+        ORDER BY t.id DESC LIMIT 1;
+      IF ended IS NULL AND (started IS NULL OR latest=origin) THEN RETURN 'current'; END IF;
+
+      -- Independent source assertion for the *same* broker, event key,
+      -- public request, kind and source turn, scoped to one successor.
+      -- The current Codex transport does not emit this optional assertion.
+      IF latest<>origin AND latest<>'' AND request_key=request_type||':'||rid AND rid LIKE 'codex:%'
+        AND EXISTS (
+          SELECT FROM events v WHERE v.session_id=sid AND NOT v.owner_retired
+            AND v.id>greatest(source_id,ended,started)
+            AND v.event_type=replace(request_type,'_request','_revalidated')
+            AND v.payload->>'event_id'<>'' AND v.payload->>'request_id'=rid
+            AND v.payload->>'session_id'=sid AND v.payload->>'source_event_id'=request_key
+            AND v.payload->>'previous_turn_id'=origin AND v.payload->>'turn_id'=latest
+            AND v.payload->>'resync' IS DISTINCT FROM 'true'
+            AND COALESCE(v.payload->>'agent_id','')='' AND COALESCE(v.payload->>'actor_scope','')<>'subagent')
+        AND NOT EXISTS (
+          SELECT FROM events t WHERE t.session_id=sid AND NOT t.owner_retired AND t.event_type='turn_status'
+            AND t.payload->>'turn_id'=latest AND t.payload->>'turn_status' IS DISTINCT FROM 'running'
+            AND COALESCE(t.payload->>'agent_id','')='' AND COALESCE(t.payload->>'actor_scope','')<>'subagent')
+      THEN RETURN 'verified:'||latest; END IF;
+      RETURN 'unknown';
+    END $$;
+
     -- Repair approvals created before lifecycle transitions were observed.
     WITH pending AS (
       SELECT DISTINCT i.user_id, CASE WHEN EXISTS (SELECT 1 FROM session_aliases WHERE old_session_id=i.session_id)
@@ -126,6 +226,21 @@ const teamItemSQL = `EXISTS (
 
 /** Compare to the native source, not just a possibly lagging projection.
  * Session, daemon and item rows are locked by both callers. */
+export const requestTurnStateSQL = `CASE WHEN s.agent_type='codex'
+  THEN attention_codex_request_status(e.session_id,e.id,e.event_type,e.payload)
+  ELSE 'current' END`
+export const requestTurnOpenSQL = `((${requestTurnStateSQL}) <> 'unknown')`
+
+// Read projection only. Never persist a cancellation or invent a receipt
+// from a turn marker. Keep submitting decisions bound to their real receipt.
+export const presentedStateSQL = `CASE
+  WHEN i.provider='codex' AND i.state IN ('open','snoozed') AND NOT EXISTS (
+    SELECT FROM events e WHERE e.id=i.source_event_id AND e.session_id=i.session_id AND NOT e.owner_retired
+      AND (e.user_id IS NULL OR e.user_id=i.user_id) AND e.event_type=i.kind||'_request'
+      AND e.payload->>'request_id'=i.request_id AND e.payload->>'event_id' IS NOT DISTINCT FROM i.source_event_key
+      AND ${requestTurnOpenSQL}
+  ) THEN 'result_unknown' ELSE i.state END`
+
 export const liveInteractionSQL = `(
   s.agent_type=i.provider AND s.session_id NOT LIKE 'app-review-demo-%'
   AND s.session_id NOT LIKE 'pending-%' AND s.content_state NOT IN ('deleting','deleted')
@@ -135,7 +250,9 @@ export const liveInteractionSQL = `(
   AND attention_approval_expiry_reason(s.status,s.archived_at) IS NULL
   AND i.source_event_id>s.approval_closed_through_event_id
   AND EXISTS (SELECT 1 FROM events e WHERE e.id=i.source_event_id AND e.session_id=i.session_id
-    AND e.event_type=i.kind||'_request' AND e.payload->>'request_id'=i.request_id)
+    AND NOT e.owner_retired AND (e.user_id IS NULL OR e.user_id=i.user_id)
+    AND e.event_type=i.kind||'_request' AND e.payload->>'request_id'=i.request_id
+    AND (i.provider<>'codex' OR e.payload->>'event_id' IS NOT DISTINCT FROM i.source_event_key) AND ${requestTurnOpenSQL})
   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id=i.session_id AND e.id>i.source_event_id
     AND e.event_type IN (i.kind||'_request',i.kind||'_resolved') AND e.payload->>'request_id'=i.request_id)
   AND (i.expires_at IS NULL OR i.expires_at>clock_timestamp())
@@ -152,6 +269,15 @@ export async function lockPendingInboxInteraction(
   if (!claim?.itemId || !claim.key || typeof claim.personal !== 'boolean') return false
   const approval = command.type === 'approval_response'
   const action = approval ? command.action : command.type === 'question_reject' ? 'reject' : 'answer'
+  // The owner of the socket calls us inside a READ COMMITTED transaction.
+  // Acquire the relevant rows before reading event history. A lock wait can
+  // span another commit and the original statement's snapshot won't see it.
+  const locked = await db.query(`SELECT 1 FROM sessions s JOIN daemons d USING (daemon_id,user_id)
+    JOIN attention_items i USING (session_id,user_id,daemon_id)
+    JOIN attention_action_receipts r ON r.user_id=i.user_id AND r.item_id=i.item_id AND r.idempotency_key=i.submission_key
+    WHERE s.user_id=$1 AND s.daemon_id=$2 AND s.session_id=$3 AND i.item_id=$4 AND i.submission_key=$5
+    FOR SHARE OF s,d,i,r`, [userId,daemonId,command.session_id,claim.itemId,claim.key])
+  if (!locked.rows.length) return false
   // A row lock can wait past the deadline. Re-evaluate the clock after
   // acquiring all locks, including when the conflicting writer rolled back.
   const result = await db.query(`WITH locked_interaction AS MATERIALIZED (

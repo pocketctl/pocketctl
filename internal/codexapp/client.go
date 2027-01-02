@@ -152,6 +152,13 @@ func (c *Client) Close() error {
 	return err
 }
 
+type writeFenceKey struct{}
+
+// WithWriteFence fences only the single request write. Response waiting keeps
+// the original context and is never shortened to the authorization deadline.
+func WithWriteFence(ctx context.Context, check func() bool) context.Context {
+	return context.WithValue(ctx, writeFenceKey{}, check)
+}
 func (c *Client) writeMessage(ctx context.Context, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -172,6 +179,9 @@ func (c *Client) writeMessage(ctx context.Context, value any) error {
 	case <-c.done:
 		return ErrClosed
 	default:
+	}
+	if check, ok := ctx.Value(writeFenceKey{}).(func() bool); ok && (!check() || ctx.Err() != nil) {
+		return ErrRequestNotWritten
 	}
 	if err := c.transport.writeMessage(ctx, raw); err != nil {
 		c.failAll(err)

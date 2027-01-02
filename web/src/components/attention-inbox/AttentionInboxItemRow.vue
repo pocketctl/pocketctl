@@ -14,7 +14,7 @@
         <span>{{ kindLabel }}</span>
         <span v-if="item.risk.classification_incomplete" class="incomplete-dot" :title="t('attention.risk_incomplete')">◇</span>
       </span>
-      <span class="item-title">{{ item.title }}</span>
+      <span class="item-title">{{ attentionTitle(item, t) }}</span>
       <span class="item-meta">{{ item.daemon.display_name }} · {{ item.session.title }}</span>
     </span>
     <span class="item-side">
@@ -26,6 +26,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { attentionTitle } from '../../utils/attentionTitle'
 import { useLocale } from '../../composables/useLocale'
 import { teamProviderLabel } from '../../utils/teamProvider'
 import type { AttentionInboxItem } from '../../types/attentionInbox'
@@ -40,7 +41,7 @@ const stateLabel = computed(() => ({
   open: t('attention.state_open'),
   snoozed: t('attention.state_snoozed'),
   submitting: t('attention.state_submitting'),
-  result_unknown: t('attention.state_unknown'),
+  result_unknown: t(props.item.submitted_at ? 'attention.state_unknown' : 'attention.request_unverified'),
   resolved: t('attention.state_resolved'),
   expired: t('attention.state_expired'),
 })[props.item.state])

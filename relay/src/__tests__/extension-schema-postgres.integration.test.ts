@@ -33,7 +33,7 @@ describeWithDatabase('extension platform PostgreSQL schema', () => {
     await pool?.end()
   })
 
-  test('creates the nine extension tables idempotently on a fresh database', async () => {
+  test('initializes the exact extension and lifecycle tables idempotently', async () => {
     await initExtensionSchema(pool)
     await initExtensionSchema(pool)
 
@@ -56,6 +56,7 @@ describeWithDatabase('extension platform PostgreSQL schema', () => {
       'extension_scope_idempotency',
       'extension_scope_memberships',
       'extension_scope_outbox',
+      'extension_session_deletions',
       'extension_source_outbox',
       'extension_teams',
     ])

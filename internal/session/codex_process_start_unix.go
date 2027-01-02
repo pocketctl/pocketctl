@@ -113,6 +113,25 @@ func startCodexAppServerWithIdentity(ctx context.Context, binary string, generat
 		name = fmt.Sprintf("app-%s-%d.sock", suffix, generation)
 	}
 	socketPath := filepath.Join(dir, name)
+	if PilotEnabled() {
+		m, e := ReadPilotManifest()
+		if e != nil {
+			return nil, e
+		}
+		found := false
+		for _, r := range m.Roots {
+			if r.Home == home && r.Role == "source" {
+				found = true
+			}
+		}
+		if !found {
+			return nil, ErrPilotDenied
+		}
+		socketPath = filepath.Join(home, fmt.Sprintf("pilot-%d.sock", generation))
+		if len(socketPath) > 102 {
+			return nil, ErrPilotDenied
+		}
+	}
 	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -129,6 +148,10 @@ func startCodexAppServerWithIdentity(ctx context.Context, binary string, generat
 	cmd.Env = codexAppServerEnv(cmd.Env)
 	cmd.Env = append(cmd.Env, "POCKETCTL_CODEX_SOCKET="+socketPath)
 	cmd.Args, cmd.Env, err = applyManagedTaskToolsCommand("codex", cmd.Args, cmd.Env)
+	if err != nil {
+		return nil, err
+	}
+	bound, err := pilotConstrain(cmd, socketPath)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +287,7 @@ func startCodexAppServerWithIdentity(ctx context.Context, binary string, generat
 		_ = stop()
 		return nil, errors.New("Codex app-server process changed before ready")
 	}
-	runtime := &codexAppServerRuntime{stderrPipe: stderrReader, launch: computerUseLaunchFromEnv(cmd.Env), PID: cmd.Process.Pid, ProcessStartIdentity: processIdentity, ProcessExecutable: normalizeCwd(process.Executable), Endpoint: socketPath, RemoteURI: "unix://" + socketPath, Client: client}
+	runtime := &codexAppServerRuntime{pilot: bound, stderrPipe: stderrReader, launch: computerUseLaunchFromEnv(cmd.Env), PID: cmd.Process.Pid, ProcessStartIdentity: processIdentity, ProcessExecutable: normalizeCwd(process.Executable), Endpoint: socketPath, RemoteURI: "unix://" + socketPath, Client: client}
 	runtime.Stop = func() error {
 		_ = client.Close()
 		return stop()

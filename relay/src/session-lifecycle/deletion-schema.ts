@@ -38,6 +38,7 @@ export async function initLifecycleDeletionSchema(db:Pick<pg.Pool,'query'>):Prom
     LOOP
       EXECUTE format('GRANT SELECT,INSERT,UPDATE,DELETE ON session_lifecycle_purge_progress TO %I',runtime);
       EXECUTE format('GRANT SELECT,INSERT,UPDATE ON session_lifecycle_usage_days TO %I',runtime);
+      EXECUTE format('GRANT SELECT,UPDATE(row_id,after_id,next_at,lease,last_result) ON session_segment_schedule TO %I',runtime);
       EXECUTE format('GRANT SELECT,UPDATE ON session_lifecycle_purge_control TO %I',runtime);
     END LOOP;
   END $purge_roles$;

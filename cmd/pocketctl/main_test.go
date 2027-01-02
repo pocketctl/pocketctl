@@ -2736,3 +2736,17 @@ func TestBatchInteractionAttempt(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliverUserMessageDoesNotDuplicateQueuedReviewAck(t *testing.T) {
+	sm := promptReceiptSessionStub{
+		agent:   adapter.AgentCodex,
+		mode:    func() string { return protocol.ControlManaged },
+		outcome: &session.InputOutcome{Deferred: true, TurnID: "logical", Evidence: "native_ack"},
+	}
+	err := deliverUserMessage(context.Background(), sm, protocol.ClientMessage{
+		Type: "user_message", SessionID: "target", MsgID: "review", RequestID: "review", Content: "fixture",
+	}, func(protocol.DaemonEvent) { t.Fatal("direct send can overtake or duplicate the ordered receipt") })
+	if err != nil {
+		t.Fatal(err)
+	}
+}

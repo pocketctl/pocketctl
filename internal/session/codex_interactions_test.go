@@ -1015,3 +1015,54 @@ func TestConcurrentCodexGenerationsRouteIdenticalApprovalIDsToOriginalConnection
 		t.Fatalf("responses old=%+v new=%+v", a.responses, b.responses)
 	}
 }
+
+func TestCodexInteractionsRemainingWait(t *testing.T) {
+	for _, tt := range []struct{ resolved, want string }{{"2", protocol.StatusWaitingApproval}, {"1", protocol.StatusWaitingQuestion}} {
+		t.Run(tt.resolved, func(t *testing.T) {
+			out := make(chan protocol.DaemonEvent, 32)
+			c := newCodexInteractions(NewSessionManager(out), 22, newInteractionCodexClient())
+			c.Handle(codexServerRequest(t, "1", "item/fileChange/requestApproval", `{"threadId":"thr_1","turnId":"turn_1","itemId":"a"}`))
+			c.Handle(codexServerRequest(t, "2", "item/tool/requestUserInput", `{"threadId":"thr_1","turnId":"turn_1","itemId":"q","questions":[{"id":"choice","question":"Continue?","options":[{"label":"Yes"}]}]}`))
+			c.Handle(codexNotification("serverRequest/resolved", `{"threadId":"thr_1","requestId":`+tt.resolved+`}`))
+			got := ""
+			for len(out) > 0 {
+				if ev := <-out; ev.Type == "session_status" {
+					got = ev.Status
+				}
+			}
+			if got != tt.want {
+				t.Fatalf("remaining %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCodexReattachedApprovalReference(t *testing.T) {
+	issue := func(item, turn, approval string) (string, string) {
+		output := make(chan protocol.DaemonEvent, 16)
+		broker := newCodexInteractions(NewSessionManager(output), 1, newInteractionCodexClient())
+		defer broker.Close()
+		broker.Handle(codexServerRequest(t, "0", "item/commandExecution/requestApproval", fmt.Sprintf(`{"threadId":"thread","turnId":%q,"itemId":%q,"approvalId":%q,"command":"pwd","availableDecisions":["accept","decline"]}`, turn, item, approval)))
+		event := nextCodexEvent(t, output, "approval_request")
+		raw, _ := json.Marshal(event)
+		var data map[string]any
+		if err := json.Unmarshal(raw, &data); err != nil {
+			t.Fatal(err)
+		}
+		key, _ := data["approval_ref"].(string)
+		return event.RequestID, key
+	}
+	first, ref := issue("cmd", "T3", "a")
+	second, again := issue("cmd", "T3", "a")
+	if first == second || ref == "" || ref != again {
+		t.Fatalf("broker must rotate while approval reference survives: %q %q", ref, again)
+	}
+	for _, b := range [][3]string{{"cmd2", "T3", "a"}, {"cmd", "T4", "a"}, {"cmd", "T3", "b"}} {
+		if _, other := issue(b[0], b[1], b[2]); other == ref {
+			t.Fatal("merged distinct approval", b)
+		}
+	}
+	if _, unknown := issue("", "T3", ""); unknown != "" {
+		t.Fatal("unverified reference")
+	}
+}

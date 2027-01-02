@@ -141,6 +141,27 @@ describe('Router active-session quota', () => {
 
   beforeEach(() => vi.clearAllMocks())
 
+  test('denied reservation fails closed without forwarding or exposing SQL', async () => {
+    vi.mocked(reserveConcurrentSession).mockRejectedValueOnce(Object.assign(new Error('private'), { code: '42501' }))
+    const router = new Router(pool())
+    const daemon = ws()
+    const client = ws()
+    await router.registerDaemon(daemon, { type: 'register', daemon_id: 'd1', hostname: 'host', agents: [], supports_quota_grant: true, capabilities: ['session_sync_v1'] }, 7)
+    router.registerClient(client, 7)
+    daemon._sent.length = 0
+
+    await router.handleClientMessage(client, {
+      type: 'session_create', daemon_id: 'd1', request_id: 'request-3', agent: 'codex', cwd: '/repo',
+    })
+
+    expect(daemon._sent.some((event: any) => event.type === 'session_create')).toBe(false)
+    expect(client._sent.filter((m: any) => m.request_id === 'request-3')).toEqual([{
+      type: 'session_create_failed', request_id: 'request-3', reason: 'quota_reservation_denied',
+      dispatched: false, retryable: false,
+    }])
+    expect(reserveConcurrentSession).toHaveBeenCalledTimes(1)
+  })
+
   test('rejects a third remote create before it reaches the daemon', async () => {
     vi.mocked(reserveConcurrentSession).mockResolvedValue({
       allowed: false,

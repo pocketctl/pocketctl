@@ -33,6 +33,26 @@ func lifecycleBackend(t *testing.T) (*CodexAppServerBackend, *fakeCodexRuntimeCl
 	return b, rpc
 }
 
+func TestCodexOperationConsumesReviewerWitnessOnce(t *testing.T) {
+	b, rpc := lifecycleBackend(t)
+	b.freshReviewer.Store(true)
+	rebuilt := newCodexAppServerBackend(b.sm, b.coord, rpc, b.generation)
+	if rebuilt.freshReviewer.Load() {
+		t.Fatal("reconstructed backend inherited a reviewer witness")
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		current, release, err := b.beginThreadOperation(t.Context(), "a", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed := current.freshReviewer.CompareAndSwap(true, false)
+		release()
+		if claimed != (attempt == 0) || b.sm.FreshPilotReviewer("a") {
+			t.Fatalf("attempt %d: claimed=%v, witness must be spent", attempt, claimed)
+		}
+	}
+}
+
 func TestCodexIdleReaperProtectsUsersAndActiveWork(t *testing.T) {
 	for _, reason := range []string{"lease", "unknown_thread_lease", "turn", "approval", "question", "operation", "none", "dead_lease"} {
 		t.Run(reason, func(t *testing.T) {

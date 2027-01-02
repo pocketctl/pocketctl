@@ -36,6 +36,9 @@ export function useSessionMessageQueue(
   const visible = computed(() => items.value.filter(item => item.state !== 'running'))
   const unresolved = computed(() => recovery?.pending.value.filter(d=>d.kind !== 'input' && d.item) || [])
   const ready = computed(() => enabled.value && online.value && fresh.value && !pending.value && version.value >= 0)
+  const recoveryVerified = computed(() => ready.value && lookupSupported.value
+    && blocked.value !== 'execution_unresolved' && !unresolved.value.length
+    && !items.value.some(item => item.state === 'unknown' || item.state === 'dispatching'))
   const canResume = computed(() => ready.value && blocked.value !== 'execution_unresolved' && !unresolved.value.length
     && !items.value.some(item => !['pending', 'failed'].includes(item.state)))
   const canSteer = computed(() => ready.value && lookupSupported.value && !blocked.value
@@ -199,5 +202,5 @@ export function useSessionMessageQueue(
     if (records.some(d=>!old.some(o=>o.request===d.request) && d.request!==pending.value?.request_id)) refresh()
   },{flush:'post'})
   onScopeDispose(() => clearTimeout(timer))
-  return { visible, blocked, ready, canResume, canSteer, lookupSupported, error, pending, receive, submit, move, refresh, observeStopVersion, unresolved, version }
+  return { visible, blocked, ready, recoveryVerified, canResume, canSteer, lookupSupported, error, pending, receive, submit, move, refresh, observeStopVersion, unresolved, version }
 }

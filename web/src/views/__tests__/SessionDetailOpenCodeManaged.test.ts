@@ -8,6 +8,7 @@ import OpenCodeQuestionCard from '../../components/messages/OpenCodeQuestionCard
 const websocketMock = vi.hoisted(() => ({ handlers: new Map<string, (message: any) => void>(), send: vi.fn(() => true) }))
 
 vi.mock('vue-router', () => ({
+  onBeforeRouteLeave: vi.fn(),
   useRoute: () => ({ params: { id: 'ses_1' }, query: {} }),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }))

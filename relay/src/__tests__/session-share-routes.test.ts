@@ -52,6 +52,7 @@ describe('temporary session share links', () => {
     logger?: any
     store?: ShareStore
     history?: () => Promise<any[]>
+    readPage?: typeof import('../session-share/page.js').readSharePage
   } = {}) {
     const app = Fastify(options.logger)
     apps.push(app)
@@ -65,7 +66,7 @@ describe('temporary session share links', () => {
       isSessionOwnedByUser: vi.fn(async (_pool, userId, sessionId) =>
         (options.owned ?? ((candidateUserId, candidateSessionId) =>
           candidateUserId === 7 && candidateSessionId === 'ses_1'))(userId, sessionId)),
-      readPage: vi.fn(async (_pool, _session, cursor) => ({
+      readPage: options.readPage ?? vi.fn(async (_pool, _session, cursor) => ({
         position: cursor ?? { after: '0', through: '10' },
         next: cursor?.after === '2' ? undefined : { after: '2', through: '10' },
         events: options.history ? await options.history() : options.events ?? [
@@ -160,6 +161,8 @@ describe('temporary session share links', () => {
     expect(detail.body).not.toContain('second-event')
     expect(detail.body).not.toContain('first-event')
     expect(response.body).not.toContain('查看原始记录')
+    expect(response.body).toContain('仅显示对话正文')
+    expect(response.body).not.toContain('执行过程按需展开')
     expect(response.body).toContain('alert(1)')
     expect(response.body).not.toContain('<script>alert(1)</script>')
     expect(response.body).not.toMatch(/<script(?! defer src="\/share\/session\/reader.js")|<form|<iframe/i)
@@ -302,23 +305,76 @@ describe('temporary session share links', () => {
   })
   test('revocation during history read and database failure both fail closed',async()=>{
     const store=memoryStore(),token=signSessionShareToken(7,'ses_1')
-    const app=makeApp({store,history:async()=>{await store.revoke(7,'11111111-1111-4111-8111-111111111111');return []}})
+    const history=vi.fn(async()=>{await store.revoke(7,'11111111-1111-4111-8111-111111111111');return []})
+    const app=makeApp({store,history})
     expect((await app.inject(`/share/session/${token}`)).statusCode).toBe(404)
+    expect(history).toHaveBeenCalledTimes(1)
     store.get=async()=>{throw new Error('database unavailable')}
     expect((await app.inject(`/share/session/${token}`)).statusCode).toBe(503)
   })
 
-  test('a private-only page advances without exposing document data and a revoked cursor stops', async () => {
+  test('public reads skip private pages but echo the requested cursor and retain the opening ceiling', async () => {
+    const through = '9007199254741000'
+    const pages = [
+      {event_type:'session_document_chunk',payload:{text:'PRIVATE'}},
+      {event_type:'agent_text',payload:{text:'https://example.com/PRIVATE'}},
+      {event_type:'user_text',payload:{text:'Question'}},
+      {event_type:'tool_result',payload:{output:'PRIVATE'}},
+      {event_type:'agent_text',payload:{text:'PRIVATE',streaming:true}},
+      {event_type:'agent_text',payload:{text:'Answer'}},
+      {event_type:'tool_call',payload:{input:'PRIVATE'}},
+    ]
+    const reads: string[] = []
+    const app = makeApp({readPage:async (_pool,_session,position={after:'0',through}) => {
+      expect(position.through).toBe(through)
+      const i = Number(position.after)
+      reads.push(position.after)
+      return {position,events:[{id:i+1,...pages[i]}],
+        next:i+1<pages.length ? {after:String(i+1),through} : undefined}
+    }})
+    const path = '/share/session/' + signSessionShareToken(7, 'ses_1')
+    const first = await app.inject(path)
+    expect(first.body).toContain('Question')
+    expect(first.body).not.toMatch(/PRIVATE|Answer|class="process"/)
+    expect(reads).toEqual(['0','1','2'])
+    const cursor = first.body.match(/data-next="([^"]+)"/)![1]
+    const second = await app.inject(path+'?page='+cursor)
+    const html = second.json().html
+    expect(html).toContain('data-cursor="'+cursor+'"')
+    expect(html).toContain('Answer')
+    expect(html).not.toMatch(/PRIVATE|Question/)
+    expect((await app.inject(path+'?page='+cursor)).json().html).toBe(html)
+    const end = await app.inject(path+'?page='+html.match(/data-next="([^"]+)"/)[1])
+    expect(end.json().html).toContain('data-next=""')
+    expect(end.body).not.toContain('PRIVATE')
+  })
+
+  test('a fully filtered session ends in the empty state', async () => {
+    const app = makeApp({events:[{id:1,event_type:'tool_result',payload:{output:'SECRET'}}]})
+    const first = await app.inject('/share/session/' + signSessionShareToken(7, 'ses_1'))
+    expect(first.body).toContain('暂无可显示的会话内容')
+    expect(first.body).not.toMatch(/SECRET|data-next=/)
+  })
+
+  test('a private-only scan is bounded and a revoked cursor stops', async () => {
     const store = memoryStore()
-    const app = makeApp({store,events:[{id:1,event_type:'unknown',payload:{type:'session_document_chunk',text:'SECRET'}}]})
+    const reads: string[] = []
+    const app = makeApp({store,readPage:async (_pool,_session,position={after:'0',through:'8'})=>{
+      reads.push(position.after)
+      const after = String(Number(position.after)+1)
+      return {position,next:after===position.through ? undefined : {after,through:position.through},
+        events:[{id:after,event_type:'unknown',payload:{type:'session_document_chunk',text:'SECRET'}}]}
+    }})
     const path = '/share/session/' + signSessionShareToken(7, 'ses_1')
     const first = await app.inject(path)
     expect(first.body).not.toContain('SECRET')
+    expect(reads).toEqual(['0','1','2','3'])
     const cursor = first.body.match(/data-next="([^"]+)"/)![1]
     const url = path + '?page=' + cursor
     const next = await app.inject(url)
     expect(next.json().html).toContain('data-next=""')
     expect(next.body).not.toContain('SECRET')
+    expect(reads).toEqual(['0','1','2','3','4','5','6','7'])
     expect((await app.inject(url + '&detail=raw-1')).statusCode).toBe(404)
     expect((await app.inject(url + 'x')).statusCode).toBe(404)
     const other = await store.create(7, 'ses_1', randomUUID())
@@ -361,7 +417,7 @@ describe('temporary session share links', () => {
   })
 
   test('expiry blocks follow-up reads even when a browser still has a valid page cursor', async () => {
-    const history = vi.fn(async () => [])
+    const history = vi.fn(async () => [{id:1,event_type:'user_text',payload:{text:'hello'}}])
     const app = makeApp({history})
     const path = '/share/session/' + signSessionShareToken(7, 'ses_1')
     const cursor = (await app.inject(path)).body.match(/data-next="([^"]+)"/)![1]

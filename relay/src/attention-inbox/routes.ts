@@ -107,12 +107,14 @@ export function registerAttentionInboxRoutes(
   app.get('/api/attention-inbox/v1/items/lookup', async (req, reply) => {
     const access = await authenticate(req, reply, dependencies)
     if (!access) return fail(reply, 401, 'unauthorized', 'Unauthorized')
-    const { session_id, kind, request_id } = req.query as Record<string, unknown>
+    const { session_id, kind, request_id, daemon_id, request_turn_id, request_event_key } = req.query as Record<string, unknown>
     if (typeof session_id !== 'string' || !session_id || session_id.length > 128
       || typeof request_id !== 'string' || !request_id || request_id.length > 4096
+      || [daemon_id,request_turn_id,request_event_key].some(v => v !== undefined && (typeof v !== 'string' || !v || v.length>4096))
       || (kind !== 'approval' && kind !== 'question')) return fail(reply, 400, 'invalid_request', 'Invalid target')
     const match = await lookupInteraction(dependencies.pool, dependencies.config.mode, access.userId,
-      { sessionId: session_id, kind, requestId: request_id })
+      { sessionId: session_id, kind, requestId: request_id, daemonId: daemon_id as string | undefined,
+        turnId: request_turn_id as string | undefined, eventKey: request_event_key as string | undefined })
     if (!match) return fail(reply, 404, 'item_not_found', 'Item not found')
     return match.route === 'actions' ? { route: match.route, item: serializeAttentionItem(match.item) } : match
   })

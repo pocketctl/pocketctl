@@ -136,8 +136,18 @@ export function apnsEnvelope(payload: PushPayload) {
   const session = payload.data?.session_id;
   if (validRouteId(session) && ['approval', 'interactive', 'question', 'high_risk', 'session_status', 'session_completion'].includes(type)) {
     route.session_id = session;
+    const ref=payload.data?.return_ref
+    if ((type==='session_completion'||type==='session_status') && typeof ref==='string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(ref)) route.return_ref=ref
     const request = payload.data?.request_id;
-    if (!['session_status','session_completion'].includes(type) && validRouteId(request)) route.request_id = request;
+    if (!['session_status','session_completion'].includes(type) && validRouteId(request)) {
+      route.request_id = request;
+      // Non-authorizing event pointer. The authenticated around lookup still
+      // validates session ownership and the request on the original event.
+      const origin = payload.data?.source_event_id;
+      if (typeof origin === 'string' && /^[1-9]\d{0,18}$/.test(origin) && BigInt(origin) <= 9223372036854775807n) {
+        route.source_event_id = origin;
+      }
+    }
   }
   return {
     aps: {

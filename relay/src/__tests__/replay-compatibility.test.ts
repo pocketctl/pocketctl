@@ -116,3 +116,19 @@ test('Desktop diagnostic compatibility is directional and restricted to the same
   }
   expect(() => assertReplayCompatible(completed, {...diagnosed,turn_status:'running'}, desktop)).toThrow('replay_payload_conflict')
 })
+
+test('managed Codex duplicate historical self-link is equivalent only for the exact initial full final',()=>{
+ const hash=(s:string)=>createHash('sha256').update(s).digest('hex').slice(0,16)
+ const text='result',part=hash(['s','n','p','agent_text'].join('\0'))
+ const original={type:'agent_text',session_id:'s',source_turn_id:'n',turn_id:'t',part_id:'p',final:true,streaming:true,
+  revision:1,chunk_seq:0,byte_offset:0,text,total_bytes:6,content_hash:hash(text),
+  stream_id:'codex:1:stream:agent_text:s:n:p',event_id:'codex:1:part:'+part+':final:'+hash(text)}
+ const registration={agent_type:'codex',control_mode:'managed',source:'terminal'}
+ const repeated={...original,resync:true,revision:2,previous_event_id:original.event_id,replace:true}
+ expect(()=>assertReplayCompatible(original,repeated,registration)).not.toThrow()
+ for(const change of [{text:'other'},{part_id:'other'},{revision:3},{previous_event_id:'other'},{resync:false},
+   {replace:false},{message_phase:'commentary'},{secret:true},{stream_id:'other'},{source_turn_id:'other'},{memory_source:{}}])
+  expect(()=>assertReplayCompatible(original,{...repeated,...change},registration)).toThrow()
+ expect(()=>assertReplayCompatible(original,repeated,{...registration,source:'observer'})).toThrow()
+ expect(()=>assertReplayCompatible({...original,text:undefined},{...repeated,text:undefined},registration)).toThrow()
+})

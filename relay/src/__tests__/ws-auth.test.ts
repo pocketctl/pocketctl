@@ -169,3 +169,19 @@ test('an expired initial registration cannot use the inventory refresh path', as
  expect(dependencies.registerDaemon).not.toHaveBeenCalled()
  expect(dependencies.router.refreshDaemonAgents).not.toHaveBeenCalled()
 })
+
+test('burst retry hints are opt-in and do not admit a client or consume its ticket', () => {
+  const reason = 'burst rate limit exceeded'
+  for (const [type, enabled] of [['client', '1'], ['client', ''], ['daemon', '1']]) {
+    const { socket, handler, dependencies } = makeHandler({
+      rateLimiter: { check: () => ({ allowed: false, reason, retryAfterMs: 9543 }) },
+    })
+    connect(handler, socket, { type, burst_retry: enabled, ticket: 'not-consumed' })
+    expect(socket.closed).toEqual([{ code: 4029, reason }])
+    expect(socket.sent).toEqual(type === 'client' && enabled
+      ? [{ type: 'disconnect', reason: 'burst_rate_limit', retryable: true, retry_after_ms: 9543 }]
+      : [])
+    expect(dependencies.consumeTicket).not.toHaveBeenCalled()
+    expect(dependencies.router.registerClient).not.toHaveBeenCalled()
+  }
+})

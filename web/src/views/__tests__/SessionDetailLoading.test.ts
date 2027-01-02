@@ -18,6 +18,7 @@ const websocketMock = vi.hoisted(() => ({
 const routeMock = vi.hoisted(() => ({ current: null as any, replace: vi.fn() }))
 
 vi.mock('vue-router', () => ({
+  onBeforeRouteLeave: vi.fn(),
   useRoute: () => routeMock.current,
   useRouter: () => ({ push: vi.fn(), replace: routeMock.replace }),
 }))
@@ -1157,6 +1158,30 @@ describe('SessionDetail history loading', () => {
     expect(websocketMock.send.mock.calls.filter(([m]) => m.type === 'replay')).toHaveLength(3)
     expect(vm.isLoadingBackward).toBe(false)
     expect(vm.messages.filter((m: any) => m.type === 'tool_call')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  test('a replay queued through 4029 handshakes starts its page deadline on admission', async () => {
+    vi.useFakeTimers()
+    const wrapper = shallowMount(SessionDetail)
+    await flushPromises()
+    const vm = wrapper.vm as any
+    vm.connected = false
+    vm.loadHistory(false)
+    const requests = () => websocketMock.send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'replay')
+    const request = requests().at(-1)!
+    const count = requests().length
+    await vi.advanceTimersByTimeAsync(15_612)
+    expect(vm.isLoading).toBe(true)
+    vm.connected = true
+    await wrapper.vm.$nextTick()
+    await vi.advanceTimersByTimeAsync(60)
+    expect(requests()).toHaveLength(count)
+    websocketMock.handlers.get('replay_end')?.({ session_id: 'session-http-lan', req_id: request.req_id, last_seq: 5197, newest_seq: 62622, has_more: false })
+    await flushPromises()
+    expect(vm.latestCursor).toBe(62622)
+    expect(vm.isLoading).toBe(false)
+    expect(vm.historyReadFailed).toBe(false)
     wrapper.unmount()
   })
 

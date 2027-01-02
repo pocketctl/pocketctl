@@ -9,7 +9,8 @@ const mocks = vi.hoisted(() => ({
   route: null as any,
   push: vi.fn(), replace: vi.fn(), send: vi.fn(() => true),
 }))
-vi.mock('vue-router', () => ({ useRoute: () => mocks.route, useRouter: () => ({ push: mocks.push, replace: mocks.replace }) }))
+vi.mock('vue-router', () => ({
+  onBeforeRouteLeave: vi.fn(), useRoute: () => mocks.route, useRouter: () => ({ push: mocks.push, replace: mocks.replace }) }))
 vi.mock('../../composables/useWebSocket', () => ({
   useWebSocket: () => ({
     connected: ref(true), reconnecting: ref(false), connect: vi.fn(), send: mocks.send,
@@ -57,6 +58,23 @@ beforeEach(() => {
 afterEach(() => { wrapper?.unmount(); vi.restoreAllMocks() })
 
 describe('SessionDetail host filtering', () => {
+  test('H01 H02 paged search can open remote rows, stale completions cannot replace a newer query', async()=>{
+    let finish!: (page:any)=>void
+    const old=new Promise<any>(resolve=>{finish=resolve})
+    const page=(id:string)=>({sessions:[{...sessions[0],session_id:id,title:id}],has_more:false,next_cursor:null,revision:0,order_mode:'activity' as const})
+    vi.spyOn(organization,'listOrganizedSessions').mockImplementation(opts=>opts.q==='slow' ? old : Promise.resolve(page('remote-31')))
+    vi.spyOn(organization,'organizationRequest').mockResolvedValue({session_ids:[]})
+    await openPage()
+    await wrapper.get('.session-search-toggle').trigger('click')
+    await wrapper.get('.session-browser-search input').setValue('slow')
+    await new Promise(resolve=>setTimeout(resolve,270))
+    await wrapper.get('.session-browser-search input').setValue('remote-31')
+    await new Promise(resolve=>setTimeout(resolve,270))
+    finish(page('remote-6'));await flushPromises()
+    expect(wrapper.find('[data-session-row="remote-6"]').exists()).toBe(false)
+    await wrapper.get('[data-session-row="remote-31"]').trigger('click')
+    expect(mocks.push).toHaveBeenCalledWith('/session/remote-31')
+  })
   test('keeps host scope available when the personal account has only one host', async () => {
     await openPage()
     mocks.handlers.get('session_list')!({ sessions: [sessions[0]] })
@@ -147,6 +165,8 @@ describe('SessionDetail host filtering', () => {
     expect(wrapper.get('.host-filter-trigger').text()).toContain('session.host_filter_all')
     expect(wrapper.get('.session-toolbar-host').text()).toContain('Server')
     expect(wrapper.find('.banner-warning').exists()).toBe(true)
+    expect(wrapper.findAll('.banner-warning[role=status]')).toHaveLength(1)
+    expect(wrapper.find('.chat-messages .banner-warning').exists()).toBe(false)
   })
 
   test('combines agent scope, resets unavailable agents, and exposes hosts with no sessions', async () => {

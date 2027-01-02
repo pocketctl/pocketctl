@@ -1,4 +1,6 @@
+import {initContinuity} from '../session-progress/schema.js'
 import type pg from 'pg'
+import {personalTeamBindingSQL} from '../team/personal-session-binding.js'
 
 export async function initSessionWatchSchema(db: Pick<pg.Pool, 'query'>): Promise<void> {
   await db.query(`
@@ -44,6 +46,11 @@ export async function initSessionWatchSchema(db: Pick<pg.Pool, 'query'>): Promis
     );
     CREATE INDEX IF NOT EXISTS watch_state_user ON session_watch_state(user_id);
     CREATE INDEX IF NOT EXISTS watch_state_subscribed ON session_watch_state(user_id) WHERE watch_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS session_watch_team_fences (
+      session_row INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      PRIMARY KEY(session_row,user_id)
+    );
 
     -- Only a digest survives delivery. It guards against the same terminal
     -- appearing under a different event_id or a new subscription generation.
@@ -56,6 +63,7 @@ export async function initSessionWatchSchema(db: Pick<pg.Pool, 'query'>): Promis
       PRIMARY KEY(session_row,turn_hash)
     );
     ALTER TABLE session_watch_terminals ADD COLUMN IF NOT EXISTS failure BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE session_watch_terminals ADD COLUMN IF NOT EXISTS delivery_revoked BOOLEAN NOT NULL DEFAULT false;
     CREATE INDEX IF NOT EXISTS watch_terminals_pending ON session_watch_terminals(created_at)
       WHERE device_ids IS NOT NULL;
 
@@ -108,8 +116,14 @@ export async function initSessionWatchSchema(db: Pick<pg.Pool, 'query'>): Promis
         DELETE FROM session_watch_state w USING sessions s WHERE s.id=w.session_row
           AND s.session_id=NEW.session_id AND w.user_id=NEW.user_id;
       ELSE
+        INSERT INTO session_watch_team_fences(session_row,user_id)
+          SELECT s.id,s.user_id FROM sessions s WHERE s.session_id=NEW.native_session_id AND s.user_id=NEW.owner_user_id
+          ON CONFLICT DO NOTHING;
         DELETE FROM session_watch_state w USING sessions s WHERE s.id=w.session_row
-          AND s.session_id=NEW.native_session_id;
+          AND s.session_id=NEW.native_session_id AND s.user_id=NEW.owner_user_id;
+        UPDATE session_watch_terminals t SET device_ids=NULL,watch_id=NULL,delivery_revoked=true FROM sessions s
+          WHERE t.session_row=s.id AND s.session_id=NEW.native_session_id AND s.user_id=NEW.owner_user_id
+            AND NOT t.delivery_revoked;
       END IF;
       RETURN NULL;
     END $$;
@@ -122,5 +136,58 @@ export async function initSessionWatchSchema(db: Pick<pg.Pool, 'query'>): Promis
     DROP TRIGGER IF EXISTS session_watch_team_revoke ON collaboration_session_agent_bindings;
     CREATE TRIGGER session_watch_team_revoke AFTER INSERT OR UPDATE OF state,native_session_id ON collaboration_session_agent_bindings
       FOR EACH ROW WHEN (NEW.state='active' AND NEW.native_session_id IS NOT NULL) EXECUTE FUNCTION revoke_session_watch();
+
+    CREATE OR REPLACE FUNCTION revoke_collaboration_call_watches() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+    DECLARE target_binding TEXT;
+    BEGIN
+      IF TG_TABLE_NAME='collaboration_calls' THEN
+        target_binding:=NEW.binding_id;
+      ELSIF TG_TABLE_NAME='collaboration_session_agent_bindings' THEN
+        target_binding:=NEW.binding_id;
+      END IF;
+      WITH managed AS (
+        SELECT DISTINCT s.id,s.user_id FROM collaboration_calls c JOIN team_agent_offers o ON o.offer_id=c.offer_id
+        JOIN sessions s ON s.session_id=c.native_session_id AND s.user_id=o.owner_user_id
+        WHERE (target_binding IS NULL OR c.binding_id=target_binding)
+          AND (TG_TABLE_NAME<>'collaboration_sessions' OR c.team_session_id=NEW.team_session_id)
+          AND c.code_workspace IS NOT NULL AND ${personalTeamBindingSQL} IS NOT NULL
+      ), fenced AS (
+        INSERT INTO session_watch_team_fences(session_row,user_id) SELECT id,user_id FROM managed
+          ON CONFLICT DO NOTHING RETURNING session_row
+      ), removed AS (
+        DELETE FROM session_watch_state w USING managed m WHERE w.session_row=m.id RETURNING w.session_row
+      )
+      UPDATE session_watch_terminals t SET device_ids=NULL,watch_id=NULL,delivery_revoked=true FROM managed m
+        WHERE t.session_row=m.id AND NOT t.delivery_revoked;
+      RETURN NULL;
+    END $$;
+    DROP TRIGGER IF EXISTS session_watch_call_revoke ON collaboration_calls;
+    CREATE TRIGGER session_watch_call_revoke AFTER INSERT OR UPDATE OF native_session_id,code_workspace,binding_id ON collaboration_calls
+      FOR EACH ROW WHEN (NEW.code_workspace IS NOT NULL AND NEW.native_session_id IS NOT NULL) EXECUTE FUNCTION revoke_collaboration_call_watches();
+    DROP TRIGGER IF EXISTS session_watch_call_binding_revoke ON collaboration_session_agent_bindings;
+    CREATE TRIGGER session_watch_call_binding_revoke AFTER INSERT OR UPDATE OF state ON collaboration_session_agent_bindings
+      FOR EACH ROW WHEN (NEW.state='active') EXECUTE FUNCTION revoke_collaboration_call_watches();
+    DROP TRIGGER IF EXISTS session_watch_call_conversation_revoke ON collaboration_sessions;
+    CREATE TRIGGER session_watch_call_conversation_revoke AFTER UPDATE OF state ON collaboration_sessions
+      FOR EACH ROW WHEN (NEW.state IN ('active','paused')) EXECUTE FUNCTION revoke_collaboration_call_watches();
+
+    -- Upgrade only outstanding watches and queued deliveries. Previously
+    -- recorded history remains available to its owner under current access.
+    WITH candidates AS (
+      SELECT session_row FROM session_watch_state
+      UNION
+      SELECT session_row FROM session_watch_terminals WHERE device_ids IS NOT NULL
+    ), managed AS (
+      SELECT s.id,s.user_id FROM candidates c JOIN sessions s ON s.id=c.session_row
+        WHERE ${personalTeamBindingSQL} IS NOT NULL
+    ), fenced AS (
+      INSERT INTO session_watch_team_fences(session_row,user_id) SELECT id,user_id FROM managed
+        ON CONFLICT DO NOTHING RETURNING session_row
+    ), removed AS (
+      DELETE FROM session_watch_state w USING managed m WHERE w.session_row=m.id RETURNING w.session_row
+    )
+    UPDATE session_watch_terminals t SET device_ids=NULL,watch_id=NULL,delivery_revoked=true FROM managed m
+      WHERE t.session_row=m.id AND NOT t.delivery_revoked;
   `)
+  await initContinuity(db)
 }

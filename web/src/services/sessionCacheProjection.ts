@@ -28,6 +28,10 @@ export function historyPreview(rows: any[], options: { includeStreaming?: boolea
         count: completed.length, tools: [...new Set(completed.map(item => String(item.tool)))].slice(0, 5) })
     } else if (row.role === 'user' || row.type === 'agent_text' || row.type === 'agent_reasoning') {
       projected.push({ ...pick(row, ['id', 'type', 'role', 'turn_id', 'retry_of_turn_id', 'reading_event_id']),
+        ...(row.type === 'agent_text' && row.turn_id?.startsWith('turn:v1:codex:') ? {
+          ...pick(row, ['source_turn_id', 'actor_scope', 'flow_scope', 'content_class', 'streamId']),
+          truncatedPreview: String(row.content || '').length > 16000,
+        } : {}),
         ...(row.type === 'agent_reasoning' ? {
           ...pick(row, ['source_turn_id', 'actor_scope', 'flow_scope', 'content_class', 'streamId', 'messageId', 'partId']),
           previewReasoningRun: String(reasoning.continuationHeads.get(String(row.id))?.id ?? row.id),
@@ -82,4 +86,40 @@ export function restoreCodexPreviewRows(rows: any[], anchorId?: string): any[] {
 
 export function cacheReadDenied(error: any): boolean {
   return [401, 403, 404].includes(error?.status) || /unauthorized|forbidden|not.found|access.denied|access.revoked|permission.denied|session.deleted/i.test(String(error?.code || error?.message || error || ''))
+}
+
+// One root timeline per host/session. Pair occurrences, never a set of strings.
+// The rollout has no part_id. Require its native turn and a completed App
+// Server stream from that exact turn. Keep both raw events and reading keys.
+export function codexReplyRows(rows: any[]): any[] {
+  const waiting = new Map<string, { source: string; index: number }[]>()
+  const seen = new Set<string>()
+  const hidden = new Set<number>()
+  const aliases = new Map<number, string>()
+  for (const [index, row] of rows.entries()) {
+    if (row.type !== 'agent_text' || row.streaming || !row.content || !row.source_turn_id ||
+        row.actor_scope !== 'root' || row.flow_scope !== 'main' || row.content_class !== 'dialogue' ||
+        !String(row.turn_id).startsWith('turn:v1:codex:') || row.truncatedPreview) continue
+    const event = String(row.reading_event_id || '')
+    const native = /^codex:\d+:part:/.test(event) && /^codex:(?:\d+:)?stream:agent_text:/.test(row.streamId || '') &&
+      row.streamId.includes(':' + row.source_turn_id + ':')
+    const rollout = /^jsonl:[^:]+:\d+:\d+$/.test(event)
+    if (!native && !rollout) continue
+    const identity = JSON.stringify([row.turn_id, row.source_turn_id, event])
+    if (seen.has(identity)) { hidden.add(index); continue }
+    seen.add(identity)
+    const source = native ? 'native' : 'rollout'
+    const key = JSON.stringify([row.turn_id, row.source_turn_id, row.content])
+    const pending = waiting.get(key) || []
+    if (pending.length && pending[0].source !== source) {
+      aliases.set(pending.shift()!.index, event)
+      hidden.add(index)
+    } else {
+      pending.push({source, index})
+      waiting.set(key, pending)
+    }
+  }
+  if (!hidden.size) return rows
+  return rows.flatMap((row, index) => hidden.has(index) ? [] :
+    [aliases.has(index) ? { ...row, readingAlias: aliases.get(index) } : row])
 }

@@ -192,7 +192,7 @@ export class TeamDispatchService {
       ownerUserId,
       capability: 'team_collaboration_dispatch_v1',
       command,
-    }))
+    }), claimed)
     if (sendResult !== 'sent') {
       await this.settleNotSent(claimed, reservationId, operation)
       const reason = sendResult === 'access_denied' ? 'team_access_revoked' : 'daemon_unavailable'

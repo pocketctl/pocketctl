@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,6 +34,7 @@ type codexPendingInteraction struct {
 	threadID          string
 	turnID            string
 	kind              string
+	verifiedForTurn   string
 	method            string
 	requestID         codexapp.RequestID
 	available         map[string]struct{}
@@ -72,7 +74,9 @@ func newCodexThreadSequencer() *codexThreadSequencer {
 type codexInteractions struct {
 	sm         *SessionManager
 	generation uint64
-	client     codexRuntimeClient
+	// A process-local generation can repeat after a daemon restart.
+	instance string
+	client   codexRuntimeClient
 
 	mu                  sync.Mutex
 	pendingByPublic     map[string]*codexPendingInteraction
@@ -80,7 +84,10 @@ type codexInteractions struct {
 	resolvedPublic      map[string]string
 	resolvedNative      map[string]struct{}
 	cuRecoveryBlocked   map[string]bool
-	interruptedTurns    map[string]string
+	interruptedTurns    map[interruptedCodexTurn]bool
+	decisionTurns       map[string]string
+	endedTurns          map[interruptedCodexTurn]bool
+	blockedTurns        map[interruptedCodexTurn]bool
 	deferredStatus      map[string]codexDeferredStatus
 	resolvingByThread   map[string]int
 	lifecycleRevision   map[string]uint64
@@ -94,13 +101,95 @@ type codexInteractions struct {
 	afterSendBlocked    func()
 }
 
+type interruptedCodexTurn struct{ thread, turn string }
+
+// The lifecycle sequencer serializes decisions and Stop, including a Stop
+// whose native cancellation write failed. The latter is retryable only as Stop.
+func (c *codexInteractions) stoppedLocked(p *codexPendingInteraction) bool {
+	return p != nil && p.turnID != "" && c.interruptedTurns[interruptedCodexTurn{p.threadID, p.turnID}]
+}
+
+// Turn facts are scoped to this app-server connection, just like public
+// request IDs. Ending a turn only fences a decision. It must not manufacture
+// a cancellation, approval or reply for a still-pending native server request.
+// mu linearizes this fence with markResolvingLocked (the last check before
+// Respond). A response already in flight keeps its own lifecycle and receipt.
+func (c *codexInteractions) observeDecisionTurn(e protocol.DaemonEvent) {
+	if e.SessionID == "" || e.TurnID == "" || e.AgentID != "" || e.ActorScope == "subagent" || e.Resync {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := interruptedCodexTurn{e.SessionID, e.TurnID}
+	switch e.Type {
+	case protocol.EventTypeTurnStatus:
+		switch e.TurnStatus {
+		case protocol.TurnStateRunning:
+			if c.endedTurns[key] {
+				return
+			}
+			if previous := c.decisionTurns[e.SessionID]; previous != "" && previous != e.TurnID {
+				c.endedTurns[interruptedCodexTurn{e.SessionID, previous}] = true
+			}
+			c.decisionTurns[e.SessionID] = e.TurnID
+		case protocol.TurnStateCompleted, protocol.TurnStateFailed, protocol.TurnStateAbandoned, protocol.TurnStateInterrupted, protocol.TurnStateInterruptRequested:
+			c.endedTurns[key] = true
+			if e.TurnStatus != protocol.TurnStateCompleted && e.TurnStatus != protocol.TurnStateFailed {
+				c.blockedTurns[key] = true
+			}
+		}
+	case "approval_revalidated", "question_revalidated":
+		// Reserved for an explicit native assertion. Codex currently provides
+		// no such query. Never infer this from replay, waiting or a timer.
+		p := c.pendingByPublic[e.SessionID+"\x00"+e.RequestID]
+		if p == nil || p.turnID == "" || c.stoppedLocked(p) || c.endedTurns[key] ||
+			c.decisionTurns[e.SessionID] != e.TurnID || e.EventID == "" || e.PreviousTurnID != logicalCodexTurnID(e.SessionID, p.turnID) {
+			return
+		}
+		kind := "approval"
+		if p.kind == codexQuestion {
+			kind = "question"
+		} else if !isCodexApprovalKind(p.kind) {
+			return
+		}
+		if e.Type == kind+"_revalidated" && e.SourceEventID == kind+"_request:"+p.publicID {
+			p.verifiedForTurn = e.TurnID
+		}
+	}
+}
+
+func (c *codexInteractions) supersededLocked(p *codexPendingInteraction) bool {
+	current := c.decisionTurns[p.threadID]
+	return current != "" && current != logicalCodexTurnID(p.threadID, p.turnID) && current != p.verifiedForTurn
+}
+
+func (c *codexInteractions) unverifiedLocked(p *codexPendingInteraction) bool {
+	if p == nil {
+		return false
+	}
+	current := c.decisionTurns[p.threadID]
+	if p.turnID == "" {
+		return current != ""
+	}
+	origin := logicalCodexTurnID(p.threadID, p.turnID)
+	key := interruptedCodexTurn{p.threadID, origin}
+	if c.blockedTurns[key] {
+		return true
+	}
+	if current != "" && p.verifiedForTurn == current && !c.endedTurns[interruptedCodexTurn{p.threadID, current}] {
+		return false
+	}
+	return c.endedTurns[key] || current != "" && current != origin
+}
+
 func newCodexInteractions(sm *SessionManager, generation uint64, client codexRuntimeClient) *codexInteractions {
 	return &codexInteractions{
-		sm: sm, generation: generation, client: client,
+		sm: sm, generation: generation, instance: rand.Text(), client: client,
 		pendingByPublic: make(map[string]*codexPendingInteraction),
 		pendingByNative: make(map[string]*codexPendingInteraction),
 		resolvedPublic:  make(map[string]string), resolvedNative: make(map[string]struct{}),
-		interruptedTurns:  make(map[string]string),
+		interruptedTurns: make(map[interruptedCodexTurn]bool),
+		decisionTurns:    make(map[string]string), endedTurns: make(map[interruptedCodexTurn]bool), blockedTurns: make(map[interruptedCodexTurn]bool),
 		deferredStatus:    make(map[string]codexDeferredStatus),
 		resolvingByThread: make(map[string]int),
 		lifecycleRevision: make(map[string]uint64),
@@ -335,6 +424,7 @@ func (c *codexInteractions) handleApproval(message codexapp.Inbound, kind string
 		ThreadID           string            `json:"threadId"`
 		TurnID             string            `json:"turnId"`
 		ItemID             string            `json:"itemId"`
+		ApprovalID         string            `json:"approvalId"`
 		Command            *string           `json:"command"`
 		Cwd                string            `json:"cwd"`
 		Reason             *string           `json:"reason"`
@@ -390,6 +480,18 @@ func (c *codexInteractions) handleApproval(message codexapp.Inbound, kind string
 		Type: "approval_request", SessionID: params.ThreadID, RequestID: pending.publicID,
 		ApprovalKind: kind, AvailableDecisions: available, Tool: kind, CallID: params.ItemID,
 		Command: command, Cwd: params.Cwd, Description: description, Files: files,
+	}
+	// A reconnect rotates the public, broker-scoped decision address. Keep
+	// a separate, non-authorizing reference for a replayed native request.
+	// Scope approvalId to its item; older servers only have a typed RPC id.
+	if params.TurnID != "" && params.ItemID != "" {
+		native := "approval:" + params.ApprovalID
+		if params.ApprovalID == "" {
+			native = "rpc:" + message.ID.Key()
+		}
+		identity, _ := json.Marshal([5]string{params.ThreadID, params.TurnID, params.ItemID, message.Method, native})
+		key := sha256.Sum256(identity)
+		event.ApprovalRef = hex.EncodeToString(key[:])
 	}
 	event.RiskLevel, event.RiskIncomplete, event.RiskReasons = riskLevel, riskIncomplete, riskReasons
 	event.SecurityContext = securityContextForPublication(c.sm.trustedActionPolicy, pending.securityContext)
@@ -472,7 +574,7 @@ func (c *codexInteractions) addPending(pending *codexPendingInteraction) bool {
 	c.pendingByNative[pending.nativeKey] = pending
 	c.pendingByPublic[pending.threadID+"\x00"+pending.publicID] = pending
 	c.lifecycleRevision[pending.threadID]++
-	interrupted := pending.turnID != "" && c.interruptedTurns[pending.threadID] == pending.turnID
+	interrupted := c.stoppedLocked(pending)
 	c.mu.Unlock()
 	if interrupted {
 		// Requests already in flight can arrive after Stop. Do not reopen a
@@ -494,7 +596,7 @@ func (c *codexInteractions) CancelTurn(threadID, turnID string) error {
 	}
 	defer release()
 	c.mu.Lock()
-	c.interruptedTurns[threadID] = turnID
+	c.interruptedTurns[interruptedCodexTurn{threadID, turnID}] = true
 	var pending []*codexPendingInteraction
 	for _, request := range c.pendingByNative {
 		if request.threadID == threadID && request.turnID == turnID {
@@ -517,6 +619,7 @@ func (c *codexInteractions) cancelPending(pending *codexPendingInteraction, publ
 	var result any
 	var rpcErr *codexapp.RPCError
 	event := protocol.DaemonEvent{SessionID: pending.threadID, RequestID: pending.publicID, Reason: protocol.TurnReasonUserRequested}
+	stampTurnIdentity(&event, pending.threadID, pending.turnID, "")
 	switch pending.kind {
 	case codexMcpElicitation:
 		result = map[string]any{"action": "cancel"}
@@ -546,8 +649,7 @@ func (c *codexInteractions) cancelPending(pending *codexPendingInteraction, publ
 	}
 	c.blockComputerUseRecovery(pending)
 	if published {
-		c.publishEvent(event)
-		c.finishResolution(pending.threadID)
+		c.publishResolution(pending, event)
 	} else {
 		// No waiting card/state was published for this late request. In
 		// particular, do not resurrect running after native completion.
@@ -579,6 +681,10 @@ func (c *codexInteractions) ResolveApproval(ctx context.Context, threadID, publi
 		return fmt.Errorf("Codex interaction broker is closed")
 	}
 	pending, ok := c.pendingByPublic[threadID+"\x00"+publicID]
+	if c.stoppedLocked(pending) || c.unverifiedLocked(pending) {
+		c.mu.Unlock()
+		return fmt.Errorf("Codex request is no longer verified for this turn")
+	}
 	if !ok || !isCodexApprovalKind(pending.kind) {
 		_, resolved := c.resolvedPublic[threadID+"\x00"+publicID]
 		c.mu.Unlock()
@@ -596,8 +702,18 @@ func (c *codexInteractions) ResolveApproval(ctx context.Context, threadID, publi
 		c.mu.Unlock()
 		return err
 	}
+	if PilotEnabled() && !pilotDecisionMatches(ctx, pending, action, c.decisionTurns[threadID]) {
+		c.mu.Unlock()
+		return ErrPilotDenied
+	}
 	c.markResolvingLocked(pending)
 	c.mu.Unlock()
+	// Host inspection must not acquire the coordinator lock under c.mu.
+	// Validate after admission, immediately before native consumption.
+	if PilotEnabled() && !c.pilotDecisionLive(ctx, pending, action) {
+		c.restoreAfterWriteFailure(pending)
+		return ErrPilotDenied
+	}
 	if err := c.client.Respond(pending.requestID, result, nil); err != nil {
 		c.restoreAfterWriteFailure(pending)
 		return err
@@ -605,11 +721,10 @@ func (c *codexInteractions) ResolveApproval(ctx context.Context, threadID, publi
 	if c.closed.Load() {
 		return fmt.Errorf("Codex interaction broker is closed")
 	}
-	c.publishEvent(protocol.DaemonEvent{
+	c.publishResolution(pending, protocol.DaemonEvent{
 		Type: "approval_resolved", SessionID: threadID, RequestID: publicID,
 		Action: action, Approved: approved,
 	})
-	c.finishResolution(threadID)
 	return nil
 }
 
@@ -675,6 +790,10 @@ func (c *codexInteractions) resolveMcpElicitation(ctx context.Context, threadID,
 		return fmt.Errorf("Codex interaction broker is closed")
 	}
 	pending, ok := c.pendingByPublic[threadID+"\x00"+publicID]
+	if c.stoppedLocked(pending) || c.unverifiedLocked(pending) {
+		c.mu.Unlock()
+		return fmt.Errorf("Codex request is no longer verified for this turn")
+	}
 	if !ok || pending.kind != codexMcpElicitation {
 		_, resolved := c.resolvedPublic[threadID+"\x00"+publicID]
 		c.mu.Unlock()
@@ -721,12 +840,11 @@ func (c *codexInteractions) resolveMcpElicitation(ctx context.Context, threadID,
 	}
 	// Form values may contain credentials or private data. Persist only the
 	// resolution action, never the submitted content.
-	c.publishEvent(protocol.DaemonEvent{
+	c.publishResolution(pending, protocol.DaemonEvent{
 		Type: "mcp_elicitation_resolved", SessionID: threadID, RequestID: publicID,
 		InteractionAttemptID: attemptID, ElicitationSession: sessionGrant,
 		Action: action, Redacted: action == "accept" && pending.elicitationMode == "form",
 	})
-	c.finishResolution(threadID)
 	return nil
 }
 
@@ -785,6 +903,10 @@ func (c *codexInteractions) ResolveQuestion(ctx context.Context, threadID, publi
 		return fmt.Errorf("Codex interaction broker is closed")
 	}
 	pending, ok := c.pendingByPublic[threadID+"\x00"+publicID]
+	if c.stoppedLocked(pending) || c.unverifiedLocked(pending) {
+		c.mu.Unlock()
+		return fmt.Errorf("Codex request is no longer verified for this turn")
+	}
 	if !ok || pending.kind != codexQuestion {
 		_, resolved := c.resolvedPublic[threadID+"\x00"+publicID]
 		c.mu.Unlock()
@@ -821,8 +943,7 @@ func (c *codexInteractions) ResolveQuestion(ctx context.Context, threadID, publi
 	} else {
 		event.Answers = answers
 	}
-	c.publishEvent(event)
-	c.finishResolution(threadID)
+	c.publishResolution(pending, event)
 	return nil
 }
 
@@ -847,6 +968,10 @@ func (c *codexInteractions) RejectQuestion(ctx context.Context, threadID, public
 		return fmt.Errorf("Codex interaction broker is closed")
 	}
 	pending, ok := c.pendingByPublic[threadID+"\x00"+publicID]
+	if c.stoppedLocked(pending) || c.unverifiedLocked(pending) {
+		c.mu.Unlock()
+		return fmt.Errorf("Codex request is no longer verified for this turn")
+	}
 	if !ok || pending.kind != codexQuestion {
 		_, resolved := c.resolvedPublic[threadID+"\x00"+publicID]
 		c.mu.Unlock()
@@ -865,10 +990,9 @@ func (c *codexInteractions) RejectQuestion(ctx context.Context, threadID, public
 	if c.closed.Load() {
 		return fmt.Errorf("Codex interaction broker is closed")
 	}
-	c.publishEvent(protocol.DaemonEvent{
+	c.publishResolution(pending, protocol.DaemonEvent{
 		Type: "question_resolved", SessionID: threadID, RequestID: publicID, Rejected: true,
 	})
-	c.finishResolution(threadID)
 	return nil
 }
 
@@ -910,11 +1034,10 @@ func (c *codexInteractions) handleResolved(raw json.RawMessage) {
 	} else if pending.kind == codexMcpElicitation {
 		typeName = "mcp_elicitation_resolved"
 	}
-	c.publishEvent(protocol.DaemonEvent{
+	c.publishResolution(pending, protocol.DaemonEvent{
 		Type: typeName, SessionID: pending.threadID, RequestID: pending.publicID,
 		Reason: protocol.InteractionResolvedElsewhere,
 	})
-	c.finishResolution(pending.threadID)
 }
 
 func (c *codexInteractions) markResolvingLocked(pending *codexPendingInteraction) {
@@ -943,13 +1066,23 @@ func (c *codexInteractions) restoreAfterWriteFailure(pending *codexPendingIntera
 	c.mu.Unlock()
 }
 
-func (c *codexInteractions) finishResolution(threadID string) {
+func (c *codexInteractions) publishResolution(pending *codexPendingInteraction, event protocol.DaemonEvent) {
+	threadID := pending.threadID
+	stampTurnIdentity(&event, threadID, pending.turnID, "")
+	event.SourceEventID = strings.TrimSuffix(event.Type, "_resolved") + "_request:" + pending.publicID
+	c.publishEvent(event)
 	c.mu.Lock()
 	if c.closed.Load() {
 		c.mu.Unlock()
 		return
 	}
 	c.decrementResolvingLocked(threadID)
+	// A late receipt belongs to its original request only. Never synthesize
+	// "running" for an already finished or superseded turn.
+	if c.supersededLocked(pending) || (c.unverifiedLocked(pending) && c.deferredStatus[threadID].status == "") {
+		c.mu.Unlock()
+		return
+	}
 	final := !c.hasPendingOrResolvingLocked(threadID)
 	candidate := c.deferredStatus[threadID]
 	if candidate.status == "" {
@@ -957,17 +1090,60 @@ func (c *codexInteractions) finishResolution(threadID string) {
 	}
 	if final {
 		delete(c.deferredStatus, threadID)
+	} else {
+		// Later is personal presentation state. The native request still
+		// blocks this turn. Never infer completion from a peer resolving.
+		candidate.status = c.remainingWaitLocked(threadID)
 	}
 	c.mu.Unlock()
 	if !final {
-		return
+		c.sm.mu.Lock()
+		ps := c.sm.sessions[threadID]
+		unchanged := ps != nil && ps.Status == candidate.status
+		c.sm.mu.Unlock()
+		if unchanged {
+			return
+		}
 	}
-	if c.setWaiting(threadID, candidate.status) {
+	if candidate.status != "" && c.setWaiting(threadID, candidate.status) {
 		c.publishEvent(c.statusEvent(threadID, candidate.status))
 	}
 }
 
+// Calls are serialized per thread by the lifecycle sequencer. A question
+// takes priority over an approval regardless of arrival order.
+func (c *codexInteractions) remainingWaitLocked(threadID string) string {
+	status := ""
+	for _, p := range c.pendingByPublic {
+		if p.threadID != threadID || c.supersededLocked(p) || c.unverifiedLocked(p) || c.stoppedLocked(p) {
+			continue
+		}
+		if !isCodexApprovalKind(p.kind) {
+			return protocol.StatusWaitingQuestion
+		}
+		status = protocol.StatusWaitingApproval
+	}
+	return status
+}
+
 func (c *codexInteractions) publishPendingTransition(threadID, status string, event protocol.DaemonEvent) {
+	c.mu.Lock()
+	pending := c.pendingByPublic[threadID+"\x00"+event.RequestID]
+	if pending != nil {
+		stampTurnIdentity(&event, threadID, pending.turnID, "")
+		event.EventID = event.Type + ":" + event.RequestID
+	}
+	unverified := c.unverifiedLocked(pending)
+	if wait := c.remainingWaitLocked(threadID); wait != "" {
+		status = wait
+	}
+	c.mu.Unlock()
+	if unverified {
+		// Keep the original request available for a late resolution, but
+		// don't replace the current turn's status with a stale wait.
+		c.publishEvent(event)
+		return
+	}
 	if !c.setWaiting(threadID, status) || !c.publishEvent(event) {
 		return
 	}
@@ -1064,7 +1240,9 @@ func (c *codexInteractions) hasPendingOrResolvingLocked(threadID string) bool {
 		return true
 	}
 	for _, pending := range c.pendingByNative {
-		if pending.threadID == threadID {
+		// A terminal may arrive just before serverRequest/resolved. Keep
+		// that turn's deferred native status, never defer its successor.
+		if pending.threadID == threadID && !c.supersededLocked(pending) {
 			return true
 		}
 	}
@@ -1116,7 +1294,7 @@ func (c *codexInteractions) nativeKey(threadID string, requestID codexapp.Reques
 }
 
 func (c *codexInteractions) publicID(nativeKey string) string {
-	hash := sha256.Sum256([]byte(nativeKey))
+	hash := sha256.Sum256([]byte(c.instance + "\x00" + nativeKey))
 	return fmt.Sprintf("codex:%d:%s", c.generation, hex.EncodeToString(hash[:12]))
 }
 
