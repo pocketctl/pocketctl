@@ -20,6 +20,8 @@ export interface ProjectSnapshot {
   ungrouped_order_mode: 'activity' | 'manual'
 }
 export interface OrganizedPage {
+  search_version?: number
+  scope?: string
   sessions: any[]
   has_more: boolean
   next_cursor: string | null
@@ -42,7 +44,7 @@ export async function organizationRequest<T>(path: string, init: RequestInit = {
     const body = await response.json().catch(() => ({}))
     throw Object.assign(new Error(body.error || `HTTP ${response.status}`), { status: response.status })
   }
-  if (init.method && init.method !== 'GET' && !path.endsWith('/seen')) await personalReadCache.evict('navigation', ticket)
+  if (init.method && init.method !== 'GET' && !path.endsWith('/seen') && !path.includes('/view/') && !path.endsWith('/read-progress')) await personalReadCache.evict('navigation', ticket)
   return response.json() as Promise<T>
 }
 export const listProjects = (daemonId?: string) => organizationRequest<ProjectSnapshot>(`/api/session-projects${daemonId ? `?daemon_id=${encodeURIComponent(daemonId)}` : ''}`)
@@ -50,9 +52,9 @@ export const createProject = (name: string) => organizationRequest<SessionProjec
 export const renameProject = (id: string, name: string, expectedRevision: number) => organizationRequest<SessionProject>(`/api/session-projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name, expected_revision: expectedRevision }) })
 export const deleteProject = (id: string, expectedRevision: number) => organizationRequest<{ id: string }>(`/api/session-projects/${encodeURIComponent(id)}`, { method: 'DELETE', body: JSON.stringify({ expected_revision: expectedRevision }) })
 export const reorderProjects = (projectIds: string[], expectedRevision: number) => organizationRequest<{ revision: number }>('/api/session-projects/order', { method: 'PUT', body: JSON.stringify({ project_ids: projectIds, expected_revision: expectedRevision }) })
-export const listOrganizedSessions = (options: { bucket?: string; view?: 'active' | 'archived'; daemonId?: string; q?: string; limit?: number; cursor?: string }) => {
+export const listOrganizedSessions = (options: { bucket?: string; view?: 'active' | 'archived'; daemonId?: string; q?: string; scope?: string; agent?: string; limit?: number; cursor?: string }) => {
   const query = new URLSearchParams()
-  for (const [key, value] of Object.entries({ bucket: options.bucket, view: options.view, daemon_id: options.daemonId, q: options.q, limit: options.limit, cursor: options.cursor })) {
+  for (const [key, value] of Object.entries({ bucket: options.bucket, view: options.view, daemon_id: options.daemonId, q: options.q, scope: options.scope, agent: options.agent, limit: options.limit, cursor: options.cursor })) {
     if (value !== undefined && value !== '') query.set(key, String(value))
   }
   return organizationRequest<OrganizedPage>(`/api/organized-sessions?${query}`)

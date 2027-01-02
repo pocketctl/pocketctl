@@ -20,12 +20,14 @@ export function sessionCreateFailureLedgerId(userId: number | null, daemonId: st
  * claiming their temporary id. The claim alone is insufficient: an authorized
  * creation event and the live, owned canonical session must agree. */
 export async function readSessionCreateResult(pool: Pick<pg.Pool, 'query'>, input: {
-  userId: number; daemonId: string; requestId: string; projectId?: string | null; commandHash?: string
+  userId: number; daemonId: string; requestId: string; projectId?: string | null; commandHash?: string; reviewOnly?: boolean
 }): Promise<SessionCreateResult | null> {
   const reply = { request_id: input.requestId, daemon_id: input.daemonId }
-  const { rows } = await pool.query(`SELECT r.operation,r.resource,r.daemon_id,r.project_id,r.command_hash,r.state,r.settlement_reason,r.create_failure_reason,
+  const { rows } = await pool.query(`SELECT r.operation,r.resource,r.daemon_id,r.agent_type,r.project_id,r.command_hash,r.state,r.settlement_reason,r.create_failure_reason,
       d.daemon_id IS NOT NULL AS owned_host,
       s.session_id,s.project_id AS session_project,
+      (s.source='daemon' AND s.agent_type='codex' AND NOT s.is_subagent
+        AND s.content_state NOT IN ('deleting','deleted')) AS review_session,
       CASE WHEN s.created_at >= r.created_at AND r.state IN ('pending','uncertain') THEN EXISTS (
         SELECT 1 FROM events e WHERE e.session_id=s.session_id AND e.user_id=r.user_id
           AND e.event_type='session_created' AND NOT e.owner_retired AND e.effect_status IN ('pending','completed')
@@ -38,14 +40,15 @@ export async function readSessionCreateResult(pool: Pick<pg.Pool, 'query'>, inpu
       s.session_id=public.native_session_authority(r.session_id,r.user_id,r.daemon_id)->>'sessionId'
     WHERE r.user_id=$1 AND r.request_id=$2`, [input.userId,input.requestId])
   const row = rows[0]
-  if (!row) return null
+  if (!row || (input.reviewOnly && row.agent_type !== 'codex')) return null
   if (!row.owned_host || row.resource !== 'concurrent_session' || row.operation !== 'create'
     || row.daemon_id !== input.daemonId || (input.projectId !== undefined && row.project_id !== input.projectId)
     || (input.commandHash !== undefined && row.command_hash !== input.commandHash)) {
     return { ...reply, type: 'session_create_failed', reason: 'quota_reservation_binding_conflict', retryable: false }
   }
   if (row.session_id && row.session_project === row.project_id && ((row.state === 'settled' && row.settlement_reason === 'session_created')
-    || row.confirmed_event)) {
+    || (!input.reviewOnly && row.confirmed_event))) {
+    if (input.reviewOnly && !row.review_session) return null
     return { ...reply, type: 'session_created', session_id: String(row.session_id) }
   }
   if (row.state === 'settled') {

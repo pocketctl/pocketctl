@@ -33,7 +33,7 @@ test('sends one contiguous ack only after repository commit', async () => {
   expect(sendAck).not.toHaveBeenCalled()
   persisted.resolve(checkpoint(1))
   await flushing
-  expect(sendAck).toHaveBeenCalledWith('d1', expect.objectContaining({ ackSeq: 1 }), 128)
+  expect(sendAck).toHaveBeenCalledWith('d1', expect.objectContaining({ ackSeq: 1 }), 128, connection)
 })
 
 test('persists sequenced ephemeral events as receipt-only ACK members', async () => {
@@ -59,7 +59,7 @@ test('persists sequenced ephemeral events as receipt-only ACK members', async ()
       receiptOnly: true,
     }),
   ])
-  expect(sendAck).toHaveBeenCalledWith('d1', expect.objectContaining({ ackSeq: 1 }), 128)
+  expect(sendAck).toHaveBeenCalledWith('d1', expect.objectContaining({ ackSeq: 1 }), 128, connection)
 })
 
 test('does not ack a failed batch and retries it from the queue front', async () => {
@@ -77,7 +77,7 @@ test('does not ack a failed batch and retries it from the queue front', async ()
   expect(sendFlowControl).toHaveBeenCalledWith(connection, expect.objectContaining({ window: 1, reason: 'ingest_backpressure' }))
   await vi.advanceTimersByTimeAsync(25)
   expect(persistBatch.mock.calls.map(([batch]) => batch.map((event) => event.seq))).toEqual([[1, 2], [1, 2]])
-  expect(sendAck).toHaveBeenCalledWith('d1', expect.objectContaining({ ackSeq: 2 }), 128)
+  expect(sendAck).toHaveBeenCalledWith('d1', expect.objectContaining({ ackSeq: 2 }), 128, connection)
   vi.useRealTimers()
 })
 

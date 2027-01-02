@@ -1,3 +1,4 @@
+import {codexDeltaSQL} from './codex-delta.js'
 import {usingRecordStore} from './daily-query.js'
 import {layouts} from './record-layout.js'
 import { hourlyUsageChangeSQL } from './hourly-changes.js'
@@ -60,8 +61,9 @@ export const tokenConflict = `DO UPDATE SET source_fact_key=EXCLUDED.source_fact
 export function projectTokenSQL(records:boolean) {
  return `
  ${codexFactShapeSQL}
+ ${codexDeltaSQL}
  CREATE OR REPLACE FUNCTION usage_project_token_fact(f token_usage_facts) RETURNS VOID LANGUAGE plpgsql AS $usage$
- DECLARE source_identity TEXT; m JSONB; saved_shape TEXT; codex_shape TEXT; matching_event BOOLEAN; envelope JSONB; event_identity TEXT; previous_identity TEXT; identity TEXT; occurred TIMESTAMPTZ; basis TEXT:='receipt_fallback'; qual TEXT:='legacy_unverified'; inp BIGINT; outp BIGINT; cr BIGINT; cc BIGINT; req BIGINT; total_value BIGINT; prior usage_token_projection; rev BIGINT:=0;
+ DECLARE source_identity TEXT; m JSONB; saved_shape TEXT; codex_shape TEXT; matching_event BOOLEAN; envelope JSONB; event_identity TEXT; previous_identity TEXT; identity TEXT; occurred TIMESTAMPTZ; basis TEXT:='receipt_fallback'; qual TEXT:='legacy_unverified'; inp BIGINT; outp BIGINT; cr BIGINT; cc BIGINT; req BIGINT; total_value BIGINT; prior usage_token_projection; native_turn TEXT; native_match BOOLEAN; rev BIGINT:=0;
  BEGIN
  IF NOT EXISTS(SELECT 1 FROM usage_analytics_state WHERE write_enabled) THEN RETURN;END IF;
  source_identity:=COALESCE((SELECT a->>'originSessionId' FROM (SELECT native_session_authority(f.session_id,f.user_id,f.daemon_id) AS a) q WHERE a->>'state'='current'),f.session_id);
@@ -122,7 +124,38 @@ export function projectTokenSQL(records:boolean) {
    IF usage_revision_precedes(f.user_id,f.daemon_id,source_identity,identity,prior.source_revision_identity,event_identity) THEN rev:=prior.revision+1;
    ELSE
     IF rev>0 AND rev<prior.revision THEN RETURN;END IF;
-    IF (prior.total,prior.model,prior.occurred_at,prior.input,prior.output,prior.cache_read,prior.cache_create) IS DISTINCT FROM (total_value,COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),occurred,inp,outp,cr,cc) THEN
+    -- Ignore receipt time only for the same scoped, native managed delta.
+    -- Keep the original fact and date, and never heal an ambiguous projection
+    -- using an unordered delivery.
+    native_match:=NULL;
+    IF prior.quality='normalized' AND qual='normalized' AND rev=0 AND prior.revision=0
+       AND prior.parent_session_id IS NULL AND prior.child_agent_id IS NULL
+       AND NOT prior.attribution_revoked AND matching_event AND source_identity=f.session_id
+       AND identity ~ '^codex-last:[a-f0-9]{64}$' THEN
+     native_turn:=usage_codex_delta_turn_v1(f,envelope,identity);
+     IF native_turn IS NOT NULL THEN
+      SELECT EXISTS (
+       SELECT 1 FROM token_usage_facts pf JOIN events pe ON pe.id=pf.source_event_id
+       WHERE pf.fact_key=prior.source_fact_key AND pf.user_id=f.user_id AND pf.daemon_id=f.daemon_id
+         AND pf.session_id=f.session_id AND pe.user_id=f.user_id AND pe.session_id=f.session_id
+         AND pe.logical_source_session_id=f.session_id AND pe.event_type='agent_text' AND NOT pe.owner_retired
+         AND usage_codex_delta_turn_v1(pf,COALESCE(pe.payload,pe.body_header),identity)=native_turn
+         AND (COALESCE(pe.payload,pe.body_header)->>'turn_id',COALESCE(pe.payload,pe.body_header)->>'event_id')
+             =(envelope->>'turn_id',prior.source_revision_identity)
+         AND (pf.input,pf.output,pf.cache_read,pf.cache_create,pf.reasoning,pf.reported_total,pf.model)
+             =(f.input,f.output,f.cache_read,f.cache_create,f.reasoning,f.reported_total,f.model)
+         AND (prior.total,prior.model,prior.input,prior.output,prior.cache_read,prior.cache_create)
+             =(total_value,COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),inp,outp,cr,cc)
+      ) INTO native_match;
+     ELSE native_match:=FALSE;
+     END IF;
+     IF native_match AND prior.time_basis='receipt_fallback' AND basis='receipt_fallback'
+        AND COALESCE(m->>'occurred_at','')=''
+        AND EXISTS (SELECT 1 FROM usage_source_metadata sm WHERE sm.fact_key=prior.source_fact_key
+          AND sm.owner_user_id=f.user_id AND sm.daemon_id=f.daemon_id AND sm.source_session=source_identity
+          AND COALESCE(sm.metadata->>'occurred_at','')='') THEN RETURN;END IF;
+    END IF;
+    IF native_match IS FALSE OR (prior.total,prior.model,prior.occurred_at,prior.input,prior.output,prior.cache_read,prior.cache_create) IS DISTINCT FROM (total_value,COALESCE(NULLIF(left(m->>'model',200),''),'unknown'),occurred,inp,outp,cr,cc) THEN
      UPDATE usage_token_projection SET quality='revision_order_unverified',input=NULL,output=NULL,cache_read=NULL,cache_create=NULL WHERE owner_user_id=f.user_id AND daemon_id=f.daemon_id AND source_session=source_identity AND logical_usage_id=identity AND accounting_version='normalized-v1';
      INSERT INTO usage_collection_coverage(owner_user_id,daemon_id,agent_type,capability,from_at,to_exclusive,state,reason) VALUES(f.user_id,f.daemon_id,f.agent_type,'tokens',LEAST(occurred,f.recorded_at),GREATEST(occurred,f.recorded_at)+INTERVAL '1 microsecond','partial','revision_order_unverified') ON CONFLICT DO NOTHING;
     END IF;RETURN;

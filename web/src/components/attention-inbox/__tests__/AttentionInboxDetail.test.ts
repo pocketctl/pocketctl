@@ -33,6 +33,22 @@ test.each([['session_exited', 'attention.expired_exited'], ['session_archived', 
   },
 )
 
+test.each([
+  ['approval', 'Approval required', 'attention.approval_required'],
+  ['question', 'Answer required', 'attention.answer_required'],
+  ['question', 'Approval required', 'Approval required'],
+  ['approval', 'Answer required', 'Answer required'],
+  ['question', 'Which branch?', 'Which branch?'],
+] as const)('localizes only the projector title of a %s (%s)', (kind, title, expected) => {
+  const original = { ...item({}, 'codex'), kind, title, summary: 'Answer required' }
+  const detail = mount(AttentionInboxDetail, { props: { item: original, actions: [], readOnly: false } })
+  const row = mount(AttentionInboxItemRow, { props: { item: original } })
+  expect(detail.get('h2').text()).toBe(expected)
+  expect(row.get('.item-title').text()).toBe(expected)
+  expect(detail.get('.detail-summary').text()).toBe('Answer required')
+  expect(original.title).toBe(title)
+})
+
 describe('approval command context', () => {
   test('renders the production OpenCode nested command with the command label', () => {
     const wrapper = render({ command: '', permission_name: 'bash', input: { command: 'printf V055-GLM-ALLOW-OK' }, metadata: { command: 'printf V055-GLM-ALLOW-OK' } })
@@ -95,6 +111,25 @@ describe('approval provider identity', () => {
   })
 })
 
+test('distinguishes missing request identity from an unconfirmed submission', async () => {
+  const wrapper = render({}, 'codex')
+  const unknown = { ...item({}, 'codex'), state: 'result_unknown' as const }
+  await wrapper.setProps({ item: unknown })
+  expect(wrapper.get('.risk-tag').text()).toBe('attention.risk_level.high · attention.type.approval')
+  expect(wrapper.text()).toContain('attention.request_unverified')
+  expect(wrapper.text()).not.toContain('attention.result_unknown_help')
+  expect(wrapper.text()).not.toContain('interaction.check_result')
+  expect(wrapper.find('[data-action-id]').exists()).toBe(false)
+  await wrapper.get('.unknown-note button').trigger('click')
+  expect(wrapper.emitted('verify')).toHaveLength(1)
+  expect(wrapper.emitted('submit')).toBeUndefined()
+  await wrapper.setProps({ item: { ...unknown, submitted_at: unknown.updated_at } })
+  expect(wrapper.text()).toContain('attention.result_unknown_help')
+  expect(wrapper.text()).toContain('interaction.check_result')
+  expect(wrapper.text()).not.toContain('attention.request_unverified')
+  expect(wrapper.find('[data-action-id]').exists()).toBe(false)
+})
+
 test('unconfirmed result offers read-only checks and a neutral close is not approval', async () => {
   const wrapper = render({}, 'codex')
   await wrapper.setProps({pending:true})
@@ -108,4 +143,48 @@ test('unconfirmed result offers read-only checks and a neutral close is not appr
   expect(wrapper.text()).not.toContain('approval.allowed')
   await wrapper.setProps({item:{...resolved,resolution:{source:'daemon',action:'reject'}}})
   expect(wrapper.text()).toContain('approval.denied')
+})
+
+describe('guidance reflects the current request and available actions', () => {
+  test.each([
+    ['question', 'open', 'question_view_only'],
+    ['approval', 'open', 'approval_view_only'],
+    ['question', 'submitting', 'question_review'],
+    ['approval', 'submitting', 'approval_review'],
+    ['question', 'result_unknown', 'check_validity'],
+    ['question', 'snoozed', 'reminded_later'],
+  ] as const)('%s in %s', (kind, state, key) => {
+    const wrapper = mount(AttentionInboxDetail, { props: {
+      item: { ...item({}), kind, state }, actions: [], readOnly: state === 'open',
+    } })
+    expect(wrapper.get('footer span').text()).toBe('attention.' + key)
+    expect(wrapper.find('[data-action-id]').exists()).toBe(false)
+  })
+
+  test('question help changes on submit, result and expiry without offering approval', async () => {
+    const q = { ...item({}), kind: 'question' as const }
+    const answer = { id: 'answer', style: 'primary', destructive: false, label_key: 'answer' } as const
+    const decline = { id: 'reject', style: 'danger', destructive: true, label_key: 'reject' } as const
+    const wrapper = mount(AttentionInboxDetail, { props: { item: q, actions: [answer, decline], readOnly: false } })
+    expect(wrapper.get('footer span').text()).toBe('attention.question_decision')
+    expect(wrapper.get('[data-action-id="reject"]').text()).toBe('question.reject')
+    await wrapper.setProps({ actions: [answer] })
+    expect(wrapper.get('footer span').text()).toBe('attention.answer_only')
+    await wrapper.setProps({ actions: [decline] })
+    expect(wrapper.get('footer span').text()).toBe('attention.decline_only')
+    await wrapper.setProps({ pending: true })
+    expect(wrapper.get('footer span').text()).toBe('attention.question_review')
+    await wrapper.setProps({ item: { ...q, state: 'result_unknown', submitted_at: q.updated_at }, pending: false, actions: [] })
+    expect(wrapper.get('footer span').text()).toBe('attention.question_review')
+    await wrapper.setProps({ item: { ...q, state: 'resolved', resolution: { source: 'daemon', rejected: false } } })
+    expect(wrapper.text()).toContain('question.answered')
+    expect(wrapper.find('footer span').exists()).toBe(false)
+    await wrapper.setProps({ item: { ...q, state: 'expired', resolution: { source: 'session_lifecycle', reason: 'session_archived' } } })
+    expect(wrapper.get('footer span').text()).toBe('attention.question_expired_archived')
+    await wrapper.setProps({ item: { ...q, state: 'expired' } })
+    expect(wrapper.get('footer span').text()).toBe('continuity.expired')
+    await wrapper.setProps({ item: item({}), actions: [decline] })
+    expect(wrapper.get('footer span').text()).toBe('attention.approval_decision')
+    expect(wrapper.get('[data-action-id="reject"]').text()).toBe('attention.action.reject')
+  })
 })

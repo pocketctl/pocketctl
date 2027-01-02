@@ -75,3 +75,71 @@ test('D01 explicit credentials never replace a saved ordinary draft, including o
     expect(record.pending).toHaveLength(0)
   } finally { scope.stop() }
 })
+
+test('D02 temporary loss of the same writer scope preserves the draft base across a turn', async () => {
+  const {scope,session,text,state,db}=await editor('turn-resume')
+  try {
+    text.value='phone'
+    await vi.waitFor(()=>expect(state.saved.value).toBe('saved'))
+    session.value=''
+    await nextTick()
+    session.value='turn-resume'
+    await nextTick()
+    await vi.waitFor(()=>expect(state.saved.value).toBe('saved'))
+    text.value='independent next turn'
+    await vi.waitFor(()=>expect(state.saved.value).toBe('saved'))
+    const stored=await db.read('turn-resume')
+    expect(stored.edit?.text).toBe('independent next turn')
+    expect(stored.copies).toHaveLength(0)
+  } finally { scope.stop() }
+})
+
+test('D02 another tab winning during suspension keeps its edit and the resumed copy', async () => {
+  const {scope,session,text,state,db}=await editor('turn-concurrent')
+  try {
+    text.value='first phone'
+    await vi.waitFor(()=>expect(state.saved.value).toBe('saved'))
+    const base=(await db.read('turn-concurrent')).edit!.version
+    session.value=''
+    await nextTick()
+    await db.edit('turn-concurrent',base,{version:'other',text:'second tab'})
+    session.value='turn-concurrent'
+    await nextTick()
+    await vi.waitFor(()=>expect(state.saved.value).toBe('saved'))
+    text.value='first phone continued'
+    await vi.waitFor(()=>expect(state.saved.value).toBe('saved'))
+    const stored=await db.read('turn-concurrent')
+    expect(stored.edit?.text).toBe('second tab')
+    expect(stored.copies.map(x=>x.text)).toEqual(['first phone continued'])
+  } finally { scope.stop() }
+})
+
+test('D02 returning via inbox retains the persisted edit base on remount', async () => {
+  const {useScopedSessionDraft} = await import('../useScopedSessionState')
+  const id = 'via-inbox'
+  const {db,scope}=await editor('storage')
+  scope.stop()
+  function mount() {
+    const component=effectScope()
+    const editor=component.run(()=>{
+      const {draft,draftBase}=useScopedSessionDraft(ref({type:'personal'} as const),ref(id),ref('owner'))
+      const state=usePersonalDraft(ref(id),draft,()=>undefined,ref(false),draftBase)
+      return {draft,state}
+    })!
+    return {...editor,dispose:()=>component.stop()}
+  }
+  const original=mount()
+  original.draft.value='phone'
+  await vi.waitFor(()=>expect(original.state.saved.value).toBe('saved'))
+  original.dispose()
+  const returned=mount()
+  try {
+    expect(returned.draft.value).toBe('phone')
+    await vi.waitFor(()=>expect(returned.state.saved.value).toBe('saved'))
+    returned.draft.value='independent'
+    await vi.waitFor(()=>expect(returned.state.saved.value).toBe('saved'))
+    const stored=await db.read(id)
+    expect(stored.edit?.text).toBe('independent')
+    expect(stored.copies).toHaveLength(0)
+  } finally {returned.dispose()}
+})

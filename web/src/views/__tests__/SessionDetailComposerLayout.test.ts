@@ -49,6 +49,14 @@ describe('SessionDetail floating composer layout', () => {
     expect(cssRule('.waiting-for-control .input-meta')).toContain('visibility: hidden')
   })
 
+  test('reserves the actual action width in the resting and focused mobile capsule', () => {
+    const mobile = source.slice(source.indexOf('@media (max-width: 768px)'))
+    for (const selector of ['.chat-input-container', '.chat-input-container.focused']) {
+      expect(cssRule(selector, mobile)).toMatch(/grid-template-columns: [^;]*minmax\(0, 1fr\) max-content /)
+    }
+    expect(cssRule('.input-actions .send-btn.queue-action')).toContain('white-space:nowrap')
+  })
+
   test('anchors the mobile composer to the panned visual viewport bottom', () => {
     const mobileStyles = source.slice(source.indexOf('@media (max-width: 768px)'))
     const sessionLayout = cssRule('.session-layout', mobileStyles)

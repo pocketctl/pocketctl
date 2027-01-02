@@ -144,6 +144,10 @@ async function compareCallIdentities(
  * A replay of a completed event repairs this independent idempotent projection. */
 export async function projectUsageCall(db:Pick<pg.Pool,'query'>,input:MaterializationInput,eventId:number){
  if(!['tool_call','tool_result'].includes(input.eventType)||input.userId===null||!input.sessionId)return
+ // A child tool may carry its parent's session id. This projection has no
+ // child dimension, so do not credit ambiguous calls to a personal pilot.
+ if(process.env.POCKETCTL_PILOT_LOCAL==='1'&&(input.payload.agent_id||input.payload.is_subagent||
+    input.payload.actor_scope&&input.payload.actor_scope!=='root'))return
  const source=(await db.query(`SELECT native_session_authority($1,$2,$3) AS value,
    EXISTS(SELECT FROM pg_class WHERE oid='public.usage_call_facts'::regclass AND relkind='v') AS records`,
    [input.sessionId,input.userId,input.daemonId])).rows[0]

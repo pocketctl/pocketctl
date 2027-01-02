@@ -740,6 +740,11 @@ describe('EventMaterializer', () => {
       quotaOperation: 'create', hostname: 'host-1',
     }
 
+    // Even a real server-side grant cannot legitimize a conflicting wire ID.
+    await expect(materializer.materialize(input)).rejects.toMatchObject({code:'quota_reservation_binding_mismatch'})
+    expect(settle).not.toHaveBeenCalled()
+    expect(releasePendingOperation).not.toHaveBeenCalled()
+    input.payload.reservation_id = 'reservation-failed'
     const result = await materializer.materialize(input)
 
     const binding = {

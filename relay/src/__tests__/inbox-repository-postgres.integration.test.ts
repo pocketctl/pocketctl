@@ -92,6 +92,8 @@ describeWithDatabase('InboxRepository PostgreSQL integration', () => {
 
   test('advances only across contiguous receipts and restores seeded checkpoints', async () => {
     expect(checkpoint(await repo.persistBatch([event(1), event(3)]))).toBe(1)
+    // Re-registering with a larger client claim cannot fill the gap at 2.
+    expect((await repo.seedCheckpoint('d1', 17, 99, true)).ackSeq).toBe(1)
     expect(checkpoint(await repo.persistBatch([event(2)]))).toBe(3)
 
     expect((await new InboxRepository(pool).seedCheckpoint('d1', 17, 50)).ackSeq).toBe(50)

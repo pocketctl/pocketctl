@@ -28,7 +28,16 @@ DO $verify$ DECLARE mismatch text; BEGIN
   SELECT s.name INTO mismatch FROM team_approval_expected_indexes s
     WHERE to_regclass('public.'||s.relation) IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass('public.'||s.name) AND i.indrelid=to_regclass('public.'||s.relation) AND i.indisready AND i.indisvalid AND i.indislive
-    AND NOT i.indisunique AND split_part(pg_get_indexdef(i.indexrelid),' USING ',2)=s.definition)
+    AND NOT i.indisunique AND split_part(pg_get_indexdef(i.indexrelid),' USING ',2) IN (
+      s.definition,
+      -- PG13 logical restore casts each varchar literal to text instead of the array.
+      -- Match only the two complete restored definitions, including their predicates.
+      CASE s.name
+        WHEN 'idx_team_interaction_live_calls' THEN $restored$btree (team_session_id, offer_id) WHERE (((state)::text = ANY (ARRAY[('accepted'::character varying)::text, ('dispatched'::character varying)::text])) AND (finished_at IS NULL))$restored$
+        WHEN 'idx_team_interaction_request_hash' THEN $restored$btree (session_id, event_type, md5((payload ->> 'request_id'::text)), id) WHERE ((event_type)::text = ANY (ARRAY[('approval_request'::character varying)::text, ('approval_resolved'::character varying)::text]))$restored$
+        ELSE s.definition
+      END
+    ))
     LIMIT 1;
   IF FOUND THEN RAISE EXCEPTION 'Incompatible or unfinished approval index: %',mismatch
     USING HINT='Inspect pg_index, pg_get_indexdef and pg_stat_progress_create_index before repairing an invalid or mismatched index.'; END IF;

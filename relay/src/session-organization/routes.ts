@@ -1,3 +1,6 @@
+import { registerViews } from '../session-progress/views.js'
+import { around } from '../session-progress/history.js'
+import { watchable } from '../session-watch/progress.js'
 import { readMessageReceipts } from '../session-message-receipts.js'
 import { readSessionMetadata } from '../session-create-result.js'
 import { visibleDesktopSession, visibleSubagent } from '../session-lifecycle/visibility.js'
@@ -164,12 +167,16 @@ async function readSessionRefreshPage(pool: pg.Pool, userId: number, daemonId?: 
 function listFilter(query: any) {
   const archived = query.view === 'archived';
   const search = query.view === 'active' && typeof query.q === 'string' ? query.q.trim().slice(0, 100) : '';
-  const bucket = archived || search ? null : query.bucket === 'ungrouped' ? null : query.bucket;
-  if (!archived && !search && query.bucket !== 'ungrouped' && !validProject(bucket)) bad('invalid bucket');
+  const scope = query.scope ?? '';
+  const agent = query.agent ?? '';
+  if (!['','recent','watched'].includes(scope) || (archived && scope)) bad('invalid scope');
+  if (typeof agent !== 'string' || agent.length>64) bad('invalid agent');
+  const bucket = archived || search || scope ? null : query.bucket === 'ungrouped' ? null : query.bucket;
+  if (!archived && !search && !scope && query.bucket !== 'ungrouped' && !validProject(bucket)) bad('invalid bucket');
   if (query.daemon_id != null && (typeof query.daemon_id !== 'string' || query.daemon_id.length > 64)) bad('invalid daemon_id');
   const limit = query.limit == null ? 30 : Number(query.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) bad('invalid limit');
-  return { archived, search, bucket: bucket as string | null, daemonId: query.daemon_id || null, limit };
+  return { archived, search, scope, agent, bucket: bucket as string | null, daemonId: query.daemon_id || null, limit };
 }
 
 export function registerSessionOrganizationRoutes(app: FastifyInstance, options: {
@@ -296,11 +303,19 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     }
   }));
 
+  registerViews(app,pool,run,broadcast)
+  app.get('/api/sessions/:id/around', (req, reply) => run(req, reply, async userId => {
+    reply.header('Cache-Control','private, no-store')
+    if (process.env.SESSION_CONTINUITY === 'off') return missing()
+    const result = await around(pool, userId, (req.params as any).id, req.query as Record<string,string>)
+    return result ?? missing()
+  }))
+
   app.get('/api/organized-sessions', (req, reply) => run(req, reply, async userId => {
     const filter = listFilter(req.query as any);
-    const { archived, search, bucket, daemonId, limit } = filter;
-    const modeInfo = archived || search ? { mode: 'activity', revision: 0 } : await bucketRevision(pool, userId, bucket);
-    const fingerprint = JSON.stringify([archived, search, bucket, daemonId, modeInfo.mode, modeInfo.revision]);
+    const { archived, search, bucket, daemonId, limit, scope, agent } = filter;
+    const modeInfo = archived || search || scope ? { mode: 'activity', revision: 0 } : await bucketRevision(pool, userId, bucket);
+    const fingerprint = JSON.stringify([archived, search, bucket, daemonId, modeInfo.mode, modeInfo.revision, ...(scope || agent ? [scope, agent] : [])]);
     const cursor = decodeCursor((req.query as any)?.cursor);
     if (cursor && (cursor.v !== 1 || cursor.f !== fingerprint || typeof cursor.id !== 'string' || typeof cursor.p !== 'number' || typeof cursor.key !== 'string'
       || (!archived && modeInfo.mode !== 'manual' && typeof cursor.pinAt !== 'string'))) conflict();
@@ -308,13 +323,16 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     let where = `s.user_id=$1 AND ${visibleDesktopSession('s')} AND s.content_state NOT IN ('deleting','deleted') AND COALESCE(s.is_subagent,false)=false AND s.session_id NOT LIKE 'pending-%'`;
     if (archived) where += ' AND s.archived_at IS NOT NULL';
     else where += ' AND s.archived_at IS NULL';
-    if (!archived && !search) { if (bucket) { params.push(bucket); where += ` AND s.project_id=$${params.length}`; } else where += ' AND s.project_id IS NULL'; }
+    if (agent) { params.push(agent); where += ` AND s.agent_type=$${params.length}`; }
+    if (scope==='watched') where += ` AND ${watchable} AND EXISTS (SELECT FROM session_watch_state w WHERE w.session_row=s.id AND w.user_id=s.user_id AND w.watch_id IS NOT NULL)`
+    if (!archived && !search && !scope) { if (bucket) { params.push(bucket); where += ` AND s.project_id=$${params.length}`; } else where += ' AND s.project_id IS NULL'; }
     if (daemonId) { params.push(daemonId); where += ` AND s.daemon_id=$${params.length}`; }
-    if (search) { params.push(`%${search.replaceAll('%','\\%').replaceAll('_','\\_')}%`); where += ` AND (s.title ILIKE $${params.length} OR s.cwd ILIKE $${params.length}
-      OR s.session_id ILIKE $${params.length} OR s.agent_type ILIKE $${params.length} OR s.model ILIKE $${params.length})`; }
+    if (search) { params.push(`%${search.replaceAll('\\','\\\\').replaceAll('%','\\%').replaceAll('_','\\_')}%`); where += ` AND (s.title ILIKE $${params.length} OR s.cwd ILIKE $${params.length}
+      OR d.hostname ILIKE $${params.length} OR d.alias ILIKE $${params.length} OR s.daemon_id ILIKE $${params.length}
+      OR p.name ILIKE $${params.length} OR s.session_id ILIKE $${params.length} OR s.agent_type ILIKE $${params.length} OR s.model ILIKE $${params.length})`; }
     let order: string; let key: string; let cursorPredicate: string;
-    if (archived) {
-      key = `s.archived_at`; order = `${key} DESC,s.session_id DESC`;
+    if (archived || scope || search) {
+      key = archived ? 's.archived_at' : 'COALESCE(s.last_activity_at,s.created_at)'; order = `${key} DESC,s.session_id DESC`;
       cursorPredicate = `(${key},s.session_id)<($CURSOR_KEY::timestamptz,$CURSOR_ID)`;
     } else if (modeInfo.mode === 'manual' && !search) {
       key = `COALESCE(s.manual_rank,9223372036854775807)`; order = `s.pinned DESC,${key} ASC,s.session_id ASC`;
@@ -326,8 +344,8 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
         <($CURSOR_PIN,$CURSOR_PIN_AT::timestamptz,$CURSOR_KEY::timestamptz,$CURSOR_ID)`;
     }
     if (cursor) {
-      const pinParam = archived ? null : (params.push(cursor.p), `$${params.length}`);
-      const pinAtParam = !archived && modeInfo.mode !== 'manual' ? (params.push(cursor.pinAt), `$${params.length}`) : null;
+      const pinParam = archived || scope || search ? null : (params.push(cursor.p), `$${params.length}`);
+      const pinAtParam = !archived && !scope && !search && modeInfo.mode !== 'manual' ? (params.push(cursor.pinAt), `$${params.length}`) : null;
       params.push(cursor.key); const keyParam = `$${params.length}`;
       params.push(cursor.id); const idParam = `$${params.length}`;
       where += ' AND ' + cursorPredicate.replaceAll('$CURSOR_PIN_AT', pinAtParam ?? '')
@@ -343,7 +361,7 @@ export function registerSessionOrganizationRoutes(app: FastifyInstance, options:
     const rows = result.rows.slice(0,limit);
     const last = rows.at(-1);
     const serialized = await addChildren(pool, rows);
-    return { sessions: serialized.map(row => ({ ...row, daemon_online: row.daemon_status === 'online', daemon_status: undefined,
+    return { search_version:2, scope, sessions: serialized.map(row => ({ ...row, daemon_online: row.daemon_status === 'online', daemon_status: undefined,
       cursor_key: undefined, cursor_pin_at: undefined })), has_more: result.rows.length > limit,
       next_cursor: result.rows.length > limit && last ? encodeCursor({ v:1,f:fingerprint,p:last.pinned ? 1 : 0,
         // PostgreSQL timestamps retain microseconds; JS Date would truncate them

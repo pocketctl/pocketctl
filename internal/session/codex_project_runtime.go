@@ -36,7 +36,7 @@ func nextScopedCodexGeneration(previous uint64) uint64 {
 }
 
 func (c *codexCoordinator) privateProjectSupported(caps agentcontrol.CodexCapabilities) bool {
-	return c.projectCwd != "" && c.startPrivateProject != nil && (caps.IdleOnlyContext || c.teamProject && caps.AtomicContext)
+	return c.projectCwd != "" && c.startPrivateProject != nil && (caps.IdleOnlyContext || c.teamProject && caps.AtomicContext || PilotEnabled())
 }
 
 func (c *codexCoordinator) runtimeStatePath() string {

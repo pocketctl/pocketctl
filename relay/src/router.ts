@@ -1,3 +1,9 @@
+import {ReviewChallenges,challengeType,answerType} from './pilot/review-challenge.js'
+import {deliveryType} from './pilot/remote-delivery.js'
+import {HostChecks, probeType, resultType, type HostReader} from './pilot/remote-host.js'
+import {checkoutFailure,lockConflict,retryAdmission} from './ingress/transient.js'
+import { issuePilotTicket } from './pilot/dispatch.js'
+import { canSend, enrolled, allowed, createLookupRevision, capability as pilotCapability } from './pilot/policy.js';
 import { receiptStatus } from './session-message-receipts.js'
 import { personalControlDenied } from './session-message-admissions.js'
 import { confirmTeamPause } from './team/sync-pause.js';
@@ -108,7 +114,7 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
     }));
 
     const collaborationCapabilities = Array.isArray(msg.capabilities)
-      ? [...new Set(msg.capabilities.filter((capability: unknown) => capability === syncCapability || capability === 'team_sync_pause_v1' || capability === 'team_collaboration_dispatch_v1' || capability === 'team_collaboration_context_v1' || capability === 'team_collaboration_reconcile_v1' || capability === 'team_collaboration_dsh_v1' || capability === 'team_codex_context_fresh_v1' || capability === 'team_codex_context_idle_v1' || capability === 'team_collaboration_config_v2' || capability === 'team_private_interactions_v2' || capability === 'team_task_delivery_v1' || capability === 'team_task_steps_v1' || capability === 'team_external_agentteams_v1' || capability === 'team_external_agentteams_steps_v1'))] as string[]
+      ? [...new Set(msg.capabilities.filter((capability: unknown) => capability === probeType || capability === syncCapability || capability === 'team_sync_pause_v1' || capability === 'team_collaboration_dispatch_v1' || capability === 'team_collaboration_context_v1' || capability === 'team_collaboration_reconcile_v1' || capability === 'team_collaboration_dsh_v1' || capability === 'team_codex_context_fresh_v1' || capability === 'team_codex_context_idle_v1' || capability === 'team_collaboration_config_v2' || capability === 'team_private_interactions_v2' || capability === 'team_task_delivery_v1' || capability === 'team_task_steps_v1' || capability === 'team_external_agentteams_v1' || capability === 'team_external_agentteams_steps_v1'))] as string[]
       : [];
     return { agents, collaborationCapabilities };
 }
@@ -116,7 +122,9 @@ function daemonAgentInventory(msg: any): { agents: any[]; collaborationCapabilit
 import { applyReceipt, latestJob, uuid as updateUUID } from './daemon-update/jobs.js';
 
 const inputTransports = ['input_receipt_v2', 'targeted_interrupt_v1']
-interface DaemonConnection { inputTransports?: string[]; supportsSessionSync?: boolean; usageSync?:UsageSync; supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
+interface DaemonConnection {
+  durableAck?: { checkpoint: AckCheckpoint; window: number };
+  inputTransports?: string[]; supportsSessionSync?: boolean; usageSync?:UsageSync; supportsDaemonUpdate?: boolean; updateInstance?: string; updateDirty?: boolean; updateProof?: { id:string; nonce:string; phase:string }; updatePoll?: ReturnType<typeof setTimeout>; updateQuery?: boolean; supportsSessionAdoption?: boolean; supportsDocumentResolve?: boolean; supportsDirectoryBrowse?: boolean; collaborationCapabilities: string[]; ws: WebSocket; daemonId: string; hostname: string; agents: any[]; userId: number | null; os?: string; ip?: string; port?: string; arch?: string; version?: string; startedAt?: number; registrationId: string; tokenJti?: string; lastHeartbeatAt: number }
 interface SessionListStatus {
   type: 'session_status'
   session_id: string
@@ -214,6 +222,7 @@ interface DaemonSeqState {
   draining: boolean;
   drainPromise?: Promise<void>;
   lockRetry?: ReturnType<typeof setTimeout>;
+  retryAt?: {seq:number;count:number};
   inflight: Set<number>;
   baselineSet: boolean;
   accepting: boolean;
@@ -331,6 +340,37 @@ function isRelayPools(value: RelayPools | pg.Pool): value is RelayPools {
 
 export class Router {
   private readonly messageRequestLog = new MessageRequestLog();
+  readonly reviewChallenges=new ReviewChallenges()
+  private readonly hostChecks=new HostChecks()
+  private disconnectPilot(id:string){
+    this.reviewChallenges.disconnect(id)
+    this.hostChecks.disconnect(id)
+  }
+  pilotConnection(host:string,user:number){
+    const d=this.daemons.get(host)
+    if(!d?.tokenJti||d.userId!==user||d.ws.readyState!==1||!d.collaborationCapabilities.includes(probeType))return null
+    const leased=this.authLeases.isUsable(d.registrationId)
+    if(!leased||this.daemonRevocationGates.has(d.registrationId)){
+      if(process.env.POCKETCTL_PILOT_TRACE==='1')
+        console.info('[pilot-connection]',JSON.stringify({at:Date.now(),result:leased?'gate':'lease_unusable'}))
+      return null
+    }
+    return d.registrationId
+  }
+  deliverReview(user:number,host:string,connection:string,frame:object){
+    const daemon=this.daemons.get(host)
+    if(!daemon||connection!==this.pilotConnection(host,user))throw Error('unavailable')
+    this.send(daemon.ws,frame)
+  }
+  readonly readPilotHost:HostReader=async(pool,user,p,correlation)=>{
+    const daemon=this.daemons.get(p.daemon_id)
+    if(!daemon?.tokenJti||daemon.userId!==user)throw Error('unavailable')
+    const current=()=>this.daemons.get(p.daemon_id)===daemon&&daemon.ws.readyState===1&&
+      daemon.collaborationCapabilities.includes(probeType)&&this.authLeases.isUsable(daemon.registrationId)&&
+      !this.daemonRevocationGates.has(daemon.registrationId)
+    return this.hostChecks.inspect(pool,user,p,{connection:daemon.registrationId,current,
+      send:data=>{if(!current())throw Error('unavailable');this.send(daemon.ws,data)}},correlation)
+  }
   private daemons = new Map<string, DaemonConnection>();
   private readonly fileTokens = new Map<string, DaemonConnection>();
   fileUploadsEnabled = false;
@@ -679,7 +719,7 @@ export class Router {
       chunkFlushDelayMs: Number(process.env.RELAY_LIVE_CHUNK_FLUSH_MS),
       repository: this.durableInbox,
       onAckDelay: slowAckReporter(this.ingestPool,purgeAckDelayMs(process.env.SESSION_LIFECYCLE_PURGE_ACK_DELAY_MS)),
-      sendAck: (daemonId, checkpoint, window) => this.sendDurableAck(daemonId, checkpoint, window),
+      sendAck: (_, checkpoint, window, target) => this.sendDurableAck(target, checkpoint, window),
       sendFlowControl: (target, state) => this.sendDurableFlowControl(target, state),
       disconnectRetryable: (target, reason, retryAfterMs) => this.disconnectDurableIngress(target, reason, retryAfterMs),
     });
@@ -1131,9 +1171,12 @@ export class Router {
     }, daemonId);
   }
 
-  private sendDurableAck(daemonId: string, checkpoint: AckCheckpoint, window: number): void {
-    const daemon = this.daemons.get(daemonId);
-    if (!daemon || daemon.ws.readyState !== 1 || daemon.startedAt !== checkpoint.daemonGeneration) return;
+  private sendDurableAck(target: IngressTarget, checkpoint: AckCheckpoint, window: number): void {
+    const daemon = this.activeDurableTarget(target);
+    if (!daemon?.durableAck || daemon.ws.readyState !== 1 ||
+        checkpoint.daemonId !== target.daemonId || checkpoint.daemonGeneration !== target.daemonGeneration ||
+        checkpoint.ackSeq < daemon.durableAck.checkpoint.ackSeq) return;
+    daemon.durableAck = { checkpoint, window };
     this.send(daemon.ws, {
       type: 'event_ack', up_to_seq: checkpoint.ackSeq,
       event_window: Math.min(window, this.durableIngressEventWindow),
@@ -1231,6 +1274,7 @@ export class Router {
     }
     for (const [daemonId, daemon] of [...this.daemons]) {
       if (!this.sameUser(daemon.userId, userId)) continue;
+      this.disconnectPilot(daemon.registrationId)
       this.daemons.delete(daemonId);
       this.daemonMetrics.delete(daemonId);
       this.knownOffline.delete(daemonId);
@@ -1443,6 +1487,7 @@ export class Router {
       const current = this.daemons.get(daemonId);
       if (previousDaemon && current?.ws === previousDaemon.ws && current.registrationId === previousDaemon.registrationId) {
         this.cancelDaemonRevocationGate(previousDaemon.registrationId);
+        this.disconnectPilot(previousDaemon.registrationId)
         this.daemons.delete(daemonId);
         this.daemonMetrics.delete(daemonId);
         const oldCursor = this.daemonSeq.get(daemonId);
@@ -1468,13 +1513,18 @@ export class Router {
       return false;
     }
     const durableIngressEnabled = this.durableIngressEnabledFor(daemonId);
+    let durableAck: DaemonConnection['durableAck'];
     if (durableIngressEnabled) {
       try {
-        await this.durableInbox.seedCheckpoint(
+        // Bootstrap a restored spool only on first registration. An existing
+        // checkpoint must never be advanced by a reconnecting client's claim.
+        const checkpoint = await this.durableInbox.seedCheckpoint(
           daemonId,
           Math.max(0, Number(daemonStartedAt) || 0),
-          Math.max(0, Number(msg.acked_seq) || 0),
+          Number.isSafeInteger(msg.acked_seq) && msg.acked_seq > 0 ? msg.acked_seq : 0,
+          true,
         );
+        durableAck = { checkpoint, window: this.durableIngressEventWindow };
       } catch (e) {
         console.error('seed durable ingress checkpoint:', e);
         await compensateActivation();
@@ -1546,7 +1596,7 @@ export class Router {
       }
       this.daemonSeq.set(daemonId, {
         startedAt: daemonStartedAt, persistedHigh: baseline, pending: new Set(), effects: new Map(),
-        draining: false, inflight: new Set(), baselineSet: baseline > 0, accepting: true,
+        draining: false, inflight: new Set(), baselineSet: baseline > 0 || msg.acked_seq === 0, accepting: true,
       });
     }
 
@@ -1572,7 +1622,14 @@ export class Router {
       : undefined;
     const supportsSessionSync = !!userId && Array.isArray(msg.capabilities) && msg.capabilities.includes(syncCapability);
     const transports = inputTransports.filter(cap => Array.isArray(msg.capabilities) && msg.capabilities.includes(cap))
-    this.daemons.set(daemonId, { inputTransports: transports, supportsSessionSync, usageSync, updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
+    // A commit may have finished while the replacement was registering.
+    if (durableAck && previousDaemon?.startedAt === daemonStartedAt && previousDaemon?.durableAck &&
+        previousDaemon.durableAck.checkpoint.ackSeq > durableAck.checkpoint.ackSeq) {
+      durableAck = previousDaemon.durableAck;
+    }
+    const priorProbe=this.daemons.get(daemonId)
+    if(priorProbe)this.disconnectPilot(priorProbe.registrationId)
+    this.daemons.set(daemonId, { durableAck, inputTransports: transports, supportsSessionSync, usageSync, updateInstance: msg.update_instance, supportsDaemonUpdate, supportsSessionAdoption, supportsDocumentResolve: msg.supports_document_resolve === true, supportsDirectoryBrowse: msg.supports_directory_browse === true, collaborationCapabilities, ws, daemonId, hostname, agents, userId, os: daemonOS, ip: daemonIP, port: daemonPort, arch: daemonArch, version: daemonVersion, startedAt: daemonStartedAt, registrationId, tokenJti, lastHeartbeatAt: Date.now() });
     if (tokenJti) this.authLeases.confirm(registrationId);
     console.log('[ws] daemon registered', daemonId, 'agents:', JSON.stringify(agents), 'userId:', userId);
     if (previousDaemon && previousDaemon.ws !== ws) {
@@ -1681,7 +1738,7 @@ export class Router {
     // Activation and register_ack above are the registration commit point.
     // Alias lookup/broadcast is best-effort and must never reject or hang the
     // per-daemon registration chain after that point.
-    void db.getDaemonAlias(this.controlPool, daemonId).then((alias) => {
+    const announce = (alias:string|null) => {
       const active = this.daemons.get(daemonId);
       if (!active || active.ws !== ws || active.registrationId !== registrationId) return;
       for (const [clientWs, client] of this.clients) {
@@ -1689,7 +1746,11 @@ export class Router {
           this.send(clientWs, { type: 'daemon_status', daemon_id: daemonId, status: 'online', hostname, agents, alias, os: daemonOS, ip: daemonIP, arch: daemonArch, version: daemonVersion, started_at: daemonStartedAt, last_heartbeat: active.lastHeartbeatAt });
         }
       }
-    }).catch((e) => console.error('getDaemonAlias:', e));
+    }
+    void db.getDaemonAlias(this.controlPool, daemonId).then(announce,async e=>{
+      if(!checkoutFailure(e))throw e
+      announce(await retryAdmission(()=>db.getDaemonAlias(this.controlPool,daemonId)))
+    }).catch(e=>console.error('getDaemonAlias:',e));
 
     // Push "online" only on a genuine offline→online transition. A flap
     // reconnect inside the grace window never ran finalize, so knownOffline
@@ -1783,6 +1844,7 @@ export class Router {
     const hostname = daemon.hostname || 'unknown';
     const userId = daemon.userId ?? null;
     this.cancelDaemonRevocationGate(daemon.registrationId);
+    if(daemon)this.disconnectPilot(daemon.registrationId)
     this.daemons.delete(daemonId);
     this.daemonSeq.delete(daemonId);
     this.daemonMetrics.delete(daemonId);
@@ -2004,13 +2066,21 @@ export class Router {
                 daemonId, errorName: e.name, code: e.code,
               });
               const daemon = this.daemons.get(daemonId);
-              if (daemon?.ws.readyState === 1) {
+              if (daemon?.ws.readyState === 1 && !daemon.durableAck) {
                 this.send(daemon.ws, { type: 'event_ack', up_to_seq: st.persistedHigh });
               }
               this.rejectDaemonConnection(daemonId, reason);
               return;
             }
-            if (!st.lockRetry && ['55P03','40P01'].includes(String((e as {code?:string})?.code))) {
+            if (!st.lockRetry && (lockConflict(e)||checkoutFailure(e))) {
+              const count=st.retryAt?.seq===seq ? st.retryAt.count+1 : 1
+              st.retryAt={seq,count}
+              if(count>3){
+                st.inflight.delete(seq)
+                console.error('[router] effect retry exhausted',{daemonId,generation:st.startedAt,seq})
+                if(this.daemonSeq.get(daemonId)===st && st.accepting)this.sendRetryableDisconnect(daemonId,'relay_overloaded',1000)
+                return
+              }
               st.lockRetry = setTimeout(() => {
                 st.lockRetry = undefined;
                 if (this.daemonSeq.get(daemonId) === st && st.accepting && !st.draining) {
@@ -2066,11 +2136,11 @@ export class Router {
     const runMaterialize = async (): Promise<import('./materialization/types.js').MaterializationResult> => {
       const legacyCreate = type === 'session_created';
       let retryDelay = 250;
-      for (;;) {
+      for (let attempt=0;;attempt++) {
         try {
           return await this.legacyPersist.run(daemonId, () => this.materializer.materialize(input, undefined, { deferEffects: true, legacyCreate }));
         } catch (error) {
-          if (!legacyCreate || seq || !['55P03','40P01'].includes(String((error as {code?:string})?.code))) throw error;
+          if (!legacyCreate || seq || attempt>=4 || !lockConflict(error)) throw error;
           // A received unsequenced create has no daemon ACK/replay owner.
           // Release the pool/worker between attempts. Every attempt rechecks
           // the original durable owner, host and request and only writes Relay.
@@ -2124,7 +2194,7 @@ export class Router {
           : 'session_ownership_violation';
         const rejectAfterAck = (ackSeq?: number) => {
           const activeDaemon = this.daemons.get(daemonId);
-          if (ackSeq && activeDaemon?.ws.readyState === 1) {
+          if (ackSeq && activeDaemon?.ws.readyState === 1 && !activeDaemon.durableAck) {
             this.send(activeDaemon.ws, { type: 'event_ack', up_to_seq: ackSeq });
           }
           this.rejectDaemonConnection(daemonId, reason);
@@ -2142,6 +2212,11 @@ export class Router {
           rejectAfterAck(seq);
         }, permanentState);
         return;
+      }
+      if(checkoutFailure(e)||lockConflict(e)){
+        console.error('[router] ingress unavailable',{daemonId,generation:state?.startedAt,seq:seq??null,type,phase:'materialize'})
+        if(seq && state?.accepting && this.daemonSeq.get(daemonId)===state)this.sendRetryableDisconnect(daemonId,'relay_overloaded',1000)
+        return
       }
       console.error('persistAndAck:', e);
     };
@@ -2353,6 +2428,14 @@ export class Router {
         openCodeRuntime: openCodeRuntime ?? previous?.openCodeRuntime,
       });
     }
+    if (daemon.durableAck) {
+      const { checkpoint, window } = daemon.durableAck;
+      if (checkpoint.ackSeq > 0) this.sendDurableAck({
+        daemonId, registrationId: daemon.registrationId, userId: daemon.userId,
+        daemonGeneration: checkpoint.daemonGeneration,
+      }, checkpoint, window);
+      return;
+    }
     if (cursor.persistedHigh > 0) this.send(daemon.ws, { type: 'event_ack', up_to_seq: cursor.persistedHigh });
     this.markPersisted(daemonId, msg.seq);
   }
@@ -2429,6 +2512,14 @@ export class Router {
         );
         return;
       }
+    }
+    if(msg.type===challengeType){
+      if(originDaemon?.tokenJti && originDaemon.ws===originWs)this.reviewChallenges.receive(originDaemon.registrationId,msg)
+      return
+    }
+    if(msg.type===resultType){
+      if(originDaemon)this.hostChecks.receive(originDaemon.registrationId,msg)
+      return
     }
     if(msg.type==='team_sync_paused'){
       const host=this.daemons.get(daemonId)
@@ -3038,6 +3129,7 @@ export class Router {
   }
 
   async handleClientMessage(clientWs: WebSocket, msg: any): Promise<void> {
+    if (msg?.type===probeType||msg?.type===resultType||msg?.type===deliveryType||msg?.type===challengeType||msg?.type===answerType||msg?.type==='pilot_review_delivery_v1')return
     if (msg?.type === 'user_message') {
       // Dispatch flags are set only after the queue has made a durable claim.
       if ('queue_dispatch' in msg || 'queue_steer' in msg || 'queue_turn_id' in msg) {
@@ -3060,6 +3152,46 @@ export class Router {
     if (typeof msg.type === 'string' && msg.type.startsWith('daemon_update')) return;
     const client = this.clients.get(clientWs);
     if (!client) return;
+    if (msg && typeof msg==='object') {
+      for(const k of Object.keys(msg))if(k.toLowerCase()==='pilot_ticket')delete msg[k]
+    }
+    if (msg.type === 'session_create_status' || msg.type === 'session_create_result') {
+      const { request_id: requestId, daemon_id: daemonId } = msg;
+      const user = client.userId;
+      if (typeof requestId !== 'string' || !requestId || requestId.length > 64
+          || typeof daemonId !== 'string' || !daemonId || user === null) return;
+      const scoped = enrolled(user);
+      const revision = scoped ? createLookupRevision(user, daemonId) : null;
+      if (scoped && (!revision || msg.session_id !== undefined)) {
+        return this.sessionPolicyFailure(clientWs, msg, 'denied');
+      }
+      const result = await readSessionCreateResult(this.pool, {
+        userId: user, daemonId, requestId, projectId: msg.project_id ?? null, reviewOnly: scoped,
+      });
+      if (this.clients.get(clientWs) !== client) return;
+      if (scoped && (revision !== createLookupRevision(user, daemonId) || !result ||
+          result.reason === 'quota_reservation_binding_conflict')) {
+        return this.sessionPolicyFailure(clientWs, msg, 'denied');
+      }
+      this.send(clientWs, result ?? {
+        type: 'session_create_pending', request_id: requestId, daemon_id: daemonId, reason: 'request_unknown', retryable: true,
+      });
+      return;
+    }
+    if (enrolled(client.userId) && pilotCapability(msg)) {
+      const user = client.userId
+      const policy = typeof msg.session_id === 'string'
+        ? await db.getSessionRuntimePolicy(this.controlPool, msg.session_id, user).catch(() => null) : null
+      if (process.env.POCKETCTL_PILOT_TICKETS && policy?.daemonId===process.env.POCKETCTL_PILOT_DAEMON &&
+          ((msg.type==='message_queue' && msg.action!=='read') || String(msg.type).startsWith('message_queue_') ||
+           (pilotCapability(msg)==='approval' && (msg.type!=='approval_response' || !['reject','cancel'].includes(msg.action) || msg.approved))))
+        return this.sessionPolicyFailure(clientWs,msg,'denied')
+      if (!canSend(user, msg, policy, msg.daemon_id)
+          || (policy && await isCollaborationManagedSession(this.controlPool, user, msg.session_id).catch(() => true))) {
+        return this.sessionPolicyFailure(clientWs, msg, 'denied')
+      }
+      if (this.clients.get(clientWs) !== client) return
+    }
     if ((msg.type === 'set_locale' || msg.type === 'replay') && msg.input_receipt_v2 === true)
       client.inputReceiptV2 = true
     if (msg.type==='session_sync_list' || msg.type==='session_sync_stop') return this.syncCommand(client,msg);
@@ -3721,20 +3853,6 @@ export class Router {
       return;
     }
 
-    if (msg.type === 'session_create_status') {
-      const requestId = msg.request_id, daemonId = msg.daemon_id;
-      if (typeof requestId !== 'string' || !requestId || requestId.length > 64
-        || typeof daemonId !== 'string' || !daemonId || client.userId === null) return;
-      const result = await readSessionCreateResult(this.pool, {
-        userId: client.userId, daemonId, requestId, projectId: msg.project_id ?? null,
-      });
-      if (result?.session_id) client.subscribedSessions.add(result.session_id);
-      this.send(clientWs, result ?? {
-        type: 'session_create_pending', request_id: requestId, daemon_id: daemonId, reason: 'request_unknown', retryable: true,
-      });
-      return;
-    }
-
     if (msg.type === 'session_create') {
       const requestedProject = msg.project_id === undefined ? null : msg.project_id;
       if (requestedProject !== null) {
@@ -3860,7 +3978,18 @@ export class Router {
           cwd: msg.cwd || '',
           projectId: requestedProject,
           publishedLimits:true, limit: enforcement === 'enforce' ? entitlements.maxConcurrentSessions : null,
+        }).catch((error: unknown) => {
+          // PostgreSQL denied the reservation before this attempt could send.
+          // Other failures (including a lost COMMIT response) remain unknown.
+          if ((error as { code?: string } | null)?.code !== '42501') throw error;
+          console.error('[quota] create reservation denied (42501)');
+          this.send(clientWs, {
+            type: 'session_create_failed', request_id: requestId,
+            reason: 'quota_reservation_denied', dispatched: false, retryable: false,
+          });
+          return null;
         });
+        if (!decision) return;
         if (!decision.allowed) {
           if (decision.reason === 'invalid_project') {
             this.send(clientWs, { type: 'session_create_failed', request_id: requestId, reason: decision.reason, retryable: false });
@@ -3937,6 +4066,10 @@ export class Router {
         return;
       }
       const { project_id: _projectId, ...daemonMessage } = msg;
+      if (!canSend(client.userId, msg, null, daemonId)) return this.sessionPolicyFailure(clientWs, msg, 'denied')
+      if (process.env.POCKETCTL_PILOT_TICKETS && (!await issuePilotTicket(this.controlPool,clientWs,client.userId,daemonId,daemonMessage)
+        || !canSend(client.userId,msg,null,daemonId) || this.daemons.get(daemonId)!==targetDaemon.daemon || this.clients.get(clientWs)!==client))
+        return this.sessionPolicyFailure(clientWs,msg,'denied')
       this.send(targetDaemon.daemon.ws, {
         ...daemonMessage,
         ...(msg.computer_use_retry ? { type: 'computer_use_recovery_create' } : {}),
@@ -4106,6 +4239,7 @@ export class Router {
                 code: 'invocation_timeout', error: '调用超时，请刷新后确认状态' });
             }, 20_000); timer.unref?.();
             this.invocationRequests.set(id,{client:clientWs,daemonId,daemonWs:daemon.ws,sessionId:msg.session_id,requestId:msg.request_id,fingerprint,timer});
+            if (!canSend(client.userId, msg, sessionRuntimePolicy, daemonId)) return this.sessionPolicyFailure(clientWs, msg, 'denied')
             this.send(daemon.ws,{type:msg.type,session_id:msg.session_id,request_id:id,content:msg.content,invocation_id:msg.invocation_id,command_receipt_id:receiptID});
             return;
           }
@@ -4121,6 +4255,10 @@ export class Router {
               code:'daemon_unreachable',queue_hold:interrupt.hold?.queue_hold,retryable:false})
             return
           }
+          if (!canSend(client.userId, msg, sessionRuntimePolicy, daemonId)) return this.sessionPolicyFailure(clientWs, msg, 'denied')
+          if (process.env.POCKETCTL_PILOT_TICKETS && (!await issuePilotTicket(controlTransaction??this.controlPool,clientWs,client.userId,daemonId,outbound)
+            || !canSend(client.userId,msg,sessionRuntimePolicy,daemonId) || this.daemons.get(daemonId)!==daemon || this.clients.get(clientWs)!==client))
+            return this.sessionPolicyFailure(clientWs,msg,'denied')
           if (platformStatisticsConfig().enabled && client.userId !== null
             && ['approval_response', 'question_response', 'question_reject', 'interactive_response'].includes(msg.type)
             && typeof msg.request_id === 'string' && msg.request_id.length > 0) {
@@ -4222,10 +4360,14 @@ export class Router {
             || !await lockPendingInboxInteraction(lockedClient, userId, daemonId, command, daemon?.registrationId)
             || this.daemons.get(daemonId) !== daemon) return { accepted: false, code: 'approval_inactive' }
 
+          if (!canSend(userId, {...command}, policy)
+              || (automatic && enrolled(userId) && !allowed(userId, 'automatic', daemonId, policy.source)))
+            return { accepted:false, code:'approval_inactive' }
           if (!daemon || daemon.ws.readyState !== 1 || daemon.userId !== userId) {
             if(!await this.isSharedTeamDaemonOnline(daemonId,userId))return {accepted:false,code:'daemon_unreachable'};
             // Only Inbox's already claimed, owner-authorized action reaches
             // this path. The outbox carries delivery, never approval truth.
+            if (enrolled(userId)) return { accepted:false, code:'approval_inactive' }
             const queued = await lockedClient.query(`WITH queued AS (
                 INSERT INTO team_private_command_outbox(owner_user_id,daemon_id,session_id,request_id,command)
                 VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(owner_user_id,session_id,request_id) DO NOTHING RETURNING 1
@@ -4239,8 +4381,14 @@ export class Router {
           // Rebuild the outbound object so API-only or caller-controlled fields can
           // never leak into the daemon protocol.
           if (daemon.ws.bufferedAmount > 4 * 1024 * 1024) return { accepted: false, code: 'daemon_unreachable' };
+          const outgoing=attentionNativeCommand(command,daemon.collaborationCapabilities,policy.agentType)
+          if(process.env.POCKETCTL_PILOT_TICKETS && daemonId===process.env.POCKETCTL_PILOT_DAEMON &&
+             (automatic || !command.claim?.personal || !this.detailInteractions ||
+              !await issuePilotTicket(lockedClient,command,userId,daemonId,outgoing,command.claim.itemId) ||
+              !canSend(userId,outgoing,policy) || this.daemons.get(daemonId)!==daemon || daemon.ws.readyState!==1))
+            return {accepted:false,code:'approval_inactive'}
           attempted = true
-          this.send(daemon.ws,attentionNativeCommand(command,daemon.collaborationCapabilities,policy.agentType))
+          this.send(daemon.ws,outgoing)
           if (!automatic) await recordHumanDecision(lockedClient, { userId, sessionId: command.session_id, requestId: command.request_id, type: command.type });
           return { accepted: true };
         },
@@ -4418,7 +4566,7 @@ export class Router {
         eventCount: events.length, logicalCount, batchCount: batches.length,
         payloadBytes: bytes,
         durationMs: Date.now() - startedAt, hasMore });
-      for (const batch of batches) this.send(clientWs, batch);
+      if (!await this.sendReplayFrames(clientWs, batches)) return;
       let taskFields = {};
       let supplementalCount = 0;
       if (isInitial || resumeFrom !== undefined) {
@@ -4429,10 +4577,11 @@ export class Router {
             if (this.clients.get(clientWs)?.userId !== owner) return;
             const supplemental = lists.filter(list => !events.some((event: any) => event.id === list.id));
             supplementalCount = supplemental.length;
-            for (const batch of this.buildReplayBatches(supplemental, row => row.payload, payloads => withReq({
+            const extra = this.buildReplayBatches(supplemental, row => row.payload, payloads => withReq({
               type: 'replay_batch', session_id: sessionId, events: payloads,
               last_seq: replayLastSeq, direction: 'backward',
-            })).frames) this.send(clientWs, batch);
+            })).frames;
+            if (!await this.sendReplayFrames(clientWs, extra)) return;
             taskFields = { task_snapshot_status: 'complete' };
           } catch {
             taskFields = { task_snapshot_status: 'error', task_snapshot_retryable: true };
@@ -4520,9 +4669,7 @@ export class Router {
           last_seq: isPagedForward ? last.id : first.id,
           direction: isPagedForward ? 'forward' : 'backward',
       }));
-      for (const batch of batches) {
-        this.send(clientWs, batch);
-      }
+      if (!await this.sendReplayFrames(clientWs, batches)) return;
       this.send(clientWs, withReq({
         type: 'replay_end',
         session_id: sessionId,
@@ -4832,6 +4979,7 @@ export class Router {
     const current = this.daemons.get(daemonId);
     if (current?.ws === daemon.ws && current.registrationId === daemon.registrationId) {
       this.cancelDaemonRevocationGate(daemon.registrationId);
+      this.disconnectPilot(daemon.registrationId)
       this.daemons.delete(daemonId);
       this.daemonSeq.delete(daemonId);
       this.daemonMetrics.delete(daemonId);
@@ -4888,6 +5036,7 @@ export class Router {
       return { success: false, error: 'failed to delete daemon' };
     }
 
+    if(daemon)this.disconnectPilot(daemon.registrationId)
     this.daemons.delete(daemonId);
     this.daemonMetrics.delete(daemonId);
     this.knownOffline.delete(daemonId);
@@ -4949,6 +5098,7 @@ export class Router {
           || new Date(row.expires_at).getTime() <= Date.now()
           || this.daemons.get(row.daemon_id) !== daemon || daemon.ws.readyState !== 1
           || daemon.ws.bufferedAmount > 4 * 1024 * 1024) return
+        if (enrolled(userId)) return // older outbox rows lack an authenticated automation scope
         this.send(daemon.ws, attentionNativeCommand(row.command, daemon.collaborationCapabilities, policy.agentType))
         await locked.query("UPDATE team_private_command_outbox SET state='delivered' WHERE command_id=$1",[row.command_id])
       })
@@ -4970,6 +5120,7 @@ export class Router {
     const daemon = this.daemons.get(daemonId);
     if (!daemon || daemon.ws.readyState !== 1 || daemon.userId !== ownerUserId
       || !daemon.collaborationCapabilities.includes(capability)) return false;
+    if (enrolled(ownerUserId) && !allowed(ownerUserId, 'automatic', daemonId, 'daemon')) return false
     this.send(daemon.ws, command);
     return true;
   }
@@ -5091,7 +5242,40 @@ export class Router {
     return a === b;
   }
 
-  private send(ws: WebSocket, data: any): void {
+  // A single complete logical stream can exceed the socket's hard limit.
+  // Yield on a real write completion before enqueueing the rest of a large
+  // page. Never hold a database lease or emit replay_end for a partial page.
+  private async sendReplayFrames(ws: WebSocket, frames: unknown[]): Promise<boolean> {
+    const registration = this.clients.get(ws);
+    const current = () => ws.readyState === 1 && registration && this.clients.get(ws) === registration;
+    for (const frame of frames) {
+      if (!current()) return false;
+      if (!(ws.bufferedAmount >= 1024 * 1024)) {
+        this.send(ws, frame);
+        continue;
+      }
+      const ok = await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => {
+          if (current()) ws.close(1013, 'client_backpressure_reconnect');
+          resolve(false);
+        }, 5000);
+        try {
+          this.send(ws, frame, error => {
+            clearTimeout(timer);
+            if (error && current()) ws.close(1013, 'client_backpressure_reconnect');
+            resolve(!error);
+          });
+        } catch (err) {
+          clearTimeout(timer);
+          throw err;
+        }
+      });
+      if (!ok) return false;
+    }
+    return !!current();
+  }
+
+  private send(ws: WebSocket, data: any, written?: (err?: Error) => void): void {
     const client = this.clients.get(ws)
     if (client) {
       // Stored capabilities belong to a session, never to a replacement
@@ -5124,9 +5308,11 @@ export class Router {
     }
     if (ws.bufferedAmount > 4 * 1024 * 1024) {
       ws.close(1013, 'client_backpressure_reconnect');
+      written?.(new Error('backpressure'));
       return;
     }
-    ws.send(JSON.stringify(data));
+    if (written) ws.send(JSON.stringify(data), written);
+    else ws.send(JSON.stringify(data));
     this.messageRequestLog.sent(ws, data, true);
   }
 }

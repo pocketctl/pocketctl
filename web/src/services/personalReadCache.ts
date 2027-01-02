@@ -15,6 +15,12 @@ export class PersonalReadCache {
   private coordinationAvailable = true
   private generation = 0
   private revision = 0
+  private historyRevision = 0
+  // A named history ticket is invalidated by history eviction and the
+  // authorization barriers. Unscoped consumers still depend on both families.
+  private revisionFor(name?: string) {
+    return name?.startsWith('history:') ? this.historyRevision : this.revision
+  }
   private sequence = 0
   private removed = new Map<string, number>()
   private eviction: Promise<void> = Promise.resolve()
@@ -49,9 +55,9 @@ export class PersonalReadCache {
   }
   private readBarrier() { try { return localStorage.getItem(BARRIER) || '' } catch { return this.barrier || '' } }
   onInvalidate(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  ticket(name?: string): CacheTicket { return { name, sequence: this.sequence, revision: this.revision, generation: this.generation, scope: this.scope, barrier: this.barrier } }
+  ticket(name?: string): CacheTicket { return { name, sequence: this.sequence, revision: this.revisionFor(name), generation: this.generation, scope: this.scope, barrier: this.barrier } }
   valid(ticket: CacheTicket, name = ticket.name) {
-    return ticket.revision === this.revision && this.authorized(ticket)
+    return ticket.revision === this.revisionFor(ticket.name) && this.authorized(ticket)
       && (!ticket.name || ticket.name === name)
       && (!name || ticket.sequence >= (this.removed.get(name) ?? 0))
   }
@@ -133,10 +139,10 @@ export class PersonalReadCache {
     return this.db
   }
   private async context(name: string, ticket: CacheTicket) {
-    const revision = this.revision
+    const revision = this.revisionFor(ticket.name)
     await this.eviction
     await (this.unlock ? this.unlock() : this.pending)
-    if (revision !== this.revision || !this.valid(ticket, name) || !this.key || this.expires <= Date.now()) return null
+    if (revision !== this.revisionFor(ticket.name) || !this.valid(ticket, name) || !this.key || this.expires <= Date.now()) return null
     const key = this.key, keyId = this.keyId
     const scope = await digest(ticket.scope)
     const id = await digest(JSON.stringify([scope, keyId, name]))
@@ -164,7 +170,7 @@ export class PersonalReadCache {
       })
       if (!row || row.barrier !== ticket.barrier || row.scope !== context.scope || row.keyId !== context.keyId || Date.now() - row.at > TTL || row.at > Date.now()) return null
       const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: row.iv as Uint8Array<ArrayBuffer>, additionalData: enc.encode(JSON.stringify([1, row.id, row.scope, row.keyId, row.kind, row.barrier, row.at])) }, context.key, row.body)
-      if (context.revision !== this.revision || !this.valid(ticket, name) || context.key !== this.key || this.expires <= Date.now()) return null
+      if (context.revision !== this.revisionFor(ticket.name) || !this.valid(ticket, name) || context.key !== this.key || this.expires <= Date.now()) return null
       return JSON.parse(new TextDecoder().decode(plain)) as T
     } catch { return null }
   }
@@ -179,14 +185,14 @@ export class PersonalReadCache {
       const row: Envelope = { id: context.id, scope: context.scope, keyId: context.keyId, kind, barrier: ticket.barrier, at: Date.now(), iv: crypto.getRandomValues(new Uint8Array(12)), body: new ArrayBuffer(0) }
       row.body = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: row.iv as Uint8Array<ArrayBuffer>, additionalData: enc.encode(JSON.stringify([1, row.id, row.scope, row.keyId, row.kind, row.barrier, row.at])) }, context.key, plain)
       const db = await this.open()
-      if (context.revision !== this.revision || !this.valid(ticket, name) || context.key !== this.key || this.expires <= Date.now()) return
+      if (context.revision !== this.revisionFor(ticket.name) || !this.valid(ticket, name) || context.key !== this.key || this.expires <= Date.now()) return
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction('snapshots', 'readwrite'), store = tx.objectStore('snapshots')
         // One serialized IDB transaction enforces global bounds across tabs.
         const discarded = { bytes: 0, histories: 0, records: 0, expired: 0 }
         const all = store.getAll()
         all.onsuccess = () => {
-          if (context.revision !== this.revision || !this.valid(ticket, name)) { tx.abort(); return }
+          if (context.revision !== this.revisionFor(ticket.name) || !this.valid(ticket, name)) { tx.abort(); return }
           const rows = (all.result as Envelope[]).filter(old => old.id !== row.id)
           rows.push(row); rows.sort((a, b) => b.at - a.at)
           let size = 0, count = 0, history = 0
@@ -242,6 +248,7 @@ export class PersonalReadCache {
   /** Evict the display family on mutation/denial; cancel older in-flight reads and writes. */
   evict(kind: 'navigation' | 'history', ticket = this.ticket()): Promise<void> {
     this.revision++
+    if (kind === 'history') this.historyRevision++
     this.eviction = this.eviction.then(async () => {
       try {
         if (!ticket.scope) return

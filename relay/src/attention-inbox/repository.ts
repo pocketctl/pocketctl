@@ -1,5 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
-import { interactionScopeSQL, liveInteractionSQL, personalItemSQL } from './approval-lifecycle.js'
+import { interactionScopeSQL, liveInteractionSQL, personalItemSQL, presentedStateSQL } from './approval-lifecycle.js'
 import type pg from 'pg'
 
 import type {
@@ -59,9 +59,12 @@ export function mapAttentionItemRow(row: Record<string, any>): AttentionItemReco
     daemonId: row.daemon_id,
     sessionId: row.session_id,
     requestId: row.request_id,
+    sourceEventId: row.source_event_id == null ? undefined : String(row.source_event_id),
+    sourceEventKey: row.source_event_key ?? undefined,
+    requestTurnId: row.request_turn_id ?? undefined,
     provider: row.provider,
     kind: row.kind,
-    state: row.state,
+    state: row.presented_state ?? row.state,
     revision: Number(row.revision),
     riskLevel: row.risk_level,
     classificationIncomplete: row.classification_incomplete === true,
@@ -69,7 +72,7 @@ export function mapAttentionItemRow(row: Record<string, any>): AttentionItemReco
     title: row.title ?? '',
     summary: row.summary ?? '',
     context: row.context ?? {},
-    allowedActions: row.allowed_actions ?? [],
+    allowedActions: row.presented_state === 'result_unknown' ? [] : row.allowed_actions ?? [],
     seenAt: dateValue(row.seen_at),
     snoozedUntil: dateValue(row.snoozed_until),
     submittedAt: dateValue(row.submitted_at),
@@ -104,17 +107,34 @@ async function upsertRequest(client: Queryable, item: AttentionItemDraft): Promi
        SELECT COALESCE(attention_approval_expiry_reason(status,archived_at),
          CASE WHEN $15::bigint <= approval_closed_through_event_id THEN approval_closure_reason END) AS reason
        FROM sessions WHERE session_id=$4 AND user_id=$2 AND daemon_id=$3 FOR SHARE
+     ), previous AS (
+       -- Keep the latest binding's explicit Later preference, never its
+       -- revision, authority or action. A restored request stays restored.
+       SELECT CASE WHEN i.state='snoozed' AND i.snoozed_until>NOW()
+              THEN i.snoozed_until END AS defer_until
+       FROM events src
+       JOIN attention_items i ON i.session_id=src.session_id
+       JOIN events e ON e.id=i.source_event_id AND e.session_id=i.session_id
+       WHERE $6='codex' AND $7='approval' AND src.id=$15 AND src.session_id=$4
+         AND i.user_id=$2 AND i.daemon_id=$3 AND i.kind='approval' AND i.provider='codex'
+         AND NOT src.owner_retired AND NOT e.owner_retired AND e.id<src.id
+         AND src.payload->>'approval_ref' ~ '^[0-9a-f]{64}$'
+         AND e.payload->>'approval_ref'=src.payload->>'approval_ref'
+         AND e.payload->>'turn_id'=src.payload->>'turn_id'
+       ORDER BY e.id DESC LIMIT 1
      )
      INSERT INTO attention_items (
        item_id, user_id, daemon_id, session_id, request_id, provider, kind, state,
        risk_level, classification_incomplete, risk_reasons, title, summary, context, allowed_actions,
-       source_event_id, source_event_type, source_event_key, expires_at, created_at, updated_at, handled_at, resolution
-     ) SELECT $1, $2, $3, $4, $5, $6, $7, CASE WHEN reason IS NULL THEN 'open' ELSE 'expired' END,
+       source_event_id, source_event_type, source_event_key, expires_at, created_at, updated_at, handled_at, resolution, snoozed_until
+     ) SELECT $1, $2, $3, $4, $5, $6, $7,
+       CASE WHEN reason IS NOT NULL THEN 'expired' WHEN defer_until IS NOT NULL THEN 'snoozed' ELSE 'open' END,
        $8, $9, $10::jsonb, $11, $12, $13::jsonb, CASE WHEN reason IS NULL THEN $14::jsonb ELSE '[]'::jsonb END,
        $15, $16, $17, CASE WHEN reason IS NULL THEN $18::timestamptz ELSE NOW() END, $19, NOW(),
        CASE WHEN reason IS NOT NULL THEN NOW() END,
-       CASE WHEN reason IS NOT NULL THEN jsonb_build_object('source','session_lifecycle','reason',reason) END
-     FROM owned_session
+       CASE WHEN reason IS NOT NULL THEN jsonb_build_object('source','session_lifecycle','reason',reason) END,
+       CASE WHEN reason IS NULL THEN defer_until END
+     FROM owned_session LEFT JOIN previous ON true
      ON CONFLICT (user_id, daemon_id, session_id, request_id, kind) DO UPDATE SET
        provider = EXCLUDED.provider,
        risk_level = EXCLUDED.risk_level,
@@ -131,6 +151,9 @@ async function upsertRequest(client: Queryable, item: AttentionItemDraft): Promi
        revision = attention_items.revision + 1,
        updated_at = NOW()
      WHERE attention_items.state NOT IN ('resolved', 'expired')
+       -- Codex IDs are per broker and source. Don't rebind a live or already
+       -- submitted item to a replay or an ambiguous replacement.
+       AND (attention_items.provider<>'codex' OR attention_items.source_event_id=EXCLUDED.source_event_id)
        AND (
          attention_items.provider,
          attention_items.risk_level,
@@ -206,6 +229,19 @@ async function resolveRequest(
        AND session_id = $3
        AND request_id = $4
        AND kind = $5
+       AND (provider<>'codex' OR EXISTS (
+         SELECT 1 FROM events source JOIN events receipt ON receipt.session_id=source.session_id
+         WHERE source.id=attention_items.source_event_id AND source.session_id=$3
+           AND receipt.id=$6 AND receipt.id>source.id AND NOT receipt.owner_retired AND NOT source.owner_retired
+           AND (receipt.user_id IS NULL OR receipt.user_id=$1)
+           AND receipt.event_type=$5||'_resolved' AND receipt.payload->>'request_id'=$4
+           AND source.event_type=$5||'_request' AND source.payload->>'request_id'=$4
+           AND (NOT (receipt.payload ? 'source_event_id') OR receipt.payload->>'source_event_id'=source.payload->>'event_id')
+           AND (NOT (receipt.payload ? 'turn_id') OR receipt.payload->>'turn_id'=source.payload->>'turn_id')
+           AND NOT EXISTS (SELECT FROM events other WHERE other.session_id=$3 AND other.id<>source.id
+             AND NOT other.owner_retired AND other.event_type IN ('approval_request','question_request')
+             AND other.payload->>'request_id'=$4 AND other.id<receipt.id)
+       ))
        AND (state NOT IN ('resolved', 'expired') OR (state='expired' AND (resolution->>'source'='session_lifecycle' OR resolution IS NULL))
          OR (state='resolved' AND provider='claude-code' AND kind='approval'
            AND resolution->>'source'='daemon' AND resolution->>'reason'='claude_result_unconfirmed'
@@ -252,7 +288,7 @@ export class AttentionInboxRepository {
       await client.query('BEGIN')
       const selected = await client.query(
         `SELECT i.*, s.agent_type, s.source, d.registration_id, ${personalItemSQL} AS personal,
-            ${liveInteractionSQL} AS live
+            ${presentedStateSQL} AS presented_state
          FROM sessions s JOIN daemons d USING (daemon_id,user_id)
          JOIN attention_items i USING(session_id,user_id,daemon_id)
          WHERE i.item_id = $1 AND i.user_id = $2
@@ -308,7 +344,12 @@ export class AttentionInboxRepository {
         await client.query('COMMIT')
         return { outcome: 'already_submitting', item }
       }
-      if (item.state !== 'open' || !row.live) {
+      // Use a new READ COMMITTED snapshot after waiting for row locks. A turn,
+      // resolution or Team hand-off may have committed during the wait.
+      if (item.state !== 'open' || !(await client.query(
+        `SELECT 1 FROM attention_items i JOIN sessions s USING(session_id,user_id,daemon_id)
+          WHERE i.item_id=$1 AND i.user_id=$2 AND ${liveInteractionSQL} AND ${interactionScopeSQL(personal)}`,
+        [input.itemId,input.userId])).rows.length) {
         await client.query('COMMIT')
         return { outcome: 'action_not_allowed', item }
       }
@@ -442,11 +483,14 @@ export class AttentionInboxRepository {
     }
     const rows = await this.pool.query(
       `WITH ranked AS (
-         SELECT i.*,
+         SELECT i.*, ${presentedStateSQL} AS presented_state,
+          CASE WHEN i.provider='codex' THEN (SELECT e.payload->>'turn_id' FROM events e
+            WHERE e.session_id=i.session_id AND e.id=i.source_event_id AND NOT e.owner_retired
+              AND (e.user_id=i.user_id OR e.user_id IS NULL)) END AS request_turn_id,
            COALESCE(daemon.alias, daemon.hostname, i.daemon_id) AS daemon_display_name,
            COALESCE(s.title, i.summary) AS session_title,
            s.status AS session_status,
-           CASE i.state
+           CASE (${presentedStateSQL})
              WHEN 'open' THEN 0 WHEN 'result_unknown' THEN 0
              WHEN 'submitting' THEN 1 WHEN 'snoozed' THEN 2 ELSE 3 END AS state_rank,
            CASE i.risk_level
@@ -454,7 +498,7 @@ export class AttentionInboxRepository {
          FROM attention_items AS i
          JOIN daemons AS daemon ON daemon.daemon_id = i.daemon_id AND daemon.user_id=i.user_id
          LEFT JOIN sessions AS s ON s.session_id = i.session_id
-         WHERE ${personalItemSQL} AND i.user_id = $1 AND i.state = ANY($2::varchar[])
+         WHERE ${personalItemSQL} AND i.user_id = $1 AND (${presentedStateSQL}) = ANY($2::varchar[])
            AND ($3::varchar IS NULL OR i.daemon_id = $3)
        )
        SELECT * FROM ranked WHERE TRUE ${cursorClause}
@@ -463,16 +507,17 @@ export class AttentionInboxRepository {
       params,
     )
     const countResult = await this.pool.query(
-      `SELECT
+      `WITH candidates AS (SELECT ${presentedStateSQL} AS state, i.allowed_actions, i.expires_at
+         FROM attention_items i JOIN daemons d ON d.daemon_id=i.daemon_id AND d.user_id=i.user_id
+         LEFT JOIN sessions s ON s.session_id=i.session_id
+         WHERE ${personalItemSQL} AND i.user_id = $1 AND ($2::varchar IS NULL OR i.daemon_id = $2))
+       SELECT
          COUNT(*) FILTER (WHERE i.state='open' AND (i.expires_at IS NULL OR i.expires_at>NOW()) AND jsonb_array_length(allowed_actions) > 0)::int AS actionable,
          COUNT(*) FILTER (WHERE i.state = 'open')::int AS open,
          COUNT(*) FILTER (WHERE i.state = 'snoozed')::int AS snoozed,
          COUNT(*) FILTER (WHERE i.state = 'submitting')::int AS submitting,
          COUNT(*) FILTER (WHERE i.state = 'result_unknown')::int AS result_unknown
-       FROM attention_items i
-       JOIN daemons d ON d.daemon_id=i.daemon_id AND d.user_id=i.user_id
-       LEFT JOIN sessions s ON s.session_id=i.session_id
-       WHERE ${personalItemSQL} AND i.user_id = $1 AND ($2::varchar IS NULL OR i.daemon_id = $2)`,
+       FROM candidates i`,
       [input.userId, input.daemonId],
     )
     const hasMore = rows.rows.length > input.limit
@@ -497,7 +542,10 @@ export class AttentionInboxRepository {
   async getItem(userId: number, itemId: string, revision?: number): Promise<AttentionItemRecord | null> {
     if (!this.pool) throw new Error('AttentionInboxRepository pool is required for reads')
     const result = await this.pool.query(
-      `SELECT i.*, ${personalItemSQL} AS personal,
+      `SELECT i.*, ${presentedStateSQL} AS presented_state,
+          CASE WHEN i.provider='codex' THEN (SELECT e.payload->>'turn_id' FROM events e
+            WHERE e.session_id=i.session_id AND e.id=i.source_event_id AND NOT e.owner_retired
+              AND (e.user_id=i.user_id OR e.user_id IS NULL)) END AS request_turn_id, ${personalItemSQL} AS personal,
          COALESCE(daemon.alias, daemon.hostname, i.daemon_id) AS daemon_display_name,
          COALESCE(s.title, i.summary) AS session_title,
          s.status AS session_status
@@ -523,7 +571,7 @@ export class AttentionInboxRepository {
     try {
       await client.query('BEGIN')
       const selected = await client.query(
-        `SELECT i.* FROM attention_items i JOIN sessions s USING(session_id,user_id,daemon_id)
+        `SELECT i.*, ${presentedStateSQL} AS presented_state FROM attention_items i JOIN sessions s USING(session_id,user_id,daemon_id)
          JOIN daemons d USING(daemon_id,user_id)
          WHERE i.item_id=$1 AND i.user_id=$2 AND ${personalItemSQL} FOR UPDATE OF i`,
         [input.itemId, input.userId],
@@ -568,7 +616,8 @@ export class AttentionInboxRepository {
                WHERE item_id = $1 AND user_id = $2 RETURNING *`
       }
       const changed = await client.query(sql, params)
-      const item = mapAttentionItemRow(changed.rows[0])
+      const item = mapAttentionItemRow({ ...changed.rows[0],
+        ...(current.state === 'result_unknown' ? { presented_state: current.state } : {}) })
       await notifyChanged(client, { item_id: item.itemId, user_id: item.userId, revision: item.revision })
       await client.query('COMMIT')
       return { outcome: 'updated', item }

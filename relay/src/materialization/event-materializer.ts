@@ -1,3 +1,5 @@
+import { witnessedReviewReceipt } from './review-receipt.js'
+import {retryAdmission,checkoutFailure,lockConflict} from '../ingress/transient.js'
 import { receiptStatus } from '../session-message-receipts.js'
 import { recordWatchEvent } from '../session-watch/progress.js'
 import { loadReplayCanonical, loadReplayCanonicalEvent } from './replay-compatibility.js'
@@ -231,7 +233,8 @@ export class EventMaterializer {
           SELECT 1 FROM quota_reservations WHERE user_id=$1 AND daemon_id=$2 AND session_id=$3
             AND request_id=$4 AND operation='resume' AND msg_id=$5`,
           [input.userId,input.daemonId,input.sessionId,input.payload.request_id,msg])
-        if (!reservation.rowCount) throw new QuotaReservationBindingError()
+        if (!reservation.rowCount && !await witnessedReviewReceipt(this.options.pool,input))
+          throw new QuotaReservationBindingError()
       }
       return { ...input, payload }
     }
@@ -257,6 +260,11 @@ export class EventMaterializer {
       if (strictLifecycleOutcome) throw new QuotaReservationBindingError()
       return input
     }
+    if (outcome.operation === 'create' && (
+      (input.payload.request_id != null && input.payload.request_id !== requestId) ||
+      (input.payload.session_id != null && input.payload.session_id !== input.sessionId) ||
+      (input.payload.daemon_id != null && input.payload.daemon_id !== input.daemonId)
+    )) throw new QuotaReservationBindingError()
     const recovered = await recoverQuotaReservation(this.options.pool, {
       userId: input.userId,
       daemonId: input.daemonId,
@@ -266,6 +274,10 @@ export class EventMaterializer {
         ? input.sessionId
         : null,
     }, outcome.reason)
+    if (outcome.operation === 'create' && input.payload.reservation_id != null &&
+        input.payload.reservation_id !== (recovered?.binding.reservationId ?? input.context?.reservationId)) {
+      throw new QuotaReservationBindingError()
+    }
     // Persisted ingress context is an acceptable fast path only when it already
     // contains the complete server-issued tuple. The first durable transition
     // still revalidates it. A daemon payload alone is never authority to create
@@ -696,7 +708,9 @@ export class EventMaterializer {
       )
       const mutation = input.context?.admission
         ? await mutateContinueAdmissionSession(this.effectPool, input.context.admission, updateStatus)
-        : { sessionId, value: await updateStatus(this.effectPool, sessionId) }
+        : { sessionId, value: await (this.options.transactionClient
+          ? updateStatus(this.effectPool, sessionId)
+          : retryAdmission(()=>updateStatus(this.effectPool, sessionId),e=>lockConflict(e)||checkoutFailure(e))) }
       const outcome = mutation.value
       if (mutation.sessionId !== sessionId) {
         sessionId = mutation.sessionId
@@ -748,32 +762,43 @@ export class EventMaterializer {
       ? await db.claimRequestPushEffect(this.effectPool, input.userId, requestId, eventId)
       : effect.resuming || !requestId || (this.options.hooks?.shouldPush?.(requestId) ?? true)
     if (!shouldPush) return true
+    const withOrigin = (push: ReturnType<typeof approvalPush>) => ({
+      ...push,
+      data: {...push.data,
+        ...(input.daemonId ? {daemon_id:input.daemonId} : {}),
+        ...(eventId !== null ? {source_event_id:String(eventId)} : {}),
+        ...(typeof payload.event_id==='string' ? {request_event_key:payload.event_id} : {}),
+        ...(typeof payload.turn_id==='string' ? {request_turn_id:payload.turn_id} : {}),
+        ...(input.eventType==='approval_request' ? {request_kind:'approval'} :
+          input.eventType==='question_request' ? {request_kind:'question'} : {}),
+      },
+    })
     try {
       if (input.eventType === 'approval_request') {
         const tool = String(payload.tool ?? '')
         const summary = summarizeToolInput(tool, payload.input)
         await effect.step(() => this.durableHooks.notifyUser(
           input.userId!,
-          approvalPush(String(payload.title ?? ''), tool, summary, sessionId, requestId),
+          withOrigin(approvalPush(String(payload.title ?? ''), tool, summary, sessionId, requestId)),
         ))
         if (isHighRiskCommand(tool, summary)) {
           await effect.step(() => this.durableHooks.notifyProUser(
             input.userId!,
-            highRiskPush(String(payload.title ?? ''), tool, summary, sessionId, requestId),
+            withOrigin(highRiskPush(String(payload.title ?? ''), tool, summary, sessionId, requestId)),
           ))
         }
       } else if (input.eventType === 'interactive_prompt') {
         const inputPayload = payload.input as Record<string, unknown> | undefined
         await effect.step(() => this.durableHooks.notifyUser(
           input.userId!,
-          interactivePush(String(payload.title ?? ''), String(inputPayload?.prompt ?? ''), sessionId, requestId),
+          withOrigin(interactivePush(String(payload.title ?? ''), String(inputPayload?.prompt ?? ''), sessionId, requestId)),
         ))
       } else {
         const questions = Array.isArray(payload.questions) ? payload.questions as Array<Record<string, unknown>> : []
         const first = questions[0]
         await effect.step(() => this.durableHooks.notifyUser(
           input.userId!,
-          questionPush(String(first?.question ?? first?.header ?? ''), sessionId, requestId),
+          withOrigin(questionPush(String(first?.question ?? first?.header ?? ''), sessionId, requestId)),
         ))
       }
     } catch (error) {
@@ -1522,7 +1547,7 @@ export class EventMaterializer {
       const delivery = this.delivery({ ...input, sessionId: receipt.session_id ?? null }, null, 'user', receipt)
       return { eventId: null, inserted: false, completed: true, deliveries: [delivery] }
     }
-    const recoveredInput = await this.recoverQuotaContext(input)
+    const recoveredInput = await retryAdmission(()=>this.recoverQuotaContext(input))
     // With a journal sink injected, quota-failure ledger events (the only
     // persisted events without a wire session id) are fenced on their
     // synthetic ledger identity so the journal append stays inside the same

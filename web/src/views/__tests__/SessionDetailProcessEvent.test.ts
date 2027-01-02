@@ -23,6 +23,7 @@ const routeMock = vi.hoisted(() => ({ current: null as any }))
 const responsiveMock = vi.hoisted(() => ({ isMobile: { __v_isRef: true, value: false } }))
 
 vi.mock('vue-router', () => ({
+  onBeforeRouteLeave: vi.fn(),
   useRoute: () => routeMock.current,
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }))
@@ -173,6 +174,27 @@ describe('SessionDetail processEvent integration', () => {
     responsiveMock.isMobile.value = false
     localStorage.removeItem('pocketctl.mobile.showToolCalls')
     websocketMock.send.mockClear()
+  })
+
+  test.each(['completed', 'failed', 'switched'])('P0-01 guards both original cards on %s', async state => {
+    const wrapper = shallowMount(SessionDetail)
+    const vm = wrapper.vm as any
+    vm.allSessions = [{ session_id:'ses_1', daemon_id:'d1', agent_type:'codex', control_mode:'managed', status:'busy', daemon_online:true }]
+    const turn = (turn_id:string, turn_status:string) => vm.processEvent({ type:'turn_status', turn_id, turn_status })
+    turn('old','running')
+    expect(vm.managedCodex).toBe(true)
+    const cards = ['approval_request','question_request'].map(type=>({type,request_id:type,turn_id:'old'}))
+    for(const card of cards) expect(vm.blockedTurn(card)).toBe(false)
+    if(state!=='switched') turn('old',state)
+    turn('new','running')
+    await wrapper.vm.$nextTick()
+    for(const card of cards) {
+      expect(vm.blockedTurn(card)).toBe(true)
+      expect(vm.blockedTurn({...card,turn_id:'new'})).toBe(false)
+    }
+    turn('new','completed')
+    for(const card of cards) expect(vm.blockedTurn(card)).toBe(true)
+    wrapper.unmount()
   })
 
   test('interrupted turn footer uses the outcome rather than successful completion', async () => {
@@ -680,7 +702,7 @@ describe('SessionDetail processEvent integration', () => {
 
     expect(mobileOverflow.get('.toolbar-overflow-menu').attributes('role')).toBe('menu')
     expect(mobileOverflow.findAll('[data-toolbar-action]').map(item => item.attributes('data-toolbar-action'))).toEqual([
-      'share', 'refresh-latest', 'show-tool-calls', 'plan', 'edited-files', 'copy-id', 'resume',
+      'recheck', 'share', 'refresh-latest', 'show-tool-calls', 'plan', 'edited-files', 'copy-id', 'resume',
     ])
 
     let planRequests = 0

@@ -15,6 +15,19 @@ export function personalDraftOwner(userId?: number) {
 }
 
 export async function purgePersonalSessions(owner: string, sessions: Set<string>, daemons: Iterable<string>) {
+  // Restore only to a verified account and session incarnation. Remove even
+  // offline anchors for a host no longer present in the daemon list.
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith('pt-reading:')) continue
+      try {
+        const [scope,,session] = JSON.parse(key.slice('pt-reading:'.length))
+        if (!sessions.has(session)) continue
+        const [http,ws,user] = JSON.parse(scope)
+        if (JSON.stringify([http,ws,user,'','']) === owner) localStorage.removeItem(key)
+      } catch { /* Ignore malformed metadata from a different version. */ }
+    }
+  } catch { /* The user may disable web storage. */ }
   const hosts = forgetSessionReceipts(owner,sessions)
   for (const host of daemons) hosts.add(host)
   clearPersonalSessionDrafts(owner,sessions)

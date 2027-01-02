@@ -122,15 +122,18 @@ const connected = ref(false)
 const reconnecting = ref(false)
 const handlers = new Set<EventHandler>()
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let admissionTimer: ReturnType<typeof setTimeout> | undefined
 let reconnectAttempt = 0
 let currentUrl = ''
 let currentBaseUrl = ''
 let pendingMessages: Record<string, unknown>[] = []
 let hasOpened = false
 // 连接流程进行中标志（含 connect 前的 token 刷新）。send 在此期间把消息 buffer 到
-// pendingMessages，等 onopen flush——否则 DashboardView 的 `connect(); send()` 在 async
+// pendingMessages，等 Relay 确认后 flush——否则 DashboardView 的 `connect(); send()` 在 async
 // 刷新窗口内 ws.value 尚未就绪，list_sessions/list_daemons 请求会丢失。
-let connecting = false
+// Automatic retry backoff is not an in-flight handshake. During backoff
+// the user can retry immediately from either the list or the conversation.
+const connecting = ref(false)
 let connectionGeneration = 0
 
 const { user, accessToken, doRefreshToken, logout } = useAuth()
@@ -142,6 +145,7 @@ const daemons = ref<Map<string, DaemonInfo>>(new Map())
 // for that account can keep the socket, but logout/account switching cannot.
 watch(() => user?.value?.id ?? null, () => {
   connectionGeneration++
+  clearTimeout(admissionTimer)
   if (reconnectTimer) clearTimeout(reconnectTimer)
   reconnectTimer = null
   const previous = ws.value
@@ -152,7 +156,7 @@ watch(() => user?.value?.id ?? null, () => {
   }
   connected.value = false
   reconnecting.value = false
-  connecting = false
+  connecting.value = false
   reconnectAttempt = 0
   hasOpened = false
   pendingMessages = []
@@ -198,7 +202,7 @@ async function getRelayWsUrl(base = getRelayWs()): Promise<string> {
   if (!token) return base
   const ticket = await requestWsTicket(token)
   if (!ticket) throw new Error('ws ticket request failed')
-  return withWsQuery(base, { type: 'client', ticket })
+  return withWsQuery(base, { type: 'client', ticket, burst_retry: '1' })
 }
 
 /** 连接前确保 access token 未过期；缺失/过期则通过 HttpOnly refresh cookie 刷新。 */
@@ -210,8 +214,9 @@ async function ensureFreshToken(): Promise<boolean> {
 }
 
 async function connect(url?: string) {
-  if (connecting || (ws.value && ws.value.readyState === WebSocket.OPEN)) return
-  connecting = true
+  if (connecting.value || (ws.value && ws.value.readyState === WebSocket.OPEN)) return
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer=null }
+  connecting.value = true
   reconnecting.value = true
   const generation = connectionGeneration
   try {
@@ -221,25 +226,49 @@ async function connect(url?: string) {
     currentUrl = await getRelayWsUrl(currentBaseUrl)
     if (generation !== connectionGeneration) return
     ws.value = new WebSocket(currentUrl)
-
-		ws.value.onopen = () => {
-			const restored = hasOpened
-			hasOpened = true
-			connected.value = true; reconnecting.value = false; connecting = false; reconnectAttempt = 0
-      // Report current locale to relay for language-aware title generation
+    const socket = ws.value
+    let burstRetryMs = 0
+    const current = () => generation === connectionGeneration && ws.value === socket
+    // A transport upgrade can be immediately followed by 4029 or 4001.
+    // Wait for a normal, authenticated reply supported even by older Relays
+    // before issuing replay, showing protected details or enabling actions.
+    socket.onopen = () => {
+      if (!current()) return
+      admissionTimer = setTimeout(() => {
+        if (current() && !connected.value) socket.close()
+      }, 10000)
+      socket.send(JSON.stringify({ type: 'list_daemons' }))
+    }
+    const admit = () => {
+      clearTimeout(admissionTimer)
+      const restored = hasOpened
+      hasOpened = true
+      burstRetryMs = 0
+      connected.value = true
+      reconnecting.value = connecting.value = false
+      reconnectAttempt = 0
       const locale = localStorage.getItem('pocketctl-locale') || 'zh'
       send(localeFrame(locale, true))
-      // Flush pending messages
-			if (pendingMessages.length > 0) {
-				const msgs = pendingMessages; pendingMessages = []
-				msgs.forEach(m => send(m))
-			}
-			if (restored) handlers.forEach(h => h({ type: 'connection_restored' }))
-		}
-    ws.value.onmessage = (event) => {
-      if (generation !== connectionGeneration) return
+      const reads = pendingMessages
+      pendingMessages = []
+      for (const read of reads) {
+        // The admission read already requested this snapshot.
+        if (read.type !== 'list_daemons' || Object.keys(read).length > 1) send(read)
+      }
+      if (restored) handlers.forEach(h => h({ type: 'connection_restored' }))
+    }
+    socket.onmessage = (event) => {
+      if (!current()) return
       try {
         const data = JSON.parse(event.data)
+        // This pre-auth control frame cannot admit a socket. Never carry a
+        // cooldown over to a different connection or account.
+        if (!connected.value && data.type === 'disconnect' && data.reason === 'burst_rate_limit') {
+          const ms = data.retry_after_ms
+          if (data.retryable === true && Number.isSafeInteger(ms) && ms > 0 && ms <= 30000) burstRetryMs = ms
+          return
+        }
+        if (!connected.value && socket.readyState === WebSocket.OPEN && (data.type === 'daemon_list' || data.type === 'quota_status' || data.type === 'auth_ok')) admit()
         // Handle daemon_status and daemon_list internally to track online state
         if (data.type === 'daemon_status') {
           handleDaemonStatus(data)
@@ -266,17 +295,19 @@ async function connect(url?: string) {
         } else handlers.forEach(h => h(data))
       } catch {}
     }
-    ws.value.onclose = (ev: CloseEvent) => {
-      connected.value = false; connecting = false; reconnecting.value = true
+    socket.onclose = (ev: CloseEvent) => {
+      if (!current()) return
+      clearTimeout(admissionTimer)
+      connected.value = false; connecting.value = false; reconnecting.value = true
       // 4001 = relay 拒绝 token（过期/吊销）：刷新后用新 token 重连，而非无脑重试
       // 撞同一个失效 token（那会触发 relay 端按 IP 递增封禁）。
       if (ev?.code === 4001) handleAuthRejected()
-      else scheduleReconnect()
+      else scheduleReconnect(ev?.code === 4029 && ev.reason === 'burst rate limit exceeded' ? burstRetryMs : 0)
     }
-    ws.value.onerror = () => { ws.value?.close() }
+    socket.onerror = () => { if (current()) socket.close() }
   } catch {
     if (generation === connectionGeneration) {
-      connecting = false
+      connecting.value = false
       // Ticket acquisition can fail while Relay is restarting, before a
       // WebSocket exists to schedule its own onclose retry.
       if (accessToken.value) scheduleReconnect()
@@ -318,9 +349,12 @@ function effectiveStatus(session: { status: string; daemon_id?: string }): strin
   return session.status
 }
 
-function scheduleReconnect() {
+function scheduleReconnect(burstRetryMs = 0) {
   if (reconnectTimer) return
-  const delay = Math.min(1000 * Math.pow(2, reconnectAttempt), 30000)
+  const backoff = Math.min(1000 * Math.pow(2, reconnectAttempt), 30000)
+  // Keep normal backoff as a floor. Spread clients sharing a burst window
+  // just past its end, instead of obtaining tickets doomed to be rejected.
+  const delay = burstRetryMs ? Math.max(backoff, burstRetryMs + Math.floor(Math.random() * 250)) : backoff
   reconnectAttempt++
   reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(currentBaseUrl) }, delay)
 }
@@ -354,13 +388,13 @@ export function canBufferDuringHandshake(data: Record<string, unknown>) {
 function send(data: Record<string, unknown>): boolean {
   if (data.type === 'list_sessions' && !data.daemon_id) data = { ...data, watch_status: true }
   try {
-    if (ws.value && ws.value.readyState === WebSocket.OPEN) {
+    if (connected.value && ws.value && ws.value.readyState === WebSocket.OPEN) {
       ws.value.send(JSON.stringify(data))
       return true
     }
     if (!canBufferDuringHandshake(data)) return false
-    // 连接流程进行中（含 connect 前的 token 刷新）或正在握手：buffer 到 onopen flush
-    if (connecting || (ws.value && ws.value.readyState === WebSocket.CONNECTING)) {
+    // 连接流程进行中（含 connect 前的 token 刷新）或正在握手：buffer 到 Relay 确认后 flush
+    if (connecting.value || (ws.value && ws.value.readyState === WebSocket.CONNECTING)) {
       pendingMessages.push(data)
       return true
     }
@@ -428,7 +462,7 @@ function notifySessionListeners(event: DaemonEvent) {
 }
 
 export function useWebSocket() {
-  return { ws, connected, reconnecting, daemons, isDaemonOnline, effectiveStatus, connect, send, sendUserMessage, subscribeTeamSession, unsubscribeTeamSession, onEvent, reportLocale }
+  return { ws, connected, reconnecting, connecting, daemons, isDaemonOnline, effectiveStatus, connect, send, sendUserMessage, subscribeTeamSession, unsubscribeTeamSession, onEvent, reportLocale }
 }
 /** Authoritative REST deletion reconciliation uses the same idempotent client
  * invalidation path as live delivery; it is never persisted or sent upstream. */

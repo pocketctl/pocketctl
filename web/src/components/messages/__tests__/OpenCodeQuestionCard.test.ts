@@ -53,7 +53,7 @@ describe('OpenCodeQuestionCard', () => {
       props: { message: { ...pending(), status: 'resolved', rejected: true }, disabled: false },
     })
     expect(wrapper.find('.question-submit').exists()).toBe(false)
-    expect(wrapper.text()).toMatch(/rejected|拒绝/i)
+    expect(wrapper.get('.question-result').text()).toMatch(/^(Declined to answer|已拒绝回答)$/)
   })
 
   test('uses password input for Codex secret questions', () => {

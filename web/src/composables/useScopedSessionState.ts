@@ -16,7 +16,8 @@ export function scopedSessionStateKey(
   return `${sessionScopeKey(scope)}:${sessionId}:${state}`
 }
 
-const draftStore = new Map<string, string>()
+export interface DraftBase { id: string; version: string }
+const draftStore = new Map<string, {text: string; base?: DraftBase}>()
 export function clearScopedDrafts() { draftStore.clear() }
 const readingPositionStore = new Map<string, number>()
 
@@ -25,28 +26,31 @@ export function useScopedSessionDraft(
   sessionId: Readonly<Ref<string>>,
   owner: Readonly<Ref<string>> = ref(''),
   field: 'draft' | 'recipients' = 'draft',
-): { draft: Ref<string>; clearDraft(session?: string): void } {
+): { draft: Ref<string>; draftBase: Ref<DraftBase | undefined>; clearDraft(session?: string): void } {
   const draft = ref('')
+  const draftBase = ref<DraftBase>()
   let activeKey = ''
 
   const key = (id: string) => JSON.stringify([owner.value, scopedSessionStateKey(scope.value, id, field)])
   watch([scope, sessionId, owner], ([, nextSessionId]) => {
     if (activeKey) {
-      if (draft.value) draftStore.set(activeKey, draft.value)
+      if (draft.value) draftStore.set(activeKey, {text:draft.value, base:draftBase.value})
       else draftStore.delete(activeKey)
     }
     activeKey = key(nextSessionId)
-    draft.value = draftStore.get(activeKey) ?? ''
+    const entry = draftStore.get(activeKey)
+    draftBase.value = entry?.base
+    draft.value = entry?.text ?? ''
   }, { immediate: true })
 
-  watch(draft, value => {
+  watch([draft, draftBase], ([value, base]) => {
     if (!activeKey) return
-    if (value) draftStore.set(activeKey, value)
+    if (value) draftStore.set(activeKey, {text:value, base})
     else draftStore.delete(activeKey)
   })
 
   return {
-    draft,
+    draft, draftBase,
     clearDraft(id = sessionId.value): void {
       if (key(id) === activeKey) draft.value = ''
       draftStore.delete(key(id))

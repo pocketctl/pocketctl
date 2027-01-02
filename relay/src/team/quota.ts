@@ -5,7 +5,7 @@ import {
   type QuotaDecision, type QuotaReservationBinding,
 } from '../quota.js'
 import {
-  admitSessionMessageInTransaction, claimContinueAdmissionOutcome, completeContinueAdmission, recoverContinueAdmission,
+  admitTeamContinuation, claimContinueAdmissionOutcome, completeContinueAdmission, recoverContinueAdmission,
 } from '../session-message-admissions.js'
 import type { ClaimedDispatch } from './dispatch-repository.js'
 
@@ -20,17 +20,7 @@ export async function deferCall(client: pg.PoolClient, call: string, reason: str
   return null
 }
 
-export function dispatchCommand(call: ClaimedDispatch) {
-  return {
-    type: call.nativeSessionId ? 'collaboration_user_message' : 'collaboration_session_create',
-    session_id: call.nativeSessionId ?? undefined,
-    agent: call.provider,
-    content: call.content,
-    request_id: call.providerRequestId,
-    msg_id: call.callId,
-    collaboration: call.authorization,
-  }
-}
+export { dispatchCommand } from './native-continuation.js'
 
 // Only an unsent command or a definite rejection can undo a dispatch.
 // A live continuation has a message admission instead of a resume reservation.
@@ -104,11 +94,7 @@ export async function reserveTeamCall(client: pg.PoolClient, call: ClaimedDispat
       cwd: 'team-binding:' + auth.binding_id,
     })
   } else {
-    const admission = await admitSessionMessageInTransaction(client, {
-      ...input,
-      sessionId: nativeSessionId,
-      command: dispatchCommand(call),
-    })
+    const admission = await admitTeamContinuation(client, call, input.limit)
     if (admission.kind === 'conflict' || admission.kind === 'forbidden') {
       await client.query(
         `UPDATE collaboration_calls SET state='blocked',outcome=$2,finished_at=now(),updated_at=now()

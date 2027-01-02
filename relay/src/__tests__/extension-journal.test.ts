@@ -238,6 +238,6 @@ function* walk(dir: URL): Generator<URL> {
     if (entry.name === '__tests__' || entry.name === 'fixtures') continue
     const child = new URL(`${entry.name}${entry.isDirectory() ? '/' : ''}`, dir)
     if (entry.isDirectory()) yield* walk(child)
-    else if (entry.name.endsWith('.ts')) yield child
+    else if (entry.name.endsWith('.ts') && !/\.(?:test|spec)\.ts$/.test(entry.name)) yield child
   }
 }

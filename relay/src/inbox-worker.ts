@@ -1,3 +1,4 @@
+import { ReviewInputPending } from './materialization/review-receipt.js'
 import type pg from 'pg'
 import { isCanonicalLiveContinuation, isBatchableLiveEvent } from './ingress/live-continuation.js'
 import { liveBatchQueueSeconds, observeWorkerStage } from './worker-observability.js'
@@ -48,6 +49,7 @@ function errorName(error: unknown): string {
 /** Errors written to the inbox must be category-only: never diagnostics. */
 export function safeMaterializationError(error: unknown): string {
   const name = errorName(error)
+  if (error instanceof ReviewInputPending) return 'review_input_pending'
   if (name === 'SchemaValidationError') return 'schema_validation'
   if (name === 'OwnershipError') return 'ownership_mismatch'
   if (name === 'MaterializationContextError') return 'materialization_context_missing'

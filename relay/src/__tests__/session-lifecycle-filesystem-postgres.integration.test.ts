@@ -129,6 +129,14 @@ suite('production lifecycle with actual private disk and dedicated PostgreSQL', 
     expect(await fields()).toEqual(original)
     installConfiguredHistoryReader(pool,config,env)
     expect(await history()).toEqual(before)
+    // A deep link must retain its exact event across a P3 move and never
+    // treat an archive object as an authorization token.
+    const {around}=await import('../session-progress/history.js')
+    const event_id=String(before.find(e=>e.payload.text==='分段')!.id)
+    const window=await around(pool,userId,'root',{event_id})
+    expect(window?.target).toBe(event_id)
+    expect(window?.events.find(e=>e.id===event_id)?.text).toBe('分段')
+    expect(await around(pool,userId+1,'root',{event_id})).toBeUndefined()
     expect(await runSessionSegment(pool,config,target,storage)).toMatchObject({events:0,published:false})
   })
 

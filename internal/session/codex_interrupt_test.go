@@ -399,3 +399,56 @@ func TestBatchTargetedInterrupt(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexInterruptFenceSurvivesTwoStops(t *testing.T) {
+	_, client, broker, output := interruptFixture(t)
+	for _, turn := range []string{"turn", "next"} {
+		if err := broker.CancelTurn("thread", turn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	broker.Handle(chromeConfirmation(t, "77", "thread", "turn"))
+	if len(client.responses) != 1 || broker.HasPending("thread") {
+		t.Fatal("old interaction reopened after second stop")
+	}
+	broker.Handle(chromeConfirmation(t, "78", "thread", "third"))
+	if !broker.HasPending("thread") {
+		t.Fatal("current request was canceled")
+	}
+	for _, e := range drainEvents(output) {
+		if e.Type == "mcp_elicitation_request" && (e.TurnID != logicalCodexTurnID("thread", "third") || e.EventID == "") {
+			t.Fatal("missing exact origin")
+		}
+	}
+}
+
+func TestCodexInterruptUncertainCancelBlocksAnswer(t *testing.T) {
+	_, client, broker, _ := interruptFixture(t)
+	broker.Handle(chromeConfirmation(t, "9", "thread", "turn"))
+	var id string
+	for _, p := range broker.pendingByPublic {
+		id = p.publicID
+	}
+	if id == "" {
+		t.Fatal("no request")
+	}
+	client.respondErr = errors.New("cancel unavailable")
+	if err := broker.CancelTurn("thread", "turn"); err == nil {
+		t.Fatal("missing write error")
+	}
+	client.respondErr = nil
+	if err := broker.ResolveMcpElicitation(context.Background(), "thread", id, "decline", nil); err == nil || len(client.responses) > 0 {
+		t.Fatal("answered an uncertain cancellation")
+	}
+	if err := broker.CancelTurn("thread", "turn"); err != nil || len(client.responses) != 1 {
+		t.Fatal("could not retry cancellation")
+	}
+}
+
+func TestCodexInterruptIdentityBoundToBroker(t *testing.T) {
+	_, _, one, _ := interruptFixture(t)
+	_, _, two, _ := interruptFixture(t)
+	if one.publicID("same-id") == two.publicID("same-id") {
+		t.Fatal("native request identity reused across instances")
+	}
+}

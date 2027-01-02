@@ -315,6 +315,13 @@ func (sm *SessionManager) SetCwdPolicy(policy *CwdPolicy) {
 	sm.cwdPolicy = policy
 }
 
+// PilotCwdPolicy returns the current immutable host policy, never a caller-supplied root.
+func (sm *SessionManager) PilotCwdPolicy() *CwdPolicy {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.cwdPolicy
+}
+
 // SetRemotePermissionPolicy installs the daemon-local dangerous-permission
 // switch for remote sessions.
 func (sm *SessionManager) SetRemotePermissionPolicy(policy adapter.RemotePermissionPolicy) {

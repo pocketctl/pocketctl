@@ -1,6 +1,12 @@
 <template>
   <div class="attention-inbox-view design-surface content attention-page" :class="{ 'is-mobile': isMobile }">
-    <div v-if="!store.isAvailable.value && !notifications.available.value && !teamInvitations.length && !deliveryInbox.available.value" class="attention-disabled" data-testid="attention-disabled">
+    <div v-if="!selectedEntry || !isMobile" class="kind-tabs">
+      <button type="button" :class="{active:!showResults}" @click="showResults=false">{{t('continuity.pending')}}</button>
+      <button type="button" data-testid="session-results" :class="{active:showResults}" @click="showResults=true">{{t('continuity.results')}}</button>
+    </div>
+    <p v-if="boardMessage" role="status" data-testid="board-target">{{boardMessage}}</p>
+    <RecentSessionResults v-if="showResults" :key="String(user?.id)+scopeCopy" :host="scope.type==='daemon'?scope.daemonId:undefined" />
+    <div v-else-if="!store.isAvailable.value && !notifications.available.value && !teamInvitations.length && !deliveryInbox.available.value" class="attention-disabled" data-testid="attention-disabled">
       <div class="empty-mark">P</div>
       <p>{{ t('attention.unavailable_copy') }}</p>
     </div>
@@ -58,12 +64,12 @@
           <span>⌁</span><strong>{{ t('attention.select_item') }}</strong><small>{{ t('attention.select_item_copy') }}</small>
         </section>
         <section v-else-if="selectedDelivery" class="delivery-inbox-detail"><button v-if="isMobile" class="btn" @click="selectedKey=''">返回提醒</button><h2>{{ selectedDelivery.title }}</h2><RouterLink :to="{path:'/teams',query:{team:selectedDelivery.team_id,tab:'tasks',task:selectedDelivery.task_id}}">打开团队任务 ›</RouterLink><TeamTaskDeliveryPanel :key="selectedDelivery.item_id" :task-id="selectedDelivery.task_id" :attempt-id="selectedDelivery.attempt_id || undefined" :current-user-id="user?.id||0" :onRevoked="revokeDelivery(selectedDelivery.team_id)" /></section>
-        <AttentionInboxDetail v-else-if="selectedItem" :item="selectedItem" :actions="store.allowedActions(selectedItem)"
+        <AttentionInboxDetail v-else-if="selectedItem" :key="selectedKey" :feedback="feedback" :marking="store.markingSeen(selectedItem.item_id)" :item="selectedItem" :actions="store.allowedActions(selectedItem)"
           :read-only="store.capabilities.value.mode === 'observe'" :mobile="isMobile" :busy="busy"
           :pending="store.decision(interactionTarget(selectedItem)).phase === 'unknown'"
           @verify="store.verify(interactionTarget(selectedItem))"
           @submit="submit" @snooze="snooze" @restore="restore" @open-session="openSession" @close="selectedKey = ''" />
-        <AttentionRecoveryDetail v-else-if="selectedRecovery" :item="selectedRecovery" :mobile="isMobile" :busy="busy"
+        <AttentionRecoveryDetail v-else-if="selectedRecovery" :feedback="feedback" :item="selectedRecovery" :mobile="isMobile" :busy="busy"
           @snooze="snoozeRecovery" @restore="restoreRecovery" @open-host="openHost" @close="selectedKey = ''" />
         <SystemNotificationDetail v-else-if="selectedNotification" :item="selectedNotification" :scope="scope" :mobile="isMobile" @close="selectedKey = ''" />
         <section v-else-if="selectedInvitation" class="invitation-detail" data-testid="team-invitation-detail">
@@ -105,6 +111,8 @@ import { listMyInvitations, respondToTeamInvitation, TeamApiError } from '../ser
 import type { AttentionActionID, AttentionInboxDisplayKind, AttentionInboxItem, AttentionInboxScope, AttentionRecoveryItem, SystemNotification } from '../types/attentionInbox'
 import type { TeamInvitation } from '../types/team'
 
+import RecentSessionResults from '../components/RecentSessionResults.vue'
+const showResults=ref(false)
 const props = defineProps<{ store?: AttentionInboxStore; notificationStore?: ReturnType<typeof createSystemNotificationStore> }>()
 const store = props.store ?? useAttentionInbox()
 const notifications = props.notificationStore ?? createSystemNotificationStore()
@@ -215,49 +223,64 @@ async function loadTeamInvitations(): Promise<void> {
 }
 async function respondInvitation(action: 'accept' | 'decline'): Promise<void> {
   if (!selectedInvitation.value) return
+  const token = epoch
   busy.value = true; invitationError.value = ''
   const invitation = selectedInvitation.value
   try {
     await respondToTeamInvitation(invitation, action)
+    if (epoch !== token) return
     teamInvitations.value = teamInvitations.value.filter(current => current.id !== invitation.id)
     selectedKey.value = ''
     if (action === 'accept') await router.push({ path: '/teams', query: { team: invitation.team_id, tab: 'members' } })
-  } catch (failure) { invitationError.value = failure instanceof Error ? failure.message : t('common.error') }
-  finally { busy.value = false }
+  } catch (failure) { if (epoch === token) invitationError.value = failure instanceof Error ? failure.message : t('common.error') }
+  finally { if (epoch === token) busy.value = false }
 }
-async function submit(actionID: AttentionActionID, answers?: string[][]): Promise<void> {
-  if (!selectedItem.value) return
-  busy.value = true
-  await store.submit(selectedItem.value.item_id, actionID, answers)
+let epoch = 0
+const feedback = ref('')
+function invalidate() {
+  ++epoch
   busy.value = false
+  feedback.value = ''
 }
-async function snooze(): Promise<void> {
-  if (!selectedItem.value) return
+watch([selectedKey, () => user.value?.id, showResults, scope, kind, lifecycle], invalidate, {flush: 'sync'})
+onBeforeUnmount(invalidate)
+
+async function act(work: (valid: () => boolean) => Promise<boolean>, decision = false) {
+  if (busy.value) return
+  const token = epoch
+  const current = () => epoch === token
   busy.value = true
-  const ok = await store.snooze(selectedItem.value.item_id, new Date(Date.now() + 30 * 60_000))
-  busy.value = false
-  if (ok) selectedKey.value = ''
+  feedback.value = decision ? '' : 'attention.saving_change'
+  let ok = false
+  try {
+    ok = await work(current)
+  } finally {
+    if (current()) {
+      busy.value = false
+      feedback.value = ok ? '' : decision ? 'attention.check_decision' : 'attention.check_change'
+      if (ok && !decision) selectedKey.value = ''
+    }
+  }
 }
-async function restore(): Promise<void> {
-  if (!selectedItem.value) return
-  busy.value = true
-  const ok = await store.restore(selectedItem.value.item_id)
-  busy.value = false
-  if (ok) selectedKey.value = ''
+function submit(actionID: AttentionActionID, answers?: string[][]) {
+  const item = selectedItem.value
+  if (item) return act(valid => store.submit(item.item_id, actionID, answers, valid), true)
 }
-async function snoozeRecovery(): Promise<void> {
-  if (!selectedRecovery.value) return
-  busy.value = true
-  const ok = await store.snoozeRecovery(selectedRecovery.value.recovery_id, new Date(Date.now() + 30 * 60_000))
-  busy.value = false
-  if (ok) selectedKey.value = ''
+function snooze() {
+  const item = selectedItem.value
+  if (item) return act(valid => store.snooze(item.item_id, new Date(Date.now() + 30 * 60_000), valid))
 }
-async function restoreRecovery(): Promise<void> {
-  if (!selectedRecovery.value) return
-  busy.value = true
-  const ok = await store.restoreRecovery(selectedRecovery.value.recovery_id)
-  busy.value = false
-  if (ok) selectedKey.value = ''
+function restore() {
+  const item = selectedItem.value
+  if (item) return act(valid => store.restore(item.item_id, valid))
+}
+function snoozeRecovery() {
+  const item = selectedRecovery.value
+  if (item) return act(valid => store.snoozeRecovery(item.recovery_id, new Date(Date.now() + 30 * 60_000), valid))
+}
+function restoreRecovery() {
+  const item = selectedRecovery.value
+  if (item) return act(valid => store.restoreRecovery(item.recovery_id, valid))
 }
 function openSession(): void {
   if (selectedItem.value) void router.push({path: `/session/${encodeURIComponent(selectedItem.value.session.id)}`, query: {request_id: selectedItem.value.request_id}})
@@ -268,18 +291,29 @@ function openHost(): void {
   }
 }
 
+import { useInboxTarget } from '../board/useInboxTarget'
+const {linked: boardLinked, message: boardMessage} = useInboxTarget(
+  store, scope, () => user.value?.id, selectedKey, lifecycle,
+  () => { showResults.value = false; kind.value = 'all'; lifecycle.value = 'active' },
+)
 watch(visibleEntries, entries => {
+  if (boardLinked.value) {
+    if (selectedKey.value && !entries.some(entry => entry.key === selectedKey.value)) selectedKey.value = ''
+    return
+  }
   const selectedIsVisible = selectedKey.value && entries.some(entry => entry.key === selectedKey.value)
   if (!selectedIsVisible) selectedKey.value = !isMobile.value && entries.length ? entries[0].key : ''
 })
 watch(selectedKey, key => notifications.pin(key.startsWith('notification:') ? key.slice(13) : undefined))
 watch(scope, async nextScope => {
   selectedKey.value = ''
-  await Promise.all([store.refresh(nextScope), notifications.refresh(nextScope)])
+  await Promise.all([boardLinked.value ? undefined : store.refresh(nextScope), notifications.refresh(nextScope)])
+  if (boardLinked.value) return
   if (!selectedKey.value && !isMobile.value && visibleEntries.value.length) selectedKey.value = visibleEntries.value[0].key
 })
 onMounted(async () => {
-  await Promise.all([store.refresh(scope.value), loadTeamInvitations(), props.notificationStore ? notifications.refresh(scope.value) : notifications.start(scope.value)])
+  await Promise.all([boardLinked.value ? undefined : store.refresh(scope.value), loadTeamInvitations(), props.notificationStore ? notifications.refresh(scope.value) : notifications.start(scope.value)])
+  if (boardLinked.value) return
   const invitationID = typeof route.query.invitation_id === 'string' ? route.query.invitation_id : ''
   if (invitationID && teamInvitations.value.some(invitation => invitation.id === invitationID)) selectedKey.value = `invitation:${invitationID}`
   if (!isMobile.value && visibleEntries.value.length) selectedKey.value = visibleEntries.value[0].key

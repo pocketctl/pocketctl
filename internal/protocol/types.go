@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -100,8 +101,21 @@ type MemoryContextHint struct {
 }
 
 // Client → Daemon commands
+const PilotReviewDelivery = "pilot_review_delivery_v2"
+const PilotReviewChallenge = "pilot_review_challenge_v2"
+const PilotReviewPermit = "pilot_review_permit_v2"
+const PilotHostCheck = "pilot_host_check_v1"
+
 type ClientMessage struct {
-	ComputerUseRetry *ComputerUseRetry `json:"computer_use_retry,omitempty"`
+	PilotAuthorize   func(context.Context, string, string) string `json:"-"`
+	PilotConnection  string                                       `json:"-"`
+	PilotDisconnect  <-chan struct{}                              `json:"-"`
+	PilotProbe       string                                       `json:"pilot_probe,omitempty"`
+	PilotMAC         string                                       `json:"pilot_mac,omitempty"`
+	RequestTurnID    string                                       `json:"request_turn_id,omitempty"`
+	RequestEventKey  string                                       `json:"request_event_key,omitempty"`
+	PilotTicket      string                                       `json:"pilot_ticket,omitempty"`
+	ComputerUseRetry *ComputerUseRetry                            `json:"computer_use_retry,omitempty"`
 
 	UpdateChallenge string    `json:"update_challenge,omitempty"`
 	UpdateSource    string    `json:"source_version,omitempty"`
@@ -255,6 +269,9 @@ type ApprovalSecurityContext struct {
 
 // Daemon → Client events
 type DaemonEvent struct {
+	// Opaque proof for a correlated session_meta read. Never an authorization token.
+	RecoveryInstance        string `json:"recovery_instance,omitempty"`
+	RecoveryTurn            string `json:"recovery_turn,omitempty"`
 	ComputerUseStartMissing bool   `json:"-"`
 	SupersededStreamID      string `json:"-"` // local only, retire a corrected prefix after admission
 
@@ -368,7 +385,9 @@ type DaemonEvent struct {
 	NativeTitleRecheck     bool                       `json:"-"` // local maintenance hint, resolved before sequencing
 	Cwd                    string                     `json:"cwd,omitempty"`
 	Source                 string                     `json:"source,omitempty"`
-	Resync                 bool                       `json:"resync,omitempty"` // reconnect replay, not a newly discovered session
+	CodexUsageTotal        *ContextUsage              `json:"codex_usage_total,omitempty"`        // native cumulative cross-check only, never a second billable sample
+	CodexHistoryCompletion string                     `json:"codex_history_completion,omitempty"` // binding on a native completed turns/list answer, never a live transition
+	Resync                 bool                       `json:"resync,omitempty"`                   // reconnect replay, not a newly discovered session
 	ExitReason             string                     `json:"exit_reason,omitempty"`
 	LastActivityAt         string                     `json:"last_activity_at,omitempty"`
 	SessionStartedAt       string                     `json:"session_started_at,omitempty"` // trusted native start time for terminal discovery
@@ -425,6 +444,7 @@ type DaemonEvent struct {
 	ToolCallID             string                     `json:"tool_call_id,omitempty"`
 	PermissionVersion      string                     `json:"permission_version,omitempty"`
 	Action                 string                     `json:"action,omitempty"`
+	ApprovalRef            string                     `json:"approval_ref,omitempty"` // correlation only, never an address for a decision
 	ApprovalKind           string                     `json:"approval_kind,omitempty"`
 	AvailableDecisions     []string                   `json:"available_decisions,omitempty"`
 	Questions              []QuestionInfo             `json:"questions,omitempty"`
@@ -684,7 +704,7 @@ type RegisterMessage struct {
 	// water-mark from this, so a daemon that reconnects/restarts and replays only
 	// its *unacked* tail (e.g. seq 51+) doesn't leave a phantom 1..50 gap that
 	// would stall the contiguous ack mark. 0 for a fresh daemon.
-	AckedSeq int64 `json:"acked_seq,omitempty"`
+	AckedSeq int64 `json:"acked_seq"`
 	// Always emitted (no omitempty): an explicit empty list lets the relay
 	// distinguish "daemon has zero live sessions" (reconcile/close all its
 	// lingering running/busy rows) from a legacy daemon that never reports it.

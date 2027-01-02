@@ -681,3 +681,178 @@ describe('useAttentionInbox store', () => {
     } finally { vi.useRealTimers() }
   })
 })
+
+describe('P0-01 Inbox turn changes', () => {
+  const item = { ...baseItem, source_event_id: '734', source_event_key: 'approval_request:A7', request_turn_id: 'T3' }
+  const lookupTarget = { sessionId: item.session.id, host: item.daemon.id, kind: item.kind,
+    requestId: item.request_id, turn: 'T3', eventKey: item.source_event_key }
+  const changed = (turn_id: string, turn_status: string) => ({
+    type: 'turn_status', session_id: item.session.id, turn_id, turn_status,
+  })
+  test('same revision can lose eligibility on a terminal or when a turn is superseded', async () => {
+    const { store, lookup, submit, event, list } = harness(snapshot([item]))
+    await store.start()
+    event({ ...changed('T4', 'running'), agent_id: 'child' })
+    expect(store.allowedActions(item)).toHaveLength(2)
+    lookup.mockResolvedValue({ route: 'syncing' })
+    list.mockResolvedValue(snapshot([{ ...item, state: 'result_unknown', allowed_actions: [] }]))
+    event(changed('T3', 'completed'))
+    event(changed('T4', 'running'))
+    expect(store.allowedActions(store.itemById(item.item_id)!)).toEqual([])
+    await store.refresh()
+    expect(store.itemById(item.item_id)?.state).toBe('result_unknown')
+    expect(store.actionableCount({ type: 'global' })).toBe(0)
+    expect(await store.submit(item.item_id, 'once')).toBe(false)
+    expect(submit).not.toHaveBeenCalled()
+    store.stop()
+  })
+  test('a previously opened card cannot send from a stale or mismatched lookup', async () => {
+    for (const mismatch of [
+      { source_event_id: '735' }, { source_event_key: 'another' }, { request_turn_id: 'T4' },
+      { revision: item.revision + 1 }, { daemon: { ...item.daemon, id: 'other' } },
+    ]) {
+      const { store, lookup, submit } = harness(snapshot([item]))
+      await store.start()
+      lookup.mockResolvedValue({ route: 'actions', item: { ...item, ...mismatch } })
+      expect(await store.submit(item.item_id, 'once')).toBe(false)
+      expect(lookup).toHaveBeenCalledWith(lookupTarget)
+      expect(submit).not.toHaveBeenCalled()
+      store.stop()
+    }
+  })
+  test('turn changes during the final lookup block dispatch and invalidate earlier proof', async () => {
+    const { store, lookup, submit, event } = harness(snapshot([item]))
+    await store.start()
+    let finish!: () => void
+    const proof = { ...item, request_verified: true, verified_for_turn: 'T4' }
+    lookup.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ route: 'actions', item: proof })
+    }))
+    const original = store.submit(item.item_id, 'once')
+    expect(lookup).toHaveBeenCalledWith(lookupTarget)
+    expect(await store.submit(item.item_id, 'reject')).toBe(false)
+    lookup.mockResolvedValue({ route: 'actions', item: proof })
+    event(changed('T5', 'running'))
+    finish()
+    expect(await original).toBe(false)
+    await store.verify(lookupTarget)
+    expect(store.allowedActions(store.itemById(item.item_id)!)).toEqual([])
+    expect(submit).not.toHaveBeenCalled()
+    store.stop()
+  })
+  test('only an explicit assertion scoped to this turn may re-enable the exact request', async () => {
+    const { store, lookup, submit, event } = harness(snapshot([item]))
+    await store.start()
+    lookup.mockResolvedValue({ route: 'actions', item: { ...item, request_verified: true, verified_for_turn: 'T4' } })
+    event(changed('T4', 'running'))
+    await store.verify(lookupTarget)
+    expect(store.decision(lookupTarget).phase).toBe('actions')
+    expect(await store.submit(item.item_id, 'once')).toBe(true)
+    expect(submit).toHaveBeenCalledTimes(1)
+    store.stop()
+  })
+  test('detail preserves off/observe proof only for the bound source', async () => {
+    const { store, lookup } = harness()
+    await store.start()
+    const proof = { request_turn_id:'T3', source_event_key:item.source_event_key, source_event_id:item.source_event_id,
+      request_verified:true, verified_for_turn:'T4' }
+    lookup.mockResolvedValue({ route:'detail', ...proof })
+    await store.verify(lookupTarget)
+    expect(store.decision(lookupTarget)).toMatchObject({ phase:'detail', ...proof })
+    expect(store.decision({ ...lookupTarget, turn:'T2' }).phase).toBe('syncing')
+    store.stop()
+  })
+})
+
+describe('explicit actions during automatic mark_seen', () => {
+  test('the first snooze uses the committed seen revision and no decision', async () => {
+    const { store, mutate, submit } = harness()
+    await store.start()
+    let release!: () => void
+    mutate.mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve({ item: { ...baseItem, revision: 5, seen_at: '2026-12-29T02:00:00Z' } })
+    })).mockResolvedValueOnce({ item: { ...baseItem, revision: 6, state: 'snoozed' } })
+    const seen = store.markSeen(baseItem.item_id)
+    const action = store.snooze(baseItem.item_id, new Date())
+    expect(mutate).toHaveBeenCalledTimes(1)
+    release()
+    expect(await seen).toBe(true)
+    expect(await action).toBe(true)
+    expect(mutate).toHaveBeenCalledTimes(2)
+    expect(mutate).toHaveBeenLastCalledWith(expect.objectContaining({operation: 'snooze', expectedRevision: 5}))
+    expect(store.itemById(baseItem.item_id)?.state).toBe('snoozed')
+    expect(submit).not.toHaveBeenCalled()
+  })
+})
+
+describe('seen / intent interleavings', () => {
+  test.each(['stop', 'detail', 'resolved', 'removed', 'timeout', 'revision'])('cancels stale intent on %s', async reason => {
+    const { store, mutate, submit, event } = harness()
+    await store.start()
+    let release!: () => void
+    mutate.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      release = () => reason === 'timeout' ? reject(new Error('timeout')) :
+        resolve({ item: { ...baseItem, revision: 5, seen_at: '2026-12-29T02:00:00Z' } })
+    }))
+    let current = true
+    const key = baseItem.item_id
+    const seen = store.markSeen(key)
+    const later = store.snooze(key, new Date(), () => current)
+    expect(store.markingSeen(key)).toBe(true)
+    expect(await store.snooze(key, new Date())).toBe(false)
+    expect(await store.submit(key,'once')).toBe(false)
+    expect(await store.submit(key,'reject')).toBe(false)
+    if (reason === 'stop') { store.stop(); await store.start() }
+    if (reason === 'detail') current = false
+    if (reason === 'resolved' || reason === 'revision') event({type:'attention_item_changed',item:{
+      ...baseItem, revision:6,state:reason==='resolved'?'resolved':'open',allowed_actions:[],
+    }})
+    if (reason === 'removed') event({type:'attention_item_removed',item_id:key,revision:6})
+    release()
+    await seen
+    expect(await later).toBe(false)
+    expect(mutate).toHaveBeenCalledTimes(1)
+    expect(submit).not.toHaveBeenCalled()
+    if (reason === 'stop') expect(store.itemById(key)?.revision).toBe(4)
+    if (reason === 'resolved') expect(store.itemById(key)?.state).toBe('resolved')
+    store.stop()
+  })
+  test('old account completion cannot unlock an active mark on the new account', async () => {
+    const { store, mutate, submit } = harness()
+    await store.start()
+    const releases: Array<() => void> = []
+    mutate.mockImplementation(() => new Promise(resolve => {
+      releases.push(() => resolve({item:{...baseItem,revision:5}}))
+    }))
+    const key = baseItem.item_id
+    const old = store.markSeen(key)
+    store.stop()
+    await store.start()
+    const current = store.markSeen(key)
+    releases[0]()
+    expect(await old).toBe(false)
+    expect(store.markingSeen(key)).toBe(true)
+    expect(await store.submit(key,'reject')).toBe(false)
+    releases[1]()
+    expect(await current).toBe(true)
+    expect(submit).not.toHaveBeenCalled()
+  })
+  test('restore follows seen at the new revision, without blocking another item',async()=>{
+    const later = {...baseItem,state:'snoozed' as const}
+    const second = {...baseItem,item_id:'another',request_id:'other'}
+    const { store, mutate }=harness(snapshot([later,second]))
+    await store.start()
+    let release!: () => void
+    mutate.mockImplementationOnce(()=>new Promise(resolve=>{
+      release=()=>resolve({item:{...later,revision:5}})
+    })).mockResolvedValueOnce({item:{...second,revision:5,state:'snoozed'}})
+      .mockResolvedValueOnce({item:{...later,revision:6,state:'open'}})
+    const seen=store.markSeen(later.item_id)
+    const restored=store.restore(later.item_id)
+    expect(await store.snooze(second.item_id,new Date())).toBe(true)
+    release()
+    expect(await seen).toBe(true)
+    expect(await restored).toBe(true)
+    expect(mutate).toHaveBeenLastCalledWith(expect.objectContaining({operation:'restore',expectedRevision:5}))
+  })
+})

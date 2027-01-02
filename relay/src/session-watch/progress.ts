@@ -1,3 +1,4 @@
+import { personalTeamBindingSQL } from '../team/personal-session-binding.js'
 import { createHash } from 'node:crypto'
 import type pg from 'pg'
 import type { MaterializationInput } from '../materialization/types.js'
@@ -16,8 +17,7 @@ export const watchable = `
   AND s.content_state NOT IN ('deleting','deleted')
   AND NOT EXISTS(SELECT FROM session_sync_admissions a WHERE a.user_id=s.user_id
     AND a.session_id=s.session_id AND a.state IN ('denied','stopped'))
-  AND NOT EXISTS(SELECT FROM collaboration_session_agent_bindings b
-    WHERE b.native_session_id=s.session_id AND b.state='active')
+  AND ${personalTeamBindingSQL} IS NULL
   AND NOT EXISTS(SELECT FROM deleted_sessions d WHERE d.session_id=s.session_id)`
 
 export async function getWatchSnapshot(db:DB, userId:number):Promise<Snapshot> {
@@ -45,11 +45,14 @@ export async function setWatch(pool:pg.Pool,userId:number,sessionId:string,watch
       const r = await client.query(`
         INSERT INTO session_watch_state(session_row,user_id,watch_id,watched_at,phase,started_at)
         SELECT s.id,s.user_id,gen_random_uuid(),clock_timestamp(),
-          CASE WHEN s.status='waiting_approval' THEN 'approval' WHEN s.status='waiting_question' THEN 'question'
+          CASE WHEN f.session_row IS NOT NULL THEN NULL
+            WHEN s.status='waiting_approval' THEN 'approval' WHEN s.status='waiting_question' THEN 'question'
             WHEN s.status IN ('running','busy','retry','waiting') THEN 'running' END,
-          CASE WHEN s.status IN ('running','busy','retry','waiting','waiting_approval','waiting_question')
+          CASE WHEN f.session_row IS NULL AND s.status IN ('running','busy','retry','waiting','waiting_approval','waiting_question')
             THEN COALESCE(s.turn_started_at,clock_timestamp()) END
-        FROM sessions s WHERE s.session_id=$1 AND s.user_id=$2 AND ${watchable}
+        FROM sessions s
+        LEFT JOIN session_watch_team_fences f ON f.session_row=s.id AND f.user_id=s.user_id
+        WHERE s.session_id=$1 AND s.user_id=$2 AND ${watchable}
         ON CONFLICT(session_row) DO UPDATE SET
           watch_id=EXCLUDED.watch_id,watched_at=EXCLUDED.watched_at,
           phase=COALESCE(session_watch_state.phase,EXCLUDED.phase),
@@ -162,10 +165,18 @@ export async function recordWatchEvent(db:DB,input:MaterializationInput,eventId:
         started_at=CASE WHEN NOT $6 AND (w.turn_hash=EXCLUDED.turn_hash OR w.turn_hash IS NULL) AND w.phase IS NOT NULL
           THEN w.started_at ELSE EXCLUDED.started_at END
       WHERE w.user_id=EXCLUDED.user_id AND w.last_event_id<$3
-        AND (NOT $6 OR w.phase IS NULL OR w.turn_hash IS NULL OR w.turn_hash=EXCLUDED.turn_hash)
+        AND (NOT $6 OR w.turn_hash IS NULL OR w.turn_hash=EXCLUDED.turn_hash)
       RETURNING w.session_row,w.user_id,w.watch_id,w.watched_at,w.turn_hash
+    ), result_source AS (
+      -- Preserve the current phase on a late terminal, but index the original
+      -- turn at this materialization fence. The terminal PK absorbs retries.
+      SELECT * FROM changed
+      UNION ALL
+      SELECT w.session_row,w.user_id,w.watch_id,w.watched_at,c.turn_hash
+      FROM candidate c JOIN session_watch_state w ON w.session_row=c.id AND w.user_id=c.user_id
+      WHERE $6 AND NOT EXISTS (SELECT FROM changed)
     )
-    INSERT INTO session_watch_terminals(session_row,turn_hash,watch_id,created_at,failure,device_ids)
+    INSERT INTO session_watch_terminals(session_row,turn_hash,watch_id,created_at,failure,device_ids,recipient,result_event,return_ref)
       SELECT c.session_row,c.turn_hash,c.watch_id,COALESCE($7::timestamptz,clock_timestamp()),$9,
         CASE WHEN $9 THEN (
             SELECT array_agg(d.id) FROM devices d LEFT JOIN session_watch_installations i
@@ -173,7 +184,9 @@ export async function recordWatchEvent(db:DB,input:MaterializationInput,eventId:
             WHERE d.user_id=c.user_id AND COALESCE(i.failure_enabled,true))
           WHEN $8 AND c.watch_id IS NOT NULL AND c.watched_at<=COALESCE($7::timestamptz,clock_timestamp()) THEN
             (SELECT array_agg(i.device_id) FROM session_watch_installations i WHERE i.user_id=c.user_id
-              AND i.device_id IS NOT NULL AND i.completion_enabled) END
-      FROM changed c WHERE $6
+              AND i.device_id IS NOT NULL AND i.completion_enabled) END,
+        CASE WHEN $9 OR ($8 AND c.watch_id IS NOT NULL AND c.watched_at<=COALESCE($7::timestamptz,clock_timestamp())) THEN c.user_id END,
+        $3, CASE WHEN $9 OR ($8 AND c.watch_id IS NOT NULL AND c.watched_at<=COALESCE($7::timestamptz,clock_timestamp())) THEN gen_random_uuid() END
+      FROM result_source c WHERE $6
       ON CONFLICT DO NOTHING`,[...params,t.phase ?? null,terminal,input.receivedAt,t.success === true,t.failure === true,!!legacyFailure])
 }

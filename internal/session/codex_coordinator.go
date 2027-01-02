@@ -25,6 +25,7 @@ import (
 )
 
 type codexAppServerRuntime struct {
+	pilot                *PilotRoot
 	cuReadyTool          atomic.Pointer[cuToolProof]
 	launch               computerUseLaunch
 	tuiRecent            [][32]byte
@@ -930,6 +931,11 @@ func (c *codexCoordinator) publishProjectedAt(events []protocol.DaemonEvent, rec
 		if (event.Type == "session_status" || event.Type == protocol.EventTypeTurnStatus) && event.LastActivityAt == "" && !event.Resync && event.Status != protocol.StatusDisconnected {
 			event.LastActivityAt = received.UTC().Format(time.RFC3339Nano)
 		}
+		if event.Type == protocol.EventTypeTurnStatus || event.Type == "approval_revalidated" || event.Type == "question_revalidated" {
+			if broker := c.interactionBroker(); broker != nil {
+				broker.observeDecisionTurn(event)
+			}
+		}
 		if event.Type == protocol.EventTypeTurnStatus {
 			// Registry sync happens here; emission dedup and forwarding are
 			// owned by the daemon's outgoing chokepoint (ObserveTurnStatusEvent).
@@ -1239,6 +1245,7 @@ func (c *codexCoordinator) refreshManagedThreadModelAsync(threadID string) {
 // update would revoke the managed composer until the next metadata read.
 func (sm *SessionManager) codexSessionMetadata(event protocol.DaemonEvent) protocol.DaemonEvent {
 	event.ControlMode = sm.SessionControlMode(event.SessionID)
+	sm.AttachExecutionSnapshot(&event)
 	event.Capabilities = sm.SessionCapabilities(event.SessionID)
 	if permission, mutable, modes, ok := sm.GetPermissionMeta(event.SessionID); ok {
 		event.Permission, event.PermissionMutable, event.PermissionMutableModes = permission, mutable, modes
@@ -1250,6 +1257,10 @@ func (sm *SessionManager) codexSessionMetadata(event protocol.DaemonEvent) proto
 }
 
 func (c *codexCoordinator) projectHistorical(projector *codexProjection, message codexapp.Inbound) {
+	c.projectHistoryRecord(projector, message, "")
+}
+
+func (c *codexCoordinator) projectHistoryRecord(projector *codexProjection, message codexapp.Inbound, completedPart string) {
 	id, _ := codexAdmissionIdentity(message)
 	if !c.admissionGenerationCurrent(projector.generation) || !c.admissionAllowed(id) {
 		return
@@ -1267,6 +1278,9 @@ func (c *codexCoordinator) projectHistorical(projector *codexProjection, message
 	}
 	c.projectionMu.Lock()
 	events := projector.ProjectHistorical(message)
+	for i := range events {
+		bindHistoryCompletion(&events[i], completedPart)
+	}
 	if message.Method == "item/completed" {
 		for i := range events {
 			if events[i].Type == "user_text" {
@@ -1623,6 +1637,9 @@ func (c *codexCoordinator) subscribeThread(parent context.Context, client codexR
 	}
 	if ps := c.sm.sessions[threadID]; ps != nil {
 		ps.Backend = backend
+		if PilotEnabled() && !readOnly && ps.Source == "terminal" {
+			ps.CodexNativePermission = adoptedNativePermission(resumed.codexNativeConfigFields)
+		}
 		ps.Agent = adapter.AgentCodex
 		if ps.Source != "daemon" {
 			ps.Source = "terminal"
@@ -1692,6 +1709,7 @@ func (c *codexCoordinator) durableDaemonProjectThread(threadID string) bool {
 func (c *codexCoordinator) hydrateTurns(threadID string, turns []json.RawMessage, activeTurn string, projector *codexProjection) string {
 	for _, rawTurn := range turns {
 		var turn struct {
+			Error  json.RawMessage   `json:"error"`
 			ID     string            `json:"id"`
 			Status string            `json:"status"`
 			Items  []json.RawMessage `json:"items"`
@@ -1705,9 +1723,10 @@ func (c *codexCoordinator) hydrateTurns(threadID string, turns []json.RawMessage
 			n := codexapp.Inbound{Method: "turn/started", Params: params}
 			c.projectHistorical(projector, n)
 		}
+		completedPart := completedHistoryPart(turn.Status, turn.Error, turn.Items)
 		for _, item := range turn.Items {
 			params, _ := json.Marshal(map[string]any{"threadId": threadID, "turnId": turn.ID, "completedAtMs": 0, "item": json.RawMessage(item)})
-			c.projectHistorical(projector, codexapp.Inbound{Method: "item/completed", Params: params})
+			c.projectHistoryRecord(projector, codexapp.Inbound{Method: "item/completed", Params: params}, completedPart)
 		}
 		if turn.Status != "inProgress" {
 			activeTurn = ""

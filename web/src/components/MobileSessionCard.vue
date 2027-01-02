@@ -78,6 +78,10 @@
       </div>
 
     </article>
+    <button type="button" class="mobile-card-more" :data-session="session.session_id" :aria-label="t('session.actions.more')"
+      :disabled="session.__pendingDelete || offset !== 0 || dragging" @click.stop="act('more')">
+      <WorkspaceIcon name="more" />
+    </button>
     </div>
     </div>
 
@@ -368,7 +372,7 @@ onBeforeUnmount(() => { if (trayOpen.value) emit('tray-change', false); cancelPo
 @media (prefers-reduced-motion: reduce) { .pulse-ring { animation: none; } .mobile-session-card, .mobile-subagent-toggle svg { transition: none; } }
 
 /* Compact iOS list card: one title row and one metadata row. */
-.mobile-session-card { min-height: 66px; gap: 9px; padding: 12px 11px; border-radius: 12px; }
+.mobile-session-card { min-height: 66px; gap: 9px; padding: 12px 48px 12px 11px; border-radius: 12px; }
 .mobile-card-context { margin-top: 6px; gap: 5px; color: var(--fg-tertiary); }
 .mobile-card-trailing { gap: 3px; }
 .mobile-subagent-toggle,.mobile-navigation-chevron { width: 28px; height: 28px; }
@@ -380,6 +384,8 @@ onBeforeUnmount(() => { if (trayOpen.value) emit('tray-change', false); cancelPo
 .mobile-session-card.pressing { transform: none; opacity: .7; }
 
 .mobile-card-slide { position: relative; z-index: 1; transition: transform .2s ease; }
+.mobile-card-more { z-index: 2; position: absolute; top: 50%; right: 2px; transform: translateY(-50%); display: grid; place-items: center; width: 44px; height: 44px; border: 0; border-radius: 10px; background: transparent; color: var(--fg-secondary); }
+.mobile-card-more:active { background: var(--border); }
 .mobile-card-slide.swiping { transition: none; }
 .mobile-card-swipe { position: relative; overflow: hidden; border-radius: 12px; }
 .mobile-card-tray { position: absolute; inset: 0 0 0 auto; display: flex; gap: 8px; align-items: stretch; visibility: hidden; }

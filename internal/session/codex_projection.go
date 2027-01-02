@@ -214,6 +214,42 @@ func (p *codexProjection) Project(in codexapp.Inbound) []protocol.DaemonEvent {
 	return p.project(in, false, nil)
 }
 
+// The authenticated turns/list response, not an item notification, supplies
+// completion. Never infer success from idle, an absent status or a last delta.
+func completedHistoryPart(status string, failure json.RawMessage, items []json.RawMessage) string {
+	if status != "completed" || (len(failure) > 0 && string(failure) != "null") {
+		return ""
+	}
+	id := ""
+	for _, raw := range items {
+		var item struct {
+			Type, ID, Phase, Text string
+			Error                 json.RawMessage
+		}
+		if json.Unmarshal(raw, &item) != nil || item.Type == "" {
+			return ""
+		}
+		if item.Type != "agentMessage" || item.Phase == "commentary" {
+			continue
+		}
+		if id != "" || item.ID == "" || item.Text == "" || (item.Phase != "" && item.Phase != "final_answer") || (len(item.Error) > 0 && string(item.Error) != "null") {
+			return ""
+		}
+		id = item.ID
+	}
+	return id
+}
+
+// Content-bound consistency check inside the authenticated daemon envelope.
+// This adds no event, status change, pending interaction, or extra ACK.
+func bindHistoryCompletion(e *protocol.DaemonEvent, part string) {
+	if part == "" || e.PartID != part || !e.Resync || e.Type != "agent_text" || !e.Final || e.Revision != 1 || e.MessagePhase == "commentary" || e.SourceTurnID == "" || e.TurnID != logicalCodexTurnID(e.SessionID, e.SourceTurnID) {
+		return
+	}
+	binding := strings.Join([]string{"codex-history-v1", "completed", e.SessionID, e.SourceTurnID, e.TurnID, e.PartID, e.EventID, e.Text}, "\x00")
+	e.CodexHistoryCompletion = fmt.Sprintf("%x", sha256.Sum256([]byte(binding)))
+}
+
 // ProjectHistorical hydrates persisted turn content into a fresh projector
 // without presenting historical lifecycle transitions as live events.
 func (p *codexProjection) ProjectHistorical(in codexapp.Inbound) []protocol.DaemonEvent {
@@ -369,6 +405,10 @@ func (p *codexProjection) projectTurn(method string, raw json.RawMessage, histor
 	}
 	key := p.key(method, provenance, params.ThreadID, params.Turn.ID, params.Turn.Status)
 	if !p.mark(key) {
+		return nil
+	}
+	// A late history page cannot replace or clear a different live turn.
+	if active := p.activeTurn[params.ThreadID]; historical && active != "" && active != params.Turn.ID {
 		return nil
 	}
 	if method == "turn/started" {
@@ -554,7 +594,7 @@ func (p *codexProjection) projectDelta(dst []protocol.DaemonEvent, eventType str
 		// prefix length and digest are needed to recognize corrections.
 		state.appendDelta(params.Delta)
 		event = protocol.DaemonEvent{
-			Type: eventType, SessionID: params.ThreadID, CallID: params.ItemID,
+			Type: eventType, SessionID: params.ThreadID, CallID: params.ItemID, PartID: params.ItemID,
 			Tool: "commandExecution", Output: params.Delta, StreamID: state.streamID, Streaming: true,
 			EventID:         p.key("command-output", params.ThreadID, params.TurnID, params.ItemID, digest(raw)),
 			PreviousEventID: state.eventID,
@@ -645,9 +685,16 @@ func (p *codexProjection) projectItem(method string, raw json.RawMessage, histor
 			}
 		}
 	}
-	// Completed CUA calls already have the stronger timestamp-independent
-	// deduplication key above. Keep raw deduplication for all other items.
-	if outputDigest == nil && !p.mark(p.key(method, params.ThreadID, params.TurnID, params.Item.ID, digest(raw))) {
+	// A turn snapshot can omit completedAtMs or reorder JSON keys. Emitting
+	// the same native final twice would make it its own predecessor and
+	// permanently block contiguous ACK. Keep corrections and phases distinct.
+	if method == "item/completed" && params.Item.Type == "agentMessage" {
+		identity := [5]string{params.ThreadID, params.TurnID, params.Item.ID, params.Item.Phase, params.Item.Text}
+		encoded, _ := json.Marshal(identity)
+		if !p.mark(p.key("agent-final", fmt.Sprintf("%x", sha256.Sum256(encoded)))) {
+			return nil
+		}
+	} else if outputDigest == nil && !p.mark(p.key(method, params.ThreadID, params.TurnID, params.Item.ID, digest(raw))) {
 		return nil
 	}
 	events := p.synthesizeActiveTurn(params.ThreadID, params.TurnID, historical)
@@ -889,12 +936,19 @@ func (p *codexProjection) projectUsage(raw json.RawMessage) []protocol.DaemonEve
 		ThreadID   string `json:"threadId"`
 		TurnID     string `json:"turnId"`
 		TokenUsage struct {
+			Total struct {
+				TotalTokens int  `json:"totalTokens"`
+				Input       *int `json:"inputTokens"`
+				Output      *int `json:"outputTokens"`
+				Cached      *int `json:"cachedInputTokens"`
+				Reasoning   *int `json:"reasoningOutputTokens"`
+			} `json:"total"`
 			Last struct {
-				InputTokens           int `json:"inputTokens"`
-				CachedInputTokens     int `json:"cachedInputTokens"`
-				OutputTokens          int `json:"outputTokens"`
-				ReasoningOutputTokens int `json:"reasoningOutputTokens"`
-				TotalTokens           int `json:"totalTokens"`
+				InputTokens           *int `json:"inputTokens"`
+				CachedInputTokens     *int `json:"cachedInputTokens"`
+				OutputTokens          *int `json:"outputTokens"`
+				ReasoningOutputTokens int  `json:"reasoningOutputTokens"`
+				TotalTokens           int  `json:"totalTokens"`
 			} `json:"last"`
 		} `json:"tokenUsage"`
 	}
@@ -905,17 +959,46 @@ func (p *codexProjection) projectUsage(raw json.RawMessage) []protocol.DaemonEve
 	if !p.mark(key) {
 		return nil
 	}
+	// Keep legacy display values, but never issue an attributable delta
+	// from an absent or null input, output, or cache counter.
+	value := func(n *int) int {
+		if n == nil {
+			return 0
+		}
+		return *n
+	}
 	usageEvent := protocol.DaemonEvent{
 		Type: "agent_text", SessionID: params.ThreadID, EventID: key,
 		Usage: &protocol.ContextUsage{
-			InputTokens:     params.TokenUsage.Last.InputTokens,
-			OutputTokens:    params.TokenUsage.Last.OutputTokens,
-			CacheRead:       params.TokenUsage.Last.CachedInputTokens,
+			InputTokens:     value(params.TokenUsage.Last.InputTokens),
+			OutputTokens:    value(params.TokenUsage.Last.OutputTokens),
+			CacheRead:       value(params.TokenUsage.Last.CachedInputTokens),
 			ReasoningTokens: params.TokenUsage.Last.ReasoningOutputTokens,
 			TotalTokens:     params.TokenUsage.Last.TotalTokens,
 		},
 	}
 	usageEvent.UsageMeta = usageanalytics.Metadata("codex-managed", "", "", "", "", "includes_cache", 0)
+	// A last sample is an increment, not the cumulative thread counter.
+	// Identify that increment by its native end position, never by an
+	// invented provider request or a process-local generation number.
+	u := params.TokenUsage.Last
+	end := params.TokenUsage.Total.TotalTokens
+	if PilotEnabled() && params.TurnID != "" && u.TotalTokens > 0 && end >= u.TotalTokens &&
+		u.InputTokens != nil && u.OutputTokens != nil && u.CachedInputTokens != nil &&
+		*u.InputTokens >= 0 && *u.OutputTokens >= 0 && *u.InputTokens <= u.TotalTokens &&
+		*u.OutputTokens == u.TotalTokens-*u.InputTokens && *u.CachedInputTokens >= 0 && *u.CachedInputTokens <= *u.InputTokens &&
+		u.ReasoningOutputTokens >= 0 && u.ReasoningOutputTokens <= *u.OutputTokens {
+		rawID, _ := json.Marshal([]any{params.ThreadID, params.TurnID, end})
+		usageEvent.UsageMeta.SourceUsageID = fmt.Sprintf("codex-last:%x", sha256.Sum256(rawID))
+		usageEvent.UsageMeta.Mode = "delta"
+		// Only a complete native first sample can corroborate its own end
+		// position after recovery without the independent rollout tailer.
+		t := params.TokenUsage.Total
+		if end == u.TotalTokens && t.Input != nil && t.Output != nil && t.Cached != nil && t.Reasoning != nil &&
+			*t.Input == *u.InputTokens && *t.Output == *u.OutputTokens && *t.Cached == *u.CachedInputTokens && *t.Reasoning == u.ReasoningOutputTokens {
+			usageEvent.CodexUsageTotal = &protocol.ContextUsage{InputTokens: *t.Input, OutputTokens: *t.Output, CacheRead: *t.Cached, ReasoningTokens: *t.Reasoning, TotalTokens: end}
+		}
+	}
 	stampTurnIdentity(&usageEvent, params.ThreadID, params.TurnID, "")
 	return []protocol.DaemonEvent{usageEvent}
 }

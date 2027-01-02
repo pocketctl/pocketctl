@@ -79,6 +79,14 @@
         <button class="btn primary" @click="showNewSession = true">+ {{ t('session.new_session') }}</button>
       </div>
     </div>
+    <div v-if="!isMobile && !archivedView" class="mobile-session-search"><input v-model="searchQuery" type="search" :placeholder="t('continuity.search')" :aria-label="t('continuity.search')" /></div>
+    <div v-if="(!isMobile || searchPresented) && !archivedView" class="scope-tabs">
+      <button v-for="s in ['', 'recent','watched']" :key="s" :aria-pressed="scopeFilter===s" @click="scopeFilter=s">{{t('continuity.'+(s || 'all'))}}</button>
+      <button @click="$router.push('/inbox')">{{ t('continuity.pending') }}</button>
+    </div>
+    <div v-if="connected===false || checkingAccess || searchFailure" role="status" class="scope-tabs">
+      {{t(connected===false?'continuity.cached':checkingAccess?'continuity.verify':searchFailure)}}<button data-action="recover-list" :disabled="connecting || checkingAccess" @click="connected?loadSearch():connect()">{{t(connected?'continuity.retry':'continuity.refresh')}}</button>
+    </div>
     <div v-if="lastError" class="error-banner">{{ lastError }}</div>
     <div v-if="!sessionDataReady && !lastError" class="session-loading" data-state="loading-sessions" :aria-label="t('workspace.loading_session_records')">
       <div v-for="index in 3" :key="index" class="session-skeleton" :style="{ '--delay': `${index * 70}ms` }">
@@ -97,7 +105,7 @@
       @create="showNewSession = true"
     />
     <div v-if="isMobile && sessionDataReady && mobileFiltering && !mobileResultCount" class="mobile-filter-empty">
-      <p>{{ t('mobile.sessions_no_match') }}</p>
+      <p v-if="connected!==false && !searchFailure">{{ t('mobile.sessions_no_match') }}<span v-if="searchBusy"> · {{ t('continuity.cachedMatch') }}</span></p>
       <button type="button" @click="clearMobileFilters">{{ t('mobile.sessions_clear_filters') }}</button>
     </div>
     <div v-for="s in visibleEntries" :key="s.kind === 'session' ? s.session_id : `${s.kind}-${s.daemonId || ''}-${s.id}`" :class="['session-group', { 'mobile-host-nested': isMobile && !hostId && organizationReady && !archivedView && s.nested, 'mobile-host-end': s.hostEnd }]" :data-in-progress="s.__inProgress || undefined" :data-session-row="s.kind === 'session' ? s.session_id : undefined" :data-session-drop="s.kind === 'session' ? s.session_id : undefined" :data-project-drop="s.kind === 'project' ? s.id : s.kind === 'ungrouped' ? 'ungrouped' : undefined" :data-daemon-drop="s.daemonId || s.daemon_id">
@@ -186,7 +194,7 @@
           <div class="session-meta">
             <span class="source-badge" :class="s.source">{{ s.source === 'terminal' ? '📺 终端' : '🌐 Web' }}</span>
             <span v-if="s.__inProgress" class="progress-status">{{ t('session.status.' + getEffectiveStatus(s)) }}</span>
-            <span v-if="s.hostname" class="hostname-badge">💻 {{ s.hostname }}</span>
+            <span v-if="s.hostname" class="hostname-badge">💻 {{ s.hostname }} {{ hasSearchQuery ? s.daemon_id?.slice(-6) : '' }}</span>
             <span v-if="subagentBadgeCount(s) > 0" class="subagent-badge">🤖 {{ subagentBadgeCount(s) }}</span>
             <span v-if="sdkChildCount(s) > 0" class="system-badge" :title="t('workspace.sdk_system_session')">⚙️ {{ sdkChildCount(s) }}</span>
             <span v-if="s.totalTokens > 0" class="token-badge" :title="t('session.total_incl_subagent')">🪙 {{ formatTokenCount(s.totalTokens) }}</span>
@@ -234,8 +242,10 @@
       <button v-for="child in mobileChildrenSession.children" :key="child.agentId" type="button" class="action-item mobile-child-action" @click="openChildSession(mobileChildrenSession, child)"><span :class="['child-status-dot', child.status || 'completed']" /><span>{{ child.title || child.agentId.slice(0, 8) }}</span><small>↑{{ formatCompactToken(child.tokenIn || 0) }} ↓{{ formatCompactToken(child.tokenOut || 0) }}</small><WorkspaceIcon name="chevron" /></button>
     </ActionList>
     <ActionList v-if="hostPickerOpen" mobile-sheet :title="t('mobile.sessions_choose_host')" @close="hostPickerOpen = false">
-      <button type="button" class="mobile-host-picker-row" :aria-pressed="!hostId" @click="selectMobileHost('')"><WorkspaceIcon name="hosts" /><span><strong>{{ t('token.all_hosts') }}</strong><small>{{ t('mobile.sessions_grouped_hosts', { count: daemons.length }) }}</small></span><WorkspaceIcon v-if="!hostId" name="check" /></button>
-      <button v-for="daemon in orderedMobileHosts" :key="daemon.daemon_id" type="button" class="mobile-host-picker-row" :aria-pressed="hostId === daemon.daemon_id" @click="selectMobileHost(daemon.daemon_id)"><WorkspaceIcon name="hosts" /><span><strong>{{ daemon.daemon_alias || daemon.hostname || daemon.daemon_id }}</strong><small>{{ t(daemon.daemon_online ? 'team.availability.online' : 'mobile.sessions_offline_viewable') }}<template v-if="!hostId || hostId === daemon.daemon_id"> · {{ t('mobile.sessions_result_count', { count: mobileFilterPool.filter(item => item.daemon_id === daemon.daemon_id).length }) }}</template></small></span><WorkspaceIcon v-if="hostId === daemon.daemon_id" name="check" /></button>
+      <input type="search" class="mobile-host-filter" v-model="hostQuery" :placeholder="t('session.host_filter_search')" :aria-label="t('session.host_filter_search')">
+      <p v-if="!matchingHosts.length && hostQuery.trim()" role="status">{{t('session.host_filter_no_match')}}</p>
+      <button v-if="!hostQuery.trim()" type="button" class="mobile-host-picker-row" :aria-pressed="!hostId" @click="selectMobileHost('')"><WorkspaceIcon name="hosts" /><span><strong>{{ t('token.all_hosts') }}</strong><small>{{ t('mobile.sessions_grouped_hosts', { count: daemons.length }) }}</small></span><WorkspaceIcon v-if="!hostId" name="check" /></button>
+      <button v-for="daemon in matchingHosts" :data-host-filter="daemon.daemon_id" :key="daemon.daemon_id" type="button" class="mobile-host-picker-row" :aria-pressed="hostId === daemon.daemon_id" @click="selectMobileHost(daemon.daemon_id)"><WorkspaceIcon name="hosts" /><span><strong>{{ daemon.daemon_alias || daemon.hostname || daemon.daemon_id }}</strong><small>{{daemon.daemon_id.slice(-6)}} · {{ t(daemon.daemon_online ? 'team.availability.online' : 'mobile.sessions_offline_viewable') }}<template v-if="!hostId || hostId === daemon.daemon_id"> · {{ t('mobile.sessions_result_count', { count: mobileFilterPool.filter(item => item.daemon_id === daemon.daemon_id).length }) }}</template></small></span><WorkspaceIcon v-if="hostId === daemon.daemon_id" name="check" /></button>
     </ActionList>
     <ActionList v-if="mobileProjectMenu" mobile-sheet :title="mobileProjectMenu.name" @close="mobileProjectMenu = null">
       <button type="button" class="action-item" :disabled="!daemons.some(item => item.daemon_id === mobileProjectMenu.daemonId && item.daemon_online)" @click="newSessionInProject"><WorkspaceIcon name="plus" />{{ t('workspace.plus_new_session') }}</button>
@@ -247,6 +257,10 @@
     <DeleteProjectAction v-if="deletingProject" :project="deletingProject" @close="deletingProject = null" @refresh="refreshOrganization" />
     <RenameProjectAction v-if="renamingProject" :project="renamingProject" @close="renamingProject = null" @saved="refreshOrganization" />
     <ActionList v-if="mobileMenuSession" mobile-sheet :title="mobileMenuSession.title || mobileMenuSession.session_id.slice(0, 8)" @close="closeMobileMenu">
+      <button v-if="mobileHandoff.eligible(mobileMenuSession)" type="button" class="action-item" @click="handoffFromCard">
+        <span aria-hidden="true">↗</span>{{ handoffTitle }}
+      </button>
+      <small v-else-if="mobileHandoff.notice(mobileMenuSession)" role="status" class="handoff-permission-note">{{ mobileHandoff.notice(mobileMenuSession) }}</small>
       <button v-if="!archivedView" type="button" class="action-item" @click="menuTogglePin"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.8V4h6v6.8l3 3.2v2H6v-2l3-3.2z"/></svg><span>{{ t(mobileMenuSession.pinned ? 'session.actions.unpin' : 'session.actions.pin') }}</span></button>
       <button type="button" class="action-item" @click="menuCopyId"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span>{{ t('session.actions.copy_id') }}</span></button>
       <button type="button" class="action-item" @click="menuMoveSession"><WorkspaceIcon name="folder" />{{ t('workspace.move_to_project') }}</button>
@@ -274,6 +288,7 @@
     <div v-if="mobileToast" class="mobile-toast" role="status">{{ mobileToast }}</div>
     <NewSessionDialog v-if="showNewSession" :daemons="daemons" :project-id="pendingProjectId" :projects="projects" :pre-selected-daemon-id="pendingDaemonId || hostId || undefined" @close="showNewSession = false; pendingProjectId = null; pendingDaemonId = ''" @create="handleCreate" />
   </div>
+  <SessionHandoff v-if="mobileOrigin && mobileHandoff.client" :client="mobileHandoff.client" :origin="mobileOrigin" @close="mobileHandoff.close" />
 </template>
 
 <script setup lang="ts">
@@ -287,6 +302,8 @@ import { useAuth } from '../composables/useAuth'
 import { useTeamAccess } from '../composables/useTeamAccess'
 import NewSessionDialog from '../components/NewSessionDialog.vue'
 import SessionActions from '../components/SessionActions.vue'
+import SessionHandoff from '../components/SessionHandoff.vue'
+import { useMobileHandoff } from '../composables/useMobileHandoff'
 import AgentBadge from '../components/AgentBadge.vue'
 import { useQuota } from '../composables/useQuota'
 import SessionSyncControl from '../components/session/SessionSyncControl.vue'
@@ -319,7 +336,7 @@ import AttentionInboxEntryButton from '../components/attention-inbox/AttentionIn
 const { renamingId, renameInput, startRename, commitRename, cancelRename } = useSessionRename()
 const { t } = useLocale()
 
-const { connect, send, onEvent, effectiveStatus, connected } = useWebSocket()
+const { connect, send, onEvent, effectiveStatus, connected, connecting } = useWebSocket()
 const { isLoggedIn, accessToken, logout, user, renameSession } = useAuth()
 const teamAccess = useTeamAccess()
 const $router = useRouter()
@@ -328,6 +345,13 @@ const sessions = ref<any[]>([])
 // Host pages drive ordinary pagination. Only a global snapshot covers every active root.
 const allRoots = ref<Map<string, any> | null>(null)
 const snapshotFresh = ref(false)
+const checkingAccess = ref(false)
+let checkingTimer: number
+function finishListCheck() {
+  clearTimeout(checkingTimer)
+  checkingAccess.value = false
+}
+onBeforeUnmount(finishListCheck)
 const removedIds = ref(new Set<string>())
 const daemons = ref<any[]>([])
 const showNewSession = ref(false)
@@ -347,12 +371,21 @@ const loadMoreSentinel = ref<HTMLElement | null>(null)
 let loadMoreObserver: IntersectionObserver | null = null
 const triggerNewSession = inject<Ref<number>>('triggerNewSession', ref(0))
 const searchPresented = ref(false)
+const scopeFilter=ref(''),searchFailure=ref(''),searchBusy=ref(false)
 const searchQuery = ref('')
 const searchField = ref<HTMLInputElement | null>(null)
 const pendingDeleteSession = ref<any | null>(null)
 const pendingArchiveSession = ref<any | null>(null)
 const mobileChildrenSession = ref<any>(null)
 const mobileMenuSession = ref<any | null>(null)
+const mobileHandoff = useMobileHandoff(id =>
+  isMobile.value && !archivedView.value && canActOnSession(id) ? membershipById.value.get(id) : undefined)
+const { origin: mobileOrigin, title: handoffTitle } = mobileHandoff
+function handoffFromCard() {
+  const row = mobileMenuSession.value
+  const button = Array.from(document.querySelectorAll<HTMLElement>('.mobile-card-more')).find(el => el.dataset.session === row?.session_id)
+  mobileHandoff.open(row, closeMobileMenu, button)
+}
 const mobileRenameSession = ref<any>(null)
 const mobileRenameTitle = ref(''), mobileRenameError = ref(''), mobileRenameBusy = ref(false)
 const mobileMoveSession = ref<any | null>(null)
@@ -377,7 +410,7 @@ const sortedSessions = computed(() => {
   })
 })
 const displayedSessions = computed(() => sortedSessions.value.slice(0, visibleCount.value))
-const hasSearchQuery = computed(() => hasSessionSearchQuery(searchQuery.value))
+const hasSearchQuery = computed(() => !!scopeFilter.value || hasSessionSearchQuery(searchQuery.value))
 const searchResults = computed(() => hasSearchQuery.value
   ? sortedSessions.value.filter(session => matchesSessionSearch(session, searchQuery.value))
   : [])
@@ -426,6 +459,13 @@ const renderedEntries = computed<any[]>(() => {
 const mobileAgent = ref('all')
 const mobileActiveOnly = ref(false)
 const hostPickerOpen = ref(false)
+const hostQuery = ref('')
+watch(hostPickerOpen, open => { if (!open) hostQuery.value='' })
+const matchingHosts = computed(() => {
+  const term = hostQuery.value.trim().toLowerCase()
+  return orderedMobileHosts.value.filter(host => [host.hostname,host.daemon_alias,host.daemon_id]
+    .some(text => text?.toLowerCase().includes(term)))
+})
 const mobileProjectMenu = ref<any>(null)
 const deletingProject = ref<SessionProject | null>(null)
 const renamingProject = ref<SessionProject | null>(null)
@@ -443,7 +483,7 @@ function listScroller(): HTMLElement | null {
   return document.scrollingElement as HTMLElement | null
 }
 function scrollListTop() { const scroller = listScroller(); if (scroller) scroller.scrollTop = 0 }
-function clearMobileFilters() { mobileAgent.value = 'all'; mobileActiveOnly.value = false; searchQuery.value = ''; searchPresented.value = false; scrollListTop() }
+function clearMobileFilters() { scopeFilter.value=''; mobileAgent.value = 'all'; mobileActiveOnly.value = false; searchQuery.value = ''; searchPresented.value = false; scrollListTop() }
 async function selectMobileHost(id: string) {
   hostScrolls.set(hostId.value, listScroller()?.scrollTop || 0)
   hostPickerOpen.value = false
@@ -507,10 +547,10 @@ function matchesLocalSearch(item: any) {
   return matchesSessionSearch(item, searchQuery.value) || matchesSessionSearch({ title: [item.cwd, item.hostname, daemon?.hostname, daemon?.daemon_alias, projects.value.find(project => project.id === item.project_id)?.name].filter(Boolean).join(' ') }, searchQuery.value)
 }
 const mobileMatchingSessions = computed(() => {
-  const local = mobileFilterSessions.value.filter(matchesLocalSearch)
-  const remote = hasSearchQuery.value && !archivedView.value ? serverSearchResults.value.filter(item => isPersonalRoot(item) && !item.archived_at && (!allRoots.value || allRoots.value.has(item.session_id)) && (!hostId.value || item.daemon_id === hostId.value)) : []
+  const local = scopeFilter.value ? [] : mobileFilterSessions.value.filter(matchesLocalSearch)
+  const remote = hasSearchQuery.value && !archivedView.value ? serverSearchResults.value.filter(item => isPersonalRoot(item) && !item.archived_at && !removedIds.value.has(item.session_id) && (!hostId.value || item.daemon_id === hostId.value)) : []
   return [...new Map([...remote, ...local].map(item => [item.session_id, item])).values()].filter(matchesMobileFilters)
-    .sort((a, b) => archivedView.value ? 0 : Number(!!b.pinned) - Number(!!a.pinned))
+    .sort((a, b) => archivedView.value || hasSearchQuery.value ? 0 : Number(!!b.pinned) - Number(!!a.pinned))
 })
 const orderedMobileHosts = computed(() => [...daemons.value].sort((a,b) => Number(!!b.daemon_online) - Number(!!a.daemon_online)))
 const mobileHostProjects = computed(() => projects.value.filter(project => !project.count || mobileFilterSessions.value.some(item => item.project_id === project.id && item.daemon_id === mobileProjectMenu.value?.daemonId)))
@@ -550,7 +590,7 @@ const ordinaryEntries = computed<any[]>(() => {
     if (hostId.value && hostId.value !== daemonId) continue
     const hostRows = rows.filter(item => item.daemon_id === daemonId)
     if (mobileFiltering.value && !hostRows.length) continue
-    if (!hostId.value) result.push({kind:'host',id:daemonId,name:daemon.daemon_alias || daemon.hostname || daemonId,online:daemon.daemon_online === true})
+    if (!hostId.value) result.push({kind:'host',id:daemonId,name:(daemon.daemon_alias || daemon.hostname || daemonId)+(hasSearchQuery.value?' · '+daemonId.slice(-6):''),online:daemon.daemon_online === true})
     const add = (item: any) => result.push({ ...item, daemonId, nested:true })
     if (daemon.daemon_online === false) add({kind:'hostNote',id:daemonId})
     const shown = hostRows.slice(0, mobileFiltering.value ? undefined : hostLimits.value.get(daemonId) ?? 3)
@@ -559,7 +599,7 @@ const ordinaryEntries = computed<any[]>(() => {
       const count = hostRows.filter(item => item.project_id === project.id).length
       if (!projectRows.length && (count || mobileFiltering.value || project.count)) continue
       add({...project,kind:'project',count})
-      if (!isProjectCollapsed(project.id,daemonId)) {
+      if (mobileFiltering.value || !isProjectCollapsed(project.id,daemonId)) {
         projectRows.forEach(item => add({...item,kind:'session'}))
         if (!projectRows.length) add({kind:'projectEmpty',id:project.id})
       }
@@ -580,12 +620,12 @@ const searchResultIds = computed(() => new Set(serverSearchResults.value.map(row
 const stableScope = computed(() => JSON.stringify([getRelayOrigin() || location.origin, user?.value?.id ?? null]))
 const { entries: visibleEntries, interaction, holdMenu, releaseInteraction } = useStableSessionEntries({
   scope: () => stableScope.value,
-  viewKey: () => JSON.stringify([hostId.value, mobileAgent.value, mobileActiveOnly.value, searchQuery.value, archivedView.value, isMobile.value]),
+  viewKey: () => JSON.stringify([hostId.value, mobileAgent.value, mobileActiveOnly.value, scopeFilter.value, searchQuery.value, archivedView.value, isMobile.value]),
   enabled: () => !archivedView.value && !!accessToken.value,
   sessions: () => membershipRows.value,
   entries: () => !accessToken.value ? [] : ordinaryEntries.value
     .filter(row => row.kind !== 'session' || isPersonalRoot(row) && (!hostId.value || row.daemon_id === hostId.value)
-      && (archivedView.value || !allRoots.value || allRoots.value.has(row.session_id)))
+      && (archivedView.value || searchResultIds.value.has(row.session_id) || !allRoots.value || allRoots.value.has(row.session_id)))
     .map(row => row.kind === 'session' && !archivedView.value ? withCurrentStatus(row) : row),
   matches: row => (!hostId.value || row.daemon_id === hostId.value) && (!isMobile.value || matchesMobileScope(row))
     && (matchesLocalSearch(row) || searchResultIds.value.has(row.session_id)),
@@ -808,20 +848,24 @@ async function loadSearch(cursor?: string) {
   const generation = ++searchGeneration
   const query = searchQuery.value
   const searchHost = hostId.value
+  searchFailure.value='';searchBusy.value=true
   try {
-    const page = await listOrganizedSessions({ view:'active', q:query, daemonId:hostId.value || undefined, limit:100, cursor })
+    const page = await listOrganizedSessions({ view:'active', q:query, scope:scopeFilter.value, agent:mobileAgent.value==='all'?undefined:mobileAgent.value, daemonId:hostId.value || undefined, limit:100, cursor })
     if (generation !== searchGeneration || searchQuery.value !== query || hostId.value !== searchHost) return
+    if(scopeFilter.value && page.scope!==scopeFilter.value){searchFailure.value='continuity.old';return}
     const rows = page.sessions.filter(row => !removedIds.value.has(row.session_id))
     serverSearchResults.value = cursor ? [...serverSearchResults.value,...rows.filter(s => !serverSearchResults.value.some(old => old.session_id === s.session_id))] : rows
     serverSearchCursor.value = page.next_cursor
-  } catch (error) { if (generation === searchGeneration) lastError.value = String(error) }
+  } catch (error) { if (generation === searchGeneration) searchFailure.value='continuity.failed' }
+  finally {if(generation===searchGeneration)searchBusy.value=false}
 }
 let searchTimer: ReturnType<typeof setTimeout> | null = null
-watch(searchQuery, query => {
+watch([searchQuery,scopeFilter,mobileAgent], ([query]) => {
+  searchFailure.value='';searchBusy.value=hasSearchQuery.value
   searchGeneration++
   if (searchTimer) clearTimeout(searchTimer)
   serverSearchResults.value = []; serverSearchCursor.value = null
-  if (!query.trim()) return
+  if (!query.trim() && !scopeFilter.value || connected?.value===false) return
   searchTimer = setTimeout(() => { void loadSearch() }, 250)
 })
 watch(hostId, () => {
@@ -834,6 +878,7 @@ watch(hostId, () => {
 }, { flush: 'sync' })
 watch(() => connected?.value, online => {
   if (!online) invalidateListRequests()
+  else if(hasSearchQuery.value)void loadSearch()
 }, { flush: 'sync' })
 const selectedDaemon = computed(() => daemons.value.find(daemon => daemon.daemon_id === hostId.value))
 // 主机状态三态：daemon_list 未到(loading)不误报离线；无主机上下文或未知主机(unknown)隐藏状态行
@@ -950,6 +995,7 @@ async function toggleSearch() {
 }
 
 function clearSearch() {
+  scopeFilter.value=''
   searchQuery.value = ''
   searchField.value?.focus()
   if (normalScrollY !== null) {
@@ -960,6 +1006,7 @@ function clearSearch() {
 }
 
 watch(hasSearchQuery, active => {
+  if(!active && normalScrollY!==null){const y=normalScrollY;normalScrollY=null;void nextTick(()=>{const el=listScroller();if(el)el.scrollTop=y})}
   if (active && normalScrollY === null) normalScrollY = listScroller()?.scrollTop || 0
 })
 
@@ -1090,8 +1137,17 @@ onMounted(() => {
   send({ type: 'list_daemons' })
 
   unsubscribeEvents = onEvent((evt: DaemonEvent) => {
+    if(String(evt.type)==='session_watch_changed'&&scopeFilter.value==='watched')void loadSearch()
     if (!accessToken.value) return
     if (evt.type === 'connection_restored') {
+      clearTimeout(checkingTimer)
+      checkingAccess.value = true
+      checkingTimer = window.setTimeout(() => {
+        finishListCheck()
+        if (!snapshotFresh.value) searchFailure.value='continuity.failed'
+      }, 10000)
+      send({ type: 'list_daemons' })
+      if (hostId.value) send({type:'list_sessions'})
       invalidateListRequests()
       snapshotFresh.value = false
       requestSessionPage(undefined, true)
@@ -1157,6 +1213,7 @@ onMounted(() => {
       if (!event.daemon_id) {
         allRoots.value = new Map(normalized.map((row: any) => [row.session_id, row]))
         snapshotFresh.value = true
+        finishListCheck()
         if (hostId.value) return
       }
       if (hostId.value) {
@@ -1342,6 +1399,9 @@ function handleLogout() {
 </script>
 
 <style scoped>
+.scope-tabs{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin:4px 0;font-size:12px}
+.scope-tabs button{color:inherit;border:0;background:none;border-radius:7px;padding:7px;cursor:pointer}
+.scope-tabs button[aria-pressed=true]{background:#2478ef18;color:#3279d9}
 .session-list { padding: 20px; max-width: 800px; margin: 0 auto; }
 .in-progress-heading { margin: 10px 6px 6px; color: var(--fg-secondary); font-size: 12px; font-weight: 600; }
 .progress-status { color: var(--fg-secondary); font-size: 11px; }
@@ -1708,6 +1768,7 @@ function handleLogout() {
 }
 
 /* Host-group hierarchy and dimensions from ios-sidebar/index.html rev13. */
+.mobile-host-filter { width:100%; box-sizing:border-box; padding:10px; font:inherit; color:var(--fg); border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--bg); }
 .mobile-host-picker-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 64px; padding: 10px 2px; border: 0; border-bottom: 1px solid var(--border); background: none; color: var(--fg); text-align: left; }
 .mobile-host-picker-row > svg { flex: 0 0 20px; width: 20px; height: 20px; color: var(--accent); }
 .mobile-host-picker-row > span { flex: 1; min-width: 0; display: grid; gap: 5px; }
@@ -1753,4 +1814,5 @@ function handleLogout() {
   .child-rows.mobile-child-panel { margin: -1px 0 0; padding: 8px 11px; border-radius: 0 0 12px 12px; }
 }
 
+.handoff-permission-note { display: block; padding: 8px 12px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 </style>

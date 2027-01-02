@@ -49,6 +49,9 @@ func (c *Client) agentRegisterMessage() protocol.RegisterMessage {
 	// These advertise transport support only. Session control is negotiated
 	// separately by the managed adapter for each live runtime.
 	capabilities := []string{protocol.InputReceiptCapability, protocol.TargetedInterruptCapability, protocol.CodexSessionAdoptionCapability, protocol.CapabilityTeamDispatchV1, protocol.CapabilityTeamContextV1, protocol.CapabilityTeamReconcileV1, protocol.CapabilityTeamPrivateInteractionsV2}
+	if c.PilotProbe != nil {
+		capabilities = append(capabilities, protocol.PilotHostCheck)
+	}
 	if c.syncGate != nil {
 		capabilities = append(capabilities, sessionSyncCapability, "team_sync_pause_v1")
 	}

@@ -1278,7 +1278,13 @@ func cmdDaemonStart(args []string) {
 	accountEmail, _ := api.ParseJWTEmail(tok)
 	accountID, _ := api.ParseJWTAccountID(tok)
 	id := resolveDaemonID(*daemonID)
-
+	if session.PilotEnabled() {
+		m, err := session.ReadPilotManifest()
+		if err != nil || m.Account != accountID || m.Host != id || !validPilotRelay(url) || *allowDangerousRemotePermissions {
+			fmt.Fprintln(os.Stderr, "local pilot configuration mismatch")
+			os.Exit(2)
+		}
+	}
 	daemonStartedAt := time.Now()
 	initialState := daemon.DaemonState{
 		DaemonID:             id,
@@ -1590,6 +1596,11 @@ func cmdDaemonStart(args []string) {
 	// lazy until the next acquire/session start.
 	sm.CodexRuntimeProvider().SetLaunchMetricVersion(version)
 	ctx, cancel := context.WithCancel(context.Background())
+	if socket := os.Getenv("POCKETCTL_PILOT_INSPECT_SOCKET"); socket != "" {
+		if err := startPilotInspector(ctx, socket, id, sm, cwdPolicy); err != nil {
+			logger.Warn("local pilot inspector unavailable")
+		}
+	}
 	defer cancel()
 	codexRecoveryDone := make(chan struct{})
 	daemon.Go("codex-runtime-recover", logger, func() {
@@ -1661,6 +1672,9 @@ func cmdDaemonStart(args []string) {
 			Cursor:          cursor,
 		})
 	})
+	if session.PilotEnabled() && os.Getenv("POCKETCTL_PILOT_REMOTE_READ") == "1" {
+		client.PilotProbe = remoteReader(sm, id, accountID)
+	}
 	client.OnControlMessage = func(message protocol.ClientMessage) bool {
 		if message.Type == "session_title_deferred" {
 			sm.DeferNativeTitle(message.SessionID, message.RequestID, time.Now())
@@ -3875,6 +3889,7 @@ func buildSessionMeta(ctx context.Context, sm *session.SessionManager, sessionID
 	}
 	if parserAgent == adapter.AgentCodex || agentType == adapter.AgentZcodeManaged {
 		setSessionControlMetadata(&meta, sm, sessionID)
+		sm.AttachExecutionSnapshot(&meta)
 	} else if agentType == adapter.AgentOpencode {
 		meta.Capabilities = sm.OpenCodeInteractionCapabilities(sessionID)
 		meta.ControlMode = sm.SessionControlMode(sessionID)
@@ -4165,6 +4180,22 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				}
 				continue
 			}
+			commandCtx, permitted := pilotDispatch(ctx, sm, cmd)
+			if !permitted && session.PilotEnabled() && os.Getenv("POCKETCTL_PILOT_REMOTE_READ") == "1" && cmd.Type == "session_create" {
+				commandCtx, permitted = prepareEmptyReview(ctx, &cmd)
+			}
+			if !permitted {
+				if cmd.Type == "user_message" {
+					event := protocol.DaemonEvent{Type: "user_message_receipt", SessionID: cmd.SessionID, RequestID: cmd.RequestID, MsgID: cmd.MsgID, Status: "rejected", Reason: "session_access_denied"}
+					session.StampInputEvent(&event, "not_written", "")
+					client.SendDurableEvent(event)
+				} else if cmd.Type == "session_create" {
+					client.SendMsg(protocol.DaemonEvent{Type: "session_create_failed", RequestID: cmd.RequestID, ReservationID: quotaReservationID(cmd.QuotaGrant), Reason: "session_access_denied"})
+				} else if cmd.RequestID != "" {
+					client.SendMsg(controlCommandErrorEvent(cmd.Type, cmd.SessionID, cmd.RequestID, session.ErrPilotDenied))
+				}
+				continue
+			}
 			switch cmd.Type {
 			case "memory_mcp_grant_result", "memory_mcp_grant_error":
 				memoryMcpBroker.Dispatch(cmd)
@@ -4347,7 +4378,19 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					}
 					evt.ForkedFromID = sm.CodexForkOrigin(config.Agent, evt.CodexHomeID, sessionID)
 					enrichRepositoryFacts(ctx, &evt)
+					if session.PilotEnabled() && config.Prompt == "" {
+						for _, live := range sm.ListSessions() {
+							if live.SessionID == sessionID {
+								evt.Status = live.Status
+								break
+							}
+						}
+					}
 					client.SendMsg(evt)
+					if session.PilotEnabled() && evt.Status == protocol.StatusIdle {
+						// Keep idle behind the creation witness across reconnects.
+						client.SendDurableEvent(protocol.DaemonEvent{Type: "session_status", SessionID: sessionID, Status: evt.Status})
+					}
 					sm.RecheckNativeTitleAfterAnnouncement(&evt, time.Now())
 					if prompt, deferred := sm.TakeDeferredInitialPrompt(sessionID); deferred {
 						// The command loop must remain free to receive and dispatch the
@@ -4364,7 +4407,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 					config = protocol.SessionConfig{Agent: adapter.AgentCodex}
 					sm.QueueComputerUseRecovery(ctx, cmd.ComputerUseRetry, cmd.QuotaGrant.ExpiresAt, finish)
 				} else {
-					finish(sm.CreateSession(ctx, config))
+					finish(sm.CreateSession(commandCtx, config))
 				}
 
 			case "abort_create":
@@ -4432,7 +4475,7 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				})
 
 			case "user_message":
-				handleUserMessageCommand(ctx, sm, cmd, quotaGrants, stateDirty, logger, func(event protocol.DaemonEvent) {
+				handleUserMessageCommand(commandCtx, sm, cmd, quotaGrants, stateDirty, logger, func(event protocol.DaemonEvent) {
 					if cmd.QueueDispatch || event.Type == "user_message_receipt" {
 						client.SendDurableEvent(event)
 					} else {
@@ -4821,7 +4864,9 @@ func handleCommands(ctx context.Context, client *ws.Client, sm *session.SessionM
 				// told to stop (deny).
 				logger.Info("approval response", "session", cmd.SessionID, "req", cmd.RequestID)
 				var err error
-				if cmd.Action != "" {
+				if session.PilotEnabled() {
+					err = sm.ResolvePilotApproval(commandCtx, cmd.SessionID, cmd.RequestID, cmd.Action)
+				} else if cmd.Action != "" {
 					err = sm.ResolveApprovalAction(cmd.SessionID, cmd.RequestID, cmd.Action)
 				} else {
 					err = sm.ResolveApproval(cmd.SessionID, cmd.RequestID, cmd.Approved)

@@ -424,18 +424,20 @@ export class InboxRepository {
     daemonId: string,
     daemonGeneration: number,
     ackedSeq: number,
+    bootstrapOnly = false,
   ): Promise<AckCheckpoint> {
     const result = await this.pool.query<CheckpointRow>(
       `INSERT INTO daemon_ack_checkpoint (daemon_id, daemon_generation, ack_seq)
        VALUES ($1, $2, $3)
        ON CONFLICT (daemon_id, daemon_generation) DO UPDATE SET
-         ack_seq = GREATEST(daemon_ack_checkpoint.ack_seq, EXCLUDED.ack_seq),
+         ack_seq = CASE WHEN $4 THEN daemon_ack_checkpoint.ack_seq
+                        ELSE GREATEST(daemon_ack_checkpoint.ack_seq, EXCLUDED.ack_seq) END,
          updated_at = CASE
-           WHEN EXCLUDED.ack_seq > daemon_ack_checkpoint.ack_seq THEN NOW()
+           WHEN NOT $4 AND EXCLUDED.ack_seq > daemon_ack_checkpoint.ack_seq THEN NOW()
            ELSE daemon_ack_checkpoint.updated_at
          END
        RETURNING daemon_id, daemon_generation, ack_seq`,
-      [daemonId, daemonGeneration, ackedSeq],
+      [daemonId, daemonGeneration, ackedSeq, bootstrapOnly],
     )
     return toCheckpoint(result.rows[0])
   }
@@ -459,19 +461,24 @@ export class InboxRepository {
       // status filter on the UPDATE target can scan the whole burst per head.
       // Recheck the locked version: another worker may have committed since
       // stream_heads was read, before FOR UPDATE acquired the row.
+      // Only a verified review receipt awaiting native evidence may yield.
+      // Lock that head before selecting a successor. Never skip a normal
+      // retry fence or claim a due receipt while its successor is in flight.
       const name = this.claimStatementName
       const text = `WITH RECURSIVE stream_heads AS (
-         (SELECT daemon_id, daemon_generation, inbox_id, status, available_at
+         (SELECT daemon_id, daemon_generation, inbox_id, status, available_at,
+             (event_type='user_message_receipt' AND last_error='review_input_pending') IS TRUE AS parked
           FROM event_inbox
           WHERE status IN (0, 1)
           ORDER BY daemon_id, daemon_generation, seq, inbox_id
           LIMIT 1)
          UNION ALL
          SELECT next_head.daemon_id, next_head.daemon_generation, next_head.inbox_id,
-                next_head.status, next_head.available_at
+                next_head.status, next_head.available_at, next_head.parked
          FROM stream_heads previous_head
          CROSS JOIN LATERAL (
-           SELECT daemon_id, daemon_generation, inbox_id, status, available_at
+           SELECT daemon_id, daemon_generation, inbox_id, status, available_at,
+             (event_type='user_message_receipt' AND last_error='review_input_pending') IS TRUE AS parked
            FROM event_inbox
            WHERE status IN (0, 1)
              AND (daemon_id, daemon_generation)
@@ -480,13 +487,33 @@ export class InboxRepository {
            LIMIT 1
          ) next_head
        ),
+       eligible_heads AS (
+         SELECT * FROM stream_heads WHERE status=0
+           AND MOD(ABS(hashtext(daemon_id)::bigint), $2::bigint) = $3::bigint
+       ),
+       parked_heads AS (
+         SELECT h.* FROM eligible_heads h
+         JOIN event_inbox locked ON locked.inbox_id=h.inbox_id
+         WHERE h.parked AND locked.status=0 AND locked.last_error='review_input_pending'
+         FOR UPDATE OF locked SKIP LOCKED
+       ),
        candidates AS (
          SELECT inbox.inbox_id
          FROM event_inbox inbox
          WHERE inbox.inbox_id = ANY(ARRAY(
-           SELECT inbox_id FROM stream_heads
-           WHERE status = 0 AND available_at <= NOW()
-             AND MOD(ABS(hashtext(daemon_id)::bigint), $2::bigint) = $3::bigint
+           SELECT inbox_id FROM eligible_heads WHERE NOT parked AND available_at <= NOW()
+           UNION ALL
+           SELECT CASE WHEN h.available_at <= NOW() THEN h.inbox_id ELSE follower.inbox_id END
+           FROM parked_heads h
+           LEFT JOIN LATERAL (
+             SELECT i.inbox_id, i.status FROM event_inbox i
+             WHERE i.daemon_id=h.daemon_id AND i.daemon_generation=h.daemon_generation
+               AND i.status IN (0,1)
+               AND NOT (i.status=0 AND i.event_type='user_message_receipt'
+                        AND i.last_error IS NOT DISTINCT FROM 'review_input_pending')
+             ORDER BY i.seq,i.inbox_id LIMIT 1
+           ) follower ON true
+           WHERE follower.status IS DISTINCT FROM 1
          )) AND (inbox.status = 0 AND inbox.available_at <= NOW()) IS TRUE
          ORDER BY inbox.priority_class ASC,
                   inbox.received_at ASC,

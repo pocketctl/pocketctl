@@ -73,6 +73,66 @@ describeWithDatabase('realtime outbox PostgreSQL integration', () => {
     return { away, here }
   }
 
+  test('a broken LISTEN releases its slot and successful polling restores one listener', async () => {
+    const name = 'outbox-test-' + crypto.randomUUID()
+    const db = new pg.Pool({connectionString: databaseUrl, application_name: name, max:2})
+    const listener = async () => (await pool.query(
+      "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND query='LISTEN pocketctl_realtime' AND state='idle'", [name])).rows
+    const repo = new RealtimeOutboxRepository(db)
+    const wake = vi.fn()
+    const stop = await repo.subscribe(wake)
+    try {
+      const [first] = await listener()
+      await pool.query('SELECT pg_terminate_backend($1)',[first.pid])
+      await vi.waitFor(()=>expect(db.totalCount).toBe(0))
+      const claim = await repo.claimUndelivered()
+      await claim.commit()
+      await vi.waitFor(async()=>expect(await listener()).toHaveLength(1))
+      expect((await listener())[0].pid).not.toBe(first.pid)
+      await pool.query("NOTIFY pocketctl_realtime")
+      await vi.waitFor(()=>expect(wake).toHaveBeenCalledOnce())
+    } finally {
+      await stop()
+      await db.end()
+    }
+  })
+
+  test('query outage retains receipts, reconnect drains only to the current owner once',async()=>{
+    const {away,here}=await seedReceipts(1)
+    const before=async()=> (await pool.query('SELECT delivery_key FROM realtime_outbox WHERE delivered_at IS NULL ORDER BY outbox_id')).rows.map(r=>r.delivery_key)
+    const blocked=new pg.Pool({connectionString:databaseUrl,max:1,connectionTimeoutMillis:120})
+    const held=await blocked.connect()
+    const router=new Router(pool,{onClientConnected:id=>consumer.wakeOwner(id)})
+    const consumer=new RealtimeOutboxConsumer({repository:new RealtimeOutboxRepository(blocked),
+      deliver:row=>router.deliverDurableMaterializedEvent(row)})
+    const revoked=ws(),other=ws(),owner=ws()
+    let released=false
+    try {
+      router.registerClient(revoked,away)
+      router.registerClient(other,here)
+      ;(router as any).clients.get(other).subscribedSessions.add('here')
+      await expect(consumer.runOnce()).rejects.toThrow(/timeout/)
+      expect(await before()).toEqual(['delivery-1','delivery-2'])
+      router.unregisterClient(revoked)
+      held.release()
+      released=true
+      await consumer.runOnce()
+      expect(await before()).toEqual(['delivery-1'])
+      router.registerClient(owner,away)
+      await consumer.runOnce()
+      await consumer.runOnce()
+      expect(await before()).toEqual([])
+      expect(revoked._sent).toEqual([])
+      expect(owner._sent).toEqual([expect.objectContaining({request_id:'r1'})])
+      expect(other._sent).toEqual([expect.objectContaining({request_id:'r2'})])
+      console.info('[outbox-recovery] delivery-1 r1 reconnect once, delivery-2 r2 online once, revoked 0, pending 2 -> 1 -> 0')
+    } finally {
+      if(!released)held.release()
+      router.stop()
+      await blocked.end()
+    }
+  })
+
   test.each([99, 100, 101, 1_000])('an offline prefix of %i cannot starve another user and is replayed in order', async n => {
     const { away, here } = await seedReceipts(n)
     const online = ws()

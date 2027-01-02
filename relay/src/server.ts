@@ -1,3 +1,4 @@
+import { handleClientFrame } from './client-message-boundary.js';
 import { privateStore } from './session-files/store.js';
 import { registerFileRoutes } from './session-files/routes.js';
 import { registerWebCacheKey } from './web-cache-key.js';
@@ -40,7 +41,7 @@ import fastifyWebsocket from '@fastify/websocket';
 import fastifyCors from '@fastify/cors';
 import type pg from 'pg';
 import { initDB, parseDBUrl, getUserByEmail, getUserById, getUserProfile, userExists, deleteUserAccount, registerDevice, removeDevice, cleanStaleTombstones, upsertDaemonAlias, updateDisplayName, addToIOSWaitlist, revokeToken, isTokenRevoked, cleanRevokedTokens, insertAuditLog, bindTokenToDaemon, updateSessionTitle, isSessionOwnedByUser, getSessionAllEvents, getTokenSummary, getTokensByDaemon, backfillSessionTokens, backfillSessionModel, backfillTokenDailyStats, aggregateDayIntoStats, cleanStaleEvents, getTokenDailySeries, getTokenByModel, getTokenByDaemon, getSessionTokenTrend, listProUserIds, getUserDailyTokens, getUserWeeklyTokens, markReportSent, handleRefreshReuse, consumeEmailChallenge, upsertEmailChallenge, cleanExpiredEmailChallenges, cleanStaleAuthRateLimits, bindUserEmailWithChallenge } from './db.js';
-import { closeRelayPools, createRelayPools } from './db-pools.js';
+import { closeRelayPools, createRelayPools, warmPilotPools } from './db-pools.js';
 import { Router, parseDurableIngressFlag, type FlagConfig } from './router.js';
 import {
   resolveSessionDocumentConfig,
@@ -78,6 +79,13 @@ export { findOrCreateEmailUser } from './email-user.js';
 import { createWelcomeEmailWorker } from './welcome-email-worker.js';
 import { pathToFileURL } from 'node:url';
 import { registerDaemonConnection, type DaemonSocketIdentity } from './daemon-registration.js';
+import { registerWorkspace } from './pilot/workspace.js';
+import { registerLocalIM } from './pilot/local-im.js';
+import { registerHostChecks } from './pilot/host-route.js';
+import { localInspector } from './pilot/host.js';
+import { registerCollaboration } from './pilot/collaboration.js';
+import { registerPilot } from './pilot/routes.js';
+import { registerPersonalBoard } from './board/personal-routes.js';
 import { resolveAuthRateLimitConfig, resolveBuildInfo, resolveCorsOrigin, resolveEmailVerificationConfig, resolvePublicIssuer, resolveRelayListenHost, resolveTrustedProxyConfig, strictPositiveConfig } from './runtime-config.js';
 import { createAuthRateLimiter, applyAuthRateLimitDecision } from './auth-rate-limit.js';
 import { ConnectionAdmission } from './connection-admission.js';
@@ -700,7 +708,7 @@ interface RelayWebSocketHandlerDependencies {
   preAuthMaxBytes: number;
   random(): number;
   rateLimiter: {
-    check(address: string): { allowed: boolean; reason?: string };
+    check(address: string): { allowed: boolean; reason?: string; retryAfterMs?: number };
     gc(): void;
     recordAuthFailure(address: string): number;
     clearAuthFailure(address: string): void;
@@ -756,6 +764,13 @@ export function createRelayWebSocketHandler(dependencies: RelayWebSocketHandlerD
     const decision = dependencies.rateLimiter.check(clientIp);
     if (dependencies.random() < 0.01) dependencies.rateLimiter.gc();
     if (!decision.allowed) {
+      // Only opted-in clients understand a pre-auth hint. Older clients and
+      // daemons continue to receive just the original close code and reason.
+      if (connType === 'client' && query.burst_retry === '1' && decision.retryAfterMs && socket.readyState === 1) {
+        socket.send(JSON.stringify({
+          type: 'disconnect', reason: 'burst_rate_limit', retryable: true, retry_after_ms: decision.retryAfterMs,
+        }));
+      }
       socket.close(4029, decision.reason || 'rate limit exceeded');
       return;
     }
@@ -907,7 +922,7 @@ export function createRelayWebSocketHandler(dependencies: RelayWebSocketHandlerD
           }
         } else {
           dependencies.router.registerClient(socket, userId);
-          dependencies.router.handleClientMessage(socket, msg);
+          void handleClientFrame(socket, msg?.request_id, () => dependencies.router.handleClientMessage(socket, msg));
         }
       } catch (err) {
         console.error(`message parse error from ${clientIp}:`, (err as Error).message);
@@ -1293,6 +1308,7 @@ async function main() {
   const initializeDatabase = () => prepareRelaySchema(pools.query,()=>initDB(pools.query),(process.env.RELAY_SCHEMA_STARTUP??'auto') as RelaySchemaStrategy)
     .then(async schemaStrategy => {
       if(installConfiguredHistoryReader(pools.query, lifecycleConfig)){if(schemaStrategy==='verify')await assertSessionColdBodiesEnabled(pools.query);else await enableSessionColdBodies(pools.query)}
+      await warmPilotPools(pools)
       const catalogReady = await initializeExtensionProviderCatalog(pools.query, extensionConfig.mode)
       if (!catalogReady) console.warn('[extensions] provider catalog unavailable while extensions are off')
       await ensurePlatformStatisticsSchema(pools.query)
@@ -1383,6 +1399,12 @@ async function main() {
     jitter: () => Math.floor(Math.random() * 1_000),
   });
   const app = Fastify({ logger: false, trustProxy: trustedProxy });
+  registerPilot(app, pool)
+  registerPersonalBoard(app, pool)
+  registerHostChecks(app,pool,router.readPilotHost)
+  registerCollaboration(app, pool, router, {inspect:localInspector(pool,router),remote:router})
+  registerLocalIM(app, pool, () => databaseReady)
+  registerWorkspace(app, pool, router)
   const teamMemoryBindingService = createTeamMemoryBindingService(
     pool,
     new ExtensionInstallationRepository(pool),

@@ -79,6 +79,9 @@ test('a throwing listener cannot block revocation or deletion, replay a dispatch
   const { useWebSocket, deliverReconciledSessionDeletion } = await import('../useWebSocket')
   const socket = useWebSocket()
   await socket.connect()
+  lastWs.readyState = FakeWS.OPEN
+  lastWs.onopen()
+  admit(lastWs)
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
   const failed = vi.fn(() => { throw new Error('private message') })
   const received = vi.fn()
@@ -104,6 +107,50 @@ test('a throwing listener cannot block revocation or deletion, replay a dispatch
   expect(warn.mock.calls).toEqual([['A session notification listener failed']])
 })
 
+function admit(socket: FakeWS) {
+  socket.onmessage({ data: JSON.stringify({ type: 'daemon_list', daemons: [] }) })
+}
+
+test('a 4029 after upgrade never starts replay, enables writes or emits a false restoration', async () => {
+  vi.useFakeTimers()
+  mockAccessToken.value = makeToken({ exp: Math.floor(Date.now() / 1000) + 3600 })
+  vi.resetModules()
+  const socket = (await import('../useWebSocket')).useWebSocket()
+  const restored = vi.fn()
+  socket.onEvent('connection_restored', restored)
+  await socket.connect()
+  const denied = lastWs
+  const sent = vi.spyOn(denied, 'send')
+  socket.send({ type: 'replay', session_id: 'A', req_id: 123 })
+  denied.readyState = FakeWS.OPEN
+  denied.onopen()
+  expect(socket.connected.value).toBe(false)
+  expect(socket.send({ type: 'user_message' })).toBe(false)
+  expect(sent.mock.calls.map(([raw]) => JSON.parse(String(raw)).type)).toEqual(['list_daemons'])
+  denied.readyState = FakeWS.CLOSED
+  denied.onclose({ code: 4029 })
+  await vi.advanceTimersByTimeAsync(1000)
+  const accepted = lastWs
+  const frames = vi.spyOn(accepted, 'send')
+  accepted.readyState = FakeWS.OPEN
+  accepted.onopen()
+  admit(denied)
+  expect(socket.connected.value).toBe(false)
+  admit(accepted)
+  admit(accepted)
+  expect(socket.connected.value).toBe(true)
+  expect(frames.mock.calls.map(([raw]) => JSON.parse(String(raw)).type)).toEqual(['list_daemons', 'set_locale', 'replay'])
+  expect(restored).not.toHaveBeenCalled()
+  accepted.readyState = FakeWS.CLOSED
+  accepted.onclose({ code: 1006 })
+  await vi.advanceTimersByTimeAsync(1000)
+  lastWs.readyState = FakeWS.OPEN
+  lastWs.onopen()
+  expect(restored).not.toHaveBeenCalled()
+  admit(lastWs)
+  expect(restored).toHaveBeenCalledTimes(1)
+})
+
 test('retries a temporary ticket failure during reconnect until the Relay returns', async () => {
   vi.useFakeTimers()
   mockAccessToken.value = makeToken({ exp: Math.floor(Date.now() / 1000) + 3600 })
@@ -112,6 +159,7 @@ test('retries a temporary ticket failure during reconnect until the Relay return
   await socket.connect()
   lastWs.readyState = FakeWS.OPEN
   lastWs.onopen()
+  admit(lastWs)
   vi.mocked(globalThis.fetch).mockResolvedValueOnce({ ok: false, status: 502 } as Response)
   lastWs.readyState = FakeWS.CLOSED
   lastWs.onclose({ code: 1006 })
@@ -121,6 +169,7 @@ test('retries a temporary ticket failure during reconnect until the Relay return
   expect(capturedUrls).toHaveLength(2)
   lastWs.readyState = FakeWS.OPEN
   lastWs.onopen()
+  admit(lastWs)
   expect(socket.connected.value).toBe(true)
 })
 
@@ -229,12 +278,14 @@ describe('useWebSocket — onclose 4001 刷新重连', () => {
 		await socket.connect()
 		lastWs.readyState = FakeWS.OPEN
 		lastWs.onopen()
+		admit(lastWs)
 		expect(restored).not.toHaveBeenCalled()
 
 		lastWs.onclose({ code: 4001, reason: 'invalid token' })
 		await new Promise((r) => setTimeout(r, 50))
 		lastWs.readyState = FakeWS.OPEN
 		lastWs.onopen()
+		admit(lastWs)
 
 		expect(restored).toHaveBeenCalledTimes(1)
 	})
@@ -336,4 +387,73 @@ test('D04 revocation fences pending drafts, without removing another relay or ac
   } finally {
     personalReadCache.invalidate()
   }
+})
+
+test('burst cooldown avoids wasted tickets and releases one buffered replay only on admission', async () => {
+  vi.useFakeTimers()
+  mockAccessToken.value = makeToken({ exp: Math.floor(Date.now() / 1000) + 3600 })
+  vi.resetModules()
+  const socket = (await import('../useWebSocket')).useWebSocket()
+  await socket.connect()
+  const denied = lastWs
+  denied.readyState = FakeWS.OPEN
+  denied.onopen()
+  socket.send({ type: 'replay', session_id: 'A', req_id: 123 })
+  denied.onmessage({ data: JSON.stringify({ type: 'disconnect', reason: 'burst_rate_limit', retryable: true, retry_after_ms: 9543 }) })
+  denied.readyState = FakeWS.CLOSED
+  denied.onclose({ code: 4029, reason: 'burst rate limit exceeded' })
+  await vi.advanceTimersByTimeAsync(9542)
+  expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+  expect(socket.connected.value).toBe(false)
+  expect(socket.send({ type: 'user_message' })).toBe(false)
+  await vi.advanceTimersByTimeAsync(251)
+  expect(globalThis.fetch).toHaveBeenCalledTimes(2)
+  expect(capturedUrls[0]).toContain('burst_retry=1')
+  const frames = vi.spyOn(lastWs, 'send')
+  lastWs.readyState = FakeWS.OPEN
+  lastWs.onopen()
+  expect(socket.connected.value).toBe(false)
+  admit(lastWs)
+  expect(frames.mock.calls.map(([raw]) => JSON.parse(String(raw)).type)).toEqual(['list_daemons', 'set_locale', 'replay'])
+})
+
+test.each([[1006, 9543], [4029, -10], [4029, 1e12], [4029, '9543']])(
+  'rejects mismatched close code or invalid burst hints (%s, %s)', async (code, delay) => {
+    vi.useFakeTimers()
+    mockAccessToken.value = makeToken({ exp: Math.floor(Date.now() / 1000) + 3600 })
+    vi.resetModules()
+    const socket = (await import('../useWebSocket')).useWebSocket()
+    await socket.connect()
+    lastWs.readyState = FakeWS.OPEN
+    lastWs.onopen()
+    lastWs.onmessage({ data: JSON.stringify({ type: 'disconnect', reason: 'burst_rate_limit', retryable: true, retry_after_ms: delay }) })
+    lastWs.readyState = FakeWS.CLOSED
+    lastWs.onclose({ code, reason: 'burst rate limit exceeded' })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(capturedUrls).toHaveLength(2)
+  },
+)
+
+test('old account cooldown cannot reconnect or flush its pending replay after account switching', async () => {
+  vi.useFakeTimers()
+  mockUser.value = { id: 1 }
+  mockAccessToken.value = makeToken({ exp: Math.floor(Date.now() / 1000) + 3600 })
+  vi.resetModules()
+  const socket = (await import('../useWebSocket')).useWebSocket()
+  await socket.connect()
+  lastWs.readyState = FakeWS.OPEN
+  lastWs.onopen()
+  socket.send({ type: 'replay', session_id: 'A' })
+  lastWs.onmessage({ data: JSON.stringify({ type: 'disconnect', reason: 'burst_rate_limit', retryable: true, retry_after_ms: 9543 }) })
+  lastWs.readyState = FakeWS.CLOSED
+  lastWs.onclose({ code: 4029, reason: 'burst rate limit exceeded' })
+  mockUser.value = { id: 2 }
+  await vi.advanceTimersByTimeAsync(11000)
+  expect(capturedUrls).toHaveLength(1)
+  await socket.connect()
+  const frames = vi.spyOn(lastWs, 'send')
+  lastWs.readyState = FakeWS.OPEN
+  lastWs.onopen()
+  admit(lastWs)
+  expect(frames.mock.calls.map(([raw]) => JSON.parse(String(raw)).type)).toEqual(['list_daemons', 'set_locale'])
 })

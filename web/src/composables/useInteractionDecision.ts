@@ -7,7 +7,9 @@ export function useInteractionDecision(
   kind: AttentionInboxKind,
 ) {
   const target = computed(() => props.sessionId && props.message.request_id && props.message.status === 'pending'
-    ? { sessionId: props.sessionId, kind, requestId: String(props.message.request_id) }
+    ? { sessionId: props.sessionId, kind, requestId: String(props.message.request_id),
+        ...(props.message.turn_id && {turn:props.message.turn_id}),
+        ...(props.message.reading_event_id && {eventKey:props.message.reading_event_id}) }
     : undefined)
   const decision = computed(() => target.value ? useAttentionInbox().decision(target.value) : undefined)
   function verify() {
@@ -18,7 +20,7 @@ export function useInteractionDecision(
     if (target.value && props.message.resultUnknown && decision.value?.phase !== 'handled') return 'interaction.check_result'
     switch (decision.value?.phase) {
       case 'syncing': return 'interaction.syncing'
-      case 'unknown': return 'interaction.check_result'
+      case 'unknown': return decision.value.item?.state === 'submitting' ? 'continuity.submitting' : 'interaction.check_result'
       case 'handled': return decision.value.item?.resolution?.reason === 'resolved_elsewhere'
         ? 'approval.resolved_elsewhere' : 'interaction.handled'
       default: return ''

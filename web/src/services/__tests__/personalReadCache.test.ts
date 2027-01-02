@@ -185,3 +185,19 @@ test('an in-progress fragment may be retained for same-tab display only', () => 
   expect(memory[1]).toMatchObject({streaming:true, content:'live'})
   expect(memory[1]).not.toHaveProperty('token')
 })
+
+test('navigation refresh cannot cancel an authorized history preview, history eviction and logout still fence it', async () => {
+  activate()
+  const name = 'history:isolated'
+  await cache.write(name, ['first'])
+  const ticket = cache.ticket(name)
+  const preview = cache.read(name, ticket)
+  await cache.evict('navigation')
+  expect(await preview).toEqual(['first'])
+  expect(cache.valid(ticket)).toBe(true)
+  await cache.evict('history')
+  expect(cache.valid(ticket)).toBe(false)
+  const newer = cache.ticket(name)
+  cache.invalidate(false)
+  expect(cache.valid(newer)).toBe(false)
+})

@@ -13,6 +13,7 @@
       <div><dt>{{ t('attention.recovery_last_seen') }}</dt><dd>{{ lastSeen }}</dd></div>
       <div><dt>{{ t('attention.recovery_source') }}</dt><dd>{{ t('attention.recovery_source_relay') }}</dd></div>
     </dl>
+    <p v-if="feedback" role="status">{{ t(feedback) }}</p>
     <div class="boundary"><span>i</span><p>{{ t('attention.recovery_boundary') }}</p></div>
     <div class="actions">
       <button type="button" class="primary" data-testid="attention-open-host" :disabled="busy" @click="$emit('open-host')">{{ t('attention.open_host') }}</button>
@@ -27,7 +28,7 @@
 import { computed } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 import type { AttentionRecoveryItem } from '../../types/attentionInbox'
-const props = defineProps<{ item: AttentionRecoveryItem; mobile?: boolean; busy?: boolean }>()
+const props = defineProps<{ item: AttentionRecoveryItem; mobile?: boolean; busy?: boolean; feedback?: string }>()
 defineEmits<{
   (event: 'snooze' | 'restore' | 'open-host' | 'close'): void
 }>()

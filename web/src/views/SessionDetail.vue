@@ -74,10 +74,18 @@
           <span class="session-panel-presence-copy" role="status" :title="sidebarPresenceDetail">{{ sidebarPresenceLabel }}</span>
         </template>
         <SessionSyncControl v-if="!archivedView" @new="emitNewSession" />
-        <button v-if="!hasNoSessions" type="button" class="session-search-toggle" :aria-label="t('workspace.search_sessions')" :aria-expanded="sessionSearchOpen" @click="sessionSearchOpen = !sessionSearchOpen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/></svg></button>
+        <button v-if="!hasNoSessions" type="button" class="session-search-toggle" :aria-label="t('workspace.search_sessions')" :aria-expanded="sessionSearchOpen" @click="toggleSessionSearch"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/></svg></button>
       </div>
-      <div v-if="sessionSearchOpen" class="session-browser-search"><input v-model="sessionSearch" type="search" :aria-label="t('workspace.search_session_titles')" :placeholder="t('workspace.search_sessions_placeholder')" /></div>
-      <div class="session-list" v-on="interaction">
+      <div v-if="sessionSearchOpen" class="session-browser-search"><input v-model="sessionSearch" type="search" :aria-label="t('workspace.search_session_titles')" :placeholder="t('continuity.search')" /></div>
+      <div v-if="sessionSearchOpen && !archivedView" class="find-tabs">
+        <button v-for="key in ['', 'recent', 'watched']" :key="key" :aria-pressed="findScope===key" @click="findScope=key">{{t('continuity.'+(key||'all'))}}</button>
+        <button @click="router.push('/inbox')">{{ t('continuity.pending') }}</button>
+        <button v-if="currentSession && !currentSession.team_binding && connected" :aria-label="t(watching?'continuity.unwatch':'continuity.watch')" @click="setWatching">{{ watching?'★':'☆' }}</button>
+      </div>
+      <div v-if="!connected || findError" class="find-tabs" role="status">{{ t(!connected?'continuity.cached':findError) }}
+        <button :disabled="connecting" @click="connected?findSessions():connect()">{{t(connected?'continuity.retry':'continuity.refresh')}}</button>
+      </div>
+      <div ref="sidebarScroller" class="session-list" v-on="interaction">
         <button v-if="archivedView" type="button" class="archive-back" @click="leaveArchived">‹ <span> {{ t('mobile.back_to_sessions') }} </span></button>
         <template v-for="s in sidebarEntries" :key="sidebarEntryKey(s)">
           <div v-if="s.kind === 'inProgress'" class="project-section-label progress-section-label" :data-list-entry="sidebarEntryKey(s)">
@@ -117,7 +125,7 @@
                   @click.stop @keydown.enter.stop="finishSidebarRename(s)" @keydown.escape.stop="cancelRename" @blur="finishSidebarRename(s)" />
                 <template v-else>{{ s.title || s.session_id.slice(0, 8) }}</template><span v-if="s.new_badge_pending" class="session-new-badge">NEW</span>
               </div>
-              <div class="sl-meta"><AgentBadge :agent="s.agent_type" size="sm" /><span v-if="s.sync_stopped_at">{{ t('sync.stopped') }}</span><span v-else-if="s.__inProgress" class="sl-status">{{ sessionStatusLabel(sidebarRowStatus(s)) }}</span>{{ formatRelativeTime(s.last_activity_at || s.created_at) }}<span v-if="!selectedHostId && uniqueHosts.length > 1" :title="sessionHostName(s)"> · {{ sessionHostName(s) }}</span><span v-if="s.subagent_count > 0"> · {{ t('session.sub_agents', { n: s.subagent_count }) }}</span></div>
+              <div class="sl-meta"><AgentBadge :agent="s.agent_type" size="sm" /><span v-if="s.sync_stopped_at">{{ t('sync.stopped') }}</span><span v-else-if="s.__inProgress" class="sl-status">{{ sessionStatusLabel(sidebarRowStatus(s)) }}</span>{{ formatRelativeTime(s.last_activity_at || s.created_at) }}<span v-if="!selectedHostId && uniqueHosts.length > 1" :title="sessionHostName(s)"> · {{ sessionHostName(s) }} {{ searching ? '· '+s.daemon_id?.slice(-6) : '' }}</span><span v-if="searching">{{s.project_name || s.cwd}}</span><span v-if="s.subagent_count > 0"> · {{ t('session.sub_agents', { n: s.subagent_count }) }}</span></div>
             </div>
             <SessionActions v-if="!s.__cached" :session="s" :projects="projects" :archived-view="archivedView"
               :can-act="canUseSidebarActions" @menu-state="holdMenu"
@@ -135,7 +143,7 @@
           </div>
         </template>
         <button v-if="!archivedView" class="archived-entry" type="button" @click="openArchived()"> {{ t('team.task_filter.archived') }} <span v-if="!waitingForSessions">{{ archivedCount }}</span></button>
-        <div v-if="!waitingForSessions && !hasNoSessions && !visibleSessions.length" class="host-filter-empty" role="status">
+        <div v-if="!waitingForSessions && !hasNoSessions && !visibleSessions.length && !finding && !findError && connected && !findRows.length" class="host-filter-empty" role="status">
           <p>{{ t('session.host_filter_empty') }}</p>
           <button type="button" @click="selectedHostId = ''; selectedAgentType = 'all'; sessionSearch = ''">{{ t('session.host_filter_reset') }}</button>
         </div>
@@ -239,6 +247,25 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
         </button>
         <div v-if="toolbarOverflowOpen" class="toolbar-overflow-menu" role="menu">
+          <button v-if="mobileHandoff.eligible(currentSession)" class="toolbar-overflow-item" type="button" role="menuitem"
+            data-toolbar-action="handoff" @click="handoffFromDetail">{{ handoffTitle }}</button>
+          <small v-else-if="mobileHandoff.notice(currentSession)" role="status" class="handoff-permission-note">{{ mobileHandoff.notice(currentSession) }}</small>
+          <button v-if="!accessDenied && !focusedSubAgentId" class="toolbar-overflow-item verify-control" type="button" role="menuitem"
+            :disabled="checkingControl || connecting" data-toolbar-action="recheck" @click="recheckControl">
+            <strong>{{t('continuity.recovery')}}</strong>
+            <span>{{t('continuity.'+recoveryState)}}</span>
+            <span v-if="stopRecord?.pending">{{t('session.stop_unknown')}} · {{stopRecord.target.slice(-8)}}</span>
+            <small v-if="bindingCheck?.id===sessionId">{{ t('session.last_checked',{time:bindingCheck.at.toLocaleTimeString(locale)}) }}</small>
+            <span v-if="queueBlocked && queueItems.length">{{t(queueBlocked==='execution_unresolved'?'session.queue.unknown':'continuity.paused')}} · {{queueItems.length}}</span>
+          </button>
+          <button v-if="progressData" class="toolbar-overflow-item" role="menuitem" @click="toolbarOverflowOpen=false;jumpProgress()">{{ t('continuity.progress') }}</button>
+          <button v-if="progressFailed && connected" class="toolbar-overflow-item" @click="progress.load()">{{t('continuity.failed')}} · {{t('continuity.retry')}}</button>
+          <template v-if="returnView && !focusedSubAgentId && connected">
+            <button v-if="continuity.saved.value" class="toolbar-overflow-item" type="button" role="menuitem" @click="toolbarOverflowOpen=false;continuity.jump(continuity.saved.value)">{{ t('continuity.left') }}</button>
+            <button v-if="unreadTarget" class="toolbar-overflow-item" data-reading-action="first" type="button" role="menuitem" @click="toolbarOverflowOpen=false;continuity.jump(unreadTarget)">{{ t('continuity.resume') }}</button>
+            <button v-if="returnView.read!==returnView.latest && returnView.latest!=='0'" class="toolbar-overflow-item" data-reading-action="mark" type="button" :disabled="!continuity.synced.value" role="menuitem" @click="toolbarOverflowOpen=false;continuity.mark()">{{ t('continuity.mark') }}</button>
+            <button v-if="continuity.syncFailed.value" class="toolbar-overflow-item" type="button" @click="continuity.start()">{{ t('continuity.retry') }}</button>
+          </template>
           <button v-if="!focusedSubAgentId" type="button" class="toolbar-overflow-item" data-toolbar-action="share" role="menuitem" @click="toolbarOverflowOpen=false; showShareManager=true">{{ t('sharing.share') }}</button>
           <button type="button" class="toolbar-overflow-item" data-toolbar-action="refresh-latest" role="menuitem"
             :disabled="!connected || latestRequest !== null || (latestCursor === undefined && isLoading)" @click="refreshLatestMessages">
@@ -309,17 +336,35 @@
         </div>
         <p v-if="forkConflict" role="status">{{ t('session.fork_risk') }}</p>
       </div>
+      <PilotReviews v-if="!accessDenied && !focusedSubAgentId && !cachePrivacyBlocked && !personalTeamBinding && connected && currentHostId"
+        :origin="{session_id:sessionId,daemon_id:currentHostId}" :locale="locale==='en'?'en':'zh'" />
+      <SessionOrigin :original="originDecision" :live-turn="latestRootStart?.turn_id" :fence="originalFence" :writable="!interactionCardsDisabled && !isUnmanagedReadOnlySession"
+        :reading="readingOrigin" :offset="originOffset" @read="continuity.readWindow" @position="continuity.windowPosition" @changed="progress.changed"
+        :from-progress="!!manualOrigin && evidenceFromProgress" v-if="originQuery && !accessDenied && !cachePrivacyBlocked && connected" :key="sessionId+originQuery+user?.id" :session="sessionId" :host="currentSession?.daemon_id" :query="originQuery" @close="closeOrigin" />
       <div class="chat-message-viewport">
+      <button v-if="progressData && !focusedSubAgentId && !progressVisible" class="progress-jump" @click="jumpProgress()">{{t('continuity.progress')}} {{progressData.newer?'•':''}}</button>
       <div v-if="adoptionNotice" class="latest-refresh-feedback" role="status">{{ t('adoption.success') }}</div>
       <div v-else-if="latestNotice" class="latest-refresh-feedback" role="status">{{ t(latestNotice) }}</div>
       <SessionPromptAnchor :above-window="promptAboveWindow" :message="latestPrompt" :container="messagesEl" :context="loadKey" @navigate="beginPromptReading" />
       <div
         ref="messagesEl"
         class="chat-messages"
-        :style="{ '--composer-float-clearance': `${messageBottomClearance}px` }"
-        @scroll="onMessagesScroll"
+        :data-session="sessionId"
+        :data-authorized="bindingFresh && !accessDenied && !isDisconnected"
+        :data-visit="returnView?.ref"
+        :data-loading="isLoading || isLoadingBackward || !!cachedHistory.length"
+        :data-replay="replayReqId"
+        :data-following="autoScroll"
+        :style="{
+          '--composer-float-clearance': `${messageBottomClearance}px`,
+          '--read-cutoff': `${readCutoff}px`,
+        }"
+        @scroll="continuity.scrolling();onMessagesScroll()"
+        @pointerdown.capture="continuity.interact" @keydown.capture="continuity.interact"
+        @wheel.capture="continuity.gesture" @touchmove.capture="continuity.gesture"
         @wheel.passive="onHistoryWheel"
-        @pointerdown.self="cachedReadingAnchor = undefined"
+        @pointerdown.self="evidenceEntry = false; cachedReadingAnchor = undefined"
+        @keydown.self="evidenceEntry = false"
         @touchstart.passive="onHistoryTouchStart"
         @touchend.passive="onHistoryTouchEnd"
       >
@@ -332,11 +377,7 @@
           <button v-if="isDaemonOnline && !isReadOnlyObserverSession && !personalTeamBinding" class="btn btn-accent" style="margin-left:auto;padding:4px 12px;font-size:12px;" @click="focusResumeInput">Resume</button>
         </div>
 
-        <!-- Disconnected Banner -->
-        <div v-if="isDisconnected" class="banner banner-warning" style="flex-shrink:0;">
-          <svg class="banner-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
-          <span>{{ t('session.daemon_offline') }}</span>
-        </div>
+        <!-- The composer or the read-only footer already announces disconnects. -->
         <!-- L1: send failed (ws not open at send time) -->
         <div v-if="sendError || interruptPendingDraft" class="banner banner-warning" style="flex-shrink:0;">
           <svg class="banner-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
@@ -405,6 +446,11 @@
         </div>
 
         <!-- Messages -->
+        <SessionProgress v-if="progressData && returnView && !progressAnchor && !focusedSubAgentId"
+            :key="returnView.ref" :data="progressData" :frozen="returnView.through" :live="!!connected && !personalTeamBinding && !returnView.team"
+            :has-anchor="!!continuity.saved.value" :has-unread="!!unreadTarget" @open="openWorkEvidence"
+            @left="continuity.jump(continuity.saved.value)" @first="continuity.jump(unreadTarget)"
+            @latest="scrollToBottom" @update="extendProgress" />
         <div v-if="visibleReplies.before" class="reply-spacer" aria-hidden="true" :style="{height: visibleReplies.before + 'px'}"></div>
         <component v-for="(reply, index) in visibleReplies.visible" :key="replyNodeKey(reply)"
           :data-window-row="visibleReplies.active ? visibleReplies.start + index : undefined"
@@ -416,7 +462,15 @@
             {{ t('session.reply_history_partial') }} ·
             <button type="button" :disabled="isLoading || isLoadingBackward" @click="loadMoreMobileHistory">{{ t('session.load_earlier') }}</button>
           </p>
-        <div v-for="msg in visibleReplyParts(reply)" :key="messageNodeKey(msg)" class="session-timeline-entry" :data-history-message-id="msg.id">
+        <div v-for="msg in visibleReplyParts(reply)" :key="messageNodeKey(msg)" class="session-timeline-entry"
+             :class="{'reading-start':unreadTarget?.key && returnView?.read && (unreadTarget.key===(msg.reading_event_id || msg.event_id) || unreadTarget.key===msg.readingAlias)}"
+             :data-history-message-id="msg.id" :data-reading-alias="msg.readingAlias" :data-reading-key="msg.reading_event_id || msg.event_id || undefined">
+          <SessionProgress v-if="progressData && returnView && progressAnchor && msg.id===progressAnchor"
+            :key="returnView.ref" :data="progressData" :frozen="returnView.through" :live="!!connected && !personalTeamBinding && !returnView.team"
+            :has-anchor="!!continuity.saved.value" :has-unread="!!unreadTarget" @open="openWorkEvidence"
+            @left="continuity.jump(continuity.saved.value)" @first="continuity.jump(unreadTarget)"
+            @latest="scrollToBottom" @update="extendProgress" />
+          <span v-if="unreadTarget?.key && returnView?.read && (unreadTarget.key===(msg.reading_event_id || msg.event_id) || unreadTarget.key===msg.readingAlias)" class="read-divider">{{ t('continuity.unread') }}</span>
           <div v-if="turnHeaderFor(msg)" class="turn-group-header" :data-turn-id="msg.turn_id" :data-turn-segment-id="turnHeaderFor(msg)?.id">
 
             <button v-if="turnHeaderFor(msg)?.auxiliary.length" type="button" class="turn-group-aux-toggle" :aria-expanded="isAuxiliaryExpanded(turnHeaderFor(msg)?.id)" :aria-label="t('workspace.turn_auxiliary_stream', {id:msg.turn_id})" @click="toggleAuxiliary(turnHeaderFor(msg)?.id)">{{ t('workspace.auxiliary_streams', {count:turnHeaderFor(msg)?.auxiliary.length || 0}) }}</button>
@@ -534,7 +588,7 @@
             :message="msg"
             :supports-actions="interactionCapabilities.includes('permission_actions')"
             :trusted-policy="currentSessionCapabilities.includes('trusted_action_policy_v1')"
-            :disabled="interactionCardsDisabled"
+            :disabled="interactionCardsDisabled || blockedTurn(msg)"
             :disabled-reason="interactionDisabledReason(msg)"
             @respond="onApprovalRespond"
             @resync="resyncInteractionState"
@@ -546,7 +600,7 @@
             :data-request-id="msg.request_id"
             :data-status="msg.status"
             :message="msg"
-            :disabled="interactionCardsDisabled"
+            :disabled="interactionCardsDisabled || blockedTurn(msg)"
             :disabled-reason="interactionDisabledReason(msg)"
             @submit="onQuestionSubmit"
             @reject="onQuestionReject"
@@ -559,7 +613,7 @@
             :data-request-id="msg.request_id"
             :data-status="msg.status"
             :message="msg"
-            :disabled="interactionCardsDisabled || (msg.mcpServer === 'cua_repl' && !computerUseWritable)"
+            :disabled="interactionCardsDisabled || blockedTurn(msg) || (msg.mcpServer === 'cua_repl' && !computerUseWritable)"
             :disabled-reason="interactionDisabledReason(msg)"
             @respond="onMcpElicitationRespond"
             @resync="resyncInteractionState"
@@ -571,7 +625,7 @@
             :data-request-id="msg.request_id"
             :data-status="msg.status"
             :message="msg"
-            :disabled="interactionCardsDisabled"
+            :disabled="interactionCardsDisabled || blockedTurn(msg)"
             :disabled-reason="interactionDisabledReason(msg)"
             @respond="onChoiceRespond"
             @resync="resyncInteractionState"
@@ -669,7 +723,7 @@
           {{ t('sync.last',{time:new Date(stoppedAt).toLocaleString()}) }}
         </div>
         <template v-else-if="isComposerVisible">
-          <div v-if="!connected || isDisconnected || waitingForComposer" class="sync-state" role="status">
+          <div v-if="!connected || isDisconnected || waitingForComposer" class="sync-state" :class="{'banner-warning':isDisconnected}" role="status">
             {{ t(!connected ? 'session.relay_offline' : isDisconnected ? 'session.daemon_offline' : 'session.confirm_control') }}
             · {{ lastSessionSync ? t('session.last_sync',{time:lastSessionSync}) : t('session.not_synced') }}
             <button v-if="!connected" type="button" @click="retryComposerConnection">{{ t('session.queue.refresh') }}</button>
@@ -866,7 +920,7 @@
             </div>
           </div>
         </template>
-        <div v-else-if="isDisconnected" class="host-offline-notice" role="status" aria-live="polite">
+        <div v-else-if="isDisconnected" class="host-offline-notice banner-warning" role="status" aria-live="polite">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18A2 2 0 0 0 3.53 21h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
           <span>{{ catalogConnection === 'unconfirmed' ? t('session.catalog_check_unconfirmed') : t('session.host_offline_notice') }}</span>
           <CodexModelPicker v-if="hasCodexModelPicker" disabled :disabled-reason="t('session.daemon_offline')" :session-id="sessionId"
@@ -951,6 +1005,7 @@
     @close="closeSessionDocument"
     @download="downloadSessionDocument"
   />
+  <SessionHandoff v-if="mobileOrigin && mobileHandoff.client" :client="mobileHandoff.client" :origin="mobileOrigin" @close="mobileHandoff.close" />
 </template>
 
 <script setup lang="ts">
@@ -962,7 +1017,7 @@ import { isInProgressStatus, useStableSessionEntries } from '../composables/useS
 import { getSessionMessageReceipts, type SessionReceiptStatus } from '../services/sessionOrganization'
 import { useReplyWindow } from '../composables/useReplyWindow'
 import { HistoryPageCapture, extendWarmPages, type HistoryPage, type WarmHistory } from '../utils/warmHistory'
-import { navigationSessions, historyPreview, restoreCodexPreviewRows, cacheReadDenied } from '../services/sessionCacheProjection'
+import { codexReplyRows, navigationSessions, historyPreview, restoreCodexPreviewRows, cacheReadDenied } from '../services/sessionCacheProjection'
 import ShareLinkDialog from '../components/sharing/ShareLinkDialog.vue'
 import InvocationDialog from '../components/InvocationDialog.vue'
 import { searchInvocationItems, searchInvocations, completeInvocation } from '../utils/invocations'
@@ -977,7 +1032,7 @@ import CreateProjectControl from '../components/CreateProjectControl.vue'
 import ActionList from '../components/ActionList.vue'
 import DeleteProjectAction from '../components/DeleteProjectAction.vue'
 import RenameProjectAction from '../components/RenameProjectAction.vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { normalizeEffort, shouldShowEffort } from '../utils/effort'
 import SessionSyncControl from '../components/session/SessionSyncControl.vue'
 import { useQuota } from '../composables/useQuota'
@@ -989,6 +1044,8 @@ import { mergeRevisionedPart } from '../utils/opencodePartMerge'
 import { mergeStructuredPart, type OpenCodeStructuredType } from '../utils/opencodeStructuredMerge'
 import { reconcileUnresolvedTools } from '../utils/toolState'
 import SessionActions from '../components/SessionActions.vue'
+import SessionHandoff from '../components/SessionHandoff.vue'
+import { useMobileHandoff } from '../composables/useMobileHandoff'
 import SessionPinBadge from '../components/SessionPinBadge.vue'
 import AgentBadge from '../components/AgentBadge.vue'
 import CommandPopover from '../components/CommandPopover.vue'
@@ -1073,6 +1130,9 @@ import { storeStopIntent,readStopIntent } from '../services/sessionReceiptJourna
 import { draftScope, draftStore } from '../services/sessionDraftStore'
 import { mergeReceipt, type Delivery } from '../services/inputReceipt'
 import { usePersonalDraft } from '../composables/usePersonalDraft'
+import SessionProgress from '../components/SessionProgress.vue'
+import {useWorkProgress,type Decision,type WorkEntry} from '../composables/useWorkProgress'
+import { useSessionContinuity } from '../composables/useSessionContinuity'
 import { getRelayOrigin, getRelayWs } from '../composables/useEnv'
 import SessionScopeSwitcher from '../components/session/SessionScopeSwitcher.vue'
 import TeamSessionBrowser from '../components/session/TeamSessionBrowser.vue'
@@ -1080,7 +1140,11 @@ import { listTeams } from '../services/teamClient'
 import type { TeamSummary } from '../types/team'
 import { useTeamAccess } from '../composables/useTeamAccess'
 import { useScopedSessionDraft, type SessionScope } from '../composables/useScopedSessionState'
-import { listProjects, reorderProjects, listOrganizedSessions, moveSession, reorderSession, markSessionSeen, getSessionSummary, type SessionProject, type OrganizedPage } from '../services/sessionOrganization'
+import {useAttentionInbox} from '../composables/useAttentionInbox'
+import {executionStatus,originalAtDisconnect,type ExecutionIdentity,type MetaEvidence} from '../utils/executionSnapshot'
+import PilotReviews from '../components/PilotReviews.vue'
+import SessionOrigin from '../components/SessionOrigin.vue'
+import { organizationRequest, listProjects, reorderProjects, listOrganizedSessions, moveSession, reorderSession, markSessionSeen, getSessionSummary, type SessionProject, type OrganizedPage } from '../services/sessionOrganization'
 import { fetchSessionDocumentDownload, type SessionDocumentMetadata } from '../services/sessionDocuments'
 
 const { renamingId, renameInput, startRename, commitRename, cancelRename } = useSessionRename()
@@ -1093,7 +1157,7 @@ const mobileShowToolCalls = ref(readMobileToolVisibility())
 const showToolCalls = computed(() => !isMobile.value || mobileShowToolCalls.value)
 
 const { setSessionHeader, clearSessionHeader } = useSessionHeader()
-const { connect, send, sendUserMessage, onEvent, connected, reconnecting } = useWebSocket()
+const { connect, send, sendUserMessage, onEvent, connected, reconnecting, connecting } = useWebSocket()
 const { t, locale } = useLocale()
 const showShareManager=ref(false)
 const { user } = useAuth()
@@ -1134,6 +1198,7 @@ function readPersonalSessionSummary(id: string) {
 // A current summary is the source of personal-vs-Team ownership. Replayed
 // history and presentation hints alone cannot authorize a new command.
 const confirmedBinding = ref('')
+const bindingCheck = ref<{id:string,at:Date}>()
 const bindingFresh = computed(() => !user.value?.id || confirmedBinding.value === sessionId.value)
 async function refreshTeamBinding(): Promise<boolean> {
   const id = sessionId.value
@@ -1146,10 +1211,13 @@ async function refreshTeamBinding(): Promise<boolean> {
     // Legacy summaries and WebSocket history are not evidence of an unbind.
     if (!Object.prototype.hasOwnProperty.call(summary, 'team_binding')) return false
     personalTeamBinding.value = summary.team_binding
+    bindingCheck.value = {id,at:new Date()}
+    checkFailed.value=false
     confirmedBinding.value = id
     return true
   } catch {
     if (generation === bindingGeneration) {
+      checkFailed.value=true
       confirmedBinding.value = ''
       forkRelations.value = []
     }
@@ -1324,6 +1392,11 @@ const listSelection = takeComposerSelection(user.value?.id, sessionId.value)
 const deniedSessions = ref(new Set<string>())
 const deletedSessions = new Set<string>()
 let metaRequestId = ''
+const lastExecution=ref<ExecutionIdentity>()
+const originalExecution=ref<ExecutionIdentity>()
+const executionEvidence=ref<MetaEvidence>()
+const checkFailed=ref(false)
+let metaScope='',metaGeneration=-1
 let verifyingAccess: number | undefined
 const accessDenied = computed(() => deniedSessions.value.has(sessionId.value))
 const pendingControl = ref(new Map<string, Record<string, unknown>>())
@@ -1361,11 +1434,14 @@ function invalidateConnectionFacts() {
   pendingControl.value.clear()
   confirmedBinding.value = ''
   controlGeneration++
+  executionEvidence.value=undefined
+  metaRequestId=''
   freshSessionIds.value = new Set()
   freshHostIds.value = new Set()
 }
 watch(connected, online => {
   if (!online) {
+    originalExecution.value=originalAtDisconnect(lastExecution.value,logicalTurn.value)
     stopUnknown()
     invalidateConnectionFacts()
     cancelReceiptLookup()
@@ -1470,10 +1546,13 @@ let pendingResume: { timeline?: RetainedTimeline; text?: LiveText[]; history: Wa
 const recentViews = new Map<string, RecentView>()
 const openToolGroups = ref<Record<string, boolean>>(Object.create(null))
 let previewOwner: { session: string; ticket: PreviewTicket } | undefined
+// A deep link opens an isolated around-window. Its underlying timeline
+// is not a new reading position until the user navigates in that timeline.
+let evidenceEntry = !!(route.query.request_id || route.query.event_id)
 function captureHistoryPreview(session: string, includeStreaming = false): HistoryPreview | undefined {
   if (accessDenied.value || cachedHistory.value.length || !historyCacheReady.value || cachePrivacyBlocked.value
     || !allSessions.value.some(row => row.session_id === session && !row.team_id && !row.share_id && !row.shared)) return
-  const anchor = autoScroll.value ? undefined : historyReadingAnchor()
+  const anchor = autoScroll.value || evidenceEntry ? undefined : historyReadingAnchor()
   const index = anchor ? messages.value.findIndex(row => row.id === anchor.id) : -1
   const nearby = index >= 0
     ? messages.value.slice(Math.max(0, index - 18), index + 36)
@@ -1850,7 +1929,7 @@ watch([sessionId, () => user.value?.id], () => {
 const draftOwner = computed(() => user.value?.id ? draftScope(getRelayOrigin() || location.origin, getRelayWs(), user.value.id, '', '') : '')
 const memoryOwner = computed(() => JSON.stringify([draftOwner.value,
   allSessions.value.find(row=>row.session_id===sessionId.value)?.daemon_id || '']))
-const { draft: messageInput, clearDraft } = useScopedSessionDraft(sessionScope, sessionId, memoryOwner)
+const { draft: messageInput, draftBase, clearDraft } = useScopedSessionDraft(sessionScope, sessionId, memoryOwner)
 const commandsCache = ref<CommandItem[]>([])
 const currentModel = ref('')            // resolved model name from session_meta event
 const currentEffort = ref('')           // thinking-effort level from session_meta (low/medium/high/xhigh/max/ultracode)
@@ -2009,7 +2088,7 @@ const loadedHistoryIDs = new Set<string>()
 
 function readingElement(row: HTMLElement) {
   return Array.from(row.children).find(child =>
-    !(child.classList.contains('turn-group-header') && !child.childElementCount) && child.getBoundingClientRect().height > 0)
+    !child.matches('.recap,.read-divider') && !(child.classList.contains('turn-group-header') && !child.childElementCount) && child.getBoundingClientRect().height > 0)
 }
 function historyReadingAnchor(allowed?: Set<string>): { id: string; top: number } | undefined {
   const parent = messagesEl.value
@@ -2082,6 +2161,23 @@ function loadMoreMobileHistory() {
   beginHistoryFill({ mode: 'older', baselineContentHeight: messagesEl.value?.scrollHeight ?? 0, requestedCursor: loadedMinId.value })
   requestOlderHistoryPage(loadedMinId.value)
 }
+// A read buffered by useWebSocket during ticket acquisition or 4029 backoff
+// has not spent any of the server response budget. Admission flushes reads
+// synchronously. Never re-send a page when starting that deadline.
+let waitingForReplayAdmission: number | undefined
+watch(connected, online => {
+  if (!online || waitingForReplayAdmission === undefined) return
+  const request = waitingForReplayAdmission
+  waitingForReplayAdmission = undefined
+  if (request === replayReqId.value && isLoading.value && !accessDenied.value && !cachePrivacyBlocked.value) {
+    armHistoryPageTimeout()
+  }
+})
+function startInitialReplay(frame: Record<string, unknown>) {
+  const queued = send(frame)
+  if (queued && !connected.value) waitingForReplayAdmission = replayReqId.value
+  else armHistoryPageTimeout()
+}
 function armHistoryPageTimeout() {
   if (historyPageTimer) clearTimeout(historyPageTimer)
   const request = replayReqId.value
@@ -2109,6 +2205,16 @@ const resumeCopied = ref(false)  // session-resume-command: 复制恢复命令�
 const showNewSession = ref(false)
 const daemonList = computed(() => Object.values(daemons.value))
 const currentSession = computed(() => allSessions.value.find((x: any) => x.session_id === sessionId.value))
+const mobileHandoff = useMobileHandoff(id =>
+  isMobile.value && connected.value && sessionId.value === id && !accessDenied.value &&
+  !cachePrivacyBlocked.value && !deniedSessions.value.has(id) && !archivedView.value &&
+  !focusedSubAgentId.value && !personalTeamBinding.value && !isReadOnlyObserverSession.value &&
+  browseScope.value.type === 'personal' ? currentSession.value : undefined)
+const { origin: mobileOrigin, title: handoffTitle } = mobileHandoff
+function handoffFromDetail() {
+  mobileHandoff.open(currentSession.value, () => { toolbarOverflowOpen.value = false },
+    toolbarOverflowEl.value?.querySelector<HTMLButtonElement>('.toolbar-more-btn'))
+}
 const currentSessionAgent = computed(() => { const s: any = currentSession.value; return s?.agent_type || s?.agent || '' })
 watch(currentSessionAgent, agent => { if(agent==='codex') requestInvocations() })
 const currentSessionCapabilities = interactionCapabilities
@@ -2263,6 +2369,7 @@ const unreadApprovalId = ref('')
 const unreadApproval = computed(() => unreadApprovalId.value && renderMessages.value.find(row =>
   row.type === 'approval_request' && row.request_id === unreadApprovalId.value && row.status === 'pending'))
 function visitNewContent() {
+  continuity.cancelLanding()
   const request = unreadApproval.value
   unreadApprovalId.value = ''
   if (request && messagesEl.value) {
@@ -2355,7 +2462,7 @@ const selectedHostLabel = computed(() => selectedHostId.value
 const filteredHostOptions = computed(() => {
   const query = hostSearch.value.trim().toLocaleLowerCase()
   return [{ daemon_id: '', name: t('session.host_filter_all'), online: uniqueHosts.value.some(host => host.online), count: listedSessions.value.length }, ...uniqueHosts.value]
-    .filter(host => `${host.name} ${host.daemon_id}`.toLocaleLowerCase().includes(query))
+    .filter(host => !query || (host.daemon_id && `${host.name} ${host.daemon_id}`.toLocaleLowerCase().includes(query)))
 })
 const scopedHosts = computed(() => uniqueHosts.value.filter(host => !selectedHostId.value || host.daemon_id === selectedHostId.value))
 const scopedHostCount = computed(() => scopedHosts.value.length)
@@ -2409,8 +2516,58 @@ const agentFilterOptions = computed(() => {
 })
 const activeAgentFilter = computed(() => agentFilterOptions.value.find(option => option.value === selectedAgentType.value) || agentFilterOptions.value[0])
 const sessionSearch = ref(''), sessionSearchOpen = ref(false)
+const sidebarScroller = ref<HTMLElement>()
+const archivedView = ref(route.query.view === 'archived')
+const findScope=ref(''),findError=ref(''),finding=ref(false),findRows=ref<any[]>([]),findNext=ref('')
+const searching=computed(()=>!archivedView.value && !!(sessionSearch.value.trim() || findScope.value))
+const watching=ref(false)
+let findVersion=0,findDelay: ReturnType<typeof setTimeout>|undefined,previousY=0
+function toggleSessionSearch(){
+  sessionSearchOpen.value=!sessionSearchOpen.value
+  if(!sessionSearchOpen.value){sessionSearch.value='';findScope.value=''}
+}
+async function setWatching(){
+  const id=sessionId.value
+  try {
+    const r=await organizationRequest<{session_ids:string[]}>('/api/session-watch',{method:'POST',body:JSON.stringify({session_id:id,watched:!watching.value})})
+    if(id===sessionId.value)watching.value=r.session_ids.includes(id)
+    if(findScope.value==='watched')void findSessions()
+  }catch{findError.value='continuity.failed'}
+}
+async function watchStatus(){
+  const id=sessionId.value
+  if(!connected.value||!sessionSearchOpen.value)return
+  try{
+    const r=await organizationRequest<{session_ids:string[]}>('/api/session-watch')
+    if(id===sessionId.value)watching.value=r.session_ids.includes(id)
+  }catch{watching.value=false}
+}
+watch([sessionSearchOpen,sessionId,connected],()=>{watching.value=false;void watchStatus()})
+async function findSessions(cursor?:string){
+  if(!searching.value || !connected.value || cachePrivacyBlocked.value || browseScope.value.type!=='personal')return
+  const token=++findVersion
+  finding.value=true;findError.value=''
+  try{
+    const page=await listOrganizedSessions({view:'active',q:sessionSearch.value.trim(),scope:findScope.value,agent:selectedAgentType.value==='all'?undefined:selectedAgentType.value,daemonId:selectedHostId.value||undefined,cursor,limit:40})
+    if(token!==findVersion)return
+    if(findScope.value && page.scope!==findScope.value){findError.value='continuity.old';return}
+    findRows.value=[...new Map([...(cursor?findRows.value:[]),...page.sessions].map(row=>[row.session_id,row])).values()]
+    findNext.value=page.next_cursor || ''
+  }catch{if(token===findVersion)findError.value='continuity.failed'}
+  finally{if(token===findVersion)finding.value=false}
+}
+watch(searching,(v)=>{
+  if(v)previousY=sidebarScroller.value?.scrollTop||0
+  else void nextTick(()=>{if(sidebarScroller.value)sidebarScroller.value.scrollTop=previousY})
+},{flush:'sync'})
+watch([sessionSearch,findScope,selectedHostId,selectedAgentType,connected,cachePrivacyBlocked,()=>archivedView.value,()=>user?.value?.id,()=>browseScope.value.type],()=>{
+  clearTimeout(findDelay);findVersion++;findNext.value='';findError.value='';findRows.value=[]
+  finding.value=searching.value && connected.value
+  if(finding.value)findDelay=setTimeout(()=>void findSessions(),220)
+},{flush:'sync'})
+onBeforeUnmount(()=>{clearTimeout(findDelay);findVersion++})
 function matchesSessionSearch(session: any): boolean {
-  return !sessionSearch.value.trim() || `${session.title || ''} ${session.session_id || ''}`.toLocaleLowerCase().includes(sessionSearch.value.trim().toLocaleLowerCase())
+  return !sessionSearch.value.trim() || `${session.title || ''} ${session.session_id || ''} ${session.cwd||''} ${session.hostname||''} ${session.daemon_id||''} ${session.project_name||''} ${session.model||''} ${session.agent_type||''}`.toLocaleLowerCase().includes(sessionSearch.value.trim().toLocaleLowerCase())
 }
 const visibleSessions = computed(() => hostScopedSessions.value.filter((session: any) =>
   (selectedAgentType.value === 'all' || normalizedAgentType(session) === selectedAgentType.value) && matchesSessionSearch(session)))
@@ -2419,7 +2576,7 @@ const projectOrderRevision = ref(0)
 const ungroupedRevision = ref(0)
 const archivedCount = ref(0)
 const ungroupedCount = ref(0)
-const archivedView = ref(route.query.view === 'archived')
+
 const archivedSessions = ref<any[]>([])
 const isFileSession=computed(()=>['codex','codex-desktop'].includes(currentSessionAgent.value))
 // Paint on every navigation. Only coalesce work for intermediate sidebar
@@ -2512,6 +2669,7 @@ async function loadSidebarBucket(bucket: string, cursor?: string) {
 }
 
 async function loadMoreSidebar(id: string) {
+  if(id==='find')return findSessions(findNext.value)
   if (id === 'archived') return openArchived(archivedCursor.value || undefined)
   try { await loadSidebarBucket(id,sidebarCursors.value[id] || undefined) }
   catch (error) { window.alert(error instanceof Error ? error.message : t('workspace.load_failed')) }
@@ -2555,6 +2713,12 @@ function sidebarRowStatus(row: any) {
   return row.__inProgress && offline && isInProgressStatus(value) ? 'disconnected' : value
 }
 const ordinarySidebarEntries = computed<any[]>(() => {
+  if(searching.value){
+    if(cachePrivacyBlocked.value || browseScope.value.type!=='personal')return []
+    const local=!findScope.value && (!connected.value || !!findError.value || finding.value)
+    const rows=local?visibleSessions.value:findRows.value
+    return [...rows.filter(isPersonalSidebarRow).map((s:any)=>({...s,kind:'session',__cached:local})),...(findNext.value?[{kind:'loadMore',id:'find'}]:[])]
+  }
   if (!archivedView.value && organizationPreview.value) {
     const snapshot = organizationPreview.value
     const rows = (id: string) => (snapshot.buckets?.[id] || [])
@@ -2586,7 +2750,7 @@ const ordinarySidebarEntries = computed<any[]>(() => {
 const { entries: sidebarEntries, interaction, holdMenu, releaseInteraction } = useStableSessionEntries({
   scope: () => JSON.stringify([getRelayOrigin() || location.origin, user?.value?.id ?? null]),
   viewKey: () => JSON.stringify([
-    selectedHostId.value, selectedAgentType.value, sessionSearch.value.trim().toLocaleLowerCase(),
+    selectedHostId.value, selectedAgentType.value, findScope.value, sessionSearch.value.trim().toLocaleLowerCase(),
     archivedView.value, browseScope.value.type, cachePrivacyBlocked.value,
   ]),
   enabled: () => browseScope.value.type === 'personal' && !cachePrivacyBlocked.value && !archivedView.value
@@ -2598,7 +2762,7 @@ const { entries: sidebarEntries, interaction, holdMenu, releaseInteraction } = u
 })
 function currentSidebarRow(id: string) {
   if (cachePrivacyBlocked.value || browseScope.value.type !== 'personal' || deniedSessions.value.has(id)) return
-  if (!archivedView.value && navigationFresh.value && !sidebarRowsById.value.has(id)) return
+  if (!archivedView.value && !findRows.value.some(s=>s.session_id===id) && navigationFresh.value && !sidebarRowsById.value.has(id)) return
   return sidebarEntries.value.find(row => row.kind === 'session' && row.session_id === id && !row.__pendingDelete)
 }
 function canUseSidebarActions(id: string) {
@@ -2792,7 +2956,31 @@ const interactionConnectivity = computed<InteractionConnectivity>(() => {
   if (isLoading.value || (currentSession.value && !freshSessionIds.value.has(sessionId.value))) return 'syncing'
   return 'ready'
 })
+function originalFence(turn?:string) {
+  if(!managedCodex.value || !turn)return ''
+  const stop=stopRecord.value
+  const terminal=terminalByTurn.value.get(turn)
+  if((stop?.pending && stop.target===turn) || terminal==='interrupted' || terminal==='abandoned' ||
+    messages.value.some(row=>row.type==='turn_status' && !row.agent_id && row.actor_scope!=='subagent' &&
+      row.turn_id===turn && row.turn_status==='interrupt_requested'))return 'stop'
+  return terminal || (latestRootStart.value && latestRootStart.value.turn_id!==turn) ? 'verify':''
+}
+function blockedTurn(message:any):boolean {
+  const fence=originalFence(message.turn_id)
+  if(!fence)return false
+  if(fence==='stop' || !message.reading_event_id || !message.request_id)return true
+  const kind=message.type==='approval_request'?'approval':message.type==='question_request'?'question':undefined
+  if(!kind)return true
+  const host=currentHostId.value
+  const result=useAttentionInbox().decision({sessionId:sessionId.value,kind,requestId:message.request_id,host,
+    turn:message.turn_id,eventKey:message.reading_event_id})
+  const proof=result.phase==='detail'?result:result.phase==='actions' && result.item?.daemon.id===host?result.item:undefined
+  return !host || !proof?.request_verified || !proof.verified_for_turn ||
+    proof.verified_for_turn!==latestRootStart.value?.turn_id || terminalByTurn.value.has(proof.verified_for_turn) ||
+    proof.request_turn_id!==message.turn_id || proof.source_event_key!==message.reading_event_id
+}
 function interactionDisabledReason(message: any): string {
+  if (blockedTurn(message)) return t(message.reason === 'user_requested' ? 'continuity.prior' : 'continuity.stale')
   const readiness = resolveInteractionReadiness({
     connectivity: interactionConnectivity.value,
     requestStatus: message.status,
@@ -2881,9 +3069,9 @@ const sourceMessages = computed<any[]>(() =>
   associateReplyRetries(focusedSubAgentId.value ? (subagentMessages.value[focusedSubAgentId.value] || []) : messages.value),
 )
 const timelineBeforeToolFilter = computed(() => {
-  if (!cachedHistory.value.length) return sourceMessages.value
+  if (!cachedHistory.value.length) return codexReplyRows(sourceMessages.value)
   const local = messages.value.filter(row => row.__msg_id && !row.__echo_reconciled)
-  return local.length ? [...cachedHistory.value, ...local] : cachedHistory.value
+  return codexReplyRows(local.length ? [...cachedHistory.value, ...local] : cachedHistory.value)
 })
 const reasoningGroups = computed(() => groupReasoning(timelineBeforeToolFilter.value))
 const reasoningState = reasoningDisclosure()
@@ -3072,6 +3260,41 @@ const toolFollowupIDs = computed(() => {
   }
   return result
 })
+const evidenceFromProgress=ref(false)
+const originDecision=ref<Decision>()
+const readingOrigin=ref(false),originOffset=ref<number>()
+const manualOrigin=ref('')
+const originQuery=computed(()=>{
+  if(manualOrigin.value)return manualOrigin.value
+  const q=new URLSearchParams()
+  for(const key of ['event_id','native_event_id','turn_id','row','daemon_id','request_id']){
+    const v=route.query[key]
+    if(typeof v==='string' && v)q.set(key,v)
+  }
+  if(q.has('event_id') || q.has('turn_id') || q.has('request_id') && !renderMessages.value.some(m=>m.request_id===q.get('request_id')))return q.toString()
+  return ''
+})
+watch([sessionId,accessDenied,cachePrivacyBlocked],()=>{
+  manualOrigin.value='';originDecision.value=undefined;readingOrigin.value=false;evidenceFromProgress.value=false
+})
+let evidenceAnchor:{container:HTMLElement,offset:number}|undefined
+function closeOrigin(latest:boolean){
+  const saved=evidenceFromProgress.value && !latest ? evidenceAnchor : undefined
+  evidenceAnchor=undefined
+  if(saved) void nextTick(()=>{
+    const parent=messagesEl.value
+    if(parent!==saved.container)return
+    const card=parent.querySelector('.recap')
+    if(card)parent.scrollTop+=card.getBoundingClientRect().top-saved.offset
+  })
+  manualOrigin.value=''
+  originDecision.value=undefined;readingOrigin.value=false
+  evidenceFromProgress.value=false
+  const query={...route.query}
+  for(const k of ['event_id','request_id','turn_id','row','daemon_id'])delete query[k]
+  void router.replace({path:route.path,query})
+  if(latest){continuity.cancelLanding();scrollToBottom()}
+}
 const requestDeepLinkId = computed(() => normalizeRequestId(route.query.request_id))
 watch(
   [
@@ -3079,11 +3302,17 @@ watch(
     () => renderMessages.value.map((message: any) => `${message.request_id || ''}:${message.status || ''}`).join('|'),
   ],
   async ([requestId]) => {
-    if (!requestId) return
+    if (!requestId || route.query.event_id) return
     const target = renderMessages.value.find(row => row.request_id === requestId)
     if (target) replyWindow.reveal(String(target.id))
     await nextTick()
-    if (messagesEl.value) scrollToRequest(messagesEl.value, requestId)
+    if (!target || !messagesEl.value || requestDeepLinkId.value!==requestId ||
+        !scrollToRequest(messagesEl.value, requestId)) return
+    // Consume only after the rendered card was found. Changes to its state must
+    // not re-scroll or disable subsequent trusted reading gestures.
+    const query={...route.query}
+    delete query.request_id
+    void router.replace({path:route.path,query})
   },
   { immediate: true },
 )
@@ -3150,7 +3379,7 @@ const personalDraftId = computed(() => !returnTeamID.value && !returnTeamSession
   !focusedSubAgentId.value && sessionComposerAccess(currentSession.value) === 'writable' && isComposerVisible.value
   ? verifiedDraftId.value : '')
 const { revision:editorRevision,saved:draftStatus,busy:draftBusy,alternatives:draftCopies,pending:pendingDrafts,settle:settleDraft,
-  submit:freezeDraft,requiredSkill,replaceDraft,reloadDraft } = usePersonalDraft(personalDraftId,messageInput,()=>skillMentionSelection.value?.id,skillMentionComposing)
+  submit:freezeDraft,requiredSkill,replaceDraft,reloadDraft } = usePersonalDraft(personalDraftId,messageInput,()=>skillMentionSelection.value?.id,skillMentionComposing,draftBase)
 watch(pendingDrafts,(items,old) => {
   if (items.some(item=>item.kind==='input' && !localSends.has(item.request) && !old.some(d=>d.request===item.request))) void recoverSendReceipts()
 })
@@ -3206,6 +3435,11 @@ const unmanagedReadOnlyDescription = computed(() => {
 const messageBottomClearance = computed(() => isComposerVisible.value
   ? composerFloatClearance.value
   : (isDisconnected.value || isUnmanagedReadOnlySession.value ? (Math.max(composerHeight.value + 12, isMobile.value ? 128 : 96)) : 52))
+// Keep the scroll box and its anchor unchanged while floating controls
+// appear. Avoid painting or counting rows beneath their touch targets.
+const readCutoff = computed(() => isMobile.value
+  ? composerHeight.value + (messages.value.length && !autoScroll.value ? 44 : 0)
+  : 0)
 const canInput = computed(() => composerState.value.sendEnabled)
 // Agent is actively generating (send button → stop button)
 // Agent is actively working — includes 'waiting' (tool execution in progress),
@@ -3610,9 +3844,13 @@ watch(composerEl, (element) => {
   composerHeight.value = 0
   if (!element || typeof ResizeObserver === 'undefined') return
   composerResizeObserver = new ResizeObserver((entries) => {
-    setComposerHeight(entries[0]?.contentRect.height ?? element.getBoundingClientRect().height)
+    // Some WebViews report only the content rectangle. Keep padding,
+    // safe area and borders in the scroll clearance on that path too.
+    const entry = entries[0]
+    setComposerHeight(entry?.borderBoxSize?.[0]?.blockSize ??
+      Math.max(element.getBoundingClientRect().height, entry?.contentRect.height ?? 0))
   })
-  composerResizeObserver.observe(element)
+  composerResizeObserver.observe(element, { box: "border-box" })
   setComposerHeight(element.getBoundingClientRect().height)
 }, { flush: 'post' })
 
@@ -3727,6 +3965,7 @@ function loadHistory(allowPreview = true, switching = false) {
   clearTaskSnapshotTimer()
   taskSnapshotError.value = false
   taskSnapshotReqId = -1
+  waitingForReplayAdmission = undefined
   if (historyPageTimer) clearTimeout(historyPageTimer)
   clearHistorySlowTimer()
   isSlowLoading.value = false
@@ -3775,12 +4014,11 @@ function loadHistory(allowPreview = true, switching = false) {
       if (!focusedSubAgentId.value) send({ type: 'list_sessions' })
       if (!isFileSession.value) void refreshSessionDocuments()
     }
-    armHistoryPageTimeout()
     if (focusedSubAgentId.value) {
-      send({ type: 'replay_subagent', session_id: sessionId.value, agent_id: focusedSubAgentId.value, limit: pageSize.value, req_id: replayReqId.value })
+      startInitialReplay({ type: 'replay_subagent', session_id: sessionId.value, agent_id: focusedSubAgentId.value, limit: pageSize.value, req_id: replayReqId.value })
     } else {
       taskSnapshotReqId = replayReqId.value
-      send({ type: 'replay', session_id: sessionId.value, req_id: replayReqId.value, task_snapshot: true, web_history: true, lazy_tool_results: true,
+      startInitialReplay({ type: 'replay', session_id: sessionId.value, req_id: replayReqId.value, task_snapshot: true, web_history: true, lazy_tool_results: true,
         ...(savedHistory ? { direction: 'forward', last_seq: savedHistory.pages.at(-1)!.proof.last,
           resume_from: savedHistory.pages.map(page => page.proof), limit: pageSize.value }
           : { direction: 'backward', limit: initialPageSize.value }) })
@@ -3886,7 +4124,7 @@ async function settleHistoryReplayPage(msg: any): Promise<void> {
   const replayCursor = normalizeReplayCursor(msg.last_seq)
   const reading = cachedReadingAnchor ?? (cachedHistory.value.length && !autoScroll.value ? historyReadingAnchor() : undefined)
   const preview = reading && cachedHistory.value.find(row => row.id === reading.id)
-  const needsAnchor = preview && !replayMatch(preview)
+  const needsAnchor = !evidenceEntry && preview && !replayMatch(preview)
   const desktopInitial = mode === 'initial' && !isMobile.value && !focusedSubAgentId.value
   const visibleHeight = desktopInitial && !cachedHistory.value.length && element ? renderedTimelineHeight(element) : undefined
   const decision = historyViewportFill.recordPage({
@@ -3938,7 +4176,7 @@ watch(messagesEl, (element) => {
         rememberFullscreenReadingPosition()
       }
     }
-    const observedHeight = entries[0]?.contentRect.height ?? element.clientHeight
+    const observedHeight = entries[0]?.borderBoxSize?.[0]?.blockSize ?? element.clientHeight
     if (!Number.isFinite(observedHeight) || observedHeight <= 0) return
     if (historyViewportResizeTimer) clearTimeout(historyViewportResizeTimer)
     historyViewportResizeTimer = setTimeout(() => {
@@ -3970,6 +4208,9 @@ watch(messagesEl, (element) => {
 function requestSessionMeta() {
   if (sessionId.value === 'default') return false
   try {
+    metaGeneration=controlGeneration
+    metaScope=receiptScope.value || ''
+    executionEvidence.value=undefined
     metaRequestId = `session-meta-${createClientId()}`
     return send({
       type: 'get_session_meta',
@@ -3984,6 +4225,7 @@ function requestSessionMeta() {
 
 let historyTouchStartY: number | null = null
 function onHistoryWheel(event: WheelEvent) {
+  evidenceEntry = false
   cachedReadingAnchor = undefined
   promptReading.value = false
   if (event.deltaY < 0 && !isLoadingBackward.value && !isLoading.value) {
@@ -3992,6 +4234,7 @@ function onHistoryWheel(event: WheelEvent) {
   }
 }
 function onHistoryTouchStart(event: TouchEvent) {
+  evidenceEntry = false
   cachedReadingAnchor = undefined
   promptReading.value = false
   historyTouchStartY = event.touches[0]?.clientY ?? null
@@ -4015,7 +4258,7 @@ function onMessagesScroll() {
     return
   }
   const { scrollTop, scrollHeight, clientHeight } = messagesEl.value
-  autoScroll.value = !promptReading.value && scrollHeight - scrollTop - clientHeight < 60
+  autoScroll.value = !readingOrigin.value && !promptReading.value && scrollHeight - scrollTop - clientHeight < 60
   rememberFullscreenReadingPosition()
   if (!isLoading.value && !isLoadingBackward.value) scheduleHistoryPreview()
   if (isMobile.value && historyViewportFill.mode) return
@@ -4024,6 +4267,9 @@ function onMessagesScroll() {
     return
   }
   // session-history-pagination: scrolled to top → fetch older page (backward)
+  // A jump to the progress card at the beginning of a page is not
+  // a request to fetch older pages. Upward wheel/touch still loads them.
+  if (scrollTop < 60 && (evidenceEntry || jumpingToProgress || originQuery.value || requestDeepLinkId.value)) return
   if (scrollTop < 60 && hasMore.value && !isLoadingBackward.value && !isLoading.value && loadedMinId.value > 0) {
     beginHistoryFill({
       mode: 'older',
@@ -4060,11 +4306,17 @@ const stopEscalated = ref(false)
 const stopRequestId = ref('')
 const isCodexStop = computed(() => currentSessionAgent.value === 'codex')
 const managedCodex = computed(() => isCodexStop.value && currentSession.value?.control_mode === 'managed')
-const targetTurn = computed<string>(() => {
-  if (!composerState.value.sendEnabled || !managedCodex.value) return ''
-  const latest = [...messages.value].reverse().find(m => m.type === 'turn_status' && !m.agent_id)
-  return latest?.turn_status === 'running' ? latest.turn_id || '' : ''
+// The composer can be disabled while a request is waiting. Its stop target
+// is not a reliable way to decide whether the original card is still live.
+const latestRootStart = computed(() => [...messages.value].reverse().find(m =>
+  m.type === 'turn_status' && !m.agent_id && m.actor_scope !== 'subagent' &&
+  ['running', 'interrupt_requested'].includes(m.turn_status)))
+// Losing connectivity disables sending before the disconnect watcher fires.
+const logicalTurn = computed<string>(() => {
+  const latest = latestRootStart.value
+  return latest?.turn_status === 'running' && !terminalByTurn.value.has(latest.turn_id) ? latest.turn_id || '' : ''
 })
+const targetTurn = computed(() => composerState.value.sendEnabled && managedCodex.value ? logicalTurn.value : '')
 const stopRecord = ref<{request:string;target:string;outcome:string;hold:string;remaining:number;pending:boolean;generation:number}>()
 watch([sessionId, draftOwner,currentHostId, accessDenied],()=>{
   stopRecord.value = undefined
@@ -4080,6 +4332,43 @@ watch(personalDraftId, scope=>{
     ['completed','interrupted','failed'].includes(m.turn_status))
   if (terminal) stopResult('session.stop_'+terminal.turn_status)
 })
+watch([sessionId,receiptScope,accessDenied,cachePrivacyBlocked,personalTeamBinding],()=>{
+  originalExecution.value=lastExecution.value=executionEvidence.value=undefined
+  checkFailed.value=false
+},{flush:'sync'})
+const recoveryState = computed(() => {
+  if (personalTeamBinding.value) return 'team'
+  if (isReadOnlyObserverSession.value || currentSession.value?.archived_at || isUnmanagedReadOnlySession.value) return 'observer'
+  if (checkFailed.value && !checkingControl.value) return 'retryCheck'
+  if (!connected.value) return 'checking'
+  if (!bindingFresh.value || !freshSessionIds.value.has(sessionId.value)) return 'verify'
+  if (!confirmedHostOnline.value) return 'offline'
+  if (!composerState.value.sendEnabled || !statusReady.value || !runtimeSnapshotReady.value || latestCursor.value === undefined) return 'verify'
+  if (stopRecord.value?.pending || recoveredReceiptCounts.value.unknown || recoveredReceiptCounts.value.conflict) return 'unverified'
+  if (managedCodex.value && !queueRecoveryVerified.value) return 'unverified'
+  return executionStatus(originalExecution.value,executionEvidence.value,sessionId.value,metaRequestId,logicalTurn.value,status.value)
+})
+const checkingControl = ref(false)
+let controlCheckTimer: number
+function recheckControl() {
+  if (checkingControl.value || connecting?.value || accessDenied.value) return
+  checkingControl.value = true
+  checkFailed.value=false
+  clearTimeout(controlCheckTimer)
+  controlCheckTimer = window.setTimeout(() => {
+    checkingControl.value = false
+    checkFailed.value=!connected.value || !bindingFresh.value || !freshSessionIds.value.has(sessionId.value)
+  }, 5000)
+  if (!connected.value) { void connect(); return }
+  retryComposerConnection()
+  if (!isLoading.value) {
+    refreshLatestMessages()
+    void recoverSendReceipts()
+    void continuity.status()
+    if (!personalTeamBinding.value && !isReadOnlyObserverSession.value) refreshQueue()
+  }
+}
+onBeforeUnmount(() => clearTimeout(controlCheckTimer))
 function checkStop() {
   if (!connected.value || accessDenied.value) return
   requestSessionMeta()
@@ -4336,7 +4625,7 @@ function interactionResultResolution(evt: any): { type: InteractionCardType; res
   }
 }
 function markInteractionSubmitting(msg: any, operation: string): boolean {
-  if (interactionCardsDisabled.value || personalTeamBinding.value || accessDenied.value || focusedSubAgentId.value) return false
+  if (blockedTurn(msg) || interactionCardsDisabled.value || personalTeamBinding.value || accessDenied.value || focusedSubAgentId.value) return false
   const readiness = resolveInteractionReadiness({
     connectivity: interactionConnectivity.value,
     requestStatus: msg.status,
@@ -4376,6 +4665,14 @@ function resyncInteractionState() {
   loadHistory()
 }
 
+function originalRequest(msg: any) {
+  if (!managedCodex.value) return {}
+  return {
+    daemon_id: currentHostId.value,
+    ...(msg.turn_id && { request_turn_id: msg.turn_id }),
+    ...(msg.reading_event_id && { request_event_key: msg.reading_event_id }),
+  }
+}
 function onApprovalRespond(msg: any, action: 'once' | 'always' | 'reject' | 'cancel') {
   if (!msg.request_id) return
   const supportsActions = interactionCapabilities.value.includes('permission_actions') || (Array.isArray(msg.availableDecisions) && msg.availableDecisions.length > 0)
@@ -4384,7 +4681,7 @@ function onApprovalRespond(msg: any, action: 'once' | 'always' | 'reject' | 'can
   if (!markInteractionSubmitting(msg, 'Approval')) return
   msg.interaction_attempt_id = createClientId()
   const sent = send({
-    type: 'approval_response',
+    type: 'approval_response', ...originalRequest(msg),
     interaction_attempt_id: msg.interaction_attempt_id,
     session_id: sessionId.value,
     request_id: msg.request_id,
@@ -4400,7 +4697,7 @@ function onApprovalRespond(msg: any, action: 'once' | 'always' | 'reject' | 'can
 function onQuestionSubmit(msg: any, answers: string[][]) {
   if (!markInteractionSubmitting(msg, 'Question response')) return
   msg.interaction_attempt_id = createClientId()
-  const sent = send({ type: 'question_response', session_id: sessionId.value, interaction_attempt_id:msg.interaction_attempt_id, request_id: msg.request_id, answers })
+  const sent = send({ type: 'question_response', ...originalRequest(msg), session_id: sessionId.value, interaction_attempt_id:msg.interaction_attempt_id, request_id: msg.request_id, answers })
   if (!sent) {
     clearInteractionSubmitting(msg.request_id)
     msg.submitting = false
@@ -4411,7 +4708,7 @@ function onQuestionSubmit(msg: any, answers: string[][]) {
 function onQuestionReject(msg: any) {
   if (!markInteractionSubmitting(msg, 'Question rejection')) return
   msg.interaction_attempt_id = createClientId()
-  const sent = send({ type: 'question_reject', session_id: sessionId.value, interaction_attempt_id:msg.interaction_attempt_id, request_id: msg.request_id })
+  const sent = send({ type: 'question_reject', ...originalRequest(msg), session_id: sessionId.value, interaction_attempt_id:msg.interaction_attempt_id, request_id: msg.request_id })
   if (!sent) {
     clearInteractionSubmitting(msg.request_id)
     msg.submitting = false
@@ -4474,7 +4771,7 @@ const queueEnabled = computed(() => isComposerVisible.value && !personalTeamBind
   && !isSubagent.value && !isReadOnlyObserverSession.value && !archivedView.value
   && ['claude-code', 'codex', 'opencode', 'dsh'].includes(currentSessionAgent.value)
   && currentSessionCapabilities.value.includes('message_queue_v1'))
-const { lookupSupported, unresolved:missingQueue, visible: queueItems, blocked: queueBlocked, ready: queueReady, canResume: queueCanResume,
+const { lookupSupported, unresolved:missingQueue, visible: queueItems, blocked: queueBlocked, ready: queueReady, recoveryVerified: queueRecoveryVerified, canResume: queueCanResume,
   canSteer: queueCanSteer, error: queueError, pending: queuePending, receive: receiveQueue,
   submit: submitQueue, move: moveQueuedItem, refresh: refreshQueue, observeStopVersion } = useSessionMessageQueue(
   sessionId, receiptScope, queueEnabled,
@@ -5055,6 +5352,26 @@ watch(isMobile, (mobile) => {
   if (mobile) nextTick(resizeMobileComposerTextarea)
 })
 
+// The action label, locale and viewport can change independently of input
+// and focus. Remeasure wraps on width changes only, avoiding a height loop.
+watch(inputEl, (element, _, onCleanup) => {
+  if (!element || typeof ResizeObserver === 'undefined') return
+  let width = 0
+  let frame = 0
+  const observer = new ResizeObserver(([entry]) => {
+    if (element !== inputEl.value || !entry || entry.contentRect.width === width) return
+    width = entry.contentRect.width
+    // Writing height inside ResizeObserver can start another layout turn.
+    cancelAnimationFrame(frame)
+    frame = requestAnimationFrame(resizeMobileComposerTextarea)
+  })
+  observer.observe(element)
+  onCleanup(() => {
+    observer.disconnect()
+    cancelAnimationFrame(frame)
+  })
+}, { flush: 'post' })
+
 function resizeMobileComposerTextarea() {
   const element = inputEl.value
   if (!isMobile.value || !element) return
@@ -5604,12 +5921,14 @@ function processEvent(evt: any, target: any[] = messages.value, subagentOverride
       }
       return
     }
-    if (isDuplicate('agent_text', content, target)) {
+    const identity = eventWithTurnMetadata(evt)
+    const rollout = String(identity.turn_id).startsWith('turn:v1:codex:') && /^jsonl:/.test(String(identity.reading_event_id))
+    if (!rollout && isDuplicate('agent_text', content, target)) {
       preserveTurnMetadata(target[target.length - 1], evt)
       return
     }
     const last = target[target.length - 1]
-    if (last && last.type === 'agent_text' && last.streaming && !content.startsWith('\n')) {
+    if (!rollout && last && last.type === 'agent_text' && last.streaming && !content.startsWith('\n')) {
       last.content += content
       if (!streaming) last.streaming = false
       if (usage) last.usage = usage
@@ -6054,6 +6373,142 @@ defineExpose({ processEvent, messages, status, currentOpenCodeAgent })
 // covers every transition — session switch, entering / leaving the focused
 // sub-agent view, and switching between sub-agents — so a single watcher drives
 // state reset + history reload instead of one watcher per dimension.
+const continuity=useSessionContinuity({
+  owner:()=>receiptScope.value && sessionId.value && !accessDenied.value && !cachePrivacyBlocked.value ?
+    {session:sessionId.value,host:currentSession.value.daemon_id,scope:receiptScope.value}:null,
+  authorized:()=>!!connected.value && !focusedSubAgentId.value && !accessDenied.value && !cachePrivacyBlocked.value &&
+    !isLoading.value && latestCursor.value!==undefined && !!receiptScope.value,
+  visible:()=>!originQuery.value&&!requestDeepLinkId.value&&!toolbarOverflowOpen.value&&!document.querySelector('dialog[open],[aria-modal=true]'),
+  replay:()=>latestCursor.value,
+  catchUp:()=>{
+    if (!connected.value || isLoading.value || latestRequest.value!==null || isLoadingBackward.value)return false
+    requestLatestPage()
+    return latestRequest.value!==null
+  },
+  canOpenUnreadWindow:target=>!!loadedMinId.value && BigInt(target.id)<BigInt(loadedMinId.value)
+    && !progressData.value && continuity.view.value?.basis!=='away',
+  async prepareSaved(key) {
+    // A preview is not proof that the target exists in the committed DOM.
+    // Let the outstanding fill finish before choosing main vs authorized history.
+    const context=loadKey.value
+    async function settled(){
+      if(isLoadingBackward.value)await new Promise<void>(resolve=>{
+        const done=()=>{stop();window.clearTimeout(timer);resolve()}
+        const timer=window.setTimeout(done,3500)
+        const stop=watch([loadKey,isLoadingBackward],()=>{
+          if(loadKey.value!==context || !isLoadingBackward.value)done()
+        },{flush:'post'})
+      })
+      await nextTick()
+    }
+    const find=()=>timelineBeforeToolFilter.value.find(m=>m.readingAlias===key || (m.reading_event_id||m.event_id)===key)
+    await settled()
+    if(context!==loadKey.value)return
+    // A recent anchor can be one page behind live events. Never chase a
+    // distant target through unbounded history.
+    if(!find() && hasMore.value && loadedMinId.value &&
+        !isLoadingBackward.value && !isLoading.value && latestRequest.value===null && messagesEl.value){
+      const cursor=loadedMinId.value
+      beginHistoryFill({mode:'older',baselineContentHeight:messagesEl.value.scrollHeight,requestedCursor:cursor})
+      if(requestOlderHistoryPage(cursor,48))await settled()
+    }
+    if(context!==loadKey.value)return
+    const row=find()
+    if(row){replyWindow.reveal(String(row.id));await nextTick()}
+  },
+  async prepareUnread(target) {
+    // Fetch at most one adjacent page. Remote targets still use the isolated
+    // /around window, never a walk through every intervening page.
+    const session=sessionId.value
+    if(!target.key || !hasMore.value || isLoadingBackward.value || isLoading.value ||
+        latestRequest.value!==null || !loadedMinId.value || !messagesEl.value ||
+        BigInt(target.id)>=BigInt(loadedMinId.value))return
+    const cursor=loadedMinId.value
+    beginHistoryFill({mode:'older',baselineContentHeight:messagesEl.value.scrollHeight,requestedCursor:cursor})
+    if(!requestOlderHistoryPage(cursor,48))return
+    await new Promise<void>(resolve=>{
+      const done=()=>{stop();window.clearTimeout(timer);resolve()}
+      const timer=window.setTimeout(done,3500)
+      const stop=watch([sessionId,isLoadingBackward],()=>{
+        if(sessionId.value!==session || !isLoadingBackward.value)done()
+      },{flush:'post'})
+    })
+    if(sessionId.value!==session||target.key!==unreadTarget.value?.key||
+        !autoScroll.value || progressData.value || originQuery.value)return
+    const row=timelineBeforeToolFilter.value.find(message=>message.readingAlias===target.key || (message.reading_event_id||message.event_id)===target.key)
+    if(row){replyWindow.reveal(String(row.id));await nextTick()}
+  },
+  container:messagesEl,following:autoScroll,
+  groups:openToolGroups,
+  showOrigin:(q,offset)=>{originOffset.value=offset;readingOrigin.value=true;manualOrigin.value=q},inset:()=>Math.max(messageBottomClearance.value, readCutoff.value)
+})
+// The router can drop the owner before onBeforeUnmount. Capture the
+// departing visit while the old session and its authorization still match.
+onBeforeRouteLeave(() => { continuity.finish() })
+
+const returnView=continuity.view,unreadTarget=continuity.first
+const progressVisible=ref(false)
+const progress=useWorkProgress(returnView,()=>!!connected.value && !cachePrivacyBlocked.value && !accessDenied.value && !focusedSubAgentId.value,
+  ()=>{if(autoScroll.value && !originQuery.value && !requestDeepLinkId.value && !route.query.event_id && continuity.saved.value?.following!==false)void nextTick(()=>{if(continuity.allowInitialLanding() && autoScroll.value)jumpProgress()})})
+const progressData=progress.data,progressFailed=progress.failed
+const progressAnchor=computed(()=>{
+  if(!progressData.value||focusedSubAgentId.value)return
+  const key=progressData.value.boundary
+  if(!key)return
+  for(const reply of visibleReplies.value.visible){
+    const row=visibleReplyParts(reply).find((m:any)=>(m.reading_event_id||m.event_id)===key)
+    if(row)return row.id
+  }
+})
+let jumpingToProgress = false
+function jumpProgress(){
+  const parent=messagesEl.value,node=parent?.querySelector<HTMLElement>('.recap')
+  if(parent&&node){
+    autoScroll.value=false
+    jumpingToProgress = true
+    requestAnimationFrame(() => requestAnimationFrame(() => { jumpingToProgress = false }))
+    parent.scrollTop+=node.getBoundingClientRect().top-parent.getBoundingClientRect().top-30
+  }
+}
+watch([progressData,progressAnchor],(_,__,cleanup)=>{
+  progressVisible.value=false
+  const root=messagesEl.value,card=root?.querySelector('.recap')
+  if(!root||!card||typeof IntersectionObserver==='undefined')return
+  const observer=new IntersectionObserver(([entry])=>{progressVisible.value=!!entry?.isIntersecting},{root})
+  observer.observe(card)
+  cleanup(()=>observer.disconnect())
+},{flush:'post'})
+async function extendProgress(){
+  const ref=returnView.value?.ref
+  await continuity.status()
+  if(ref && ref===returnView.value?.ref)await progress.load(true)
+}
+function openWorkEvidence(e:Decision|WorkEntry){
+  const v=returnView.value
+  if(!v||accessDenied.value||!connected.value)return
+  const params=new URLSearchParams({event_id:e.id,row:v.row,daemon_id:v.daemon_id})
+  if('request_id' in e){
+    params.set('request_id',e.request_id)
+    originDecision.value=e
+    const target=renderMessages.value.find(m=>m.request_id===e.request_id && m.type===e.kind+'_request' &&
+      e.key && (m.reading_event_id||m.event_id)===e.key && (!e.turn_id||m.turn_id===e.turn_id))
+    const el=target&&Array.from(messagesEl.value?.querySelectorAll<HTMLElement>('[data-history-message-id]')||[])
+      .find(n=>n.dataset.historyMessageId===String(target.id))
+    if(el && readingElement(el) && e.state==='open' && !blockedTurn(target) && !interactionCardsDisabled.value){
+      originDecision.value=undefined
+      document.querySelector<HTMLDialogElement>('.progress-panel[open]')?.close()
+      autoScroll.value=false
+      readingElement(el)!.scrollIntoView({block:'center'})
+      readingElement(el)!.animate?.([{backgroundColor:'#e8a03136'},{backgroundColor:'transparent'}],{duration:1500})
+      return
+    }
+  }
+  const container=messagesEl.value
+  const card=container?.querySelector('.recap')
+  evidenceAnchor=container&&card?{container,offset:card.getBoundingClientRect().top}:undefined
+  evidenceFromProgress.value=true
+  manualOrigin.value=params.toString()
+}
 const loadKey = computed(() => sessionId.value + '::' + (route.query.subagent as string || ''))
 watch(loadKey, () => {
   freshSessionIds.value.delete(sessionId.value)
@@ -6074,6 +6529,7 @@ watch([loadKey, () => renderMessages.value.length > 0, () => isLoading.value], (
 watch(loadKey, (newKey, oldKey) => {
   reasoningState.reset()
   rememberRecentView()
+  evidenceEntry = !!(route.query.request_id || route.query.event_id)
   cancelReceiptLookup()
   recoveredReceipts.value = {}
   lastChecked.value = {}
@@ -6175,7 +6631,12 @@ onMounted(() => {
       messageInput.value = ''; historyCacheReady.value = false; statusReady.value = false; runtimeSnapshotReady.value = false
     } else if (wasResuming) loadHistory(false)
   }))
-	cleanups.push(onEvent('session_organization_changed', () => {
+	  for(const event of ['approval_request','question_request','approval_resolved','question_resolved','attention_changed','turn_status','tool_result','agent_file_change']){
+    cleanups.push(onEvent(event,(ev:any)=>{if(!ev.session_id||ev.session_id===sessionId.value)progress.changed()}))
+  }
+  cleanups.push(onEvent('session_read_changed',(ev:any)=>{if(ev.session_id===sessionId.value)void continuity.status()}))
+  cleanups.push(onEvent('session_watch_changed',()=>{void watchStatus();if(findScope.value==='watched')void findSessions()}))
+  cleanups.push(onEvent('session_organization_changed', () => {
     void personalReadCache.evict('navigation')
     cachedOrganization.value = null
 		void refreshProjects()
@@ -6340,6 +6801,11 @@ onMounted(() => {
   }))
   cleanups.push(onEvent('daemon_status', (msg: any) => {
     if (!msg.daemon_id) return
+    if (msg.status === 'unregistered' && msg.daemon_id === currentSession.value?.daemon_id) {
+      // A new registration with the same display name is a different route.
+      denySessionAccess()
+      return
+    }
     setDaemonConnectivity(msg.daemon_id, msg.status === 'online', msg)
   }))
   for (const type of ['computer_use_report', 'session_created', 'session_create_failed', 'error']) {
@@ -6379,6 +6845,16 @@ onMounted(() => {
     if (!applyLiveControlFields(msg)) return
     if (msg.session_id !== sessionId.value) return
     if (accessDenied.value || cachePrivacyBlocked.value) return
+    if (metaRequestId && msg.request_id===metaRequestId && metaGeneration===controlGeneration &&
+        metaScope && metaScope===receiptScope.value && !personalTeamBinding.value && connected.value) {
+      const instance=msg.recovery_instance,turn=msg.recovery_turn
+      executionEvidence.value=msg
+      if(typeof instance==='string' && instance && typeof turn==='string' && turn &&
+          msg.control_mode==='managed' && !msg.resync) {
+        lastExecution.value={instance,turn}
+      }
+      checkFailed.value=false
+    }
     if (typeof msg.model === 'string') currentModel.value = msg.model
     if (typeof msg.effort === 'string') currentEffort.value = msg.effort
     if (Array.isArray(msg.models)) dshModels.value = msg.models
@@ -6907,6 +7383,10 @@ onMounted(() => {
     if (msg.session_id && msg.session_id !== sessionId.value) return
     if (msg.operation === 'session_interrupt' && msg.request_id && msg.request_id !== stopRequestId.value) return
     if (msg.operation === 'get_session_meta' && msg.request_id && msg.request_id !== metaRequestId) return
+    if (msg.operation === 'get_session_meta' && msg.request_id===metaRequestId) {
+      checkFailed.value=true
+      executionEvidence.value=undefined
+    }
     if (['replay','replay_subagent'].includes(msg.operation) && msg.req_id != null
       && msg.req_id !== replayReqId.value && msg.req_id !== latestRequest.value) return
     if (msg.session_id === sessionId.value && applySessionAccessError(msg)) return
@@ -7074,6 +7554,7 @@ onMounted(() => {
 watch([sessionId, () => user.value?.id], ([id], _, cleanup) => {
   bindingGeneration++
   confirmedBinding.value = ''
+  bindingCheck.value = undefined
   personalTeamBinding.value = null
   forkRelations.value = []
   if (id && id !== 'default' && !id.startsWith('pending-')) {
@@ -7129,7 +7610,9 @@ function verifySessionAccess() {
     && !cachePrivacyBlocked.value && !deletedSessions.has(id)
   // Do not reuse a request that predates the ambiguous failure or revocation.
   verifyingAccess = generation
-  void getSessionSummary(id).then(summary => {
+  // An access failure must always start a new read, even with the same ID.
+  pendingSummary=null
+  void readPersonalSessionSummary(id).then(summary => {
     if (!current() || summary?.session_id !== id || !accessDenied.value) return
     deniedSessions.value.delete(id)
     forkRelations.value = Array.isArray(summary.fork_relations) ? summary.fork_relations : []
@@ -7156,6 +7639,7 @@ function denySessionAccess() {
   pendingResume = undefined; warmPages = undefined; pageCapture = undefined; latestCapture = undefined; clearLiveText()
   bindingGeneration++
   confirmedBinding.value = ''
+  bindingCheck.value = undefined
   personalTeamBinding.value = null
   forkRelations.value = []
   deniedSessions.value.add(sessionId.value)
@@ -7393,12 +7877,15 @@ onMounted(() => {
 .toolbar-overflow { display: flex; align-items: center; gap: 6px; position: absolute; z-index: 55; top: 15px; right: 18px; flex: 0 0 auto; }
 .toolbar-more-btn { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: var(--radius-md); color: var(--fg-secondary); background: transparent; cursor: pointer; }
 .toolbar-more-btn:hover, .toolbar-more-btn[aria-expanded="true"] { color: var(--fg); border-color: var(--accent); background: var(--accent-muted); }
+.progress-jump{align-self:center;background:var(--surface,var(--bg));color:var(--accent);border:1px solid var(--border);font-size:12px;border-radius:15px;cursor:pointer;padding:5px 12px;z-index:4;position:absolute;top:5px;max-width:75%}
 .toolbar-more-btn svg { width: 17px; height: 17px; fill: currentColor; }
 .toolbar-overflow-menu { max-height: 75dvh; overflow-y: auto; position: absolute; z-index: 55; top: calc(100% + 8px); right: 0; width: 248px; display: block; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); animation: menu-in .14s ease-out; }
 .toolbar-overflow-metrics { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 5px 9px; border-bottom: 1px solid var(--border); }
 .toolbar-overflow-metrics:empty { display: none; }
 .toolbar-overflow-metric { max-width: 100%; overflow: hidden; padding: 4px 7px; border-radius: var(--radius-full); color: var(--fg-secondary); background: var(--surface-active); font: 10px/1 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .toolbar-overflow-item { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 9px; border: 0; border-radius: var(--radius-sm); color: var(--fg-secondary); background: transparent; font: 12px/1.5 var(--font-body); text-align: left; cursor: pointer; }
+.toolbar-overflow-item.verify-control { flex-direction: column; gap: 3px; align-items: flex-start; text-align: left; white-space: normal; overflow-wrap:anywhere; }
+.verify-control span {font-size:12px;color:var(--fg-secondary)}
 .toolbar-overflow-item:hover { color: var(--fg); background: var(--surface-hover); }
 .toolbar-overflow-item code { color: var(--fg-tertiary); font: 10px/1 var(--font-mono); }
 .toolbar-overflow-action { width: 100%; font: 12px/1.5 var(--font-body); }
@@ -7413,7 +7900,7 @@ onMounted(() => {
 /* Messages */
 .latest-refresh-feedback { position: absolute; bottom: 12px; align-self: center; z-index: 3; pointer-events: none; background: var(--surface); color: var(--fg-secondary); border: 1px solid var(--border); border-radius: 16px; padding: 5px 12px; font-size: 12px; }
 .chat-message-viewport { position:relative; display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }
-.chat-messages { flex: 1; min-height: 0; width: 100%; overflow-y: auto; overflow-x: hidden; padding: 24px var(--session-content-gutter) calc(24px + var(--composer-float-clearance)); display: flex; flex-direction: column; align-items: stretch; gap: 14px; position: relative; overflow-anchor: none; scrollbar-gutter: stable; background: var(--bg); }
+.chat-messages { clip-path: inset(0 0 var(--read-cutoff, 0px)); flex: 1; min-height: 0; width: 100%; overflow-y: auto; overflow-x: hidden; padding: 24px var(--session-content-gutter) calc(24px + var(--composer-float-clearance)); display: flex; flex-direction: column; align-items: stretch; gap: 14px; position: relative; overflow-anchor: none; scrollbar-gutter: stable; background: var(--bg); }
 /* min-width:0 lets long content (code/URLs) wrap instead of overflowing
    horizontally. max-width + center keeps lines readable on wide screens.
    User bubbles are excluded (they use fit-content + right align). */
@@ -7727,7 +8214,7 @@ onMounted(() => {
      capsule; its side insets animate with focus without scaling the text. */
   .chat-input-container {
     display: grid;
-    grid-template-columns: 12% minmax(0, 1fr) 46px 12%;
+    grid-template-columns: 12% minmax(0, 1fr) max-content 12%;
     grid-template-rows: auto minmax(48px, auto);
     row-gap: 4px;
     isolation: isolate;
@@ -7739,10 +8226,12 @@ onMounted(() => {
     box-shadow: none;
     transition: grid-template-columns 250ms ease-out;
   }
-  .chat-input-container.has-steer { grid-template-columns: 12% minmax(0, 1fr) max-content 12%; }
-  .chat-input-container.has-steer.focused { grid-template-columns: 12px minmax(0, 1fr) max-content 12px; }
-  .chat-input-container.has-steer .input-actions { display: flex; }
-  .chat-input-container.has-steer .steer-btn { min-height: 44px; }
+  /* Keep the queue label on its own row even when immediate steering
+     is available. Three horizontal actions can consume the entire draft. */
+  .chat-input-container.has-steer .queue-action { grid-column: 1 / -1; grid-row: 1; }
+  .chat-input-container.has-steer .steer-btn { min-height: 44px; grid-column: 1; grid-row: 2; }
+  .chat-input-container.has-steer .stop-btn { grid-column: 2; grid-row: 2; }
+  .input-actions .queue-action::before { border-radius: 16px; inset-inline: 2px; }
   .chat-input-area .followup-queue { margin-inline: 12px; }
   .chat-input-container::before {
     content: '';
@@ -7756,7 +8245,7 @@ onMounted(() => {
     box-shadow: 0 4px 10px rgba(0, 0, 0, .22);
   }
   .chat-input-container.focused {
-    grid-template-columns: 12px minmax(0, 1fr) 46px 12px;
+    grid-template-columns: 12px minmax(0, 1fr) max-content 12px;
     border-color: transparent;
     box-shadow: none;
   }
@@ -7908,6 +8397,9 @@ onMounted(() => {
 </style>
 
 <style scoped>
+.find-tabs{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:3px 10px;font-size:12px}
+.find-tabs button{color:inherit;background:none;border:0;padding:6px 5px;cursor:pointer;border-radius:6px}
+.find-tabs button[aria-pressed=true]{background:#3478ef20;color:#3979e9}
 .followup-queue {
   pointer-events:auto; max-height: 9rem; overflow-y: auto; padding: 4px 10px; margin-bottom: 5px;
   background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 14px; font-size: 13px;
@@ -7931,6 +8423,9 @@ onMounted(() => {
 .message-delivery { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; text-align: end; }
 
 .session-timeline-entry { display: contents; }
+.read-divider{position:absolute;right:8px;top:0;color:var(--accent);background:var(--bg);font-size:11px;padding:0 5px;border-top:1px solid currentColor;pointer-events:none;transform:translateY(-80%)}
+.session-timeline-entry.reading-start{display:block;position:relative;min-width:0}
+.session-timeline-entry.reading-start .recap + .read-divider{position:relative;float:right;transform:none;right:0}
 .tool-visibility-hint { display: block; margin-top: 4px; font-size: 11px; color: var(--fg-tertiary); }
 .tool-visibility-switch { flex-shrink: 0; width: 36px; height: 22px; border-radius: 12px; background: var(--border); padding: 3px; }
 .tool-visibility-switch::after { content: ''; display: block; width: 16px; height: 16px; border-radius: 50%; background: white; transition: transform .15s; }
@@ -7996,4 +8491,5 @@ onMounted(() => {
 .reply-message-entry{display:contents}.unified-reply{width:100%;min-width:0;align-self:stretch;display:flex;flex-direction:column;gap:14px;font-size:15px;line-height:1.75}.reply-identity{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:2px}.reply-mark{display:grid;place-items:center;width:23px;height:23px;border-radius:7px;background:var(--accent-muted);color:var(--accent);font-size:12px}.reply-partial{font-size:12px;color:var(--fg-tertiary);margin:0}.unified-reply .message-body{width:100%}.unified-reply :deep(.agent-body),.unified-reply :deep(.markdown-content){font-size:15px;line-height:1.75}.unified-reply :deep(.agent-block){animation:none}.unified-reply :deep(.md-prose p){margin:0 0 14px}.unified-reply :deep(.md-prose p:last-child){margin-bottom:0}.unified-reply .turn-group-header{margin:0}.unified-reply .turn-group-header:empty{display:none}.unified-reply :deep(.reply-footer){margin-top:8px}.unified-reply + .reply-message-entry{margin-top:12px}@media(max-width:768px){.unified-reply{line-height:1.65}.unified-reply :deep(.agent-body),.unified-reply :deep(.markdown-content){font-size:15px;line-height:1.65}}
 </style>
 
-<style scoped>.scroll-to-bottom.has-unread{width:auto;min-width:90px;border-radius:20px;gap:6px;padding:0 12px;font-size:12px;min-height:40px}</style>
+<style scoped>.scroll-to-bottom.has-unread{width:auto;min-width:90px;border-radius:20px;gap:6px;padding:0 12px;font-size:12px;min-height:40px}.handoff-permission-note { display: block; padding: 8px 12px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+</style>

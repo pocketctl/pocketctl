@@ -15,7 +15,16 @@ const specs = `(VALUES
   ('idx_team_private_interaction_pages','team_private_interaction_links',$definition$btree (team_session_id, owner_user_id, created_at DESC, attention_item_id DESC)$definition$)
 ) AS s(name,relation,definition)`
 const matches = `i.indrelid=to_regclass('public.'||s.relation) AND i.indisready AND i.indisvalid AND i.indislive
-    AND NOT i.indisunique AND split_part(pg_get_indexdef(i.indexrelid),' USING ',2)=s.definition`
+    AND NOT i.indisunique AND split_part(pg_get_indexdef(i.indexrelid),' USING ',2) IN (
+      s.definition,
+      -- PG13 logical restore casts each varchar literal to text instead of the array.
+      -- Match only the two complete restored definitions, including their predicates.
+      CASE s.name
+        WHEN 'idx_team_interaction_live_calls' THEN $restored$btree (team_session_id, offer_id) WHERE (((state)::text = ANY (ARRAY[('accepted'::character varying)::text, ('dispatched'::character varying)::text])) AND (finished_at IS NULL))$restored$
+        WHEN 'idx_team_interaction_request_hash' THEN $restored$btree (session_id, event_type, md5((payload ->> 'request_id'::text)), id) WHERE ((event_type)::text = ANY (ARRAY[('approval_request'::character varying)::text, ('approval_resolved'::character varying)::text]))$restored$
+        ELSE s.definition
+      END
+    )`
 export const approvalIndexesReady = `NOT EXISTS (
   SELECT 1 FROM ${specs} WHERE NOT EXISTS (SELECT 1 FROM pg_index i
     WHERE i.indexrelid=to_regclass('public.'||s.name) AND ${matches}))`

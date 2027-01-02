@@ -1,3 +1,8 @@
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { admitSessionMessage } from '../session-message-admissions.js'
+import { dispatchCommand } from '../team/quota.js'
 import { TeamRunRepository } from '../team/run-repository.js'
 import { TeamRunService } from '../team/run-service.js'
 import { TeamRunWorker } from '../team/run-worker.js'
@@ -186,6 +191,13 @@ const audit = { operator: 'test', reason: 'integration' }
           await dispatcher.bindNativeSession(pending,'host',user,native)
           await materializeFixtureSession(pool,pending)
         }else expect(call!.nativeSessionId).toBe(native)
+        if (call!.nativeSessionId) {
+          const send=vi.fn(()=>true)
+          const altered={...call!,authorization:{...call!.authorization,execution_mode:'execute' as const}}
+          expect(await dispatcher.sendIfEnabled(pending,send,altered)).toBe('access_denied')
+          expect(send).not.toHaveBeenCalled()
+          expect(await dispatcher.sendIfEnabled(pending,send,call!)).toBe('sent')
+        }
         const auth=call!.authorization
         await dispatcher.recordConfigReceipt(pending,'host',user,auth.requested_config!,auth.config_revision!,auth.config_hash!)
         await dispatcher.recordReceipt(pending,'host',user,'accepted',null)
@@ -363,6 +375,185 @@ const audit = { operator: 'test', reason: 'integration' }
         .toBe(status === 'idle' ? 'completed' : 'settled')
       expect((await readSessionSync(second, user)).map(item => item.session_id)).toEqual(status === 'idle' ? ['existing'] : [])
     })
+    test('dispatch derives the Team from the room, never from the outgoing command, and sends once',async()=>{
+      const {room,calls:[id]}=await chat('once')
+      const send=vi.fn(()=>true)
+      const service=new TeamDispatchService(pool,{send})
+      try {
+        await Promise.all([service.dispatch(id),service.dispatch(id)])
+        await service.dispatch(id)
+        expect(send).toHaveBeenCalledTimes(1)
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({ownerUserId:user,daemonId:'host',
+          command:expect.objectContaining({collaboration:expect.objectContaining({team_session_id:room,call_id:id})})}))
+        expect(room).not.toBe(teamId)
+      } finally {await service.stop()}
+    })
+
+    test.each(['before','after'] as const)('mismatched offer Team %s claim never sends, even with both memberships',async when=>{
+      const {calls:[id]}=await chat('changed-team')
+      const other=(await teams.createTeam({actorUserId:user,name:'Other',requestId:'other-team'})).team.id
+      const move=()=>pool.query('UPDATE team_agent_offers SET team_id=$1 WHERE offer_id=$2',[other,offer])
+      if (when==='before') await move()
+      const send=vi.fn(()=>true)
+      const service=new TeamDispatchService(pool,{send},{},{
+        memoryContextBridge:{prepareDispatch:async()=>{if (when==='after') await move()}} as any,
+      })
+      try {
+        await service.dispatch(id)
+        expect(send).not.toHaveBeenCalled()
+        expect((await dispatcher.callAccounting(id)).state).toBe('blocked')
+        expect(await readSessionSync(pool,user)).toEqual([])
+      } finally {await service.stop()}
+    })
+
+    test('an internally substituted Team or initiator cannot authorize a create',async()=>{
+      const {calls:[id]}=await chat('pinned')
+      const claim=(await dispatcher.claim(id))!
+      expect(claim.teamId).toBe(teamId)
+      expect(claim.initiatorUserId).toBe(user)
+      const send=vi.fn(()=>true)
+      for (const change of [{teamId:claim.authorization.team_session_id},{initiatorUserId:user+1}])
+        expect(await dispatcher.sendIfEnabled(id,send,{...claim,...change})).toBe('access_denied')
+      expect(send).not.toHaveBeenCalled()
+    })
+
+    async function continuation(status: 'idle'|'completed'='idle') {
+      const { calls, room } = await chat('internal')
+      const first = (await dispatcher.claim(calls[0]))!
+      await dispatcher.bindNativeSession(first.callId,'host',user,'existing')
+      await materializeFixtureSession(pool,first.callId,status==='completed')
+      await pool.query("UPDATE collaboration_calls SET state='completed',finished_at=now() WHERE call_id=$1", calls)
+      const next = await rooms.appendMessage({sessionId:room,actorUserId:user,requestId:'follow',
+        content:'continue',targetMode:'all',targetOfferIds:[],referenceEventId:null})
+      return next.call_ids[0]
+    }
+
+    test.each(['allowed','wrong team','revoked','off','offline'])(
+      'pilot service to Router to local daemon: %s', async mode => {
+        const id = await continuation()
+        const file = join(mkdtempSync(join(tmpdir(), 'dispatch-')), 'policy.json')
+        vi.stubEnv('POCKETCTL_PILOT_USERS', String(user))
+        vi.stubEnv('POCKETCTL_PILOT_FILE', file)
+        const save = (enabled: boolean) => writeFileSync(file, JSON.stringify({[user]: {expires:Date.now()+60000,
+          revision: enabled ? '1' : '2', teams: [mode === 'wrong team' ? 'elsewhere' : teamId],
+          hosts: ['host'], sources: ['daemon'], allow: enabled ? ['automatic'] : [],
+        }}))
+        save(mode !== 'off')
+        const { Router } = await import('../router.js')
+        const router = new Router(pool)
+        const frames: any[] = []
+        const ws = { readyState: mode === 'offline' ? 3 : 1, bufferedAmount: 0,
+          send: (frame: string) => frames.push(JSON.parse(frame)) }
+        ;(router as any).daemons.set('host', {ws, daemonId:'host', userId:user,
+          collaborationCapabilities:['team_collaboration_dispatch_v1']})
+        const worker = new TeamDispatchService(pool, {
+          // After the real claim, before final transaction authorization.
+          quotaChanged: () => { if (mode === 'revoked') save(false) },
+          send: input => router.sendTeamCommand(input.daemonId,input.ownerUserId,input.capability,input.command),
+        })
+        try {
+          await worker.dispatch(id)
+          await worker.dispatch(id)
+          const row=(await pool.query('SELECT state,outcome FROM collaboration_calls WHERE call_id=$1',[id])).rows[0]
+          if (mode === 'allowed') {
+            expect(row.state).toBe('dispatched')
+            expect(frames).toHaveLength(1)
+            expect(frames[0]).toMatchObject({type:'collaboration_user_message',session_id:'existing',msg_id:id})
+            expect(frames[0]).not.toHaveProperty('team_id')
+          } else {
+            expect(frames).toHaveLength(0)
+            expect(row).toMatchObject({state:'blocked',
+              outcome:mode === 'offline' ? 'daemon_unavailable' : 'team_access_revoked'})
+          }
+        } finally {
+          await worker.stop()
+          ;(router as any).daemons.delete('host')
+          router.stop()
+        }
+      }, 30000,
+    )
+
+    test.each(['idle','completed'] as const)('only one internal %s continuation wins; personal envelope stays denied', async status=>{
+      const id = await continuation(status)
+      const claims = await Promise.all([dispatcher.claim(id),new TeamDispatchRepository(second).claim(id)])
+      expect(claims.filter(Boolean)).toHaveLength(1)
+      const claim = claims.find(Boolean)!
+      const input = {userId:user,daemonId:'host',sessionId:'existing',requestId:claim.providerRequestId,
+        limit:4,command:dispatchCommand(claim)}
+      expect(await admitSessionMessage(pool,input)).toMatchObject({kind:'forbidden'})
+      const send=vi.fn(()=>true)
+      for (const change of [{daemon_id:'wrong'},{owner_user_id:user+1},{offer_id:'wrong'}]) {
+        expect(await dispatcher.sendIfEnabled(id,send,{...claim,authorization:{...claim.authorization,...change}})).toBe('access_denied')
+      }
+      expect(send).not.toHaveBeenCalled()
+      expect(await dispatcher.sendIfEnabled(id,()=>true,claim)).toBe('sent')
+      await dispatcher.markReceiptTimedOut(id)
+      expect(await dispatcher.claim(id)).toBeNull()
+      expect(await dispatcher.sendIfEnabled(id,()=>true,claim)).toBe('unavailable')
+      await upsertSession(pool,'personal','host','codex','/fixture','idle','Private','daemon',undefined,user,undefined,'managed')
+      expect(await admitSessionMessage(pool,{...input,sessionId:'personal',requestId:'mine',
+        command:{type:'user_message',session_id:'personal',content:'hello'}})).toMatchObject({kind:'continue'})
+    })
+
+    test.each([
+      ['member',"UPDATE collaboration_team_memberships SET role='viewer'"],
+      ['participant',"UPDATE collaboration_session_participants SET state='removed'"],
+      ['offer',"UPDATE team_agent_offers SET revision=revision+1"],
+      ['binding',"UPDATE collaboration_session_agent_bindings SET revision=revision+1"],
+      ['session',"UPDATE collaboration_session_agent_bindings SET native_session_id='other'"],
+      ['paused',"UPDATE collaboration_sessions SET state='paused'"],
+      ['archive',"UPDATE sessions SET archived_at=now()"],
+      ['retired',"UPDATE sessions SET sync_stopped_at=now()"],
+      ['host',"UPDATE daemons SET status='offline'"],
+      ['expiry',"UPDATE session_message_admissions SET expires_at=now()-interval '1 second'"],
+      ['capability',"UPDATE daemons SET collaboration_capabilities='[]'"],
+    ])('changed %s prevents transport after claim',async (_name,sql)=>{
+      const id = await continuation()
+      const claim = (await dispatcher.claim(id))!
+      expect(claim).toBeTruthy()
+      await second.query(sql)
+      const send=vi.fn(()=>true)
+      expect(await dispatcher.sendIfEnabled(id,send,claim)).not.toBe('sent')
+      expect(send).not.toHaveBeenCalled()
+    })
+
+    test('a different managed root on the same owner and daemon cannot become the continuation',async()=>{
+      const id=await continuation()
+      await upsertSession(pool,'personal','host','codex','/fixture','idle','Private','daemon',undefined,user,undefined,'managed')
+      await pool.query("UPDATE collaboration_session_agent_bindings SET native_session_id='personal'")
+      expect(await dispatcher.claim(id)).toBeNull()
+      expect((await pool.query("SELECT 1 FROM session_message_admissions WHERE session_id='personal'")).rowCount).toBe(0)
+    })
+
+    test('late rejection for expired grant only settles that call and replay cannot affect its successor',async()=>{
+      const id=await continuation()
+      const first=(await dispatcher.claim(id))!
+      await pool.query("UPDATE session_message_admissions SET expires_at=now()-interval '1 second' WHERE id=$1",[first.grant.reservationId])
+      expect(await dispatcher.markReceiptTimedOut(id)).toBe(true)
+      const service=new TeamDispatchService(second,{send:()=>false})
+      const receipt={type:'collaboration_dispatch_receipt',request_id:first.providerRequestId,
+        session_id:'existing',status:'rejected',reason:'quota_grant_invalid',collaboration:first.authorization}
+      await service.handleDaemonEvent('host',user,{...receipt,request_id:'wrong'})
+      expect((await dispatcher.callAccounting(id)).state).toBe('uncertain')
+      await service.handleDaemonEvent('host',user,receipt)
+      expect((await dispatcher.callAccounting(id)).state).toBe('failed')
+      const next=await rooms.appendMessage({sessionId:first.authorization.team_session_id,actorUserId:user,
+        requestId:'after',content:'next',targetMode:'all',targetOfferIds:[],referenceEventId:null})
+      const successor=(await dispatcher.claim(next.call_ids[0]))!
+      expect(successor.grant.reservationId).not.toBe(first.grant.reservationId)
+      await service.handleDaemonEvent('host',user,receipt)
+      expect((await dispatcher.callAccounting(successor.callId)).state).toBe('dispatched')
+      expect((await pool.query('SELECT state FROM session_message_admissions WHERE id=$1',
+        [successor.grant.reservationId])).rows[0].state).toBe('issued')
+    })
+
+    test('reject ambiguous active binding before admission',async()=>{
+      const id=await continuation()
+      const other=await chat('other')
+      await pool.query("UPDATE collaboration_session_agent_bindings SET native_session_id='existing' WHERE team_session_id=$1",[other.room])
+      expect(await dispatcher.claim(id)).toBeNull()
+    })
+
     test('two chats compete across relays, cancellation cannot dispatch later', async () => {
       const a = await chat('a'),
         b = await chat('b')

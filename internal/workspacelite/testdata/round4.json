@@ -1,0 +1,401 @@
+{
+  "after_change": {
+    "result": {
+      "call": {
+        "workspace_id": "two-repos",
+        "snapshot_id": "61db4fee1ed7db5cc788a62b1dc3f62593e624312311465f80b8cce1f5a46b44",
+        "repository_id": "api",
+        "invocation_id": "skill:ci",
+        "request_id": "r4-c-query",
+        "skill": {
+          "invocation_id": "skill:ci",
+          "name": "ci",
+          "mode": "query"
+        },
+        "target": {
+          "checked_at": "2026-12-30T02:00:00Z",
+          "directory_id": "36fb4831ab8756d781bbe24656d23b855b9c528e9fe5c6100e6e1544b940282f",
+          "repository_id": "api",
+          "directory": "/pilot/R4-local/api",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/api.git",
+          "branch": "main",
+          "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+          "state": "ready",
+          "worktree": "clean",
+          "source": "host_git"
+        },
+        "requirement_ref": "R4-local",
+        "daemon_id": "r4-e",
+        "session_id": "sample-main",
+        "revision": "r4-g1",
+        "environment": "local",
+        "created_at": "2026-12-30T02:00:01Z"
+      },
+      "stage": "result_unknown",
+      "source": "request",
+      "verification": "stale"
+    },
+    "snapshot": {
+      "row": "4",
+      "workspace_id": "two-repos",
+      "requirement_ref": "R4-local",
+      "title": "Inventory sync",
+      "daemon_id": "r4-e",
+      "session_id": "sample-main",
+      "cwd": "/pilot/R4-local",
+      "environment": "local",
+      "revision": "r4-g1",
+      "repositories": [
+        {
+          "repository_id": "api",
+          "directory": "/pilot/R4-local/api",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/api.git"
+        },
+        {
+          "repository_id": "web",
+          "directory": "/pilot/R4-local/web",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/web.git"
+        }
+      ],
+      "versions": [
+        {
+          "checked_at": "2026-12-30T02:00:03Z",
+          "directory_id": "36fb4831ab8756d781bbe24656d23b855b9c528e9fe5c6100e6e1544b940282f",
+          "repository_id": "api",
+          "directory": "/pilot/R4-local/api",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/api.git",
+          "branch": "main",
+          "commit_sha": "ec7eb851121c6954ca398fd63c83bcbd6706234a",
+          "state": "ready",
+          "worktree": "clean",
+          "source": "host_git"
+        },
+        {
+          "checked_at": "2026-12-30T02:00:03Z",
+          "directory_id": "ff60b313fb5f2aa45e9fb52131f87697a246b7c94015dac31b717fa2a281ba4e",
+          "repository_id": "web",
+          "directory": "/pilot/R4-local/web",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/web.git",
+          "branch": "main",
+          "commit_sha": "a142fb99b173c7c8fa63fddcbf557271bcf4ef06",
+          "state": "ready",
+          "worktree": "clean",
+          "source": "host_git"
+        }
+      ],
+      "snapshot_id": "f8c789887e9334ce870293d287ef08d7fbe4d9c4e5d387d82a84d32f7ee7a8a4",
+      "checked_at": "2026-12-30T02:00:03Z"
+    }
+  },
+  "cases": {
+    "missing_evidence": {
+      "call": {
+        "workspace_id": "two-repos",
+        "snapshot_id": "61db4fee1ed7db5cc788a62b1dc3f62593e624312311465f80b8cce1f5a46b44",
+        "repository_id": "api",
+        "invocation_id": "skill:ci",
+        "request_id": "r4-c-query",
+        "skill": {
+          "invocation_id": "skill:ci",
+          "name": "ci",
+          "mode": "query"
+        },
+        "target": {
+          "checked_at": "2026-12-30T02:00:00Z",
+          "directory_id": "36fb4831ab8756d781bbe24656d23b855b9c528e9fe5c6100e6e1544b940282f",
+          "repository_id": "api",
+          "directory": "/pilot/R4-local/api",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/api.git",
+          "branch": "main",
+          "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+          "state": "ready",
+          "worktree": "clean",
+          "source": "host_git"
+        },
+        "requirement_ref": "R4-local",
+        "daemon_id": "r4-e",
+        "session_id": "sample-main",
+        "revision": "r4-g1",
+        "environment": "local",
+        "created_at": "2026-12-30T02:00:01Z"
+      },
+      "stage": "returned",
+      "source": "tool_event",
+      "verification": "unverified",
+      "proof": {
+        "action_id": "52b6e1c21f3fe0f9f932b697eb1230200d4260c4e6bacd2e004244c2963ca62c",
+        "request_id": "r4-c-query",
+        "session_id": "sample-main",
+        "invocation_id": "skill:ci",
+        "repository_id": "api",
+        "branch": "main",
+        "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+        "environment": "local",
+        "turn_id": "turn-r4-c-query",
+        "event_id": "native-r4-c-query",
+        "call_id": "tool-r4-c-query",
+        "tool_result": "passed",
+        "pipeline_id": "",
+        "report_id": "",
+        "platform_result": "",
+        "maven_gav": "",
+        "running_version": ""
+      }
+    },
+    "pipeline_failed": {
+      "call": {
+        "workspace_id": "two-repos",
+        "snapshot_id": "61db4fee1ed7db5cc788a62b1dc3f62593e624312311465f80b8cce1f5a46b44",
+        "repository_id": "api",
+        "invocation_id": "skill:ci",
+        "request_id": "r4-c-query",
+        "skill": {
+          "invocation_id": "skill:ci",
+          "name": "ci",
+          "mode": "query"
+        },
+        "target": {
+          "checked_at": "2026-12-30T02:00:00Z",
+          "directory_id": "36fb4831ab8756d781bbe24656d23b855b9c528e9fe5c6100e6e1544b940282f",
+          "repository_id": "api",
+          "directory": "/pilot/R4-local/api",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/api.git",
+          "branch": "main",
+          "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+          "state": "ready",
+          "worktree": "clean",
+          "source": "host_git"
+        },
+        "requirement_ref": "R4-local",
+        "daemon_id": "r4-e",
+        "session_id": "sample-main",
+        "revision": "r4-g1",
+        "environment": "local",
+        "created_at": "2026-12-30T02:00:01Z"
+      },
+      "stage": "platform",
+      "source": "host_query",
+      "verification": "host_observed",
+      "proof": {
+        "check_id": "unit",
+        "checked_at": "2026-12-30T02:00:02Z",
+        "final": true,
+        "action_id": "52b6e1c21f3fe0f9f932b697eb1230200d4260c4e6bacd2e004244c2963ca62c",
+        "request_id": "r4-c-query",
+        "session_id": "sample-main",
+        "invocation_id": "skill:ci",
+        "repository_id": "api",
+        "branch": "main",
+        "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+        "environment": "local",
+        "turn_id": "turn-r4-c-query",
+        "event_id": "native-r4-c-query",
+        "call_id": "tool-r4-c-query",
+        "tool_result": "passed",
+        "pipeline_id": "pipeline-42",
+        "report_id": "report-42",
+        "platform_result": "failed",
+        "maven_gav": "example.invalid:api:1.2.3",
+        "running_version": ""
+      }
+    },
+    "stale": {
+      "call": {
+        "workspace_id": "two-repos",
+        "snapshot_id": "61db4fee1ed7db5cc788a62b1dc3f62593e624312311465f80b8cce1f5a46b44",
+        "repository_id": "api",
+        "invocation_id": "skill:ci",
+        "request_id": "r4-c-query",
+        "skill": {
+          "invocation_id": "skill:ci",
+          "name": "ci",
+          "mode": "query"
+        },
+        "target": {
+          "checked_at": "2026-12-30T02:00:00Z",
+          "directory_id": "36fb4831ab8756d781bbe24656d23b855b9c528e9fe5c6100e6e1544b940282f",
+          "repository_id": "api",
+          "directory": "/pilot/R4-local/api",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/api.git",
+          "branch": "main",
+          "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+          "state": "ready",
+          "worktree": "clean",
+          "source": "host_git"
+        },
+        "requirement_ref": "R4-local",
+        "daemon_id": "r4-e",
+        "session_id": "sample-main",
+        "revision": "r4-g1",
+        "environment": "local",
+        "created_at": "2026-12-30T02:00:01Z"
+      },
+      "stage": "result_unknown",
+      "source": "request",
+      "verification": "stale"
+    },
+    "unknown": {
+      "call": {
+        "workspace_id": "two-repos",
+        "snapshot_id": "61db4fee1ed7db5cc788a62b1dc3f62593e624312311465f80b8cce1f5a46b44",
+        "repository_id": "api",
+        "invocation_id": "skill:ci",
+        "request_id": "r4-c-query",
+        "skill": {
+          "invocation_id": "skill:ci",
+          "name": "ci",
+          "mode": "query"
+        },
+        "target": {
+          "checked_at": "2026-12-30T02:00:00Z",
+          "directory_id": "36fb4831ab8756d781bbe24656d23b855b9c528e9fe5c6100e6e1544b940282f",
+          "repository_id": "api",
+          "directory": "/pilot/R4-local/api",
+          "expected_branch": "main",
+          "origin": "https://gitlab.invalid/demo/api.git",
+          "branch": "main",
+          "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+          "state": "ready",
+          "worktree": "clean",
+          "source": "host_git"
+        },
+        "requirement_ref": "R4-local",
+        "daemon_id": "r4-e",
+        "session_id": "sample-main",
+        "revision": "r4-g1",
+        "environment": "local",
+        "created_at": "2026-12-30T02:00:01Z"
+      },
+      "stage": "result_unknown",
+      "source": "request",
+      "verification": "unverified"
+    }
+  },
+  "current": {
+    "check_id": "unit",
+    "pipeline_id": "pipeline-42",
+    "report_id": "report-42"
+  },
+  "result": {
+    "call": {
+      "workspace_id": "two-repos",
+      "snapshot_id": "61db4fee1ed7db5cc788a62b1dc3f62593e624312311465f80b8cce1f5a46b44",
+      "repository_id": "api",
+      "invocation_id": "skill:ci",
+      "request_id": "r4-c-query",
+      "skill": {
+        "invocation_id": "skill:ci",
+        "name": "ci",
+        "mode": "query"
+      },
+      "target": {
+        "checked_at": "2026-12-30T02:00:00Z",
+        "directory_id": "36fb4831ab8756d781bbe24656d23b855b9c528e9fe5c6100e6e1544b940282f",
+        "repository_id": "api",
+        "directory": "/pilot/R4-local/api",
+        "expected_branch": "main",
+        "origin": "https://gitlab.invalid/demo/api.git",
+        "branch": "main",
+        "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+        "state": "ready",
+        "worktree": "clean",
+        "source": "host_git"
+      },
+      "requirement_ref": "R4-local",
+      "daemon_id": "r4-e",
+      "session_id": "sample-main",
+      "revision": "r4-g1",
+      "environment": "local",
+      "created_at": "2026-12-30T02:00:01Z"
+    },
+    "stage": "platform",
+    "source": "host_query",
+    "verification": "host_observed",
+    "proof": {
+      "check_id": "unit",
+      "checked_at": "2026-12-30T02:00:02Z",
+      "final": true,
+      "action_id": "52b6e1c21f3fe0f9f932b697eb1230200d4260c4e6bacd2e004244c2963ca62c",
+      "request_id": "r4-c-query",
+      "session_id": "sample-main",
+      "invocation_id": "skill:ci",
+      "repository_id": "api",
+      "branch": "main",
+      "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+      "environment": "local",
+      "turn_id": "turn-r4-c-query",
+      "event_id": "native-r4-c-query",
+      "call_id": "tool-r4-c-query",
+      "tool_result": "passed",
+      "pipeline_id": "pipeline-42",
+      "report_id": "report-42",
+      "platform_result": "failed",
+      "maven_gav": "example.invalid:api:1.2.3",
+      "running_version": ""
+    }
+  },
+  "snapshot": {
+    "row": "4",
+    "workspace_id": "two-repos",
+    "requirement_ref": "R4-local",
+    "title": "Inventory sync",
+    "daemon_id": "r4-e",
+    "session_id": "sample-main",
+    "cwd": "/pilot/R4-local",
+    "environment": "local",
+    "revision": "r4-g1",
+    "repositories": [
+      {
+        "repository_id": "api",
+        "directory": "/pilot/R4-local/api",
+        "expected_branch": "main",
+        "origin": "https://gitlab.invalid/demo/api.git"
+      },
+      {
+        "repository_id": "web",
+        "directory": "/pilot/R4-local/web",
+        "expected_branch": "main",
+        "origin": "https://gitlab.invalid/demo/web.git"
+      }
+    ],
+    "versions": [
+      {
+        "checked_at": "2026-12-30T02:00:00Z",
+        "directory_id": "36fb4831ab8756d781bbe24656d23b855b9c528e9fe5c6100e6e1544b940282f",
+        "repository_id": "api",
+        "directory": "/pilot/R4-local/api",
+        "expected_branch": "main",
+        "origin": "https://gitlab.invalid/demo/api.git",
+        "branch": "main",
+        "commit_sha": "509804b2414a3b03803a791002dce973edb68e01",
+        "state": "ready",
+        "worktree": "clean",
+        "source": "host_git"
+      },
+      {
+        "checked_at": "2026-12-30T02:00:00Z",
+        "directory_id": "ff60b313fb5f2aa45e9fb52131f87697a246b7c94015dac31b717fa2a281ba4e",
+        "repository_id": "web",
+        "directory": "/pilot/R4-local/web",
+        "expected_branch": "main",
+        "origin": "https://gitlab.invalid/demo/web.git",
+        "branch": "main",
+        "commit_sha": "a142fb99b173c7c8fa63fddcbf557271bcf4ef06",
+        "state": "ready",
+        "worktree": "clean",
+        "source": "host_git"
+      }
+    ],
+    "snapshot_id": "61db4fee1ed7db5cc788a62b1dc3f62593e624312311465f80b8cce1f5a46b44",
+    "checked_at": "2026-12-30T02:00:00Z"
+  },
+  "userId": 1
+}

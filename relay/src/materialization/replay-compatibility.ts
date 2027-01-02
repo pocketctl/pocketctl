@@ -45,6 +45,26 @@ function replaysCodexTuiInput(saved: Record<string, unknown>, incoming: Record<s
 
 /* Replay always retains the original evidence. A producer name alone cannot
  * authorize compatibility rules that depend on the registered session mode. */
+// Older managed projectors could emit revision 2 pointing to the very same
+// full final when thread history omitted a live envelope timestamp. Never
+// accept this shortcut for compact, corrected, partial or unbound records.
+function repeatsFullFinal(saved:Record<string,unknown>, incoming:Record<string,unknown>, session?:string|ReplaySession|null) {
+  if (!session || typeof session!=='object' || session.agent_type!=='codex' || session.control_mode!=='managed' ||
+      (session.source!=='terminal' && session.source!=='daemon') || saved.type!=='agent_text' ||
+      saved.streaming!==true || saved.final!==true || saved.revision!==1 || saved.previous_event_id!==undefined ||
+      saved.replace!==undefined || saved.byte_offset!==0 || saved.chunk_seq!==0 || saved.resync===true ||
+      incoming.resync!==true || incoming.revision!==2 || incoming.replace!==true || incoming.previous_event_id!==saved.event_id ||
+      typeof saved.text!=='string' || !saved.text || Buffer.byteLength(saved.text)!==saved.total_bytes ||
+      typeof saved.event_id!=='string' || ![saved.session_id,saved.source_turn_id,saved.part_id,saved.turn_id]
+        .every(x=>typeof x==='string' && x.length>0 && !x.includes('\0'))) return false
+  const prefix=/^codex:[1-9][0-9]*:/.exec(saved.event_id)?.[0]
+  if (!prefix) return false
+  const short=(s:string)=>createHash('sha256').update(s).digest('hex').slice(0,16)
+  const part=short([saved.session_id,saved.source_turn_id,saved.part_id,'agent_text'].join('\0'))
+  return saved.stream_id===prefix+['stream','agent_text',saved.session_id,saved.source_turn_id,saved.part_id].join(':')
+    && short(saved.text)===saved.content_hash && saved.event_id===prefix+'part:'+part+':final:'+saved.content_hash
+}
+
 export function assertReplayCompatible(canonical: Record<string, unknown>, raw: Record<string, unknown>,
   registration?: string | ReplaySession | null): void {
   const producer = typeof registration === 'string' ? registration : replayMemoryProducer(registration ?? null)
@@ -58,7 +78,13 @@ export function assertReplayCompatible(canonical: Record<string, unknown>, raw: 
   const replayedTui = replaysCodexTuiInput(canonical, incoming, producer)
   const strip = (p: Record<string, unknown>) => Object.fromEntries(Object.entries(p).filter(([k]) =>
     k !== 'memory_source' && !(replayedTui && (k === 'msg_id' || k === 'request_id')) && !(omitLocalWitness && k === 'local_submit_id') && !(stable && (k === 'seq' || k === 'resync'))))
-  if (!isDeepStrictEqual(strip(canonical), strip(incoming))) throw new ReplayConflictError('replay_payload_conflict')
+  const compared = strip(incoming)
+  if (repeatsFullFinal(canonical,incoming,registration)) {
+    compared.revision = canonical.revision
+    delete compared.previous_event_id
+    delete compared.replace
+  }
+  if (!isDeepStrictEqual(strip(canonical), compared)) throw new ReplayConflictError('replay_payload_conflict')
   if (isDeepStrictEqual(canonical.memory_source, incoming.memory_source)) return
   // Older producers may omit an already-established proof. It stays canonical.
   if (incoming.memory_source === undefined) return

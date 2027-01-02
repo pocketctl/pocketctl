@@ -200,14 +200,8 @@ func TestTurnInterruptPendingInputIsTypedNackWithoutWrite(t *testing.T) {
 	}
 }
 
-// --- 4. after interrupt confirmed: new turn with previous link --------------
-
-func TestTurnInputAfterConfirmedInterruptStartsNewTurn(t *testing.T) {
-	sm, _ := newTurnTestManager(t)
-	ctx := context.Background()
-	sm.SendMessageWithInput(ctx, UserMessageInput{SessionID: "turn-sess", Content: "one", RequestID: "req-1"})
-	drainEvents(sm.outputCh)
-	sm.InterruptSession("turn-sess")
+func waitInterruptedEvent(t *testing.T, sm *SessionManager) protocol.DaemonEvent {
+	t.Helper()
 	// Wait for the bounded-grace inference to publish the interrupted status —
 	// waiting on the event (not registry state) pins the wire-level contract.
 	deadline := time.Now().Add(2 * time.Second)
@@ -222,6 +216,18 @@ func TestTurnInputAfterConfirmedInterruptStartsNewTurn(t *testing.T) {
 			t.Fatal("turn not terminalized after interrupt grace")
 		}
 	}
+	return interrupted
+}
+
+// --- 4. after interrupt confirmed: new turn with previous link --------------
+
+func TestTurnInputAfterConfirmedInterruptStartsNewTurn(t *testing.T) {
+	sm, _ := newTurnTestManager(t)
+	ctx := context.Background()
+	sm.SendMessageWithInput(ctx, UserMessageInput{SessionID: "turn-sess", Content: "one", RequestID: "req-1"})
+	drainEvents(sm.outputCh)
+	sm.InterruptSession("turn-sess")
+	interrupted := waitInterruptedEvent(t, sm)
 	drainEvents(sm.outputCh)
 
 	if err := sm.SendMessageWithInput(ctx, UserMessageInput{SessionID: "turn-sess", Content: "next", RequestID: "req-3"}); err != nil {
@@ -374,9 +380,7 @@ func TestTurnIdempotencyAndRaces(t *testing.T) {
 		if err := sm.InterruptSession("turn-sess"); err != nil {
 			t.Fatal(err)
 		}
-		drainEvents(sm.outputCh)
-		// Wait for the grace inference to terminalize, then drain its output.
-		time.Sleep(30 * time.Millisecond)
+		waitInterruptedEvent(t, sm)
 		drainEvents(sm.outputCh)
 		// Second interrupt: no active turn → no double emission, no error.
 		if err := sm.InterruptSession("turn-sess"); err != nil {
@@ -406,8 +410,10 @@ func TestTurnIdempotencyAndRaces(t *testing.T) {
 	t.Run("late-completion-after-interrupt", func(t *testing.T) {
 		sm, _ := newTurnTestManager(t)
 		sm.SendMessageWithInput(context.Background(), UserMessageInput{SessionID: "turn-sess", Content: "x", RequestID: "req-l"})
-		sm.InterruptSession("turn-sess")
-		time.Sleep(30 * time.Millisecond) // interrupt inference landed
+		if err := sm.InterruptSession("turn-sess"); err != nil {
+			t.Fatal(err)
+		}
+		waitInterruptedEvent(t, sm)
 		drainEvents(sm.outputCh)
 		// A late agent idle signal must not rewrite the terminal state.
 		sm.observeAgentStatusForTurn("turn-sess", protocol.StatusIdle)
