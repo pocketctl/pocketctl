@@ -48,6 +48,10 @@ func TestPilotWorkspaceOneUse(t *testing.T) {
 	if count.Load() != 1 {
 		t.Fatal(count.Load())
 	}
+	put(future)
+	if _, ok := consumeWorkspaceRPC(dir, key, "confirm"); ok {
+		t.Fatal("consumed an already claimed workspace request")
+	}
 	key = uuid.NewString()
 	put(future)
 	if _, ok := consumeWorkspaceRPC(dir, key, "preview"); ok {

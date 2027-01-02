@@ -1,7 +1,10 @@
+import { randomBytes } from 'node:crypto'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   test: {
+    // Router imports auth before test hooks run. Keep this key local to Vitest.
+    env: { JWT_SECRET: process.env.JWT_SECRET || randomBytes(32).toString('hex') },
     // `tsc` emits test files under dist/. Running both source and generated
     // copies duplicates PostgreSQL integration suites against one destructive
     // test database and makes the release gate race itself.

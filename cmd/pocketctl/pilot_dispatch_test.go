@@ -50,6 +50,13 @@ func TestPilotOneUseAndRevocation(t *testing.T) {
 	if sent.Load() != 1 {
 		t.Fatal(sent.Load())
 	}
+	// A restored source file must not overwrite a previous claim.
+	if err := os.WriteFile(filepath.Join(dir, key), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := consumePilotTicket(dir, key); ok {
+		t.Fatal("consumed an already claimed ticket")
+	}
 	if _, ok := consumePilotTicket(dir, "../"+key); ok {
 		t.Fatal("invalid handle")
 	}

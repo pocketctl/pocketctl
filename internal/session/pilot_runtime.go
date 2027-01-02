@@ -190,7 +190,7 @@ func (sm *SessionManager) FreshPilotReviewer(id string) bool {
 		return false
 	}
 	b, ok := s.Backend.(*CodexAppServerBackend)
-	if !ok || b == nil || !b.freshReviewer.Load() {
+	if !ok || b == nil || b.freshReviewer == nil || !b.freshReviewer.Load() {
 		return false
 	}
 	active, revision := b.coord.turnSnapshot(id)

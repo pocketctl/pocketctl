@@ -266,7 +266,7 @@ describeWithDatabase('quota reservation binding PostgreSQL integration', () => {
     expect(runtime.rows[0]).toEqual({ state: 'pending', settlement_reason: null })
   })
 
-  test('failure ACK is backed by a replayable inbox outcome before reservation settlement', async () => {
+  test.each(['matching', 'forged'])('failure ACK persists before checking a %s reservation ID', async (identity) => {
     const binding = await createReservation('durable-failure-request')
     const repository = new InboxRepository(pool)
     let ackedSeq = 0
@@ -285,7 +285,7 @@ describeWithDatabase('quota reservation binding PostgreSQL integration', () => {
     }, {
       type: 'session_create_failed',
       request_id: binding.requestId,
-      reservation_id: 'daemon-forged',
+      reservation_id: identity === 'matching' ? binding.reservationId : 'daemon-forged',
       reason: 'start_fail',
       seq: 1,
     }, {
@@ -315,6 +315,20 @@ describeWithDatabase('quota reservation binding PostgreSQL integration', () => {
       shardIndex: 0,
     })
     await worker.runOnce()
+
+    if (identity === 'forged') {
+      expect((await pool.query(
+        `SELECT status, last_error FROM event_inbox WHERE payload->>'request_id' = $1`,
+        [binding.requestId],
+      )).rows).toEqual([{ status: 3, last_error: 'quota_reservation_binding_mismatch' }])
+      expect((await pool.query(
+        'SELECT state FROM quota_reservations WHERE id = $1', [binding.reservationId],
+      )).rows).toEqual([{ state: 'pending' }])
+      expect((await pool.query(
+        'SELECT 1 FROM realtime_outbox WHERE request_id = $1', [binding.requestId],
+      )).rows).toHaveLength(0)
+      return
+    }
 
     expect((await pool.query(
       'SELECT state, settlement_reason FROM quota_reservations WHERE id = $1',

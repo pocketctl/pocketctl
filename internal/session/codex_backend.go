@@ -21,7 +21,8 @@ import (
 // CodexAppServerBackend drives daemon-owned Codex threads through the same
 // long-running app-server used by official remote TUI clients.
 type CodexAppServerBackend struct {
-	freshReviewer atomic.Bool
+	// Operation copies share the original thread's single-use witness.
+	freshReviewer *atomic.Bool
 	sm            *SessionManager
 	coord         *codexCoordinator
 	client        codexRuntimeClient
@@ -78,7 +79,10 @@ func (b *CodexAppServerBackend) cleanupFailedStart(id string, newlyCreated bool)
 }
 
 func newCodexAppServerBackend(sm *SessionManager, coord *codexCoordinator, client codexRuntimeClient, generation uint64) *CodexAppServerBackend {
-	return &CodexAppServerBackend{sm: sm, coord: coord, client: client, generation: generation}
+	return &CodexAppServerBackend{
+		sm: sm, coord: coord, client: client, generation: generation,
+		freshReviewer: new(atomic.Bool),
+	}
 }
 
 func (b *CodexAppServerBackend) memoryContextNativeSupported(ctx context.Context) bool {

@@ -71,6 +71,21 @@ func (t pilotTicket) live() bool {
 	}
 	return true
 }
+
+// Link creates the permanent claim without replacing an existing .used file.
+// Only the winner may remove the source and read the claimed bytes. A crash
+// between link and unlink leaves the claim in place across daemon restarts.
+func claimPilotFile(path string) ([]byte, error) {
+	used := path + ".used"
+	if err := os.Link(path, used); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(used)
+}
+
 func consumePilotTicket(dir, handle string) (t pilotTicket, ok bool) {
 	id, err := uuid.Parse(handle)
 	if err != nil || id.String() != handle || !filepath.IsAbs(dir) {
@@ -80,12 +95,7 @@ func consumePilotTicket(dir, handle string) (t pilotTicket, ok bool) {
 	if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
 		return
 	}
-	file := filepath.Join(dir, handle)
-	used := file + ".used"
-	if os.Rename(file, used) != nil {
-		return
-	}
-	raw, err := os.ReadFile(used)
+	raw, err := claimPilotFile(filepath.Join(dir, handle))
 	if err != nil || json.Unmarshal(raw, &t) != nil {
 		return
 	}

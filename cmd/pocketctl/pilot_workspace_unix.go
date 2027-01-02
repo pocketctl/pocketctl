@@ -45,10 +45,10 @@ func consumeWorkspaceRPC(dir, key, op string) (r workspaceRPC, ok bool) {
 		return
 	}
 	f := filepath.Join(dir, key+".workspace")
-	if !privateWorkspacePath(f) || os.Rename(f, f+".used") != nil {
+	if !privateWorkspacePath(f) {
 		return
 	}
-	raw, err := os.ReadFile(f + ".used")
+	raw, err := claimPilotFile(f)
 	ok = err == nil && json.Unmarshal(raw, &r) == nil && r.Op == op && r.User != "" && r.Revision != "" && time.Now().UnixMilli() < r.Expires
 	return r, ok
 }
